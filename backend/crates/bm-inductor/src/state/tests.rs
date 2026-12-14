@@ -792,6 +792,47 @@ fn a_delivered_chapter_is_not_rebuilt_when_its_files_are_gone() {
 }
 
 #[test]
+fn a_delivered_chapters_takes_are_not_repended_by_the_sweep() {
+    // Push mode: the wav is deleted once the server holds it, so the startup
+    // sweep has to read the delivery record rather than the empty cache.
+    let (_d, mut inner) = fixture();
+    let layout = inner.layout.clone();
+    std::fs::write(
+        layout.script(9),
+        r#"{"segments":[{"speaker":"A","text":"một"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(layout.cast("vieneu"), r#"{"A":"Đức Trí"}"#).unwrap();
+    let plan = inner.materialize_render_takes(9).expect("plannable");
+    let take = plan.takes[0].file.clone();
+    let dir = layout.seg_dir("vieneu", 9);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(&take), vec![0u8; 2000]).unwrap();
+    inner.materialize_render_takes(9);
+    assert_eq!(inner.tasks["render:9:0"].state, TaskState::Done);
+
+    std::fs::remove_file(dir.join(&take)).unwrap();
+    inner.delivered.insert(
+        9,
+        Delivery {
+            sha256: "00".into(),
+            at: 1,
+        },
+    );
+    inner.materialize_known_render_takes(0..0);
+    assert_eq!(
+        inner.tasks["render:9:0"].state,
+        TaskState::Done,
+        "delivered: an empty cache is not a missing take"
+    );
+
+    // Without the record the sweep still believes the disk.
+    inner.delivered.clear();
+    inner.materialize_known_render_takes(0..0);
+    assert_eq!(inner.tasks["render:9:0"].state, TaskState::Pending);
+}
+
+#[test]
 fn cache_off_drops_the_takes_after_the_merge() {
     let (_d, mut inner) = fixture();
     let layout = inner.layout.clone();
@@ -809,6 +850,56 @@ fn cache_off_drops_the_takes_after_the_merge() {
 
     inner.complete(&completion("w1", "merge:8", true, "merge ch8 -> out.mp3"));
     assert!(!dir.exists(), "takes are dropped once the chapter is merged");
+}
+
+#[test]
+fn cache_off_merged_chapter_outside_the_range_keeps_its_takes_done() {
+    // Cache off deletes the files after a merge; the sweep reads a finished
+    // chapter's plan as history, not as work when the files are gone.
+    let (_d, mut inner) = fixture();
+    let layout = inner.layout.clone();
+    inner.settings.retain.segments = false;
+    std::fs::write(
+        layout.script(9),
+        r#"{"segments":[{"speaker":"A","text":"một"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(layout.cast("vieneu"), r#"{"A":"Đức Trí"}"#).unwrap();
+    let plan = inner.materialize_render_takes(9).expect("plannable");
+    let take = plan.takes[0].file.clone();
+    let dir = layout.seg_dir("vieneu", 9);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(&take), vec![0u8; 2000]).unwrap();
+    inner.materialize_render_takes(9);
+    assert_eq!(inner.tasks["render:9:0"].state, TaskState::Done);
+
+    let mut m = Task::new(9, Stage::Merge);
+    m.state = TaskState::Running;
+    m.assigned_to = Some("w1".into());
+    inner.tasks.insert("merge:9".into(), m);
+    std::fs::create_dir_all(layout.final_mp3(9).parent().unwrap()).unwrap();
+    std::fs::write(layout.final_mp3(9), vec![0u8; 2000]).unwrap();
+    inner.complete(&completion("w1", "merge:9", true, "merge ch9 -> out.mp3"));
+    assert!(!dir.exists(), "cache off drops the takes after the merge");
+    assert_eq!(inner.tasks["merge:9"].state, TaskState::Done);
+
+    inner.reconcile(50, 10);
+    assert!(!dir.exists(), "the cache stays gone");
+    assert_eq!(
+        inner.tasks["render:9:0"].state,
+        TaskState::Done,
+        "a merged chapter's evicted takes are not render work"
+    );
+
+    // A manual render retry is real work and survives the next sweep.
+    inner.op_retry_task(Stage::Render, 9, false);
+    assert_eq!(inner.tasks["render:9:0"].state, TaskState::Pending);
+    inner.materialize_known_render_takes(50..60);
+    assert_eq!(
+        inner.tasks["render:9:0"].state,
+        TaskState::Pending,
+        "the sweep never cancels a retry"
+    );
 }
 
 #[test]

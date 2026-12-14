@@ -117,6 +117,21 @@ impl Inner {
 
     /// The plan's takes as ledger rows, returning the positions it names.
     fn record_render_takes(&mut self, chapter: u32, plan: &RenderPlan) -> Vec<usize> {
+        self.record_render_takes_with(chapter, plan, false)
+    }
+
+    /// The same for a finished chapter: the plan is proof the takes were made,
+    /// so a missing file is evicted cache, not work.
+    fn record_finished_render_takes(&mut self, chapter: u32, plan: &RenderPlan) -> Vec<usize> {
+        self.record_render_takes_with(chapter, plan, true)
+    }
+
+    fn record_render_takes_with(
+        &mut self,
+        chapter: u32,
+        plan: &RenderPlan,
+        trust_plan: bool,
+    ) -> Vec<usize> {
         let engine = self.settings.engine.clone();
         let seg_dir = self.layout.seg_dir(&engine, chapter);
         let now = now_secs();
@@ -127,6 +142,18 @@ impl Inner {
             live.push(take.pos);
             let here = present(&seg_dir, &take.file);
             let id = format!("{}:{chapter}:{}", Stage::Render, take.pos);
+            if trust_plan && !here {
+                // Evicted cache on a finished chapter: leave any row the
+                // ledger has (a retry, a lease) alone; only restore a missing
+                // one from the plan as history.
+                self.tasks.entry(id).or_insert_with(|| {
+                    let mut t = Task::new_take(chapter, take.pos);
+                    t.state = TaskState::Done;
+                    t.updated = now;
+                    t
+                });
+                continue;
+            }
             match self.tasks.get_mut(&id) {
                 Some(t) => {
                     // Ground truth in both directions, and the assignment check
@@ -228,9 +255,23 @@ impl Inner {
         let mut pruned: std::collections::HashMap<u32, Vec<usize>> =
             std::collections::HashMap::new();
         for n in chapters {
+            let merged = self
+                .tasks
+                .get(&format!("{}:{n}", Stage::Merge))
+                .is_some_and(|t| t.state == TaskState::Done);
             match RenderPlan::load(&self.layout.plan(n)) {
                 Some(plan) if !self.script_newer_than(n, plan.generated) => {
-                    pruned.insert(n, self.record_render_takes(n, &plan));
+                    // Delivered: the server holds this audio, so the take rows
+                    // are the record. The wavs are gone by design, not by loss.
+                    if self.delivered.contains_key(&n) {
+                        continue;
+                    }
+                    let live = if merged {
+                        self.record_finished_render_takes(n, &plan)
+                    } else {
+                        self.record_render_takes(n, &plan)
+                    };
+                    pruned.insert(n, live);
                 }
                 _ => {
                     self.materialize_render_takes(n);
