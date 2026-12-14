@@ -60,11 +60,11 @@ pub struct Moved {
 }
 
 impl crate::Layout {
-    /// The folder a stage writes into today.
+    /// The configured folder for a stage.
     pub fn stage_dir(&self, kind: StageDir) -> PathBuf {
         match kind {
             StageDir::Output => self.output(),
-            StageDir::Segments => self.audio(),
+            StageDir::Segments => self.audio_configured(),
         }
     }
 
@@ -98,11 +98,13 @@ impl crate::Layout {
         })
     }
 
-    /// Write the change into this workspace's settings, creating the folder:
-    /// a stage pointed at a missing directory would fail on its first write.
+    /// Save the change. A cache folder that cannot be made now is accepted;
+    /// its takes wait in the workspace holding folder until it returns.
     pub fn apply_stage_dir(&self, change: &StageDirChange) -> Result<()> {
-        std::fs::create_dir_all(&change.to)
-            .with_context(|| format!("creating {}", change.to.display()))?;
+        if !change.to.is_dir() && !(change.kind == StageDir::Segments && !can_create(&change.to)) {
+            std::fs::create_dir_all(&change.to)
+                .with_context(|| format!("creating {}", change.to.display()))?;
+        }
         let path = self.settings();
         let mut settings = crate::config::Settings::load(&path);
         match change.kind {
@@ -128,6 +130,12 @@ impl crate::Layout {
                 "{} overlaps {} - pick a folder that is neither inside it nor holds it",
                 to.display(),
                 from.display()
+            );
+        }
+        if change.kind == StageDir::Segments && !to.is_dir() && !can_create(to) {
+            bail!(
+                "{} is not available - connect that disk, or point at a folder in this workspace",
+                to.display()
             );
         }
         let other = self.stage_dir(change.kind.other());
@@ -189,6 +197,29 @@ impl crate::Layout {
             entries: moved.len(),
         })
     }
+}
+
+/// A folder can be made without inventing a missing disk mount: its nearest
+/// existing ancestor is a writable directory.
+fn can_create(path: &std::path::Path) -> bool {
+    let mut base = path;
+    while !base.exists() {
+        let Some(parent) = base.parent() else {
+            return false;
+        };
+        base = parent;
+    }
+    if !base.is_dir() {
+        return false;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = base.join(format!(".bm-write-{}-{stamp}", std::process::id()));
+    let made = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    made
 }
 
 fn refuse_occupied(to: &std::path::Path) -> Result<()> {

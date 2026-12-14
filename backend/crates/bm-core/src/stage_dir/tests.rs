@@ -201,6 +201,28 @@ fn a_missing_old_folder_moves_nothing() {
 }
 
 #[test]
+fn an_unreachable_cache_folder_saves_without_inventing_the_disk() {
+    let (root, l) = workspace("away");
+    let unplugged = root.join("unplugged");
+    std::fs::write(&unplugged, "not a folder").unwrap();
+
+    let cache = l
+        .plan_stage_dir(
+            StageDir::Segments,
+            unplugged.join("takes").to_str().unwrap(),
+        )
+        .unwrap();
+    l.apply_stage_dir(&cache).unwrap();
+    assert_eq!(
+        crate::config::Settings::load(&l.settings()).segments_dir,
+        unplugged.join("takes").display().to_string()
+    );
+    assert!(!cache.to.exists(), "a missing disk is not invented here");
+    assert_eq!(l.audio(), l.audio_holding());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn apply_saves_the_typed_path_and_creates_the_folder() {
     let (root, l) = workspace("apply");
     let change = l.plan_stage_dir(StageDir::Output, "drive/out").unwrap();

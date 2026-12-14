@@ -592,6 +592,28 @@ fn a_receipt_survives_its_own_spelling() {
 }
 
 #[test]
+fn a_model_download_needs_a_release_and_picks_the_newest_models_tag() {
+    assert!(crate::artifact::model_download_source("", "vieneu").is_err());
+    let releases = vec![
+        serde_json::json!({
+            "tag_name": "models-vold", "created_at": "2026-01-01T00:00:00Z",
+            "assets": [{"name": "models.tar.zst", "browser_download_url": "https://x/old"}]
+        }),
+        serde_json::json!({
+            "tag_name": "xianxia-pack-v1", "created_at": "2026-02-01T00:00:00Z",
+            "assets": [{"name": "assets.tar.zst", "browser_download_url": "https://x/pack"}]
+        }),
+        serde_json::json!({
+            "tag_name": "models-vnew", "created_at": "2026-03-01T00:00:00Z",
+            "assets": [{"name": "models.tar.zst", "browser_download_url": "https://x/new"}]
+        }),
+    ];
+    let picked = super::pick_models_release(&releases).expect("a models release exists");
+    assert_eq!(picked, ("https://x/new".to_string(), "models-vnew".to_string()));
+    assert_eq!(super::pick_models_release(&releases[1..2]), None);
+}
+
+#[test]
 fn a_url_setting_resolves_to_r2_and_a_repo_does_not() {
     assert!(is_preset_url("https://presets.example.com"));
     assert!(is_preset_url("http://localhost:9000"));

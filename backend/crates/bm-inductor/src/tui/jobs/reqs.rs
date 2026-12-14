@@ -141,6 +141,10 @@ pub(crate) enum Job {
         voice: String,
         text: String,
     },
+    /// Download the local engine's model bundle from `models_release`.
+    DownloadModels {
+        layout: bm_core::Layout,
+    },
     /// List, switch or create a workspace. Switching moves the pointer the
     Workspace {
         layout: bm_core::Layout,
@@ -314,6 +318,7 @@ impl Job {
             Job::LoadSounds { .. } => "load sound design",
             Job::Segment { .. } => "local segment",
             Job::PreviewLocal { .. } => "preview voice (local)",
+            Job::DownloadModels { .. } => "download TTS model",
             Job::Workspace { req, .. } => match req {
                 WorkspaceReq::List => "list workspaces",
                 WorkspaceReq::Use(_) => "switch workspace",
@@ -382,6 +387,9 @@ impl Job {
                 format!("adding sample {what}")
             }
             Job::LlmModels { provider, .. } => format!("reading {provider} models"),
+            Job::DownloadModels { layout, .. } => {
+                format!("downloading the {} TTS model", layout.engine)
+            }
             Job::MoveStageDir { kind, .. } => format!("moving the {} folder", kind.label()),
             // The row already says which op and which stage column; what it
             // cannot say is the chapter, and that is the whole question.
@@ -445,8 +453,9 @@ impl Job {
             | Job::LoadLines { .. }
             | Job::LoadSounds { .. }
             | Job::RefreshState { .. } => vec![],
-            // Read-only provider read: never queued behind anything.
-            Job::LlmModels { .. } => vec![],
+            // Read-only provider read, and a model download that writes only
+            // the engine tree: neither touches the cluster lanes.
+            Job::LlmModels { .. } | Job::DownloadModels { .. } => vec![],
             _ => vec![Res::Command],
         }
     }
@@ -571,6 +580,8 @@ pub(crate) enum Ev {
     Sounds(Result<Box<crate::tui::sound::SoundData>, String>),
     /// A fresh account listing, or the reason it could not be read. The Cloud
     Cloud(Result<Vec<bm_core::provision::AwsInstance>, String>),
+    /// The local model download finished, or why it did not.
+    ModelsDownloaded(Result<String, String>),
 }
 
 /// Bounded wait for a freshly spawned inductor to answer `/api/state`.

@@ -23,6 +23,7 @@ use backend::job_stop_backend;
 pub(crate) use backend::{job_start_backend, split_catchup};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use bm_proto::{Machine, MachineState, Op, OpRequest, Roster};
+use data::job_download_models;
 use data::job_llm_models;
 use data::job_load_lines;
 use data::job_load_sounds;
@@ -368,6 +369,7 @@ pub(crate) async fn run_job(job: Job, tx: tokio::sync::mpsc::UnboundedSender<Ev>
             voice,
             text,
         } => job_preview_local(tx, layout, voice, text).await,
+        Job::DownloadModels { layout } => job_download_models(tx, layout).await,
         Job::Workspace { layout, api, req } => job_workspace(tx, layout, api, req).await,
         Job::Profile { layout, api, req } => job_profile(tx, layout, api, req).await,
         Job::LlmModels {

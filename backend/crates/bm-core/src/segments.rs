@@ -33,6 +33,7 @@ impl SegmentStore for LocalStore {
     }
 
     fn put(&self, engine: &str, chapter: u32, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        self.layout.sync_holding();
         let dir = self.dir(engine, chapter);
         std::fs::create_dir_all(&dir)?;
         let dest = dir.join(name);

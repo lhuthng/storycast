@@ -463,6 +463,52 @@ pub fn bake_missing_voices(layout: &crate::Layout) -> Vec<String> {
     }
 }
 
+/// Whether a model download can leave a usable voice store: one already sits
+/// on disk, or the engine's local source can rebuild it afterwards.
+pub fn can_restore_voice_store(layout: &crate::Layout) -> bool {
+    if load_store(&layout.tts_voices()).is_some() {
+        return true;
+    }
+    match crate::voices::store_kind(&layout.engine) {
+        crate::voices::VoiceStore::Presets => !enrollment_stores(&layout.root).is_empty(),
+        crate::voices::VoiceStore::Clips => !load_manifest(&layout.voices_manifest()).is_empty(),
+        crate::voices::VoiceStore::None => true,
+    }
+}
+
+/// Recreate the derived `models/voices.json` after a model download landed a
+/// tree without one, then enroll any workspace voices it names. Presets come
+/// from the venv's shipped store; clips are enrolled from this book's refs/.
+pub fn ensure_voice_store(layout: &crate::Layout) -> Vec<String> {
+    if load_store(&layout.tts_voices()).is_none() {
+        match crate::voices::store_kind(&layout.engine) {
+            crate::voices::VoiceStore::Presets => {
+                if let Some(src) = enrollment_stores(&layout.root).into_iter().next() {
+                    if let Some(parent) = layout.tts_voices().parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::copy(src, layout.tts_voices());
+                }
+            }
+            crate::voices::VoiceStore::Clips => {
+                if let Some(parent) = layout.tts_voices().parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let doc = serde_json::json!({
+                    "_note": "Clone voices enrolled for this engine; clips live under models/refs/.",
+                    "presets": {}
+                });
+                let _ = crate::util::atomic_write(
+                    &layout.tts_voices(),
+                    &serde_json::to_string_pretty(&doc).unwrap_or_default(),
+                );
+            }
+            crate::voices::VoiceStore::None => {}
+        }
+    }
+    bake_missing_voices(layout)
+}
+
 /// The preset-store half of [`bake_missing_voices`]: copy each manifest voice
 fn bake_preset_voices(layout: &crate::Layout) -> Vec<String> {
     let root = layout.root.as_path();

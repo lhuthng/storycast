@@ -145,6 +145,7 @@ pub(crate) async fn render_offered_units(
     shared: &Shared,
 ) -> Result<(u64, Vec<bm_proto::UnitFile>)> {
     let total = units.len();
+    let _ = layout.sync_holding();
     let seg_dir = layout.seg_dir(engine, n);
     std::fs::create_dir_all(&seg_dir)?;
     let mut files = Vec::with_capacity(total);
@@ -203,6 +204,7 @@ pub(crate) async fn run_render(
 ) -> Result<u64> {
     let script_path = layout.script(n);
     let cast_path = layout.cast(engine);
+    let _ = layout.sync_holding();
     let seg_dir = layout.seg_dir(engine, n);
     let text = std::fs::read_to_string(&script_path)?;
     let data: Value = serde_json::from_str(&text)?;
@@ -307,6 +309,7 @@ pub(crate) async fn run_merge(
     // Pieces, not chapters: a merge runs on any box, so it pulls the takes
     if !takes.is_empty() {
         if let Some((http, inductor)) = fetch {
+            let _ = layout.sync_holding();
             let seg_dir = layout.seg_dir(engine, n);
             std::fs::create_dir_all(&seg_dir)?;
             for name in &takes {

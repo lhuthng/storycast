@@ -339,8 +339,10 @@ pub(crate) fn do_command(
                 "Segment folder",
                 "where the per-chapter `segments-*` takes live. Empty keeps this \
                  workspace's `data/audio/`; `~` expands and a relative path is \
-                 workspace-relative. Enter then asks whether to leave the existing takes \
-                 where they are or take them along. It may not be the output folder.",
+                 workspace-relative. While this folder is away, takes wait in the \
+                 workspace's `data/audio-holding/` and copy back when it returns. Enter \
+                 then asks whether to leave the existing takes where they are or take \
+                 them along. It may not be the output folder.",
                 &cur,
             ));
         }

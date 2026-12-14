@@ -498,8 +498,9 @@ async fn an_entry_whose_clip_is_gone_can_still_be_retagged() {
 }
 
 #[tokio::test]
-async fn an_unrendered_held_line_falls_back_to_one_of_hers() {
-    // Fresh swap, rendered chapter by chapter: the held line misses in her
+async fn an_unrendered_held_line_is_never_replaced_by_another_of_hers() {
+    // No local Python here, so the exact line cannot be synthesized. Fail the
+    // audition; do not play a different sentence for ear proof.
     let (_dir, layout) = local_cache_layout();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
     job_segment(
@@ -516,16 +517,16 @@ async fn an_unrendered_held_line_falls_back_to_one_of_hers() {
             done = Some(d);
         }
     }
-    match done.expect("the fallback owes exactly one Done") {
+    match done.expect("the refusal owes exactly one Done") {
         DoneKind::Op {
             ok,
             line_text,
             audio_b64,
             ..
         } => {
-            assert!(ok);
-            assert_eq!(line_text.as_deref(), Some("Nar nói."));
-            assert!(audio_b64.is_some(), "plays bytes, synthesizes nothing");
+            assert!(!ok, "without a local synthesizer this must fail");
+            assert!(line_text.is_none(), "never claim another line was heard");
+            assert!(audio_b64.is_none(), "never play another sentence");
         }
         other => panic!("{other:?}"),
     }

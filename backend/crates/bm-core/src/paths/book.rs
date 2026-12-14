@@ -108,6 +108,7 @@ impl Layout {
     }
 
     pub fn ensure(&self) -> Result<()> {
+        let configured = self.audio_configured();
         let segments = self.audio();
         let output = self.output();
         for d in [
@@ -122,10 +123,10 @@ impl Layout {
         ] {
             std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
         }
-        if Self::same_dir(&segments, &output) {
+        if Self::same_dir(&configured, &output) || Self::same_dir(&segments, &output) {
             anyhow::bail!(
                 "the segment and output folders are the same directory ({}) — point one of them elsewhere",
-                segments.display()
+                configured.display()
             );
         }
         Ok(())

@@ -319,6 +319,8 @@ pub(crate) enum ConfirmAction {
         beating: bool,
         list: TasksView,
     },
+    /// Fetch the local TTS model bundle from the configured release.
+    DownloadModels,
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +357,23 @@ impl Confirm {
             danger: false,
             body,
             action: ConfirmAction::StageDir { change },
+        }
+    }
+
+    /// No local TTS model: ask once before spending a download on it.
+    pub(crate) fn download_models(engine: &str, dir: &str, missing: &str, source: &str) -> Self {
+        Confirm {
+            title: format!("Download the {engine} TTS model?"),
+            danger: false,
+            body: vec![
+                format!("The {engine} TTS model is not installed on this machine."),
+                format!("at      {dir} (missing {missing})"),
+                format!("source  {source}"),
+                String::new(),
+                "Enter / y downloads the model bundle now; Esc / n cancels.".into(),
+                "The download can be hundreds of MB, then TTS renders again.".into(),
+            ],
+            action: ConfirmAction::DownloadModels,
         }
     }
 

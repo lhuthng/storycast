@@ -199,7 +199,7 @@ pub(crate) fn segment(
         );
         app.set_status(
             Level::Info,
-            format!("testing {voice} on the shown line, locally…"),
+            format!("testing {voice} on the shown line, locally…{}", app.cache_note()),
         );
         return;
     }
@@ -220,7 +220,10 @@ pub(crate) fn segment(
         app.audition = None;
         return;
     }
-    app.set_status(Level::Info, format!("testing {voice} on the shown line…"));
+    app.set_status(
+        Level::Info,
+        format!("testing {voice} on the shown line…{}", app.cache_note()),
+    );
 }
 
 /// The voice currently assigned to `character`, if the roster knows one.

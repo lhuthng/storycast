@@ -186,7 +186,8 @@ pub(crate) async fn job_load_sounds(
     let _ = tx.send(Ev::Done(DoneKind::Other));
 }
 
-/// Serve one already-rendered segment without an inductor: the same lookup
+/// Serve one already-rendered segment without an inductor: the same lookup,
+/// or synthesize the shown line locally for ear proof when its take is missing.
 pub(crate) async fn job_segment(
     tx: tokio::sync::mpsc::UnboundedSender<Ev>,
     layout: bm_core::Layout,
@@ -199,44 +200,71 @@ pub(crate) async fn job_segment(
         ..Default::default()
     });
     let voice_job = voice.clone();
+    let cache = layout.clone();
+    let engine = bm_core::config::Settings::load(&layout.settings()).engine;
     let out = tokio::task::spawn_blocking(move || {
-        let engine = bm_core::config::Settings::load(&layout.settings()).engine;
+        layout.sync_holding();
         let cands = bm_core::assemble::rendered_segments(&layout, &engine, &voice_job);
+        // Exact line first: serve its take, or render that same line now.
+        let want = text.trim();
+        if !want.is_empty() {
+            if let Some(pick) = bm_core::assemble::pick_exact(&cands, &character, want) {
+                return serve_local_segment(pick).map(|(s, t, b, n)| (s, t, b, n, false));
+            }
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let wav =
+                std::env::temp_dir().join(format!("bm-segment-{}-{stamp}.wav", std::process::id()));
+            let made = (|| -> Result<(String, String, String, usize, bool), String> {
+                bm_core::pool::synth_preview(&layout.root, &voice_job, want, &wav)
+                    .map_err(|e| format!("{e:#}"))?;
+                let bytes = std::fs::read(&wav).map_err(|e| format!("reading segment wav: {e}"))?;
+                if bytes.is_empty() {
+                    return Err("no audio rendered".into());
+                }
+                Ok((
+                    character.clone(),
+                    want.to_string(),
+                    B64.encode(&bytes),
+                    bytes.len(),
+                    true,
+                ))
+            })();
+            let _ = std::fs::remove_file(&wav);
+            return made;
+        }
         if cands.is_empty() {
             let mut msg = bm_core::assemble::segment_miss(&layout, &character, &voice_job, false);
             msg.push_str("; connect (:B) to synthesize instead");
             return Err(msg);
         }
-        // An exact line plays that sentence or misses honestly, like the op
-        let want = text.trim();
-        if !want.is_empty() {
-            match bm_core::assemble::pick_exact(&cands, &character, want) {
-                Some(pick) => return serve_local_segment(pick),
-                None => match bm_core::assemble::pick_rendered(&cands, &character) {
-                    Some(pick) => return serve_local_segment(pick),
-                    None => {
-                        return Err(format!(
-                            "{} (needs :B to render it)",
-                            bm_core::assemble::segment_miss(&layout, &character, &voice_job, true)
-                        ))
-                    }
-                },
-            }
-        }
         let pick = bm_core::assemble::pick_rendered(&cands, &character)
             .expect("a non-empty pool always picks");
-        serve_local_segment(pick)
+        serve_local_segment(pick).map(|(s, t, b, n)| (s, t, b, n, false))
     })
     .await;
+    let note = if cache.audio_is_holding() {
+        if cache.audio_offline() {
+            "; cache folder away — using workspace holding"
+        } else {
+            "; cache is back — held takes still wait in workspace holding"
+        }
+    } else {
+        ""
+    };
     match out {
-        Ok(Ok((speaker, text, b64, len))) => {
+        Ok(Ok((speaker, text, b64, len, synthesized))) => {
+            let how = if synthesized {
+                "local — synthesized for ear proof"
+            } else {
+                "local — nothing synthesized"
+            };
             send(
                 &tx,
                 Level::Ok,
-                format!(
-                    "segment: “{speaker}” ({} KB, local — nothing synthesized)",
-                    len / 1024
-                ),
+                format!("segment: “{speaker}” ({} KB, {how}{note})", len / 1024),
             );
             let (line_speaker, line_text) = if text.trim().is_empty() {
                 (None, None)
@@ -356,6 +384,65 @@ fn fail_segment(tx: &tokio::sync::mpsc::UnboundedSender<Ev>, key: &str, voice: &
         line_speaker: None,
         line_text: None,
     }));
+}
+
+/// Fetch the local engine's model bundle from the configured release, then
+/// recreate its derived voice store. Runs off the UI thread: hundreds of MB.
+pub(crate) async fn job_download_models(
+    tx: tokio::sync::mpsc::UnboundedSender<Ev>,
+    layout: bm_core::Layout,
+) {
+    let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        if !bm_core::pool::can_restore_voice_store(&layout) {
+            return Err(format!(
+                "cannot restore the voice store after download — no voices.json here and no local Python/refs source; set up this machine first ({})",
+                layout.tts_voices().display()
+            ));
+        }
+        let repo = bm_core::config::Settings::load(&layout.settings()).models_release;
+        let landing = bm_core::artifact::download_models(
+            &layout.models_dir(),
+            repo.trim(),
+            &layout.engine,
+            |_, _| {},
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        let seeded = bm_core::pool::ensure_voice_store(&layout);
+        if let Some(missing) = layout.missing_tts_model_file() {
+            return Err(format!(
+                "model downloaded but still incomplete at {} (missing {missing})",
+                layout.models_dir().display()
+            ));
+        }
+        let extra = if seeded.is_empty() {
+            String::new()
+        } else {
+            format!("; enrolled {}", seeded.join(", "))
+        };
+        Ok(format!(
+            "{} TTS model downloaded ({} — {} MiB){extra}",
+            layout.engine,
+            landing.tag,
+            landing.bytes / (1024 * 1024)
+        ))
+    })
+    .await;
+    match res {
+        Ok(Ok(msg)) => {
+            send(&tx, Level::Ok, msg.clone());
+            let _ = tx.send(Ev::ModelsDownloaded(Ok(msg)));
+        }
+        Ok(Err(e)) => {
+            send(&tx, Level::Error, format!("model download failed: {e}"));
+            let _ = tx.send(Ev::ModelsDownloaded(Err(e)));
+        }
+        Err(e) => {
+            let e = format!("model download task failed: {e}");
+            send(&tx, Level::Error, e.clone());
+            let _ = tx.send(Ev::ModelsDownloaded(Err(e)));
+        }
+    }
+    let _ = tx.send(Ev::Done(DoneKind::Other));
 }
 pub(crate) async fn job_llm_models(
     tx: tokio::sync::mpsc::UnboundedSender<Ev>,

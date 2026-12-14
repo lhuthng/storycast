@@ -40,6 +40,13 @@ pub(crate) async fn sidecar_serving(base: &str) -> bool {
 
 /// Start the local sidecar for audition duty unless one already answers.
 pub(crate) async fn ensure_sidecar(layout: &bm_core::Layout) -> anyhow::Result<()> {
+    if let Some(missing) = layout.missing_tts_model_file() {
+        anyhow::bail!(
+            "{} TTS model is not installed at {} (missing {missing}) — download it or bake it (`python3 tools/bake-models.py`)",
+            layout.engine,
+            layout.models_dir().display()
+        );
+    }
     if sidecar_serving(SIDECAR).await {
         return Ok(());
     }
@@ -242,8 +249,9 @@ pub(crate) fn audio_result(voice: &str, what: &str, bytes: &[u8]) -> OpResult {
     ))
 }
 
-/// Serve one already-rendered segment for a voice: no synthesis, just bytes
-pub(crate) fn op_segment(
+/// Serve one already-rendered segment for a voice, or render the exact line
+/// for ear proof when its take is not cached yet.
+pub(crate) async fn op_segment(
     layout: &bm_core::Layout,
     engine: &str,
     character: &str,
@@ -254,46 +262,62 @@ pub(crate) fn op_segment(
     if voice.is_empty() {
         return OpResult::fail("segment needs a voice name");
     }
+    let synced = layout.clone();
+    let _ = tokio::task::spawn_blocking(move || synced.sync_holding()).await;
+    let note = cache_note(layout);
     let cands = bm_core::assemble::rendered_segments(layout, engine, voice);
-    if cands.is_empty() {
-        return OpResult::fail(bm_core::assemble::segment_miss(
-            layout, character, voice, false,
-        ));
-    }
-    // An exact line plays that sentence or misses honestly, never a nearby
-    let exact = text.map(str::trim).filter(|t| !t.is_empty());
-    if let Some(want) = exact {
-        match bm_core::assemble::pick_exact(&cands, character, want) {
-            Some(pick) => return serve_segment(pick),
-            None => {
-                // The held line never rendered in this voice, the normal
-                match bm_core::assemble::pick_rendered(&cands, character) {
-                    Some(pick) => return serve_segment(pick),
-                    None => {
-                        return OpResult::fail(bm_core::assemble::segment_miss(
-                            layout, character, voice, true,
-                        ))
-                    }
-                }
-            }
+    // A named line is either served from cache or synthesized as-is: playing a
+    // different sentence would make the A/B compare two lines, not two voices.
+    if let Some(want) = text.map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(pick) = bm_core::assemble::pick_exact(&cands, character, want) {
+            return serve_segment(pick, note);
         }
+        let mut res = op_preview_voice(layout, voice, Some(want)).await;
+        if res.ok {
+            res.line_speaker = (!character.trim().is_empty()).then(|| character.to_string());
+            res.line_text = Some(want.to_string());
+            res.message = format!(
+                "“{}” was not rendered yet — synthesized for ear proof ({}){}",
+                bm_core::util::head_chars(want, 40),
+                res.message,
+                note
+            );
+        }
+        return res;
+    }
+    if cands.is_empty() {
+        let mut msg = bm_core::assemble::segment_miss(layout, character, voice, false);
+        msg.push_str(note);
+        return OpResult::fail(msg);
     }
     let pick =
         bm_core::assemble::pick_rendered(&cands, character).expect("a non-empty pool always picks");
-    serve_segment(pick)
+    serve_segment(pick, note)
+}
+
+fn cache_note(layout: &bm_core::Layout) -> &'static str {
+    if !layout.audio_is_holding() {
+        return "";
+    }
+    if layout.audio_offline() {
+        " — the cache folder is away; using the workspace holding folder"
+    } else {
+        " — the cache is back, but not all held takes copied in; they stay in the workspace holding folder"
+    }
 }
 
 /// Turn a picked segment into the op's answer: bytes, plus whose sentence it
-fn serve_segment(pick: &bm_core::assemble::RenderedSegment) -> OpResult {
+fn serve_segment(pick: &bm_core::assemble::RenderedSegment, note: &str) -> OpResult {
     let bytes = match pick.read_bytes() {
         Ok(b) => b,
         Err(e) => return OpResult::fail(format!("segment unreadable: {e}")),
     };
     let mut res = OpResult::ok(format!(
-        "segment: “{}” ch{} ({} KB, rendered — nothing synthesized)",
+        "segment: “{}” ch{} ({} KB, rendered — nothing synthesized){}",
         pick.speaker,
         pick.chapter,
-        bytes.len() / 1024
+        bytes.len() / 1024,
+        note
     ))
     .with_audio_b64(base64::Engine::encode(
         &base64::engine::general_purpose::STANDARD,

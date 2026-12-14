@@ -1,11 +1,85 @@
 use super::*;
 
 impl Layout {
-    /// Where rendered takes live: `data/audio/` unless the workspace points
-    /// `segments_dir` elsewhere.
-    pub fn audio(&self) -> PathBuf {
+    /// The configured take folder, even when its disk is away.
+    pub fn audio_configured(&self) -> PathBuf {
         let s = crate::config::Settings::load(&self.settings());
         Self::resolve_dir(&self.work, &s.segments_dir).unwrap_or_else(|| self.data().join("audio"))
+    }
+
+    /// Takes held in the workspace until the configured folder is reachable.
+    pub fn audio_holding(&self) -> PathBuf {
+        self.data().join("audio-holding")
+    }
+
+    /// Where rendered takes live now: the configured folder, or the holding
+    /// folder while the disk is away or its held takes are still copying back.
+    pub fn audio(&self) -> PathBuf {
+        let configured = self.audio_configured();
+        let holding = self.audio_holding();
+        if configured.is_dir() {
+            if configured != holding && holding.is_dir() {
+                return holding;
+            }
+            return configured;
+        }
+        let away = !crate::config::Settings::load(&self.settings())
+            .segments_dir
+            .trim()
+            .is_empty();
+        if away || holding.is_dir() {
+            return holding;
+        }
+        configured
+    }
+
+    /// Copy held takes home now that its disk is back; true when none remain.
+    pub fn sync_holding(&self) -> bool {
+        let configured = self.audio_configured();
+        let holding = self.audio_holding();
+        if !configured.is_dir() {
+            return false;
+        }
+        if configured == holding || !holding.is_dir() {
+            return true;
+        }
+        if !merge_holding(&holding, &configured) {
+            return false;
+        }
+        // Rename before deleting anything: a take written during the copy then
+        // lands in a new holding folder, never in the tree being cleaned up.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let synced = self.data().join(format!(
+            "audio-holding.synced-{}-{stamp}",
+            std::process::id()
+        ));
+        if std::fs::rename(&holding, &synced).is_err() {
+            return false;
+        }
+        // A take that landed after the first scan is in the renamed tree now.
+        if !merge_holding(&synced, &configured) {
+            let _ = std::fs::rename(&synced, &holding);
+            return false;
+        }
+        cleanup_synced(&self.data());
+        !holding.is_dir()
+    }
+
+    /// Whether a configured take folder is not on this machine now.
+    pub fn audio_offline(&self) -> bool {
+        !crate::config::Settings::load(&self.settings())
+            .segments_dir
+            .trim()
+            .is_empty()
+            && !self.audio_configured().is_dir()
+    }
+
+    /// Whether work is using the workspace holding folder, not the cache disk.
+    pub fn audio_is_holding(&self) -> bool {
+        self.audio() != self.audio_configured()
     }
 
     /// Where finished pairs land: `output/` unless the workspace points
@@ -142,6 +216,38 @@ impl Layout {
         self.engine_dir().join("models")
     }
 
+    /// The first file the engine's baked model tree is missing, or `None` when
+    /// it can load. Cloud engines need no local model. Checks the bake manifest
+    /// and the derived voice store; does not hash the weights.
+    pub fn missing_tts_model_file(&self) -> Option<String> {
+        if crate::voices::store_kind(&self.engine) == crate::voices::VoiceStore::None {
+            return None;
+        }
+        let dir = self.models_dir();
+        if !dir.is_dir() {
+            return Some("models/".into());
+        }
+        let manifest = dir.join("manifest.json");
+        let Ok(text) = std::fs::read_to_string(&manifest) else {
+            return Some("manifest.json".into());
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Some("manifest.json".into());
+        };
+        let Some(files) = doc.get("files").and_then(|f| f.as_object()) else {
+            return Some("manifest.json".into());
+        };
+        for name in files.keys() {
+            if !dir.join(name).is_file() {
+                return Some(name.clone());
+            }
+        }
+        if !self.tts_voices().is_file() {
+            return Some("voices.json".into());
+        }
+        None
+    }
+
     /// Where `libonnxruntime.so.1` sits — beside the engine's binary.
     /// versioned filename, or the binary dies at startup with "error while
     /// loading shared libraries".
@@ -219,4 +325,107 @@ impl Layout {
         .into_iter()
         .find(|p| p.is_file())
     }
+}
+
+/// Copy every held take into `to`; true only when the holding folder is fully
+/// represented there, so a partial copy never loses the active tree.
+fn merge_holding(from: &std::path::Path, to: &std::path::Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(from) else {
+        return false;
+    };
+    let mut complete = true;
+    for entry in rd {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        let Ok(kind) = entry.file_type() else {
+            complete = false;
+            continue;
+        };
+        if kind.is_dir() {
+            if !dst.is_dir() && std::fs::create_dir_all(&dst).is_err() {
+                complete = false;
+                continue;
+            }
+            complete &= merge_holding(&src, &dst);
+        } else if kind.is_file() {
+            if dst.is_file() {
+                complete &= same_bytes(&src, &dst);
+            } else if !copy_in_place(&src, &dst) {
+                complete = false;
+            }
+        } else {
+            complete = false;
+        }
+    }
+    complete
+}
+
+fn same_bytes(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::io::Read;
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let (mut ba, mut bb) = ([0u8; 64 * 1024], [0u8; 64 * 1024]);
+    loop {
+        match (fa.read(&mut ba), fb.read(&mut bb)) {
+            (Ok(0), Ok(0)) => return true,
+            (Ok(na), Ok(nb)) if na == nb && ba[..na] == bb[..nb] => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Copy through a temporary name, so a killed sync never leaves half a take.
+/// Remove old finalized holding trees; an open writer from a past sync has
+/// long finished by then.
+fn cleanup_synced(data: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(data) else {
+        return;
+    };
+    let day_ns = 24 * 60 * 60 * 1_000_000_000u128;
+    let old = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos().saturating_sub(day_ns))
+        .unwrap_or(0);
+    for entry in rd.filter_map(|e| e.ok()) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(rest) = name.strip_prefix("audio-holding.synced-") else {
+            continue;
+        };
+        let Some((_, stamp)) = rest.split_once('-') else {
+            continue;
+        };
+        if stamp.parse::<u128>().is_ok_and(|t| t < old) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn copy_in_place(from: &std::path::Path, to: &std::path::Path) -> bool {
+    let Some(parent) = to.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".sync-{}-{stamp}.part", std::process::id()));
+    let copied = std::fs::copy(from, &tmp).is_ok() && std::fs::rename(&tmp, to).is_ok();
+    if !copied {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    copied
 }

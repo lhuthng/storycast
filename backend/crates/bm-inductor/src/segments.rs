@@ -349,6 +349,7 @@ pub fn cmd_segments(
             if writing && !pull.is_empty() {
                 // Whole-dir pull (the only rsync shape); anything unexpected
                 let rel = format!("data/audio/segments-{engine}-{n:02}/");
+                let _ = layout.sync_holding();
                 let dst = layout.seg_dir(&engine, n);
                 match t.ssh.rsync_pull(&rel, &dst) {
                     Ok(()) => println!(

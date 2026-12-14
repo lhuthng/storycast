@@ -350,6 +350,8 @@ async fn put_segment(
         )
             .into_response();
     }
+    let sync = push.layout.clone();
+    let _ = tokio::task::spawn_blocking(move || sync.sync_holding()).await;
     let dir = push.layout.seg_dir(&q.engine, q.chapter);
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         return (

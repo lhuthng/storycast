@@ -1,8 +1,8 @@
 use super::sidecar::op_segment;
 use super::*;
 
-#[test]
-fn segment_serves_a_rendered_wav_and_its_sentence() {
+#[tokio::test]
+async fn segment_serves_a_rendered_wav_and_its_sentence() {
     let dir = tempfile::tempdir().unwrap();
     let layout = bm_core::Layout::new(dir.path());
     layout.ensure().unwrap();
@@ -20,7 +20,7 @@ fn segment_serves_a_rendered_wav_and_its_sentence() {
     std::fs::create_dir_all(&seg).unwrap();
     std::fs::write(seg.join("0001_Adam.wav"), b"RIFF-fake").unwrap();
 
-    let res = op_segment(&layout, "vieneu", "Kiên", "Adam", None);
+    let res = op_segment(&layout, "vieneu", "Kiên", "Adam", None).await;
     assert!(res.ok, "{}", res.message);
     assert_eq!(res.line_speaker.as_deref(), Some("Kiên"));
     assert_eq!(res.line_text.as_deref(), Some("Kiên lên tiếng."));
@@ -31,21 +31,27 @@ fn segment_serves_a_rendered_wav_and_its_sentence() {
         res.message
     );
 
-    // The held line never rendered in Adam's voice, but one of Kiên's
+    // The held line never rendered in Adam's voice: the op tries to render that
+    // line now instead of serving a different sentence. This fixture has no
+    // model installed, so the render reports the model, not a segment miss.
     let fallback = op_segment(
         &layout,
         "vieneu",
         "Kiên",
         "Adam",
         Some("a line from chapter 99"),
+    )
+    .await;
+    assert!(!fallback.ok);
+    assert!(
+        fallback.message.contains("TTS model is not installed"),
+        "{}",
+        fallback.message
     );
-    assert!(fallback.ok, "{}", fallback.message);
-    assert_eq!(fallback.line_text.as_deref(), Some("Kiên lên tiếng."));
-    assert_eq!(fallback.line_speaker.as_deref(), Some("Kiên"));
-    assert!(fallback.audio_b64.is_some(), "bytes, not synthesis");
+    assert!(fallback.audio_b64.is_none());
 
-    // A voice with nothing rendered fails honestly, never synthesizes.
-    let miss = op_segment(&layout, "vieneu", "Vũ", "Nobody", None);
+    // Triage without a line still fails honestly when nothing is rendered.
+    let miss = op_segment(&layout, "vieneu", "Vũ", "Nobody", None).await;
     assert!(!miss.ok);
     assert!(
         miss.message.contains("elsewhere or not yet"),
@@ -55,8 +61,8 @@ fn segment_serves_a_rendered_wav_and_its_sentence() {
     assert!(miss.audio_b64.is_none());
 }
 
-#[test]
-fn segment_matches_keys_names_and_folds() {
+#[tokio::test]
+async fn segment_matches_keys_names_and_folds() {
     // Wavs carry whatever the cast held at render time, often a
     let dir = tempfile::tempdir().unwrap();
     let layout = bm_core::Layout::new(dir.path());
@@ -75,17 +81,17 @@ fn segment_matches_keys_names_and_folds() {
     std::fs::write(seg.join("0000_adam.wav"), b"RIFF-a").unwrap();
     std::fs::write(seg.join("0001_pham-tuyen.wav"), b"RIFF-p").unwrap();
 
-    let res = op_segment(&layout, "vieneu", "Kiên", "Adam", None);
+    let res = op_segment(&layout, "vieneu", "Kiên", "Adam", None).await;
     assert!(res.ok, "{}", res.message);
     assert_eq!(res.line_speaker.as_deref(), Some("Vũ"));
 
-    let res = op_segment(&layout, "vieneu", "Nobody", "Phạm Tuyên", None);
+    let res = op_segment(&layout, "vieneu", "Nobody", "Phạm Tuyên", None).await;
     assert!(res.ok, "{}", res.message);
     assert_eq!(res.line_text.as_deref(), Some("Kiên đáp."));
 }
 
-#[test]
-fn segment_miss_names_where_the_renders_are() {
+#[tokio::test]
+async fn segment_miss_names_where_the_renders_are() {
     let dir = tempfile::tempdir().unwrap();
     let layout = bm_core::Layout::new(dir.path());
     layout.ensure().unwrap();
@@ -97,11 +103,11 @@ fn segment_miss_names_where_the_renders_are() {
     std::fs::create_dir_all(layout.seg_dir("vieneu", 4)).unwrap();
 
     // Lines here, no wavs: those chapters rendered on another box.
-    let miss = op_segment(&layout, "vieneu", "Kiên", "Nobody", None);
+    let miss = op_segment(&layout, "vieneu", "Kiên", "Nobody", None).await;
     assert!(!miss.ok);
     assert!(miss.message.contains("another box"), "{}", miss.message);
     // No lines either: the chapters themselves live elsewhere.
-    let miss = op_segment(&layout, "vieneu", "Ghost", "Nobody", None);
+    let miss = op_segment(&layout, "vieneu", "Ghost", "Nobody", None).await;
     assert!(!miss.ok);
     assert!(
         miss.message.contains("elsewhere or not yet"),
@@ -110,8 +116,8 @@ fn segment_miss_names_where_the_renders_are() {
     );
 }
 
-#[test]
-fn segment_prefers_the_characters_own_lines() {
+#[tokio::test]
+async fn segment_prefers_the_characters_own_lines() {
     let dir = tempfile::tempdir().unwrap();
     let layout = bm_core::Layout::new(dir.path());
     layout.ensure().unwrap();
@@ -131,7 +137,7 @@ fn segment_prefers_the_characters_own_lines() {
     std::fs::write(seg.join("0001_adam.wav"), b"RIFF-1").unwrap();
 
     // key_for_name("vieneu", "Adam") may or may not know this fixture
-    let res = op_segment(&layout, "vieneu", "Kiên", "adam", None);
+    let res = op_segment(&layout, "vieneu", "Kiên", "adam", None).await;
     assert!(res.ok, "{}", res.message);
     assert_eq!(
         res.line_speaker.as_deref(),

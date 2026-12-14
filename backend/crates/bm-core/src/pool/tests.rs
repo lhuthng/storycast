@@ -468,6 +468,34 @@ fn bake_never_writes_vieneu_presets_into_another_engines_store() {
 }
 
 #[test]
+fn a_missing_store_is_restored_from_the_local_source_before_a_download() {
+    let d = std::env::temp_dir().join("bm-pool-restore");
+    let _ = std::fs::remove_dir_all(&d);
+    let layout = crate::Layout::new(&d);
+    std::fs::create_dir_all(d.join("engines/vieneu/models")).unwrap();
+    assert!(
+        !can_restore_voice_store(&layout),
+        "no store and no local source: the download preflight must refuse"
+    );
+
+    let assets = d.join(".venv/lib/python3.12/site-packages/vieneu/assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::create_dir_all(d.join(".venv/bin")).unwrap();
+    std::fs::write(d.join(".venv/bin/python"), b"x").unwrap();
+    std::fs::write(
+        assets.join("voices_v3_turbo.json"),
+        r#"{"meta":{},"presets":{"Adam":{"emb":[1]}}}"#,
+    )
+    .unwrap();
+    assert!(can_restore_voice_store(&layout));
+    ensure_voice_store(&layout);
+    let store: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(layout.tts_voices()).unwrap()).unwrap();
+    assert_eq!(store["presets"]["Adam"]["emb"], serde_json::json!([1]));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn bake_enrolls_a_clip_store_from_the_books_own_refs() {
     // The other half of the same declaration: where a preset store is
     let d = std::env::temp_dir().join("bm-pool-bake-clips");

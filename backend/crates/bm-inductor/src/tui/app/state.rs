@@ -380,6 +380,71 @@ impl App {
         }
     }
 
+    /// Whether `--api` names this machine: downloads only fix a local sidecar.
+    pub(crate) fn inductor_is_local(&self) -> bool {
+        let rest = self
+            .api
+            .split_once("://")
+            .map(|(_, r)| r)
+            .unwrap_or(&self.api);
+        let hostport = rest.split('/').next().unwrap_or(rest);
+        let host = if let Some(stripped) = hostport.strip_prefix('[') {
+            stripped.split(']').next().unwrap_or(hostport)
+        } else {
+            hostport.split(':').next().unwrap_or(hostport)
+        };
+        matches!(host, "" | "localhost" | "127.0.0.1" | "::1")
+    }
+
+    /// A short note when audition reads the workspace holding folder.
+    pub(crate) fn cache_note(&self) -> &'static str {
+        if self.layout.root.as_os_str().is_empty() || !self.inductor_is_local() {
+            return "";
+        }
+        if !self.layout.audio_is_holding() {
+            return "";
+        }
+        if self.layout.audio_offline() {
+            " — cache folder away; using workspace holding"
+        } else {
+            " — cache is back; held takes still wait in workspace holding"
+        }
+    }
+
+    /// After a failed audition, tell the user when the local model is absent
+    /// and offer a yes/no download from the configured release.
+    fn offer_missing_model(&mut self) {
+        if !self.inductor_is_local() {
+            return;
+        }
+        let Some(missing) = self.layout.missing_tts_model_file() else {
+            return;
+        };
+        if !matches!(self.screen, Screen::Pick(_) | Screen::Cast(_)) {
+            return;
+        }
+        let engine = self.layout.engine.clone();
+        let dir = self.layout.models_dir().display().to_string();
+        let source = self.setting_str("models_release", "");
+        let source = source.trim();
+        if source.is_empty() {
+            self.set_status(
+                Level::Error,
+                format!(
+                    "{engine} TTS model missing at {dir} (missing {missing}) — set :release <bucket URL or owner/name> to download it"
+                ),
+            );
+            return;
+        }
+        let prev = self.screen.clone();
+        self.back.push(prev);
+        self.screen = Screen::Confirm(Confirm::download_models(&engine, &dir, &missing, source));
+        self.set_status(
+            Level::Warn,
+            format!("{engine} TTS model is missing — download it? (y/n)"),
+        );
+    }
+
     pub(crate) fn apply(&mut self, ev: Ev) {
         match ev {
             Ev::JobStarted(id) => {
@@ -538,6 +603,14 @@ impl App {
                 self.cloud.clear();
                 self.cloud_error = Some(e);
             }
+            Ev::ModelsDownloaded(Ok(msg)) => {
+                self.log_at(Level::Ok, msg.clone());
+                self.set_status(Level::Ok, format!("{msg} — press T again to audition"));
+            }
+            Ev::ModelsDownloaded(Err(e)) => {
+                self.log_at(Level::Error, format!("model download failed: {e}"));
+                self.set_status(Level::Error, format!("model download failed: {e}"));
+            }
             // A poller snapshot, applied the moment it arrives: nothing here
             Ev::PollStart => self.polling = true,
             Ev::State(Ok(snap)) => self.apply_snap(snap),
@@ -596,6 +669,9 @@ impl App {
                                 }
                             }
                             self.play_audition(ok, audio_b64);
+                            if !ok && self.layout.missing_tts_model_file().is_some() {
+                                self.offer_missing_model();
+                            }
                         }
                         // A voice write rewrites the cast, so the roster the
                         // picker and the cast screen draw is no longer it.

@@ -48,7 +48,11 @@ pub(crate) async fn key_confirm(
             }
         }
         KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
-            app.screen = Screen::Normal;
+            // The download prompt returns to the picker/cast screen it was
+            // asked from; every other confirmation lands on the dashboard.
+            if !matches!(c.action, ConfirmAction::DownloadModels) {
+                app.screen = Screen::Normal;
+            }
             match c.action {
                 ConfirmAction::Quit => return Flow::Quit,
                 ConfirmAction::Provision { addr, force } => {
@@ -212,6 +216,20 @@ pub(crate) async fn key_confirm(
                     );
                 }
                 ConfirmAction::StageDir { change } => match app.layout.apply_stage_dir(&change) {
+                    Ok(())
+                        if change.kind == bm_core::stage_dir::StageDir::Segments
+                            && app.layout.audio_offline() =>
+                    {
+                        app.set_status(
+                            Level::Warn,
+                            format!(
+                                "segment folder saved: {} - not reachable now; takes wait in {} \
+                             and copy back when it returns",
+                                change.to.display(),
+                                app.layout.audio_holding().display()
+                            ),
+                        )
+                    }
                     Ok(()) => app.set_status(
                         Level::Ok,
                         format!(
@@ -284,6 +302,20 @@ pub(crate) async fn key_confirm(
                     );
                     // Back to the ledger, not the dashboard: the rows leaving
                     app.screen = Screen::Tasks(list);
+                }
+                ConfirmAction::DownloadModels => {
+                    app.screen = app.back_out();
+                    dispatch(
+                        app,
+                        job_tx,
+                        Job::DownloadModels {
+                            layout: app.layout.clone(),
+                        },
+                    );
+                    app.set_status(
+                        Level::Info,
+                        "downloading the TTS model — the event log says when it lands",
+                    );
                 }
                 ConfirmAction::SoundRemove(r) => {
                     // Sets the screen itself: answering this dialog returns to

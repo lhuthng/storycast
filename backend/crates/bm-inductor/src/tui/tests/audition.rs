@@ -746,6 +746,109 @@ async fn the_cast_overview_shows_the_line_it_will_audition() {
 }
 
 #[tokio::test]
+async fn a_missing_model_offers_a_yes_no_download_and_dispatches_it() {
+    let http = reqwest::Client::new();
+    let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
+    let mut app = audition_app();
+    let dir = std::env::temp_dir().join(format!("bmaud-model-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let layout = bm_core::Layout::new(&dir);
+    layout.ensure().unwrap();
+    std::fs::create_dir_all(layout.settings().parent().unwrap()).unwrap();
+    std::fs::write(
+        layout.settings(),
+        serde_json::json!({
+            "engine": "vieneu",
+            "models_release": "https://presets.example.com"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    app.layout = layout;
+
+    let seg_key = op_key(&OpRequest {
+        op: Op::PreviewVoice,
+        ..Default::default()
+    });
+    app.audition = Some("Adam".into());
+    app.inflight.push(seg_key.clone());
+    app.apply(Ev::Done(DoneKind::Op {
+        op: Op::PreviewVoice,
+        key: seg_key,
+        ok: false,
+        voice: Some("Adam".into()),
+        audio_b64: None,
+        line_speaker: None,
+        line_text: None,
+    }));
+
+    assert!(app.audition.is_none(), "the failed render releases the slot");
+    let confirm = match &app.screen {
+        Screen::Confirm(c) => c.clone(),
+        other => panic!("expected a yes/no download prompt, got {other:?}"),
+    };
+    assert!(matches!(confirm.action, ConfirmAction::DownloadModels));
+    let body = confirm.body.join(" ");
+    assert!(body.contains("not installed"), "{body}");
+    assert!(body.contains("https://presets.example.com"), "{body}");
+    assert!(body.contains("Enter / y"), "{body}");
+    assert!(app.status.text.contains("download it?"), "{:?}", app.status);
+
+    // Yes returns to the picker and dispatches the local download job.
+    handle_key(&mut app, key(KeyCode::Char('y')), &http, &job_tx).await;
+    assert!(
+        matches!(app.screen, Screen::Pick(_)),
+        "accepting must keep the picker so T works after the download: {:?}",
+        app.screen
+    );
+    match job_rx
+        .try_recv()
+        .expect("yes dispatches a download job")
+        .into_bare()
+    {
+        Job::DownloadModels { .. } => {}
+        other => panic!("expected DownloadModels, got {other:?}"),
+    }
+    assert!(
+        app.status.text.contains("downloading"),
+        "{:?}",
+        app.status
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_missing_model_without_a_release_says_how_to_configure_one() {
+    let mut app = audition_app();
+    let dir = std::env::temp_dir().join(format!("bmaud-norelease-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let layout = bm_core::Layout::new(&dir);
+    layout.ensure().unwrap();
+    app.layout = layout;
+    let key = op_key(&OpRequest {
+        op: Op::PreviewVoice,
+        ..Default::default()
+    });
+    app.audition = Some("Adam".into());
+    app.apply(Ev::Done(DoneKind::Op {
+        op: Op::PreviewVoice,
+        key: key.clone(),
+        ok: false,
+        voice: Some("Adam".into()),
+        audio_b64: None,
+        line_speaker: None,
+        line_text: None,
+    }));
+    assert!(
+        matches!(app.screen, Screen::Pick(_)),
+        "without a release there is nothing to download from: {:?}",
+        app.screen
+    );
+    assert!(app.status.text.contains(":release"), "{:?}", app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn tasks_filter_accepts_j_and_k_instead_of_moving() {
     let http = reqwest::Client::new();
     let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();

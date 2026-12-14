@@ -207,6 +207,11 @@ fn note_layer(app: &mut App, before: Screen, code: KeyCode) {
         return;
     }
     if is_layer(&after) {
+        // A confirmation accepted back onto the screen that asked it (the
+        // model-download prompt): its back entry was already popped by back_out.
+        if matches!(before, Screen::Confirm(_)) {
+            return;
+        }
         if std::mem::discriminant(&after) != std::mem::discriminant(&before) {
             app.back.push(before);
         }

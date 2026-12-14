@@ -562,6 +562,131 @@ pub fn land_unpinned(archive: &Path, dest: &Path) -> Result<Landing, FetchError>
     land_with(archive, dest, None)
 }
 
+/// One models bundle a machine without the bake can pull.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelDownload {
+    pub url: String,
+    /// The published manifest hash when the source pins one (the preset bucket);
+    /// GitHub releases carry none, so the bundle's own manifest is the check.
+    pub hash: Option<String>,
+    pub tag: String,
+}
+
+/// Resolve where a missing local model comes from, without needing the bake on
+/// disk: the preset bucket's latest.json, or the newest `models-v*` GitHub
+/// release with a bundle asset.
+pub fn model_download_source(repo: &str, engine: &str) -> Result<ModelDownload> {
+    let repo = repo.trim();
+    if repo.is_empty() {
+        bail!("no models release configured — set `:release <bucket URL or owner/name>` first");
+    }
+    if is_preset_url(repo) {
+        let r = ModelsRelease::for_r2(repo, engine)?;
+        return Ok(ModelDownload {
+            url: r.url,
+            hash: Some(r.hash),
+            tag: r.tag,
+        });
+    }
+    let (owner, name) = parse_repo(repo)?;
+    let api = format!("https://api.github.com/repos/{owner}/{name}/releases?per_page=100");
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .context("building the HTTP client")?;
+    let mut req = client
+        .get(&api)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "bm-inductor-models-download");
+    if let Ok(token) = std::env::var("GH_TOKEN") {
+        if !token.trim().is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", token.trim()));
+        }
+    }
+    let resp = req.send().with_context(|| format!("asking {api}"))?;
+    if !resp.status().is_success() {
+        bail!(
+            "{api} answered {} — a private repo needs GH_TOKEN set",
+            resp.status()
+        );
+    }
+    let releases: Vec<Value> = resp.json().with_context(|| format!("parsing {api}"))?;
+    let (url, tag) = pick_models_release(&releases).ok_or_else(|| {
+        anyhow!(
+            "{owner}/{name} holds no `models-v*` release with {BUNDLE_NAME} — publish one from the preset-manager's Release page"
+        )
+    })?;
+    Ok(ModelDownload {
+        url,
+        hash: None,
+        tag,
+    })
+}
+
+/// Pick the newest GitHub release tagged `models-v*` that carries a bundle.
+fn pick_models_release(releases: &[Value]) -> Option<(String, String)> {
+    let mut best: Option<(&str, String, String)> = None;
+    for rel in releases {
+        let tag = rel.get("tag_name").and_then(Value::as_str).unwrap_or_default();
+        if !tag.starts_with("models-v") {
+            continue;
+        }
+        let Some(url) = rel
+            .get("assets")
+            .and_then(Value::as_array)
+            .and_then(|assets| {
+                assets.iter().find_map(|a| {
+                    let name = a.get("name").and_then(Value::as_str)?;
+                    if name == BUNDLE_NAME || name.ends_with(".tar.zst") {
+                        a.get("browser_download_url")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            })
+        else {
+            continue;
+        };
+        let when = rel
+            .get("created_at")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if best.as_ref().is_none_or(|(have, _, _)| *have <= when) {
+            best = Some((when, tag.to_string(), url));
+        }
+    }
+    best.map(|(_, tag, url)| (url, tag))
+}
+
+/// Fetch a models bundle into `models_dir`, keeping an existing derived voice
+/// store across the swap. The caller re-seeds a missing store afterwards.
+pub fn download_models(
+    models_dir: &Path,
+    repo: &str,
+    engine: &str,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<Landing> {
+    let source = model_download_source(repo, engine)?;
+    let store_path = models_dir.join("voices.json");
+    let store = std::fs::read(&store_path).ok();
+    let parent = models_dir.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let mut landing = match source.hash.as_deref() {
+        Some(hash) => fetch(&source.url, models_dir, hash, &mut on_progress),
+        None => fetch_unpinned(&source.url, models_dir, &mut on_progress),
+    }
+    .map_err(|e| anyhow!("{}: {e}", source.tag))?;
+    if let Some(bytes) = store {
+        std::fs::write(&store_path, bytes)
+            .with_context(|| format!("restoring {}", store_path.display()))?;
+    }
+    landing.tag = source.tag;
+    Ok(landing)
+}
+
 fn land_with(archive: &Path, dest: &Path, expect: Option<&str>) -> Result<Landing, FetchError> {
     let parent = dest.parent().unwrap_or(Path::new("."));
     let stage = scratch_dir(parent, "models-stage");

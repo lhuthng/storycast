@@ -278,6 +278,32 @@ fn default_keyed_caches_are_re_keyed_for_the_language_that_now_has_a_name() {
 
 /// The engine's own files have an identity now: one tree per engine, and the
 #[test]
+fn a_missing_model_bake_names_the_file_to_fetch() {
+    let root = std::env::temp_dir().join(format!("bm-missing-model{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let l = crate::Layout::new(&root);
+    l.ensure().unwrap();
+    assert_eq!(l.missing_tts_model_file().as_deref(), Some("models/"));
+
+    let dir = l.models_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("manifest.json"), r#"{"files":{"a.onnx":{}}}"#).unwrap();
+    assert_eq!(l.missing_tts_model_file().as_deref(), Some("a.onnx"));
+    std::fs::write(dir.join("a.onnx"), b"weights").unwrap();
+    assert_eq!(l.missing_tts_model_file().as_deref(), Some("voices.json"));
+    std::fs::write(dir.join("voices.json"), r#"{"presets":{}}"#).unwrap();
+    assert_eq!(l.missing_tts_model_file(), None);
+
+    // A cloud engine has no local weights to miss.
+    let cloud = crate::Layout {
+        engine: "gemini".into(),
+        ..l
+    };
+    assert_eq!(cloud.missing_tts_model_file(), None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn engine_files_live_under_a_named_tree_and_the_dictionary_is_declared() {
     let l = Layout::new("/repo");
     assert_eq!(l.engine, "vieneu", "no binding means the local engine");
@@ -940,6 +966,71 @@ fn dropping_chapter_outputs_spares_the_current_pair_and_other_chapters() {
 }
 
 #[test]
+fn takes_wait_in_the_workspace_while_the_cache_folder_is_away() {
+    let root = fixture_root("cache-holding");
+    let l = Layout::new(&root);
+    l.ensure().unwrap();
+    std::fs::create_dir_all(l.settings().parent().unwrap()).unwrap();
+    let mut s = crate::config::Settings::load(&l.settings());
+    s.segments_dir = root.join("usb/takes").display().to_string();
+    s.save(&l.settings()).unwrap();
+
+    let held = l.seg_dir("vieneu", 7);
+    assert!(held.starts_with(l.audio_holding()), "{held:?}");
+    std::fs::create_dir_all(&held).unwrap();
+    std::fs::write(held.join("t-aa.wav"), "take").unwrap();
+    assert!(l.audio_is_holding());
+
+    // The disk returns: the held take copies home before the folder is used.
+    std::fs::create_dir_all(l.audio_configured()).unwrap();
+    assert_eq!(
+        l.audio(),
+        l.audio_holding(),
+        "sync is not a path side effect"
+    );
+    assert!(l.sync_holding());
+    assert_eq!(l.audio(), l.audio_configured());
+    assert_eq!(
+        std::fs::read(
+            l.audio_configured()
+                .join("segments-default-vieneu-07/t-aa.wav")
+        )
+        .unwrap(),
+        b"take"
+    );
+    assert!(!l.audio_holding().exists(), "nothing is left to copy twice");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_name_clash_keeps_the_holding_folder_active() {
+    let root = fixture_root("cache-clash");
+    let l = Layout::new(&root);
+    l.ensure().unwrap();
+    std::fs::create_dir_all(l.settings().parent().unwrap()).unwrap();
+    let mut s = crate::config::Settings::load(&l.settings());
+    s.segments_dir = root.join("usb/takes").display().to_string();
+    s.save(&l.settings()).unwrap();
+
+    let held = l.seg_dir("vieneu", 7);
+    std::fs::create_dir_all(&held).unwrap();
+    std::fs::write(held.join("t-aa.wav"), "held take").unwrap();
+
+    let home = l.audio_configured().join("segments-default-vieneu-07");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("t-aa.wav"), "different take").unwrap();
+
+    assert!(!l.sync_holding(), "a clash must not overwrite either take");
+    assert_eq!(l.audio(), l.audio_holding());
+    assert_eq!(std::fs::read(held.join("t-aa.wav")).unwrap(), b"held take");
+    assert_eq!(
+        std::fs::read(home.join("t-aa.wav")).unwrap(),
+        b"different take"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn the_stage_folders_can_point_out_of_the_workspace_but_not_at_each_other() {
     let root = fixture_root("stage-folders");
     let l = Layout::new(&root);
@@ -958,13 +1049,13 @@ fn the_stage_folders_can_point_out_of_the_workspace_but_not_at_each_other() {
     s.save(&l.settings()).unwrap();
     assert_eq!(l.output(), root.join("drive/out"));
     assert_eq!(
-        l.audio(),
+        l.audio_configured(),
         PathBuf::from(std::env::var("HOME").unwrap()).join("bm-segments")
     );
     assert_eq!(
         l.seg_dir("vieneu", 7),
         l.audio().join("segments-default-vieneu-07"),
-        "takes follow the configured folder"
+        "takes follow the active folder"
     );
 
     // An absolute path is used as written.

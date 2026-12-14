@@ -80,7 +80,8 @@ pub struct Settings {
     #[serde(default)]
     pub output_dir: String,
     /// Where rendered takes live: `data/audio/` under the workspace when
-    /// empty. `~` expands; a relative path is workspace-relative.
+    /// empty. `~` expands; a relative path is workspace-relative. While the
+    /// folder is unreachable, takes wait in `data/audio-holding/`.
     #[serde(default)]
     pub segments_dir: String,
     /// Where finished chapters are pushed (`:upload`). See [`UploadSettings`].
