@@ -3,7 +3,7 @@ name = "bm-tts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Local TTS server: VieNeu-TTS v3 Turbo on ONNX Runtime, no Python"
+description = "Local TTS server: VieNeu-TTS, Pocket TTS and Chatterbox Turbo on ONNX Runtime, no Python"
 
 rust-version.workspace = true
 
@@ -82,7 +82,7 @@ pocket = [
 anyhow = { workspace = true }
 
 # The Pocket TTS runtime. Optional — see the `pocket` feature above.
-pocket-tts = { version = "0.6.2", optional = true }
+pocket-tts = { path = "../../vendor/pocket-tts", optional = true }
 # Only for `Tensor`/`Device`, which `pocket-tts` re-exports in its API surface.
 candle-core = { version = "0.9.1", optional = true }
 # Staging the config the crate resolves relative to the cwd, in a directory
@@ -113,7 +113,13 @@ bm-proto = { workspace = true }
 # `download-binaries` + `copy-dylibs` (both on by default) fetch ONNX Runtime
 # 1.28 and stage its shared library next to the binary, which is exactly what
 # provisioning needs to push to a worker: no ONNX Runtime installed there.
-ort = "2.0.0-rc.13"
+ort = "2.0.0-rc.14"
+
+# Resemble AI's Chatterbox Turbo ONNX graphs, pure Rust through the same `ort`
+# runtime VieNeu already uses. Always compiled so any bm-tts build (native,
+# release, Linux cross-build) can serve a Chatterbox workspace without a
+# separate feature or helper runtime.
+chatterbox-rs = { path = "../../vendor/chatterbox-rs", default-features = false }
 
 # Vietnamese normalization + G2P. Vendored rather than depended on: it is not
 # published to crates.io, and its default features pull PyO3, which cannot link

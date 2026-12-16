@@ -13,7 +13,7 @@ members = [
 # workspace root unless it is excluded here. Excluded, not a member: it must
 # not be built by `cargo build --workspace` with its default features, and its
 # upstream test suite needs the 60 MB dictionary that is not in the repo.
-exclude = ["vendor/sea-g2p"]
+exclude = ["vendor/sea-g2p", "vendor/pocket-tts", "vendor/chatterbox-rs"]
 
 [workspace.package]
 version = "0.2.4"
@@ -34,7 +34,7 @@ base64 = "0.22"
 tempfile = "3"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking", "stream"] }
 # A crawl reads pages that are not always UTF-8; `charset` lets reqwest honour a
 # Content-Type charset, and the crawler's own decode falls back through
 # `<meta charset>` when the header says nothing.

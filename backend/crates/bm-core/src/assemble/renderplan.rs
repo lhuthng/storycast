@@ -56,6 +56,10 @@ impl TakeQuality {
 /// Hex characters kept from the SHA-256 take hash. Eight bytes is far past
 const TAKE_KEY_CHARS: usize = 16;
 
+/// Chatterbox's sampler revision; bump to invalidate takes made by the old
+/// decoder without touching other engines' cached takes.
+const CHATTERBOX_SAMPLER_REVISION: &str = "sampler-v1";
+
 /// The size below which a wav is a half-write, not a take. The same threshold
 const MIN_TAKE_BYTES: u64 = 1000;
 
@@ -295,6 +299,10 @@ pub fn take_key(
     h.update(b"bm-take-v1");
     h.update([0]);
     h.update(engine.as_bytes());
+    if engine == "chatterbox" {
+        h.update([0]);
+        h.update(CHATTERBOX_SAMPLER_REVISION.as_bytes());
+    }
     h.update([0]);
     h.update(voice_key.as_bytes());
     h.update([0]);
@@ -436,6 +444,42 @@ mod tests {
         assert_eq!(
             take_file(&base, TakeQuality::Balanced),
             format!("t-{base}.mp3")
+        );
+    }
+
+    #[test]
+    fn chatterbox_take_keys_move_with_the_sampler_revision() {
+        use sha2::{Digest, Sha256};
+        let legacy_key = |engine: &str| {
+            let mut h = Sha256::new();
+            h.update(b"bm-take-v1");
+            h.update([0]);
+            h.update(engine.as_bytes());
+            h.update([0]);
+            h.update(b"j-game/unnamed-1");
+            h.update([0]);
+            h.update(b"0.7200|0.1200");
+            h.update([0]);
+            h.update("On that day, it was snowing.".as_bytes());
+            h.finalize()
+                .iter()
+                .take(TAKE_KEY_CHARS / 2)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let text = "On that day, it was snowing.";
+        assert_eq!(
+            take_key("vieneu", "j-game/unnamed-1", text, 0.72, 0.12),
+            legacy_key("vieneu"),
+            "non-Chatterbox takes keep their cache keys"
+        );
+        assert_eq!(
+            take_key("chatterbox", "j-game/unnamed-1", text, 0.72, 0.12),
+            take_key("chatterbox", "j-game/unnamed-1", text, 0.72, 0.12)
+        );
+        assert_ne!(
+            take_key("chatterbox", "j-game/unnamed-1", text, 0.72, 0.12),
+            legacy_key("chatterbox")
         );
     }
 

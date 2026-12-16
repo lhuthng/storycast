@@ -1,0 +1,60 @@
+[package]
+name = "chatterbox-rs"
+description = "A Rust port of ResembleAI's Chatterbox text-to-speech pipeline"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/dmanuel64/chatterbox-rs"
+authors = ["Dylan Manuel"]
+categories = ["artificial-intelligence", "multimedia::audio"]
+keywords = ["llms", "text-to-speech", "chatterbox"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+directories = "6"
+futures = { version = "0.3", optional = true }
+half = { version = "2", features = ["num-traits"] }
+hound = "3"
+indicatif = "0.18"
+ndarray = "0.17"
+num-traits = "0.2"
+ort = { version = "2.0.0-rc.14", features = ["half"] }
+reqwest = { version = "0.13", features = ["stream"], optional = true }
+rubato = "5"
+serde = { version = "1", features = ["derive"], optional = true }
+symphonia = { version = "0.6", features = ["wav", "pcm"] }
+thiserror = "2"
+tokenizers = { version = "0.23", default-features = false, features = [
+    "progressbar",
+    "onig",
+] }
+tokio = { version = "1", features = ["fs", "io-util"], optional = true }
+trait-set = "0.5"
+typed_floats = "1"
+url = { version = "2", optional = true }
+
+[features]
+default = ["common-audio-formats"]
+
+cuda = ["ort/cuda"]
+# TODO: need to do manual export of ONNX models to get this to work for RT and
+# RTX
+
+mp3 = ["symphonia/mp3"]
+mp4 = ["symphonia/aac", "symphonia/isomp4"]
+common-audio-formats = ["mp3", "mp4"]
+all-audio-formats = ["symphonia/all"]
+
+download = ["dep:reqwest", "dep:futures", "dep:url", "dep:tokio"]
+
+serde = ["dep:serde", "typed_floats/serde"]
+
+custom-variants = []
+
+[dev-dependencies]
+clap = { version = "4", features = ["derive"] }
+color-eyre = "0.6"
+tokio = { version = "1", features = ["rt", "macros"] }
