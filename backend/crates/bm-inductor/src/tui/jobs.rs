@@ -32,6 +32,7 @@ use data::job_preview_local;
 use data::job_refresh_state;
 pub(crate) use data::{job_load_roster, job_segment};
 use digest::job_digest_policy;
+mod local_tts;
 use digest::job_manual_digest;
 use provision::job_add_machine;
 use provision::job_add_sample;
@@ -235,7 +236,7 @@ async fn cluster_busy(api: &str) -> Option<String> {
 
 /// The operator's advertised address for this cluster, if they set one.
 fn advertised_host(layout: &bm_core::Layout) -> Option<String> {
-    bm_core::config::Settings::load(&layout.settings())
+    crate::settings_for(layout)
         .advertised_host()
         .map(str::to_string)
 }
@@ -248,9 +249,22 @@ pub(crate) async fn run_job(job: Job, tx: tokio::sync::mpsc::UnboundedSender<Ev>
             api,
             machine,
             force,
+            rebuild_agent,
             settings_key,
             cancel,
-        } => job_provision(tx, layout, api, machine, force, settings_key, cancel).await,
+        } => {
+            job_provision(
+                tx,
+                layout,
+                api,
+                machine,
+                force,
+                rebuild_agent,
+                settings_key,
+                cancel,
+            )
+            .await
+        }
         Job::AddMachine { api, http, m } => job_add_machine(tx, api, http, m).await,
         Job::AwsPool { root, api, http } => job_aws_pool(tx, root, api, http).await,
         Job::AwsLogin { root, csv } => job_aws_login(tx, root, csv).await,

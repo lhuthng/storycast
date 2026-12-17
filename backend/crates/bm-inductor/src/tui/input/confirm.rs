@@ -70,6 +70,7 @@ pub(crate) async fn key_confirm(
                                 api: app.api.clone(),
                                 machine: m,
                                 force,
+                                rebuild_agent: true,
                                 settings_key: app.ssh_defaults().key,
                                 // The operator asked for this one by hand, so
                                 cancel: None,
@@ -144,7 +145,13 @@ pub(crate) async fn key_confirm(
                             ..Default::default()
                         },
                     );
-                    app.set_status(Level::Info, format!("swapping {character} → {voice}…"));
+                    app.set_status(
+                        Level::Info,
+                        format!(
+                            "swapping {character} → {}…",
+                            crate::tui::model::roster_label(app, &voice)
+                        ),
+                    );
                 }
                 ConfirmAction::ClaimVoice { character, voice } => {
                     dispatch_op(
@@ -160,7 +167,10 @@ pub(crate) async fn key_confirm(
                     );
                     app.set_status(
                         Level::Info,
-                        format!("{character} claims {voice} — the rest move off…"),
+                        format!(
+                            "{character} claims {} — the rest move off…",
+                            crate::tui::model::roster_label(app, &voice)
+                        ),
                     );
                 }
                 ConfirmAction::StopBackend => {
@@ -305,6 +315,7 @@ pub(crate) async fn key_confirm(
                 }
                 ConfirmAction::DownloadModels => {
                     app.screen = app.back_out();
+                    app.model_downloading = true;
                     dispatch(
                         app,
                         job_tx,

@@ -790,6 +790,147 @@ pub struct Heartbeat {
     /// older agent; the Machines pane reads `eff/cores` off this plus `tts_threads`.
     #[serde(default)]
     pub cores: Option<u32>,
+    /// This worker's engine model state. `None` from an older agent, read as
+    /// "no opinion" so it keeps getting work as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelStatus>,
+}
+
+/// The state of one engine's model on a host or worker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelState {
+    #[default]
+    Ready,
+    Missing,
+    /// The host needs a Hugging Face login before it can download a gated repo.
+    NeedsLogin,
+    /// A worker needs the host to issue a short-lived download grant.
+    NeedsGrant,
+    Downloading,
+    Fetching,
+    Verifying,
+    Broken,
+    Outdated,
+    Unreachable,
+}
+
+impl ModelState {
+    pub const ALL: [ModelState; 10] = [
+        ModelState::Ready,
+        ModelState::Missing,
+        ModelState::NeedsLogin,
+        ModelState::NeedsGrant,
+        ModelState::Downloading,
+        ModelState::Fetching,
+        ModelState::Verifying,
+        ModelState::Broken,
+        ModelState::Outdated,
+        ModelState::Unreachable,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelState::Ready => "ready",
+            ModelState::Missing => "missing",
+            ModelState::NeedsLogin => "needs-login",
+            ModelState::NeedsGrant => "needs-grant",
+            ModelState::Downloading => "downloading",
+            ModelState::Fetching => "fetching",
+            ModelState::Verifying => "verifying",
+            ModelState::Broken => "broken",
+            ModelState::Outdated => "outdated",
+            ModelState::Unreachable => "unreachable",
+        }
+    }
+
+    pub fn is_ready(self) -> bool {
+        self == ModelState::Ready
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelStatus {
+    #[serde(default)]
+    pub engine: String,
+    #[serde(default)]
+    pub state: ModelState,
+    /// The first missing or bad file, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    /// Manifest hash of the model tree, when a manifest is readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// Extra detail for a broken or failed state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl ModelStatus {
+    pub fn new(engine: &str, state: ModelState) -> Self {
+        ModelStatus {
+            engine: engine.to_string(),
+            state,
+            ..Default::default()
+        }
+    }
+
+    pub fn ready(engine: &str, hash: Option<String>) -> Self {
+        ModelStatus {
+            engine: engine.to_string(),
+            state: ModelState::Ready,
+            hash,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_missing(mut self, missing: impl Into<String>) -> Self {
+        self.missing = Some(missing.into());
+        self
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn blocked(&self) -> bool {
+        !self.state.is_ready()
+    }
+
+    pub fn headline(&self) -> String {
+        let what = match self.state {
+            ModelState::Ready => format!("{} model ready", self.engine),
+            ModelState::Missing => format!("{} model missing", self.engine),
+            ModelState::NeedsLogin => {
+                format!("{} model needs Hugging Face login", self.engine)
+            }
+            ModelState::NeedsGrant => {
+                format!("{} worker needs a download grant", self.engine)
+            }
+            ModelState::Downloading => format!("{} model downloading", self.engine),
+            ModelState::Fetching => format!("{} model fetching", self.engine),
+            ModelState::Verifying => format!("{} model verifying", self.engine),
+            ModelState::Broken => format!("{} model is broken", self.engine),
+            ModelState::Outdated => format!("{} model is outdated", self.engine),
+            ModelState::Unreachable => format!("{} model source is unreachable", self.engine),
+        };
+        match (&self.missing, &self.detail) {
+            (_, Some(d)) if !d.is_empty() => format!("{what} ({d})"),
+            (Some(m), _) => format!("{what} (missing {m})"),
+            _ => what,
+        }
+    }
+}
+
+/// A short-lived permit the host issues so one worker can fetch a gated model
+/// through the inductor. The file bytes travel through the host; the Hugging
+/// Face token never leaves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelGrant {
+    pub id: String,
+    pub engine: String,
+    pub expires_at: u64,
 }
 
 /// The heartbeat's answer: the only inductor→worker command channel.
@@ -801,6 +942,8 @@ pub struct HeartbeatAck {
     pub ok: bool,
     #[serde(default)]
     pub shutdown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_grant: Option<ModelGrant>,
 }
 
 /// One rendered take riding with its completion report, so the inductor
@@ -896,8 +1039,8 @@ pub const MANUAL_WORKER: &str = "operator";
 /// the offered stage actually reads, so switching the model on the inductor
 /// takes effect on the next offer with no other sync.
 /// The field names are the environment variables the generation backends
-/// already read (`bm-core/src/digest/llm.rs`, and `python/tts_router.py` for
-/// the TTS sidecar). That is the whole point: installing them on the worker is
+/// already read (`bm-core/src/digest/llm.rs`, and the TTS sidecar settings).
+/// That is the whole point: installing them on the worker is
 /// a loop over [`Credentials::pairs`], not a mapping table that can drift from
 /// the code that consumes them.
 /// An empty string means "not configured on the inductor" and is never
@@ -1229,14 +1372,11 @@ pub struct TaskOffer {
     pub engine: String,
     /// Gemini TTS fallback chain, newest first.
     /// **Written but not yet read.** The inductor fills it from
-    /// `Settings::model_order` and no worker consumes it: the sidecar an agent
-    /// spawns is `python/tts_server.py`, which is VieNeu-only and ignores
-    /// `engine` on `/infer`, and `python/tts_router.py`, the only code that
-    /// would ever resolve a chain, from `GEMINI_MODEL_ORDER`, is imported by
-    /// nothing (it has been orphaned since the first commit). So a render does
-    /// **not** honour this today. It is left on the wire deliberately: removing
-    /// it would break older offers, and the field is the right shape for the
-    /// day the Gemini TTS path is finished.
+    /// `Settings::model_order` and no worker consumes it: the sidecar spawned
+    /// by an agent ignores a model chain. So a render does **not** honour this
+    /// today. It is left on the wire deliberately: removing it would break
+    /// older offers, and the field is the right shape for the day the Gemini
+    /// TTS path is finished.
     #[serde(default)]
     pub model_order: Vec<String>,
     /// Digest backend: the provider id (`tokenharbor`, not the slot), or a
@@ -1362,6 +1502,9 @@ pub struct RenderUnitSpec {
     pub text: String,
     pub temperature: f64,
     pub silence_p: f64,
+    /// Engine expression directives for this take; empty from an old inductor.
+    #[serde(default)]
+    pub expression: Vec<String>,
     /// Hash of the inputs that decide these bytes, voice *key*, text,
     /// parameters and engine. The name is derived from it
     /// (`t-<take_key>.wav`), so a file in the store is proof of its own
@@ -1406,6 +1549,9 @@ pub struct VoiceInfo {
     #[serde(default)]
     pub key: String,
     pub name: String,
+    /// The clone's own display name, e.g. `Yuela`; empty when it has none.
+    #[serde(default)]
+    pub label: String,
     /// `male` | `female` | `neutral` | `unknown`.
     pub gender: String,
     /// `Northern` | `Central` | `South` | `Central/South` | `unknown`.
@@ -2010,6 +2156,10 @@ pub struct OpResult {
     /// is not necessarily the character the operator asked about.
     #[serde(default)]
     pub line_speaker: Option<String>,
+    /// Structured model refusal for preview/segment ops, when the model is not
+    /// ready. Clients key their banner and action off this, not the wording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelStatus>,
 }
 
 impl OpResult {
@@ -2020,6 +2170,7 @@ impl OpResult {
             audio_b64: None,
             line_text: None,
             line_speaker: None,
+            model: None,
         }
     }
 
@@ -2030,6 +2181,14 @@ impl OpResult {
             audio_b64: None,
             line_text: None,
             line_speaker: None,
+            model: None,
+        }
+    }
+
+    pub fn fail_model(message: impl Into<String>, model: ModelStatus) -> Self {
+        OpResult {
+            model: Some(model),
+            ..OpResult::fail(message)
         }
     }
 

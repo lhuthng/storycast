@@ -1,3 +1,4 @@
+use super::gate::validate_source_alignment;
 use super::quotes::build_proofread_judge_prompt;
 use super::quotes::effective_text;
 use super::quotes::judge_repair;
@@ -209,6 +210,61 @@ fn a_speech_over_a_paragraph_break_gets_one_pair_per_paragraph() {
         quote_findings(&fixed)
     );
     assert_eq!(split_paragraph_speeches(&fixed), fixed, "idempotent");
+}
+
+#[test]
+fn corner_bracket_speech_is_dialogue_not_narration() {
+    let text = "Nàng cười.\n\n『Ta sẽ đi.』\n\nHắn gật đầu.";
+    let prepared = prepare_chapter(text);
+    let speech = prepared
+        .events
+        .iter()
+        .find(|e| e.kind == "dialogue")
+        .expect("white corner brackets open a dialogue event");
+    assert_eq!(speech.text, "Ta sẽ đi.");
+    assert!(prepared.unbalanced_at.is_none());
+    assert!(
+        quote_findings(text).is_empty(),
+        "{:?}",
+        quote_findings(text)
+    );
+    let broken = "Nàng cười.\n\n『Ta sẽ đi.\n\nHắn gật đầu.";
+    assert!(
+        quote_findings(broken)
+            .iter()
+            .any(|f| f.kind == "unclosed quote"),
+        "{:?}",
+        quote_findings(broken)
+    );
+    let split = split_paragraph_speeches("『Không thể nào!\n\nTuyệt đối không thể nào!』");
+    assert!(
+        split.contains("『Không thể nào!』\n\n『Tuyệt đối không thể nào!』"),
+        "{split}"
+    );
+
+    // A corner-bracket quotation nested inside curly speech does not close the
+    // outer speech, and the staging gate accepts the balanced inner pair.
+    let nested = "Hắn thì thầm.\n\n“She whispered 『Run!』 and left.”";
+    let prepared = prepare_chapter(nested);
+    let speech = prepared
+        .events
+        .iter()
+        .find(|e| e.kind == "dialogue")
+        .expect("the outer curly quote opens one dialogue event");
+    assert_eq!(speech.text, "She whispered 『Run!』 and left.");
+    assert!(
+        quote_findings(nested).is_empty(),
+        "{:?}",
+        quote_findings(nested)
+    );
+    let data = json!({"segments": [
+        {"source_id": "e0001", "speaker": "Narrator", "text": "Hắn thì thầm."},
+        {"source_id": "e0002", "speaker": "Hiyuki", "text": "She whispered 『Run!』 and left."}
+    ]});
+    assert!(
+        validate_source_alignment(&data, &prepared, &std::collections::HashSet::new(), "vieneu")
+            .is_ok()
+    );
 }
 
 #[test]

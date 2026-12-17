@@ -1,6 +1,7 @@
 use super::attribution::build_attribution_prompt;
 use super::attribution::Continuity;
 use super::excerpt::previous_excerpts;
+use super::parse::apply_thought_nominations;
 use super::parse::parse_attribution;
 use super::parse::parse_staged_script;
 use super::parts::merge_contexts;
@@ -186,7 +187,7 @@ fn round_step(
 ) -> Result<ManualPrompt> {
     let n = session.n;
     let index = session.parts.len();
-    let slice = session.slice(index).ok_or_else(|| {
+    let mut slice = session.slice(index).ok_or_else(|| {
         anyhow::anyhow!(
             "ch{n} is already staged in full — re-digest it instead of asking for another round"
         )
@@ -203,15 +204,18 @@ fn round_step(
         )?,
         // The manual flow stages and sounds a chapter in one pass: there is no
         // worker to run the chapter-level sound pass, so it owns sound inline.
-        Some(context) => build_staging_prompt(
-            layout,
-            engine,
-            &session.bible,
-            context,
-            &slice,
-            continuity.as_ref(),
-            true,
-        )?,
+        Some(context) => {
+            apply_thought_nominations(&mut slice, context)?;
+            build_staging_prompt(
+                layout,
+                engine,
+                &session.bible,
+                context,
+                &slice,
+                continuity.as_ref(),
+                true,
+            )?
+        }
     };
     Ok(ManualPrompt {
         round: match cast {
@@ -290,7 +294,7 @@ pub fn manual_accept(
 ) -> Result<ManualAnswer> {
     let mut session = ManualSession::open(layout, n)?;
     let index = session.parts.len();
-    let slice = session.slice(index).ok_or_else(|| {
+    let mut slice = session.slice(index).ok_or_else(|| {
         anyhow::anyhow!(
             "ch{n} is already staged in full — re-digest it instead of pasting another round"
         )
@@ -337,6 +341,7 @@ pub fn manual_accept(
             let context = cast.ok_or_else(|| {
                 anyhow::anyhow!("round 2 needs round 1's cast — paste the cast answer first")
             })?;
+            apply_thought_nominations(&mut slice, context)?;
             let vocab = vocabulary(layout, engine)?;
             let script = parse_staged_script(pasted, &session.bible, context, &slice, &vocab)?;
             // Every part's own prose, for rule 2 — or the chapter's own text when

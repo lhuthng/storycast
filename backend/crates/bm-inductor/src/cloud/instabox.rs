@@ -183,10 +183,12 @@ impl Instabox {
         // A box under the sidecar's footprint would be paid for and never
         // render: the same size the agent measures is refused here instead.
         if spec.mem_mib < bm_core::cloud::MIN_BOX_MIB {
-            return Err(
-                bm_core::cloud::too_small("box_too_small", spec.mem_mib, fitting_sizes(org))
-                    .covering(want),
-            );
+            return Err(bm_core::cloud::too_small(
+                "box_too_small",
+                spec.mem_mib,
+                fitting_sizes(org),
+            )
+            .covering(want));
         }
         Ok(spec)
     }
@@ -414,9 +416,14 @@ impl Cloud for Instabox {
                 None
             };
             let at = expires_at.or_else(|| became.as_ref().and_then(|m| m.expires_at));
-            launch
-                .created
-                .push(box_of(&id, became.as_ref(), url, at, spec, plan.live + i + 1));
+            launch.created.push(box_of(
+                &id,
+                became.as_ref(),
+                url,
+                at,
+                spec,
+                plan.live + i + 1,
+            ));
         }
         launch
     }

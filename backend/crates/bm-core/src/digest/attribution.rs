@@ -7,11 +7,18 @@ use super::*;
 /// The attribution prompt's view of the chapter: dialogue and thought events it
 pub(crate) fn attribution_view(prepared: &PreparedChapter) -> String {
     let mut narration_ids = Vec::new();
+    let mut narration_events = Vec::new();
     let mut dialogue_events = Vec::new();
     let mut thought_events = Vec::new();
+    let mut system_events = Vec::new();
     for (i, event) in prepared.events.iter().enumerate() {
+        if event.kind == "system" {
+            system_events.push(json!({"id": event.id, "text": event.text}));
+            continue;
+        }
         if !matches!(event.kind.as_str(), "dialogue" | "thought") {
             narration_ids.push(json!(event.id));
+            narration_events.push(json!({"id": event.id, "text": event.text}));
             continue;
         }
 
@@ -71,10 +78,12 @@ pub(crate) fn attribution_view(prepared: &PreparedChapter) -> String {
     }
     let view = json!({
         "narration_ids": narration_ids,
+        "narration_events": narration_events,
         "dialogue_events": dialogue_events,
         "thought_events": thought_events,
+        "system_events": system_events,
         // The rules themselves live in the prompt template, where the rest of
-        "note": "Return `speakers` for every `dialogue_events` and `thought_events` id, except any you also list in `not_speech` — a span that is not somebody talking or thinking: a quoted title or term, or an unquoted narrator aside — judged from the context around it. A `thought_events` entry is an unquoted passage in the first or second person: answer with the character thinking it, never Narrator and never the addressee. Context events are evidence for resolving an id; all context and every id in `narration_ids` are spoken by Narrator and are not yours to answer. Each entry's first field, `decided_by`, names the context that holds that quote's own tag: `previous_context`, `following_context`, or null when neither side tags it. Read it before anything else in the entry.",
+        "note": "Return `speakers` for every `dialogue_events` and `thought_events` id, except any you also list in `not_speech` — a span that is not somebody talking or thinking: a quoted title or term, or an unquoted narrator aside — judged from the context around it. A `thought_events` entry is an unquoted passage in the thinker's own voice (including an unquoted dash-led paragraph such as `-Where is this? ...`; a dash can also mark quoted speech, chants or sound effects): answer with the character thinking it, never Narrator and never the addressee. `system_events` are game-system status readouts assigned by code to the reserved `System` speaker: read them for names and context and never answer their ids. All context and every id in `narration_ids` are spoken by Narrator unless you nominate the id in the optional   `thoughts` map (`{id: canonical thinker}` for a narration event that opens with a dash or ellipsis, optionally inside parentheses, and is an inner thought or reaction — never a chant, sound effect or plain action); `narration_events` are those same prose events with their `id` and `text`: read them for names and context, and never answer them in `speakers`. When `system_events` is non-empty, include `\"System\"` in `roster` (code also adds it). Each entry's first field, `decided_by`, names the context that holds that quote's own tag: `previous_context`, `following_context`, or null when neither side tags it. Read it before anything else in the entry.",
     });
     serde_json::to_string_pretty(&view).unwrap_or_else(|_| "[]".into())
 }
@@ -108,6 +117,16 @@ pub(crate) fn replace_or_miss(
         return;
     }
     *body = body.replace(needle, replacement);
+}
+
+/// Read an adapter-owned attribution file when present; absent means built-in.
+fn optional_prompt(path: &std::path::Path) -> Result<Option<String>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading prompt template {}", path.display()))?;
+    Ok(Some(text))
 }
 
 /// Warn, once, about every section a prompt build expected to rewrite but did
@@ -226,12 +245,19 @@ pub(crate) fn build_attribution_prompt(
         .with_context(|| format!("reading prompt template {}", path.display()))?;
     let mut missed: Vec<String> = Vec::new();
     let mut body = template;
-    replace_or_miss(
+    let prompts_dir = layout.prompts_dir();
+    let rules_override = optional_prompt(&prompts_dir.join("attribution-rules.txt"))?;
+    let contract_override = optional_prompt(&prompts_dir.join("attribution-contract.txt"))?;
+    // Section-bounded, so the English adapters' own INPUT 2 wording is
+    // replaced too and no language-specific anchor has to match.
+    if !replace_prompt_section(
         &mut body,
-        "INPUT 2 — one raw chapter text (Vietnamese). Mixes narration and dialogue in \"...\"\nquotes, with pronouns and descriptive aliases instead of names.",
-        "INPUT 2 — the prepared chapter as three lists, in exact source order. `narration_ids` are prose events: the preparer has already spoken them as `Narrator` and they are NOT yours to answer. `dialogue_events` are the quoted lines, and `thought_events` are unquoted first- or second-person passages carved out of narration — a thought to be assigned a thinker, not a line to be assigned a speaker. Each carries the stable `id` your answer keys on and its text without quote delimiters.",
-        &mut missed,
-    );
+        "INPUT 2 —",
+        "\nTASK:",
+        "INPUT 2 — the prepared chapter as source-ordered lists. `narration_ids` are prose events spoken by `Narrator` unless you nominate one in `thoughts`; `narration_events` repeat that prose with its `id` and `text`, and you read it for names and context. `dialogue_events` are the quoted lines, `thought_events` are unquoted first- or second-person passages carved out of narration, and `system_events` are game-system status readouts fixed by code to the reserved `System` speaker. Assign a speaker to every `dialogue_events` and `thought_events` id; never answer `narration_ids` or `system_events` ids in `speakers`. Optionally nominate narration ids that are inner thoughts in `thoughts` (id -> canonical thinker), as the contract describes. Each entry carries the stable `id` your answer keys on and its text without quote delimiters.",
+    ) {
+        missed.push("INPUT 2 (attribution)".into());
+    }
     replace_or_miss(
         &mut body,
         "This is the CONTEXT pass: you read one\nchapter and report WHO is in it and WHAT it is about — the cast and the story.\nYou do NOT write the script. A second pass does that, and it is handed your answer\nas its cast list, so be exact about names and about the surface forms the chapter\nuses: everything downstream is resolved against what you return here.",
@@ -241,7 +267,7 @@ pub(crate) fn build_attribution_prompt(
     replace_or_miss(
         &mut body,
         "`roster` is the cast list the second pass must attribute against: canonical\n   names only, plus \"Narrator\" when the chapter has narration.",
-        "`roster` is the cast list the next pass consumes: canonical names and the\n   reserved `Anonymous` speaker, plus \"Narrator\" when the chapter has narration.",
+        "`roster` is the cast list the next pass consumes: canonical names and the\n   reserved `Anonymous` speaker, plus \"Narrator\" when the chapter has narration\n   and \"System\" when `system_events` is non-empty.",
         &mut missed,
     );
     replace_or_miss(
@@ -269,27 +295,38 @@ pub(crate) fn build_attribution_prompt(
     } else {
         missed.push("TASK:".into());
     }
-    if !replace_prompt_section(
-        &mut body,
-        "1. mentions is chapter-local",
-        "2. new_characters",
-        "1. `mentions` is chapter-local evidence, not a chapter-wide identity table.\n   Include only exact, name-bearing surface forms that identify the same owner\n   wherever they occur. Omit pronouns, descriptions of garb, body or age, and\n   context-dependent role or address terms such as `Đồ nhi`, `đệ tử`, `sư tôn`,\n   or `sư phụ`: different scenes in one chapter can give the same form different\n   owners. A bare title is the same kind of local: `lão tổ`, `trưởng lão`,\n   `đại nhân` address whoever holds the office in this chapter, and the bible's\n   `proper_aliases` list is hints from past chapters, never an override. A\n   mention never determines who speaks a quote; use the explicit tag in the\n   quote's nearby narration first.\n",
-    ) {
-        missed.push("rule 1 (mentions)".into());
-    }
-    if !replace_prompt_section(
-        &mut body,
-        "2. new_characters",
-        "3. TITLE:",
-        "2. `new_characters` and `new_aliases` are for established identities. A quote\n   whose speaker cannot be identified at all is an anonymous dialogue speaker, not\n   a new character: never create one for a pronoun or for a role that never speaks.\n   A fixed label the chapter itself uses as a name — `Vân mẫu`, `Mẹ Vân` — is a\n   speaking identity, so describe it in `new_characters`. A description of garb,\n   body, age or species — `Nữ tử áo đen`, `Lão giả`, `người áo đen` — is not a\n   name and never ties a figure to a Bible character: if the chapter does not name\n   that figure, cast them as `Anonymous`. Never report a description in\n   `new_aliases`, and never a bare title either: a title is an office someone\n   holds for a scene, not an identity, so the bible keeps no alias that is only\n   a title. Every speaker in `roster` other than `Narrator` and `Anonymous`\n   must have an entry in `new_characters` or already be in INPUT 1.\n",
-    ) {
-        missed.push("rule 2 (new_characters)".into());
+    if let Some(rules) = rules_override.as_deref() {
+        if !replace_prompt_section(
+            &mut body,
+            "1. mentions is chapter-local",
+            "3. TITLE:",
+            rules.trim_end(),
+        ) {
+            missed.push("rules 1-2 (attribution)".into());
+        }
+    } else {
+        if !replace_prompt_section(
+            &mut body,
+            "1. mentions is chapter-local",
+            "2. new_characters",
+            "1. `mentions` is chapter-local evidence, not a chapter-wide identity table.\n   Include only exact, name-bearing surface forms that identify the same owner\n   wherever they occur. Omit pronouns, descriptions of garb, body or age, and\n   context-dependent role or address terms such as `Đồ nhi`, `đệ tử`, `sư tôn`,\n   or `sư phụ`: different scenes in one chapter can give the same form different\n   owners. A bare title is the same kind of local: `lão tổ`, `trưởng lão`,\n   `đại nhân` address whoever holds the office in this chapter, and the bible's\n   `proper_aliases` list is hints from past chapters, never an override. A\n   mention never determines who speaks a quote; use the explicit tag in the\n   quote's nearby narration first.\n",
+        ) {
+            missed.push("rule 1 (mentions)".into());
+        }
+        if !replace_prompt_section(
+            &mut body,
+            "2. new_characters",
+            "3. TITLE:",
+            "2. `new_characters` and `new_aliases` are for established identities. A quote\n   whose speaker cannot be identified at all is an anonymous dialogue speaker, not\n   a new character: never create one for a pronoun or for a role that never speaks.\n   A fixed label the chapter itself uses as a name — `Vân mẫu`, `Mẹ Vân` — is a\n   speaking identity, so describe it in `new_characters`. A description of garb,\n   body, age or species — `Nữ tử áo đen`, `Lão giả`, `người áo đen` — is not a\n   name and never ties a figure to a Bible character: if the chapter does not name\n   that figure, cast them as `Anonymous`. Never report a description in\n   `new_aliases`, and never a bare title either: a title is an office someone\n   holds for a scene, not an identity, so the bible keeps no alias that is only\n   a title. Every speaker in `roster` other than `Narrator`, `System` and `Anonymous`\n   must have an entry in `new_characters` or already be in INPUT 1. `System` is\n   reserved for game-system readouts and is never a `new_character`.\n",
+        ) {
+            missed.push("rule 2 (new_characters)".into());
+        }
     }
     warn_missing_sections("attribution prompt", &missed);
 
     let content_language = content_language(layout);
 
-    let contract = r#"
+    let builtin_contract = r#"
 ---ATTRIBUTION OUTPUT CONTRACT---
 Return ONE strict JSON object, never markdown or commentary:
 {
@@ -311,24 +348,48 @@ Return ONE strict JSON object, never markdown or commentary:
     "e0002": "canonical character name",
     "e0003": "Anonymous",
     "e0012": "Narrator"
-  }
+  },
+  "thoughts": {}
 }
 
 The prepare step's split is authoritative for WHERE the quote marks are, not for
-WHAT they contain: `narration_ids` are already spoken by `Narrator` and are
-attached by code, so return exactly one `speakers` entry for every
+WHAT they contain: `narration_ids` are spoken by `Narrator` unless you nominate
+one in `thoughts`, and `system_events` are game-system status readouts attached
+to the reserved `System` speaker by code (their text is also there to read for
+names and context), so return exactly one `speakers` entry for every
 `dialogue_events` and `thought_events` id, in source order, and nothing else —
-no narration ids, no invented ids, no dropped line.
+no narration or system ids, no invented ids, no dropped line.
 - Every `dialogue_events` id maps to a canonical character name or the reserved
   name `Anonymous`. Dialogue must NEVER map to Narrator, even when the speaker is
   uncertain, even for a greeting, and even when nobody in the line is named.
-- Every `thought_events` id is an inner thought — an unquoted first- or
-  second-person passage, the viewpoint character thinking in their own voice —
-  so it maps to the character **thinking** it, using the same `speakers` map:
-  never Narrator, never the addressee. The thinker is the `I` in the surrounding
-  action — the `you` of `You know no one is going to come visit you` mused over a
+- Every `thought_events` id is an inner thought — an unquoted passage in the
+  thinker's own voice — so it maps to the character **thinking** it, using the
+  same `speakers` map: never Narrator, never the addressee. The thinker is the
+  character whose head the scene is in: the `I` of a first-person passage, or
+  the nearby character whose thought or reaction a third-person passage reports
+  — the `you` of `You know no one is going to come visit you` mused over a
   consort is hers, not a stranger's. If no cast member thinks it, give it
-  `Anonymous`.
+  `Anonymous`. An unquoted dash-led paragraph (`-Where is this? ...`) is inner
+  monologue or reaction too: assign it to the character thinking it, never
+  Narrator. Quoted dash lines, crowd chants and sound effects are not thoughts.
+- OPTIONAL `thoughts` map: nominate narration events (`narration_ids`) that are
+  inner thoughts or reactions, mapping the event id to the canonical name of the
+  character thinking it. Nominate only a narration event that opens with a dash
+  (`—What on Earth is this? ...`) or ellipsis (`…Why did I...`), optionally
+  inside parentheses (`(-Maybe it is made of pure gold?!)`), and is the
+  thinker's own voice or reaction; never ordinary action, description, a
+  narrator aside, a crowd chant or a sound effect. The code refuses nominations
+  that cover most of the narration, so name only the clear standalone thoughts.
+  A nominated id must be a narration event and must not be listed in `speakers`
+  or `not_speech`; its speaker comes from this map, and the character must be in
+  `roster` (describe a new one in `new_characters`). Return `{}` or omit the map
+  when no narration event is a thought.
+- `system_events` are game-system status readouts (`Race:`, `Name:`, `Owner:`,
+  `HP:`, `MP:`, `Title:`, `Level:`, `Skill:`, `Quest:`). Code
+  assigns the reserved `System` speaker; never answer their ids, never create a
+  `System` `new_character`, and read them for names and context (a `Name:` field
+  names the character it describes, not the speaker of the readout). Include
+  `\"System\"` in `roster` when `system_events` is non-empty (code also adds it).
 - The ONE exception: a quoted span that is not somebody talking. A title, a
   technique, a term, a panel label, a song name — `cuốn sách "Khải hoàn"`, a
   quoted skill in a system panel, `Tràng "cuồng phong bạo vũ"`. The preparer
@@ -426,11 +487,15 @@ no narration ids, no invented ids, no dropped line.
   and tags e0012, not e0010. The quote's own `Huyền Vũ tông ta` agrees. Answering
   `Yêu Linh Nhi` here is wrong twice over: it takes the next line's tag, and it
   reads the addressee as the speaker.
-- Quoted game-system notifications are dialogue for the canonical `Hệ thống`
-  character when the bible contains it; prose about the system remains narration.
-- `roster` contains Narrator when narration exists, every named speaker used, and
-  `Anonymous` when the chapter has an unnamed speaker. It must not contain a
-  character who never speaks.
+- Quoted game-system notifications are dialogue for the character who reads or
+  says them. Unquoted status readouts are prepared as `system_events` and spoken
+  by the reserved `System` speaker; code assigns that speaker, so never answer
+  their ids and never create a `System` `new_character`. Read them for names and
+  context. Include `"System"` in `roster` when `system_events` is non-empty (code
+  also adds it).
+- `roster` contains Narrator when narration exists, System when system readouts
+  exist, every named speaker used, and `Anonymous` when the chapter has an
+  unnamed speaker. It must not contain a character who never speaks.
 - Every value in `speakers` and every entry in `roster` is the character's
   **`name` from INPUT 1, copied exactly** — never a form the chapter happens to
   use. When a character's `proper_aliases` list holds the form you can see in the
@@ -449,6 +514,10 @@ no narration ids, no invented ids, no dropped line.
   character object. `mentions` is optional evidence; omit uncertain rows rather
   than inventing an owner. A free-form trait may follow the head after the head.
 "#;
+    let contract = match contract_override.as_deref() {
+        Some(text) => text.to_string(),
+        None => builtin_contract.to_string(),
+    };
     let contract = contract
         .replace("{content_language}", &content_language)
         .replace("{excerpt}", &excerpt_rule(&content_language));

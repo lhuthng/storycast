@@ -9,6 +9,7 @@ mod design;
 mod exclusive;
 mod index;
 mod ledger;
+mod model;
 mod observe;
 mod offer;
 mod ops;
@@ -111,6 +112,8 @@ pub struct Inner {
     /// `retain.output` off the files are gone, so this is the only proof a
     /// chapter was merged and delivered, and reconcile must not rebuild it.
     pub(crate) delivered: std::collections::BTreeMap<u32, Delivery>,
+    /// Short-lived model download grants, in memory only.
+    pub(crate) model_grants: Vec<model::ModelGrantEntry>,
 }
 
 /// One confirmed delivery: the bytes the server now holds, and when.

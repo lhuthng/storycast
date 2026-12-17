@@ -14,6 +14,8 @@ use super::*;
 use crate::assemble::silent_wav;
 use serde_json::json;
 
+mod voice_range;
+
 fn scene_map() -> SceneMap {
     serde_json::from_str(
         r#"{

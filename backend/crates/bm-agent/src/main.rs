@@ -1,6 +1,7 @@
 //! Worker agent: pull one pipeline stage at a time, run it, report back.
 
 mod hook;
+mod model;
 mod push;
 mod tts;
 
@@ -83,8 +84,8 @@ enum Cmd {
         url: Option<String>,
         #[arg(long)]
         tts_url: Option<String>,
-        #[arg(long, default_value = "vieneu")]
-        engine: String,
+        #[arg(long)]
+        engine: Option<String>,
     },
     /// Run as a worker.
     Worker {
@@ -122,8 +123,8 @@ enum Cmd {
 }
 
 /// One entry of the segment inventory: which chapter, which engine, which
-fn segment_manifest(audio_dir: &std::path::Path) -> Vec<bm_core::segments::SegmentEntry> {
-    bm_core::segments::manifest(audio_dir)
+fn segment_manifest(layout: &bm_core::Layout) -> Vec<bm_core::segments::SegmentEntry> {
+    bm_core::segments::manifest_for(layout)
 }
 
 /// What the worker is doing right now, the heartbeat source of truth.
@@ -136,6 +137,10 @@ struct Progress {
     pub(crate) activity: String,
     /// A stage that finished but was never acknowledged, the completion
     pub(crate) pending: Option<Complete>,
+    /// This worker's engine model state, owned by the model keeper.
+    pub(crate) model: Option<bm_proto::ModelStatus>,
+    /// The latest host download grant, when one has arrived.
+    pub(crate) model_grant: Option<bm_proto::ModelGrant>,
 }
 
 type Shared = Arc<Mutex<Progress>>;
@@ -244,13 +249,33 @@ fn main() -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(run(cli))
 }
 
+/// A mirror worker has no active workspace: its bound profile is the engine
+/// truth, even when a local settings file carries a stale engine value. A
+/// workspace keeps its own settings engine unless that is empty.
+fn load_worker_settings(layout: &Layout) -> Settings {
+    let mut settings = Settings::load(&layout.settings());
+    if layout.work == layout.root || settings.engine.trim().is_empty() {
+        settings.engine = layout.engine.clone();
+    }
+    settings
+}
+
+/// The engine a `run` uses: the explicit flag first, then the settings value.
+fn run_engine(flag: Option<String>, settings: &Settings) -> Result<String> {
+    match flag {
+        Some(e) if !e.trim().is_empty() => Ok(e.trim().to_string()),
+        Some(_) => anyhow::bail!("--engine must name an engine"),
+        None => Ok(settings.engine_name()?.to_string()),
+    }
+}
+
 async fn run(cli: Cli) -> Result<()> {
     let layout = match cli.root {
         // Same resolution the inductor does: `--root` names the *repo*, and
         Some(r) => Layout::resolve(r)?,
         None => Layout::discover()?,
     };
-    let settings = Settings::load(&layout.settings());
+    let settings = load_worker_settings(&layout);
     match cli.cmd {
         Cmd::Run {
             stage,
@@ -260,11 +285,6 @@ async fn run(cli: Cli) -> Result<()> {
             engine,
         } => {
             let shared: Shared = Arc::new(Mutex::new(Progress::default()));
-            let engine = if engine.is_empty() {
-                settings.engine.clone()
-            } else {
-                engine
-            };
             match stage.as_str() {
                 "crawl" => {
                     // Standalone: no offer, so this box's own settings decide,
@@ -285,6 +305,7 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 "digest" => {
+                    settings.engine_name()?;
                     let bible: Value = serde_json::from_str(
                         &std::fs::read_to_string(layout.bible())
                             .unwrap_or_else(|_| "{\"characters\":[]}".into()),
@@ -301,6 +322,7 @@ async fn run(cli: Cli) -> Result<()> {
                     .await?;
                 }
                 "render" => {
+                    let engine = run_engine(engine, &settings)?;
                     let tts_url = tts_url.unwrap_or_else(|| "http://127.0.0.1:8818".into());
                     let mut sidecar = Sidecar::new(&tts_url);
                     // The hand-driven path has no inductor instruction channel:
@@ -309,6 +331,7 @@ async fn run(cli: Cli) -> Result<()> {
                     sidecar.stop();
                 }
                 "merge" => {
+                    let engine = run_engine(engine, &settings)?;
                     // A hand-driven merge has no offer to carry the take list,
                     let takes = bm_core::assemble::RenderPlan::load(&layout.plan(chapter))
                         .map(|p| p.files())
@@ -344,6 +367,7 @@ async fn run(cli: Cli) -> Result<()> {
             tts_url,
             serve_tasks,
         } => {
+            settings.engine_name()?;
             let worker_id = worker_id.unwrap_or_else(|| default_worker_id(&layout.root));
             let addr = addr.unwrap_or_else(|| "127.0.0.1".into());
             let tts_url = tts_url.unwrap_or_else(|| "http://127.0.0.1:8818".into());
@@ -366,7 +390,7 @@ async fn run(cli: Cli) -> Result<()> {
             .await?;
         }
         Cmd::Segments { .. } => {
-            let manifest = segment_manifest(&layout.audio());
+            let manifest = segment_manifest(&layout);
             println!("{}", serde_json::to_string(&manifest)?);
         }
         // Already handled above, before a layout was resolved — this arm is

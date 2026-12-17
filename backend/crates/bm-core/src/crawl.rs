@@ -48,7 +48,7 @@ pub fn chapter_index(
         count,
         &books,
     );
-    index::resolve(layout, &hash, start, count, force, || {
+    let index = index::resolve(layout, &hash, start, count, force, || {
         // A script's own `discover()` first: it is the only thing that can map
         let provider = provider::Provider::new(&spec);
         if let Some(found) = provider.discover(start, count)? {
@@ -63,7 +63,14 @@ pub fn chapter_index(
             count,
             &hash,
         ))
-    })
+    })?;
+    match crate::outline::Outline::from_index(&index)? {
+        Some(outline) => {
+            outline.save_checked(layout)?;
+        }
+        None => crate::outline::Outline::ensure_flat(layout)?,
+    }
+    Ok(index)
 }
 
 /// Tags whose closing boundary should become a line break.
@@ -210,12 +217,32 @@ pub(crate) fn decode_entities(s: &str) -> String {
     out
 }
 
+/// Censor/obfuscation marks that sit on letters without changing the word:
+/// underlines, strike-throughs, overlays and invisible joiners. Vietnamese tone
+/// marks are not in this set, so real diacritics survive.
+fn is_decorative_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            | '\u{FEFF}'
+            | '\u{0305}'
+            | '\u{0332}'..='\u{0338}'
+    )
+}
+
+pub(crate) fn strip_decorative_marks(text: &str) -> String {
+    text.chars().filter(|c| !is_decorative_mark(*c)).collect()
+}
+
 /// Decode entities and normalise the shape of a chapter at the boundary.
 pub(crate) fn sanitize_chapter_text(text: &str) -> String {
     let decoded = decode_entities(text);
     let mut paragraphs: Vec<String> = Vec::new();
     for line in decoded.lines() {
         let line = fold_end_mark_runs(line.trim());
+        let line = strip_decorative_marks(&line);
         let line = line.trim();
         // A paragraph whose only content is end marks is spacing, not prose —
         if line.is_empty() || line.chars().all(|c| is_end_mark(c) || c.is_whitespace()) {
@@ -315,6 +342,17 @@ mod tests {
         assert_eq!(decode_entities("&quot;Ừm&quot;"), "\"Ừm\"");
         // A semicolon nearby but no entity body stays raw, not mangled.
         assert_eq!(decode_entities("a & b; c"), "a & b; c");
+    }
+
+    #[test]
+    fn decorative_combining_and_zero_width_marks_are_stripped() {
+        let out = sanitize_chapter_text(
+            "I became a r\u{0332}a\u{0332}pe\u{0332} victim.\u{200b}\n\nTiếng Việt a\u{0323} preserved.",
+        );
+        assert_eq!(
+            out,
+            "I became a rape victim.\n\nTiếng Việt a\u{0323} preserved.\n"
+        );
     }
 
     #[test]

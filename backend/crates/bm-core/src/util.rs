@@ -1,4 +1,4 @@
-//! Small filesystem helpers shared by every stage.
+//! Small shared helpers used by every stage.
 
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
@@ -261,6 +261,19 @@ pub fn fold(s: &str) -> String {
 }
 
 /// Expand a leading `~` to `$HOME`. Prompts and `-i` flags are not a shell,
+/// True when `title` starts with a chapter heading word such as `Prologue 2`.
+pub(crate) fn title_starts_with_heading(title: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    ["chapter", "prologue", "interlude", "chương", "supplement", "extra"]
+        .iter()
+        .any(|word| {
+            lower
+                .strip_prefix(word)
+                .and_then(|rest| rest.trim_start().chars().next())
+                .is_some_and(|c| c.is_ascii_digit() || !c.is_alphanumeric())
+        })
+}
+
 pub fn expand_tilde(s: &str) -> std::path::PathBuf {
     if s == "~" || s.starts_with("~/") {
         if let Ok(home) = std::env::var("HOME") {

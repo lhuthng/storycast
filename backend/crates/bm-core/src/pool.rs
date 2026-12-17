@@ -334,9 +334,9 @@ pub fn add_sample(
         )),
     }
 
-    // A preset enroll lands in the python venv store, and both the sidecar and
-    // the workers read `models/voices.json`: without this bake the voice is
-    // enrolled, assignable, and unspeakable until the next provision.
+    // Both the sidecar and the workers read `models/voices.json`: without this
+    // bake the voice is enrolled, assignable, and unspeakable until the next
+    // provision.
     if bake_missing_voices(layout).contains(&name) {
         log.push(format!(
             "baked {name} into {} (the sidecar speaks it; synced to workers on add)",
@@ -456,10 +456,36 @@ pub fn installed_voices(layout: &crate::Layout) -> Option<std::collections::BTre
 /// voice warned forever ("declared in voices.json but missing from
 /// models/voices.json — fix it and run :prov again") and every render naming
 pub fn bake_missing_voices(layout: &crate::Layout) -> Vec<String> {
-    match crate::voices::store_kind(&layout.engine) {
+    let baked = match crate::voices::store_kind(&layout.engine) {
         crate::voices::VoiceStore::Presets => bake_preset_voices(layout),
         crate::voices::VoiceStore::Clips => bake_clip_voices(layout),
         crate::voices::VoiceStore::None => Vec::new(),
+    };
+    if crate::voices::ref_clip_floor_secs(&layout.engine).is_some() {
+        pad_short_store_refs(layout);
+    }
+    baked
+}
+
+/// Repair any reference clip left below the engine's floor by an older bake.
+fn pad_short_store_refs(layout: &crate::Layout) {
+    let Some(floor) = crate::voices::ref_clip_floor_secs(&layout.engine) else {
+        return;
+    };
+    let Some(doc) = load_store(&layout.tts_voices()) else {
+        return;
+    };
+    let Some(presets) = doc.get("presets").and_then(|p| p.as_object()) else {
+        return;
+    };
+    for entry in presets.values() {
+        let Some(file) = entry.get("file").and_then(|f| f.as_str()) else {
+            continue;
+        };
+        let path = layout.models_dir().join(file);
+        if path.is_file() {
+            let _ = pad_wav_to(&path, floor);
+        }
     }
 }
 
@@ -619,7 +645,7 @@ pub fn enroll_clip_voice(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    write_clone_source(clip, &dest)?;
+    write_clone_source(clip, &dest, &layout.engine)?;
     let description = match crate::assemble::wav_info(&dest) {
         Ok(info) if info.seconds() > 0.0 => {
             format!("Clone of {name} (24 kHz mono, {:.1} s)", info.seconds())
@@ -688,42 +714,62 @@ fn short_hash(name: &str) -> String {
 }
 
 /// Write the sidecar's clone source for `clip` at `dest`.
-fn write_clone_source(clip: &Path, dest: &Path) -> anyhow::Result<()> {
+fn write_clone_source(clip: &Path, dest: &Path, engine: &str) -> anyhow::Result<()> {
     use anyhow::Context;
     if house_wav(clip) {
         std::fs::copy(clip, dest)
             .with_context(|| format!("copying {} -> {}", clip.display(), dest.display()))?;
-        return Ok(());
+    } else {
+        let src = clip.to_string_lossy().into_owned();
+        let dst = dest.to_string_lossy().into_owned();
+        let out = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                &src,
+                "-ac",
+                "1",
+                "-ar",
+                "24000",
+                "-c:a",
+                "pcm_s16le",
+                &dst,
+            ])
+            .output()
+            .context("spawning ffmpeg to decode the clone source")?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "ffmpeg could not decode {}: {}",
+                clip.display(),
+                crate::util::head_chars(String::from_utf8_lossy(&out.stderr).trim(), 200)
+            );
+        }
     }
-    let src = clip.to_string_lossy().into_owned();
-    let dst = dest.to_string_lossy().into_owned();
-    let out = std::process::Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            &src,
-            "-ac",
-            "1",
-            "-ar",
-            "24000",
-            "-c:a",
-            "pcm_s16le",
-            &dst,
-        ])
-        .output()
-        .context("spawning ffmpeg to decode the clone source")?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "ffmpeg could not decode {}: {}",
-            clip.display(),
-            crate::util::head_chars(String::from_utf8_lossy(&out.stderr).trim(), 200)
-        );
+    if let Some(floor) = crate::voices::ref_clip_floor_secs(engine) {
+        pad_wav_to(dest, floor)?;
     }
     Ok(())
+}
+
+/// Pad a PCM WAV with trailing silence until it lasts at least `floor_secs`.
+fn pad_wav_to(path: &Path, floor_secs: f64) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let mut wav = crate::assemble::read_wav(path)?;
+    if wav.seconds() >= floor_secs {
+        return Ok(());
+    }
+    if wav.channels == 0 || wav.sample_rate == 0 || wav.bits == 0 {
+        anyhow::bail!("{} has an empty WAV format", path.display());
+    }
+    let target_frames = (floor_secs * wav.sample_rate as f64).ceil() as usize;
+    let missing = target_frames.saturating_sub(wav.frames());
+    let block = wav.channels as usize * (wav.bits as usize / 8);
+    wav.data.resize(wav.data.len() + missing * block, 0);
+    crate::assemble::write_wav(path, &wav).with_context(|| format!("padding {}", path.display()))
 }
 
 /// Whether `path` is already the store's house shape — read from the header
@@ -761,100 +807,12 @@ fn enrollment_stores(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Enroll one sample into THIS machine's **preset store**, so renders use it
-pub fn enroll_local(root: &Path, name: &str, file: &str) -> anyhow::Result<Vec<String>> {
-    let layout = crate::Layout::new(root);
-    let Some(py) = layout.venv_python() else {
-        return Ok(vec![
-            "no local voice store — enrolled on next provision".to_string()
-        ]);
-    };
-    if !root.join("python/tts_vieneu.py").is_file() {
-        return Ok(vec![
-            "no local voice store — enrolled on next provision".to_string()
-        ]);
-    }
-    // Name and clip travel as argv, never interpolated: diacritics and spaces
-    let script = [
-        "import sys, tts_vieneu as vn",
-        "name, ref = sys.argv[1], sys.argv[2]",
-        "tts = vn.engine()",
-        "have = {vid for label, vid in tts.list_preset_voices() if label == vid}",
-        "print('already enrolled' if name in have else 'enrolling ' + name, flush=True)",
-        "if name not in have:",
-        "    tts.add_voice(name, ref)",
-        "    tts.save_voices()",
-        "    print('enrolled ' + name, flush=True)",
-    ]
-    .join("\n");
-    let out = std::process::Command::new(&py)
-        .arg("-c")
-        .arg(&script)
-        .arg(name)
-        .arg(file)
-        .current_dir(root)
-        .env("PYTHONPATH", root.join("python"))
-        .output()?;
-    let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!(
-            "{} ({})",
-            lines.pop().unwrap_or_else(|| "enroll failed".into()),
-            crate::util::head_chars(err.trim(), 160)
-        );
-    }
-    Ok(lines)
-}
-
-/// Synthesize `text` with `voice` on THIS machine, for an offline audition:
-pub fn synth_preview(
-    root: &Path,
-    voice: &str,
-    text: &str,
-    dest: &Path,
-) -> anyhow::Result<Vec<String>> {
-    let layout = crate::Layout::new(root);
-    let Some(py) = layout.venv_python() else {
-        anyhow::bail!("no local voice store — :B to connect, or provision this box first");
-    };
-    let script = [
-        "import sys, unicodedata, tts_vieneu as vn",
-        "voice, text, dest = sys.argv[1], sys.argv[2], sys.argv[3]",
-        "tts = vn.engine()",
-        "fold = lambda s: ''.join(c for c in unicodedata.normalize('NFD', s or '').replace('đ','d').replace('Đ','d').lower() if unicodedata.category(c) != 'Mn' and c not in '-_ ')",
-        "known = {fold(x) for pair in tts.list_preset_voices() for x in (pair[0], pair[1], pair[0].split('—')[0].split('–')[0])}",
-        "assert not voice or fold(voice) in known, 'unknown voice %r — not enrolled here; add it (:A/:N) or provision' % voice",
-        "tts.save(tts.infer(text, voice=voice, temperature=0.8, silence_p=0.15), dest)",
-        "print('previewed ' + voice, flush=True)",
-    ]
-    .join("\n");
-    let out = std::process::Command::new(&py)
-        .arg("-c")
-        .arg(&script)
-        .arg(voice)
-        .arg(text)
-        .arg(dest)
-        .current_dir(root)
-        .env("PYTHONPATH", root.join("python"))
-        .output()?;
-    let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!(
-            "{} ({})",
-            lines.pop().unwrap_or_else(|| "preview failed".into()),
-            crate::util::head_chars(err.trim(), 160)
-        );
-    }
-    Ok(lines)
+/// locally. The app runs pure Rust: preset engines wait for the next
+/// provisioning bake, while clip engines enroll locally.
+pub fn enroll_local(_root: &Path, name: &str, _file: &str) -> anyhow::Result<Vec<String>> {
+    Ok(vec![format!(
+        "{name}: no local preset enrollment in the pure-Rust app — enrolled on next provision"
+    )])
 }
 
 #[cfg(test)]

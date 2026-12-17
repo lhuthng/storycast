@@ -83,7 +83,7 @@ pub(crate) fn sentence_ends(text: &str) -> (u32, bool) {
     let ends = last.is_some_and(|at| {
         text[at..]
             .trim_matches(|c: char| {
-                matches!(c, '"' | '“' | '”' | '「' | '」' | ')' | ']' | '}' | ' ')
+                matches!(c, '"' | '“' | '”' | '「' | '」' | '『' | '』' | ')' | ']' | '}' | ' ')
             })
             .trim_end_matches(['\r', '\n'])
             .is_empty()

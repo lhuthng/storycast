@@ -1,4 +1,5 @@
 use super::*;
+use crate::assemble::mood::take_for_mood;
 use crate::assemble::wav::silent_wav;
 use serde_json::json;
 
@@ -82,12 +83,12 @@ fn punctuation_only_segments_are_folded_into_the_previous_line() {
         .all(|segment| crate::util::has_speakable_content(seg_text(segment))));
 
     let cast = crate::cast::Cast::from_iter([("Anonymous".into(), "Adam".into())]);
-    let local = plan_render(&p, &cast, Path::new("s"), true, None).unwrap();
+    let local = plan_render(&p, &cast, Path::new("s"), "vieneu", None).unwrap();
     assert_eq!(local.len(), 2, "a wav per segment, never merged");
     assert_eq!(local[0].text, "First line,");
     assert_eq!(local[1].text, "Second line.");
 
-    let cloud = plan_render(&p, &cast, Path::new("s"), false, None).unwrap();
+    let cloud = plan_render(&p, &cast, Path::new("s"), "gemini", None).unwrap();
     assert_eq!(cloud.len(), 2);
     assert_eq!(cloud[0].text, "First line,");
     assert_eq!(cloud[1].text, "Second line.");
@@ -259,14 +260,40 @@ fn plan_render_is_per_run_locally_and_per_line_in_the_cloud() {
     ];
     let mut cast = Cast::new();
     cast.insert("A".into(), "Đức Trí".into());
-    let local = plan_render(&planned(&segs), &cast, Path::new("s"), true, None).unwrap();
+    let local = plan_render(&planned(&segs), &cast, Path::new("s"), "vieneu", None).unwrap();
     assert_eq!(local.len(), 2);
     assert_eq!(local[0].tag, "0000");
     assert_eq!(local[0].text, "one");
     assert_eq!(local[0].temperature, take_for_mood("calm").0);
+    assert!(local[0].expression.is_empty());
 
-    let cloud = plan_render(&planned(&segs), &cast, Path::new("s"), false, None).unwrap();
+    let cloud = plan_render(&planned(&segs), &cast, Path::new("s"), "chatterbox", None).unwrap();
     assert_eq!(cloud.len(), 2);
+}
+
+#[test]
+fn plan_render_attaches_chatterbox_expression_without_touching_text() {
+    let segs = vec![
+        json!({"speaker": "A", "text": "Why did you come along too?!", "mood": "angry"}),
+        json!({"speaker": "A", "text": "How did it come to this?", "mood": "reflective"}),
+        json!({"speaker": "A", "text": "That is right.", "mood": "sarcastic"}),
+        json!({"speaker": "A", "text": "Stand, all of you!", "mood": "grand"}),
+    ];
+    let mut cast = Cast::new();
+    cast.insert("A".into(), "j-game/unnamed-19".into());
+    let units = plan_render(&planned(&segs), &cast, Path::new("s"), "chatterbox", None).unwrap();
+    assert_eq!(units[0].expression, vec!["[angry]"]);
+    assert_eq!(units[1].expression, vec!["[narration]"]);
+    assert_eq!(units[2].expression, vec!["[sarcastic]"]);
+    assert_eq!(units[3].expression, vec!["[dramatic]"]);
+    assert_eq!(units[0].text, "Why did you come along too?!");
+    assert_eq!(units[0].temperature, take_for_mood("angry").0);
+    assert_eq!(units[1].temperature, take_for_mood("calm").0);
+    assert_eq!(units[2].temperature, take_for_mood("amused").0);
+    assert_eq!(units[3].temperature, take_for_mood("excited").0);
+
+    let vieneu = plan_render(&planned(&segs), &cast, Path::new("s"), "vieneu", None).unwrap();
+    assert!(vieneu.iter().all(|u| u.expression.is_empty()));
 }
 
 fn titled_layout(tag: &str, headline: &str) -> (PathBuf, crate::Layout) {
@@ -286,9 +313,9 @@ fn headline_gets_its_own_leading_run_and_cache_file() {
     let segs = vec![json!({"speaker": "A", "text": "mở đầu"})];
     let first = "mở đầu";
     let title = title_speech(&l, 7, &cast, first).unwrap();
-    assert_eq!(title.text, "Chương 7, Kiếm khí xung thiên");
+    assert_eq!(title.text, "Kiếm khí xung thiên");
     assert_eq!(title.voice, "Đức Trí");
-    let units = plan_render(&planned(&segs), &cast, Path::new("s"), true, Some(&title)).unwrap();
+    let units = plan_render(&planned(&segs), &cast, Path::new("s"), "vieneu", Some(&title)).unwrap();
     assert_eq!(units.len(), 2);
     assert_eq!(units[0].tag, "title");
     assert!(
@@ -362,20 +389,82 @@ fn under_title_mode_default_the_headline_is_spoken_even_when_the_prose_names_it(
     let mut cast = Cast::new();
     cast.insert("Narrator".into(), "your-narrator".into());
     let title = title_speech(&l, 1, &cast, "Maomao looked up at the overcast sky.").unwrap();
-    assert_eq!(title.text, "Chapter 1, Maomao");
+    assert_eq!(title.text, "Maomao");
+}
+
+#[test]
+fn default_title_mode_keeps_an_outline_title_with_a_heading_word() {
+    let d = tmpdir("title-outline-heading");
+    let l = crate::Layout::new(&d);
+    std::fs::create_dir_all(l.data()).unwrap();
+    std::fs::write(
+        l.outline(),
+        r#"{"version":1,"sections":[{"title":"Volume 1","first":1,"last":1}],"chapters":{"1":{"key":"s01-01","section":1,"title":"Chapter 1 – The Round Table"}}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(l.script(1).parent().unwrap()).unwrap();
+    std::fs::write(
+        l.script(1),
+        r#"{"title":"Digest Title","segments":[]}"#,
+    )
+    .unwrap();
+    let mut s = crate::config::Settings::load(&l.settings());
+    s.title_mode = "default".into();
+    s.save(&l.settings()).unwrap();
+    let mut cast = Cast::new();
+    cast.insert("Narrator".into(), "your-narrator".into());
+    let title = title_speech(&l, 1, &cast, "Opening line.").unwrap();
+    assert_eq!(title.text, "Chapter 1 – The Round Table");
 }
 
 #[test]
 fn a_headline_is_recognized_in_both_languages() {
     assert!(is_headline("Chapter 7: Kiếm khí xung thiên"));
     assert!(is_headline("  Chapter 12 — x"));
+    assert!(is_headline("Prologue 1 – The Return"));
+    assert!(is_headline("  Interlude 2 — A Quiet Night"));
     // The word must lead and be followed by a digit: prose that merely
     assert!(!is_headline("Chapter without digits"));
     assert!(!is_headline("The Chapter 7 was long"));
+    assert!(!is_headline("Prologue without digits"));
 }
 
 #[test]
-fn the_spoken_heading_follows_the_adapters_language() {
+fn a_title_is_spoken_as_written_without_an_added_chapter_number() {
+    let d = tmpdir("title-prefix");
+    std::fs::create_dir_all(d.join("adapters/jnovel-en-US/prompts")).unwrap();
+    std::fs::write(
+        d.join("adapters/jnovel-en-US/adapter.json"),
+        r#"{"pack":"","language":"en-US","engine":""}"#,
+    )
+    .unwrap();
+    let mut l = crate::Layout::new(&d);
+    l.adapter = "jnovel-en-US".into();
+    std::fs::create_dir_all(l.script(5).parent().unwrap()).unwrap();
+    let mut cast = Cast::new();
+    cast.insert("Narrator".into(), "your-narrator".into());
+    for (n, title) in [
+        (3, "Prologue 2"),
+        (3, "Interlude 2 - Tonkotsu the Great"),
+        (4, "Supplement – ‘Eternal Horizon Online’"),
+        (4, "Extra 1 - A Brief Aside"),
+        (7, "Chương 7, Kiếm khí xung thiên"),
+        (5, "Chapter 1 – The Round Table"),
+        (5, "Return of the Vampire Princess"),
+        (4, "Extra Care for the Princess"),
+    ] {
+        std::fs::write(
+            l.script(n),
+            format!(r#"{{"title":"{title}","segments":[]}}"#),
+        )
+        .unwrap();
+        let spoken = title_speech(&l, n, &cast, "Opening line.").unwrap();
+        assert_eq!(spoken.text, title);
+    }
+}
+
+#[test]
+fn the_spoken_title_keeps_the_script_title_without_added_words() {
     let d = tmpdir("title-en");
     std::fs::create_dir_all(d.join("adapters/jnovel-en-US/prompts")).unwrap();
     std::fs::write(
@@ -391,7 +480,7 @@ fn the_spoken_heading_follows_the_adapters_language() {
     cast.insert("Narrator".into(), "your-narrator".into());
     cast.insert("A".into(), "Adam".into());
     let title = title_speech(&l, 7, &cast, "mở đầu").unwrap();
-    assert_eq!(title.text, "Chapter 7, Kiếm khí xung thiên");
+    assert_eq!(title.text, "Kiếm khí xung thiên");
 
     // And the embedded English headline is recognized, so a script that
     let kept = vec![
@@ -418,10 +507,10 @@ fn kept_headline_never_speaks_twice() {
     assert_eq!(body.speech.len(), 1);
     let first = body.speech[0].get("text").and_then(|t| t.as_str()).unwrap();
     let title = title_speech(&l, 7, &cast, first).unwrap();
-    let units = plan_render(&body, &cast, Path::new("s"), true, Some(&title)).unwrap();
+    let units = plan_render(&body, &cast, Path::new("s"), "vieneu", Some(&title)).unwrap();
     assert_eq!(units.len(), 2);
     assert_eq!(units[0].tag, "title");
-    assert_eq!(units[0].text, "Chương 7, Kiếm khí xung thiên");
+    assert_eq!(units[0].text, "Kiếm khí xung thiên");
     // The embedded raw headline appears in no unit.
     assert!(!units.iter().any(|u| u.text.contains("Chương 7:")));
     let wavs = expected_wavs(&body, &cast, Path::new("s"), true, Some(&title)).unwrap();
@@ -438,10 +527,10 @@ fn stripped_and_kept_scripts_plan_the_same_runs() {
     let body = vec![json!({"speaker": "A", "text": "mở đầu"})];
     let first = "mở đầu";
     let title = title_speech(&l, 7, &cast, first).unwrap();
-    let a = plan_render(&planned(&body), &cast, Path::new("s"), true, Some(&title)).unwrap();
+    let a = plan_render(&planned(&body), &cast, Path::new("s"), "vieneu", Some(&title)).unwrap();
     let mut kept = vec![json!({"speaker": "Narrator", "text": "Chương 7: x"})];
     kept.extend(body.clone());
-    let b = plan_render(&planned(&kept), &cast, Path::new("s"), true, Some(&title)).unwrap();
+    let b = plan_render(&planned(&kept), &cast, Path::new("s"), "vieneu", Some(&title)).unwrap();
     assert_eq!(
         a.iter().map(|u| u.tag.clone()).collect::<Vec<_>>(),
         b.iter().map(|u| u.tag.clone()).collect::<Vec<_>>()

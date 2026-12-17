@@ -6,11 +6,17 @@ use tokio::sync::Mutex;
 
 fn state() -> (tempfile::TempDir, Shared) {
     let d = tempfile::tempdir().unwrap();
-    let layout = Layout::new(d.path());
+    let layout = Layout {
+        engine: "vieneu".into(),
+        ..Layout::new(d.path())
+    };
     layout.ensure().unwrap();
     let st: Shared = Arc::new(Mutex::new(Inner::distributing(
         layout,
-        bm_core::config::Settings::default(),
+        bm_core::config::Settings {
+            engine: "vieneu".into(),
+            ..Default::default()
+        },
     )));
     (d, st)
 }
@@ -145,6 +151,7 @@ fn beat(sidecar_keep: Option<bool>) -> Heartbeat {
         sidecar_keep,
         tts_threads: None,
         cores: None,
+        model: None,
     }
 }
 

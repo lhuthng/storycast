@@ -37,6 +37,15 @@ use bm_core::{config::Settings, Layout};
 use bm_proto::Machine;
 use clap::{Parser, Subcommand};
 
+/// Settings from disk with the resolved layout's engine when the file names none.
+pub(crate) fn settings_for(layout: &Layout) -> Settings {
+    let mut settings = Settings::load(&layout.settings());
+    if settings.engine.trim().is_empty() {
+        settings.engine = layout.engine.clone();
+    }
+    settings
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -60,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
             pointer_problem = problem;
         }
     }
-    let settings = Settings::load(&layout.settings());
+    let settings = settings_for(&layout);
     // One-time migration: first run after the upgrade seeds `.bm/llm.json`
     bm_core::config::LlmConfig::load_or_seed(&layout.root, &settings);
     // `roster` and `workspace` are local file work: requiring ssh/rsync/ffmpeg
@@ -136,6 +145,7 @@ async fn main() -> anyhow::Result<()> {
             dry_run,
         } => {
             // Separate paths: the report hashes every local byte (~100s on a
+            settings.engine_name()?;
             if prune {
                 segments::cmd_prune(&layout, &settings, !dry_run)
             } else {
@@ -149,6 +159,7 @@ async fn main() -> anyhow::Result<()> {
             write,
             json,
         } => {
+            settings.engine_name()?;
             cmd_digest(
                 &layout,
                 &settings,
@@ -174,6 +185,7 @@ async fn main() -> anyhow::Result<()> {
             retries,
             dry_run,
         } => {
+            settings.engine_name()?;
             cmd_backup(
                 &layout,
                 settings,
@@ -200,6 +212,7 @@ async fn main() -> anyhow::Result<()> {
             force,
             dry_run,
         } => {
+            settings.engine_name()?;
             cmd_excerpts(
                 &layout,
                 settings,
@@ -489,9 +502,10 @@ pub(crate) use provision::{carry_task_policy, stopped, ProvisionOutcome};
 pub(crate) use stage::stage_onnx_runtime;
 #[allow(unused_imports)]
 pub(crate) use stage::{
-    agent_binary_for, agent_binary_staged, agent_candidates, buildable_agent_candidates,
-    buildable_tts_candidates, cross_target_of, staged_is_fresh, staged_is_fresh_against,
-    tts_binary_staged, tts_is_stale, tts_runtime_dir, workspace_dir_above_target,
+    agent_binary_for, agent_binary_on_disk, agent_binary_staged, agent_candidates,
+    buildable_agent_candidates, buildable_tts_candidates, cross_target_of, staged_is_fresh,
+    staged_is_fresh_against, tts_binary_staged, tts_is_stale, tts_runtime_dir,
+    workspace_dir_above_target,
 };
 
 mod aws_cli;

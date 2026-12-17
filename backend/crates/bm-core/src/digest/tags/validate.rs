@@ -110,6 +110,7 @@ fn known_names(bible: &Value, context: &Value) -> Vec<String> {
         })
         .unwrap_or_default();
     known.push("Narrator".to_string());
+    known.push("System".to_string());
     if let Some(chars) = bible.get("characters").and_then(|c| c.as_array()) {
         for c in chars {
             if let Some(n) = c.get("name").and_then(|n| n.as_str()) {
@@ -587,6 +588,9 @@ pub fn validate_title(data: &Value) -> Result<()> {
     }
     if title.starts_with("Chương") {
         anyhow::bail!("title {title:?} repeats the chapter number — the filename adds it");
+    }
+    if crate::util::title_starts_with_heading(title) {
+        anyhow::bail!("title {title:?} starts with a chapter heading — the filename adds it");
     }
     let words = title.split_whitespace().count();
     if words < 2 {

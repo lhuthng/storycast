@@ -179,7 +179,9 @@ impl Cloud for Aws {
             cfg.tag_key
         ));
         if let (Some((per, mib)), Some(total)) = (kind, self.quota(&cfg)) {
-            lines.push(format!("{per} vCPU / {mib} MiB per box · quota {total} vCPU"));
+            lines.push(format!(
+                "{per} vCPU / {mib} MiB per box · quota {total} vCPU"
+            ));
         }
         lines.push(format!(
             "ingress open on {}",

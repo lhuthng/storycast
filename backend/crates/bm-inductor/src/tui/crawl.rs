@@ -443,6 +443,34 @@ fn link_rows(index: Option<&CrawlIndex>) -> Vec<Row> {
             "      hand-written — never rebuilt behind your back".into(),
         ));
     }
+    // Crawler-described sections (Prologue, volumes, Extra). A flat site has
+    let sections = sections_of(idx);
+    if !sections.is_empty() {
+        let total: usize = sections.iter().map(|s| s.chapters).sum();
+        out.push(Row::field(
+            "sections",
+            format!(
+                "{} section{} · {total} chapters",
+                sections.len(),
+                if sections.len() == 1 { "" } else { "s" }
+            ),
+        ));
+        for (i, s) in sections.iter().take(8).enumerate() {
+            out.push(Row::Note(format!(
+                "      s{:02}  {} · ch {}-{}",
+                i + 1,
+                s.title,
+                s.first,
+                s.last
+            )));
+        }
+        if sections.len() > 8 {
+            out.push(Row::Note(format!(
+                "      … and {} more",
+                sections.len() - 8
+            )));
+        }
+    }
     // The volume breakdown, which is the whole of what a library adds over one
     if !volumes.is_empty() {
         let total: usize = volumes.iter().map(|v| v.chapters).sum();
@@ -498,6 +526,38 @@ fn locator(url: &str) -> Option<(&str, u32, u32)> {
     let (path, range) = url.strip_prefix("epub:")?.rsplit_once('#')?;
     let (from, to) = range.split_once('-')?;
     Some((path, from.parse().ok()?, to.parse().ok()?))
+}
+
+/// One crawler-described section, as the index recorded it.
+struct Section {
+    title: String,
+    first: u32,
+    last: u32,
+    chapters: usize,
+}
+
+/// Sections in reading order. Empty for every flat site.
+fn sections_of(idx: &CrawlIndex) -> Vec<Section> {
+    let mut out: Vec<Section> = Vec::new();
+    for (&n, chapter) in idx.chapters() {
+        let title = chapter.section.trim();
+        if title.is_empty() || chapter.absent {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.title == title => {
+                last.last = n;
+                last.chapters += 1;
+            }
+            _ => out.push(Section {
+                title: title.to_string(),
+                first: n,
+                last: n,
+                chapters: 1,
+            }),
+        }
+    }
+    out
 }
 
 /// One volume of a library, as the index recorded it.

@@ -43,12 +43,11 @@ impl Inner {
             save,
         )
         .with_context(|| format!("loading the {engine:?} cast"))?;
-        let local = engine == "vieneu";
         let title = bm_core::assemble::title_speech_for_script(&script_path, &cast, segments);
         let seg_dir = self.layout.seg_dir(&engine, chapter);
         let planned = bm_core::assemble::Planned::plan(segments);
         let mut units =
-            bm_core::assemble::plan_render(&planned, &cast, &seg_dir, local, title.as_ref())
+            bm_core::assemble::plan_render(&planned, &cast, &seg_dir, &engine, title.as_ref())
                 .with_context(|| format!("planning chapter {chapter}"))?;
         // **The engine's ceiling, applied here and not inside the planner.**
         let cap = bm_core::voices::max_temperature(&engine);
@@ -228,6 +227,7 @@ impl Inner {
                 text: take.text.clone(),
                 temperature: take.temperature,
                 silence_p: take.silence_p,
+                expression: take.expression.clone(),
                 take_key: take.take_key.clone(),
                 mp3_kbps: quality.mp3_kbps().unwrap_or(0),
             },

@@ -24,7 +24,7 @@ pub(crate) fn offline_swap_apply(
     character: &str,
     voice: &str,
 ) -> Result<String, String> {
-    let settings = bm_core::config::Settings::load(&layout.settings());
+    let settings = crate::settings_for(layout);
     let mut inner = Inner::new(layout.clone(), settings);
     inner.load_ledger();
     // The startup pass the live inductor runs before any op: an invalidation
@@ -62,7 +62,7 @@ pub(crate) fn offline_remix_apply(
     music_volume: Option<f64>,
     inject_volume: Option<f64>,
 ) -> Result<String, String> {
-    let settings = bm_core::config::Settings::load(&layout.settings());
+    let settings = crate::settings_for(layout);
     let mut inner = Inner::new(layout.clone(), settings);
     inner.load_ledger();
     inner
@@ -75,7 +75,7 @@ pub(crate) fn offline_remix_apply(
 /// `drop_machine` against a throwaway Inner over `machines.json` and the
 /// ledger. A terminated box has no address left to race.
 pub(crate) fn offline_drop_apply(layout: &bm_core::Layout, addr: &str) -> String {
-    let settings = bm_core::config::Settings::load(&layout.settings());
+    let settings = crate::settings_for(layout);
     let mut inner = Inner::new(layout.clone(), settings);
     inner.load_ledger();
     format!("{} [offline — inductor was down]", inner.drop_machine(addr))
@@ -92,7 +92,7 @@ pub(crate) async fn offline_sound_changed(
                 .into(),
         );
     }
-    let settings = bm_core::config::Settings::load(&layout.settings());
+    let settings = crate::settings_for(layout);
     let mut inner = Inner::new(layout.clone(), settings);
     inner.load_ledger();
     Ok(format!(

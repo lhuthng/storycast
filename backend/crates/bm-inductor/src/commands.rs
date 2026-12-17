@@ -23,10 +23,16 @@ pub(crate) fn scan_proofreads(layout: &Layout) -> anyhow::Result<Vec<ProofreadSi
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Some(n) = name
+        let Some(stem) = name.strip_suffix("-repaired.txt") else {
+            continue;
+        };
+        let Some(n) = stem
             .strip_prefix("ch")
-            .and_then(|s| s.strip_suffix("-repaired.txt"))
             .and_then(|s| s.parse::<u32>().ok())
+            .or_else(|| {
+                bm_core::outline::Outline::load(layout)
+                    .and_then(|o| o.chapter_by_key(stem).map(|(n, _)| n))
+            })
         else {
             continue;
         };
@@ -197,6 +203,7 @@ pub(crate) async fn cmd_provision(
     force: bool,
     release_repo: Option<String>,
 ) -> anyhow::Result<()> {
+    layout.require_engine()?;
     let mut m = Machine::new(&addr, &user, port, key.clone(), "worker");
     m.tts_url = Some("http://127.0.0.1:8818".into());
     carry_task_policy(&mut m, &layout);
@@ -209,6 +216,7 @@ pub(crate) async fn cmd_provision(
         m.provider = row.provider;
         m.provider_id = row.provider_id;
         m.base_url = row.base_url;
+        m.expires_at = row.expires_at;
     }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -229,7 +237,7 @@ pub(crate) async fn cmd_provision(
     // The blocking SSH/rsync flow runs off the async runtime; registration
     let out = tokio::task::spawn_blocking({
         let (layout, machine) = (layout.clone(), m.clone());
-        move || provision_machine(&layout, &machine, force, None, release_repo)
+        move || provision_machine(&layout, &machine, force, true, None, release_repo)
     })
     .await?;
     for line in &out.lines {
@@ -285,11 +293,12 @@ pub(crate) fn cmd_roster_add_sample(
     name: Option<String>,
 ) -> anyhow::Result<()> {
     // A reference clip is only useful to an engine that clones from one, and
-    if !bm_core::voices::clones(&layout.engine) {
+    let engine = layout.require_engine()?;
+    if !bm_core::voices::clones(engine) {
         anyhow::bail!(
             "engine '{}' declares no voice cloning — a reference clip has nothing to enrol from; \
              switch to an engine that clones (`settings.engine`), or pick one of its presets",
-            layout.engine
+            engine
         );
     }
     let tags = if tags.is_empty() { None } else { Some(tags) };
@@ -440,8 +449,8 @@ pub(crate) fn cmd_roster_migrate_cast(layout: &Layout, dry_run: bool) -> anyhow:
 /// adapter's own `gender.json` are the only sources — the old `adult male`
 /// placeholder states nothing, so the lexicon repairs it rather than the stamp.
 pub(crate) fn cmd_roster_repair_gender(layout: &Layout, dry_run: bool) -> anyhow::Result<()> {
-    let settings = bm_core::config::Settings::load(&layout.settings());
-    let engine = settings.engine.clone();
+    let settings = crate::settings_for(layout);
+    let engine = settings.engine_name()?.to_string();
     let policy = bm_core::cast::policy_for_bible(&engine, layout);
     let bible_path = layout.bible();
     let mut bible: serde_json::Value =

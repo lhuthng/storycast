@@ -152,7 +152,7 @@ impl Inner {
     /// Start or stop distribution, and report it. Returns the line to show.
     pub(crate) fn set_dispatch(&mut self, go: bool) -> String {
         self.dispatch_held = !go;
-        let line = if go {
+        let mut line = if go {
             format!("go: distributing {}", self.remaining_line())
         } else {
             format!(
@@ -160,6 +160,16 @@ impl Inner {
                 self.remaining_line()
             )
         };
+        if go {
+            let models: Vec<&bm_proto::ModelStatus> = self
+                .beats
+                .values()
+                .filter_map(|b| b.model.as_ref())
+                .collect();
+            if !models.is_empty() && models.iter().all(|m| m.blocked()) {
+                line.push_str(&format!("; render withheld — {}", models[0].headline()));
+            }
+        }
         self.push_event(if go { "info" } else { "warn" }, line.clone());
         line
     }

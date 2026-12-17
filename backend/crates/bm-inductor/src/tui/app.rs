@@ -14,7 +14,7 @@ use crate::tui::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use bm_core::provision::AwsInstance;
-use bm_proto::{Heartbeat, Machine, Op, Roster, Task};
+use bm_proto::{Heartbeat, Machine, ModelStatus, Op, Roster, Task};
 use ratatui::{
     layout::Rect,
     style::{Color, Style},
@@ -194,6 +194,10 @@ pub(crate) struct App {
     pub(crate) refreshed: Option<Instant>,
     /// Voice whose audition render is in flight, if any.
     pub(crate) audition: Option<String>,
+    /// This host's engine model state, from `/api/state`.
+    pub(crate) model: Option<ModelStatus>,
+    /// A local model download job is in flight.
+    pub(crate) model_downloading: bool,
     /// The last render, held for a minute so `T` can replay it instead of
     /// buying the same sentence on the same voice twice.
     pub(crate) audition_cache: crate::tui::audition::AuditionCache,
@@ -282,6 +286,8 @@ impl App {
             polling: false,
             refreshed: None,
             audition: None,
+            model: None,
+            model_downloading: false,
             audition_cache: Default::default(),
             locked_lines: HashMap::new(),
             lines: None,

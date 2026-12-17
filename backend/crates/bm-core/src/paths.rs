@@ -18,9 +18,6 @@ pub struct Layout {
 /// What a checkout with no adapter bundle keys its caches under.
 pub const DEFAULT_ADAPTER: &str = "default";
 
-/// What a checkout with no engine named runs: the local engine that was there
-pub const DEFAULT_ENGINE: &str = "vieneu";
-
 /// The directory every engine's own files hang off, at the root: `engines/`.
 pub const ENGINES_DIR: &str = "engines";
 
@@ -61,7 +58,7 @@ impl Layout {
             work: root.clone(),
             root,
             adapter: DEFAULT_ADAPTER.to_string(),
-            engine: DEFAULT_ENGINE.to_string(),
+            engine: String::new(),
         }
     }
 
@@ -72,11 +69,34 @@ impl Layout {
             .unwrap_or_else(|_| DEFAULT_ADAPTER.to_string())
     }
 
-    /// The engine the load pointer names, or [`DEFAULT_ENGINE`].
+    /// The engine the load pointer names, or empty when it names none.
     fn bound_engine(root: &Path) -> String {
         crate::profile::read_binding(root)
-            .map(|b| b.cache_engine())
-            .unwrap_or_else(|_| DEFAULT_ENGINE.to_string())
+            .map(|b| b.engine.name)
+            .unwrap_or_default()
+    }
+
+    /// The engine a workspace names: its own `settings.engine`, then the
+    /// binding's pointer, then what the checkout carries — never a default.
+    fn workspace_engine(ws: &crate::config::Settings, inherited: String) -> String {
+        let named = ws.engine.trim();
+        if !named.is_empty() {
+            return named.to_string();
+        }
+        let bound = ws.profile.engine.name.trim();
+        if !bound.is_empty() {
+            return bound.to_string();
+        }
+        inherited
+    }
+
+    /// The engine this layout names, or an error when none is configured.
+    pub fn require_engine(&self) -> Result<&str> {
+        let engine = self.engine.trim();
+        if engine.is_empty() {
+            anyhow::bail!(crate::config::NO_ENGINE_SELECTED);
+        }
+        Ok(engine)
     }
 
     /// Resolve the active workspace: `.bm/active-workspace` names a directory
@@ -93,11 +113,7 @@ impl Layout {
             } else {
                 ws.profile.adapter.name.clone()
             };
-            let engine = if ws.profile.engine.name.is_empty() {
-                engine
-            } else {
-                ws.profile.engine.name.clone()
-            };
+            let engine = Self::workspace_engine(&ws, engine);
             return Ok(Layout {
                 adapter,
                 engine,
@@ -124,11 +140,7 @@ impl Layout {
         } else {
             ws.profile.adapter.name.clone()
         };
-        let engine = if ws.profile.engine.name.is_empty() {
-            engine
-        } else {
-            ws.profile.engine.name.clone()
-        };
+        let engine = Self::workspace_engine(&ws, engine);
         Ok(Layout {
             root,
             work,

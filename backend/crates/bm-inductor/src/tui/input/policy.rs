@@ -98,7 +98,7 @@ pub(crate) async fn key_policy(
                 .collect();
             if !gained.is_empty() {
                 widened = Some(format!(
-                    "policy now covers {} — re-provision this box (p) or it is offered that work with no files for it",
+                    "policy now covers {} — that work is withheld until you re-provision this box (:prov)",
                     gained.join("+")
                 ));
             }

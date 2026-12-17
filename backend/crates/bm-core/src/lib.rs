@@ -34,6 +34,8 @@ pub mod design;
 pub mod digest;
 pub mod eta;
 pub mod gender;
+pub mod model;
+pub mod outline;
 pub mod pack_migration;
 pub mod pack_update;
 pub mod paths;

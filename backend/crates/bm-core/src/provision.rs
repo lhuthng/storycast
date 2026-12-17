@@ -27,7 +27,10 @@ pub use aws::{
 pub use exec::Exec;
 pub use ssh::{resolve_key, KeySource, RsyncProgress, Ssh};
 pub use stamp::{compute_provision_stamp, ProvisionStamp};
-pub use steps::{provision, LiveLog, Probe};
+pub use steps::{
+    provision, worker_check_script, worker_launch_script, LiveLog, Probe, Provisioned,
+    WORKER_PATTERN,
+};
 
 /// Directory under the remote `$HOME` that holds a worker's whole world.
 pub const REMOTE_DIR: &str = "bm-worker";

@@ -156,7 +156,14 @@ pub(crate) async fn render_offered_units(
             format!("render ch{n} {} ({}/{})", u.tag, i + 1, total),
         );
         let wav = tts
-            .infer(&u.text, &u.voice, u.temperature, u.silence_p, engine)
+            .infer(
+                &u.text,
+                &u.voice,
+                u.temperature,
+                u.silence_p,
+                engine,
+                &u.expression,
+            )
             .await?;
         // The storage tier rides the offer: an `.mp3` name with a bitrate is
         let bytes: std::borrow::Cow<[u8]> = if u.name.ends_with(".mp3") && u.mp3_kbps > 0 {
@@ -223,7 +230,6 @@ pub(crate) async fn run_render(
         installed.as_ref(),
         true,
     )?;
-    let local = engine == "vieneu";
     let planned = bm_core::assemble::Planned::plan(&segments);
     let first = planned
         .speech
@@ -231,7 +237,7 @@ pub(crate) async fn run_render(
         .map(|s| s.get("text").and_then(|t| t.as_str()).unwrap_or(""))
         .unwrap_or("");
     let title = bm_core::assemble::title_speech(layout, n, &cast, first);
-    let units = bm_core::assemble::plan_render(&planned, &cast, &seg_dir, local, title.as_ref())?;
+    let units = bm_core::assemble::plan_render(&planned, &cast, &seg_dir, engine, title.as_ref())?;
     // A take's file is content-addressed, and the chapter's plan is what names
     std::fs::create_dir_all(&seg_dir)?;
     let plan_path = layout.plan(n);
@@ -265,7 +271,14 @@ pub(crate) async fn run_render(
             format!("render ch{n} {} ({}/{})", u.tag, i + 1, total),
         );
         let wav = tts
-            .infer(&u.text, &u.voice, u.temperature, u.silence_p, engine)
+            .infer(
+                &u.text,
+                &u.voice,
+                u.temperature,
+                u.silence_p,
+                engine,
+                &u.expression,
+            )
             .await?;
         std::fs::write(seg_dir.join(dest), &wav)?;
         bm_core::assemble::manifest_append(

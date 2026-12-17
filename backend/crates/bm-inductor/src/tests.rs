@@ -33,6 +33,46 @@ fn quote_scan_names_sidecars_the_scan_faults_and_their_scripts() {
 }
 
 #[test]
+fn quote_scan_reads_section_keyed_sidecars_through_the_outline() {
+    let root = std::env::temp_dir().join(format!("bm-quote-scan-section{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let layout = Layout::new(&root);
+    layout.ensure().unwrap();
+    let outline = bm_core::outline::Outline {
+        version: 1,
+        sections: vec![bm_core::outline::Section {
+            title: "Volume 2".into(),
+            first: 5,
+            last: 5,
+        }],
+        chapters: [(
+            5,
+            bm_core::outline::Chapter {
+                key: "s02-03".into(),
+                section: 1,
+                title: "Chapter 2 - The Road".into(),
+                url: None,
+            },
+        )]
+        .into(),
+    };
+    outline.save_checked(&layout).unwrap();
+    std::fs::write(
+        layout.data().join("s02-03-repaired.txt"),
+        "Chương 2\n\"Ta sẽ đi.\"",
+    )
+    .unwrap();
+    std::fs::write(layout.script(5), "{}").unwrap();
+
+    let found = crate::commands::scan_proofreads(&layout).expect("the scan reads the data dir");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].chapter, 5);
+    assert!(found[0].script);
+    assert!(found[0].findings.is_empty());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn profile_check_says_whether_this_checkout_can_cook_its_language() {
     // The question `Inner::voice_gate` answers for the scheduler, asked
     let root = std::env::temp_dir().join(format!("bm-profile-check{}", std::process::id()));
@@ -54,11 +94,10 @@ fn profile_check_says_whether_this_checkout_can_cook_its_language() {
     };
 
     // VieNeu declares `vi-VN`, so this checkout cannot cook its own book.
-    let settings = Settings::default();
-    assert_eq!(
-        settings.engine, "vieneu",
-        "the default engine is the local one"
-    );
+    let settings = Settings {
+        engine: "vieneu".into(),
+        ..Settings::default()
+    };
     let (lines, ok) = profile_check(&layout, &settings).unwrap();
     assert!(!ok, "{lines:?}");
     let text = lines.join("\n");
@@ -398,7 +437,7 @@ fn provisioning_localhost_syncs_nothing_and_reports_ready() {
     let layout = bm_core::Layout::new(&dir);
     for addr in ["127.0.0.1", "localhost", "::1"] {
         let machine = Machine::new(addr, "thang", 22, None, "worker");
-        let out = provision_machine(&layout, &machine, false, None, None);
+        let out = provision_machine(&layout, &machine, false, true, None, None);
         assert!(out.ready, "{addr} must always be ready");
         assert!(out.reachable, "{addr} is local — ssh is never involved");
         assert_eq!(out.lines.len(), 1, "{:?}", out.lines);
@@ -661,6 +700,28 @@ fn a_staged_agent_older_than_its_sources_rebuilds() {
     // No sources at all (a bare fixture, like the routing test above)
     let _ = std::fs::remove_dir_all(dir.join("backend/crates"));
     assert!(staged_is_fresh(&bin, &layout));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn catch_up_uses_the_staged_agent_without_rebuilding_a_stale_one() {
+    let dir = std::env::temp_dir().join(format!("bm-staged-catchup{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let layout = bm_core::Layout::new(&dir);
+    let src = dir.join("backend/crates/bm-agent/src/main.rs");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    let bin = dir.join("backend/target/x86_64-unknown-linux-gnu/debug/bm-agent");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, b"installed").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(&src, b"newer sources").unwrap();
+    assert!(!staged_is_fresh(&bin, &layout));
+    let (picked, fresh) = agent_binary_on_disk("linux", "x86_64", &layout).unwrap();
+    assert_eq!(
+        picked, bin,
+        "a catch-up must not rebuild the agent just because sources moved"
+    );
+    assert!(!fresh, "the reused binary is reported as stale");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

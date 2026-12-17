@@ -118,7 +118,7 @@ pub(crate) fn expected_names(
         false,
     )
     .ok()?;
-    let local = engine == "vieneu";
+    let local = bm_core::voices::speaks_runs(engine);
     let title = bm_core::assemble::title_speech_for_script(&script_path, &cast, segments);
     let planned = bm_core::assemble::Planned::plan(segments);
     let wavs = bm_core::assemble::expected_wavs(
@@ -172,7 +172,18 @@ fn show(c: Coverage) -> String {
 
 /// This inductor's own manifest: walked, never ssh'd.
 fn local_manifest(layout: &Layout) -> Vec<SegmentEntry> {
-    bm_core::segments::manifest(&layout.audio())
+    bm_core::segments::manifest_for(layout)
+}
+
+/// The worker-relative segment directory for one chapter, using the same
+/// outline key as the local workspace.
+fn seg_rel(layout: &Layout, engine: &str, n: u32) -> String {
+    let dir = layout.seg_dir(engine, n);
+    let name = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("segments-{engine}-{n:02}"));
+    format!("data/audio/{name}/")
 }
 
 /// A remote box's manifest, via the box's own agent over the existing ssh
@@ -348,7 +359,7 @@ pub fn cmd_segments(
             println!();
             if writing && !pull.is_empty() {
                 // Whole-dir pull (the only rsync shape); anything unexpected
-                let rel = format!("data/audio/segments-{engine}-{n:02}/");
+                let rel = seg_rel(layout, &engine, n);
                 let _ = layout.sync_holding();
                 let dst = layout.seg_dir(&engine, n);
                 match t.ssh.rsync_pull(&rel, &dst) {
@@ -412,5 +423,42 @@ mod tests {
             Coverage::NoDirectory
         );
         assert_eq!(coverage(&e, &BTreeSet::new()), Coverage::NoDirectory);
+    }
+
+    #[test]
+    fn seg_rel_carries_the_section_key_and_adapter() {
+        let root = std::env::temp_dir().join(format!("bm-segrel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = Layout::new(&root);
+        layout.ensure().unwrap();
+        let outline = bm_core::outline::Outline {
+            version: 1,
+            sections: vec![bm_core::outline::Section {
+                title: "Volume 1".into(),
+                first: 9,
+                last: 9,
+            }],
+            chapters: [(
+                9,
+                bm_core::outline::Chapter {
+                    key: "s02-05".into(),
+                    section: 1,
+                    title: "Interlude".into(),
+                    url: None,
+                },
+            )]
+            .into(),
+        };
+        outline.save_checked(&layout).unwrap();
+        let dir = layout.seg_dir("vieneu", 9);
+        let rel = seg_rel(&layout, "vieneu", 9);
+        assert!(rel.starts_with("data/audio/segments-"));
+        assert!(rel.ends_with("-s02-05/"));
+        assert!(dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-s02-05"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

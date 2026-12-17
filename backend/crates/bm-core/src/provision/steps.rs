@@ -10,8 +10,10 @@ mod bootstrap;
 mod models;
 mod pack;
 mod provision;
+mod worker;
 
-pub use self::provision::provision;
+pub use self::provision::{provision, Provisioned};
+pub use self::worker::{worker_check_script, worker_launch_script, WORKER_PATTERN};
 
 /// The directory a pack's `assets/…` paths are relative to: the `assets/` tree
 fn pack_base(layout: &crate::Layout) -> std::path::PathBuf {
@@ -120,8 +122,6 @@ pub struct Probe {
     pub os: String,
     /// Version string reported by the installed agent, if any.
     pub agent_version: Option<String>,
-    /// A usable Python interpreter with the TTS deps installed.
-    pub python_present: bool,
     /// The Rust sidecar binary, `~/{REMOTE_DIR}/bm-tts`.
     #[serde(default)]
     pub tts_bin_present: bool,
@@ -137,7 +137,8 @@ pub struct Probe {
     /// `sox` on PATH. The merge now shells out to it for every voice
     #[serde(default)]
     pub sox_present: bool,
-    /// The sidecar's roster, as `/voices` sends it: **labels, not names**
+    /// The sidecar's roster **names** (the second element of each `/voices`
+    /// `[label, name]` pair), never label fragments.
     #[serde(default)]
     pub voices: Vec<String>,
     pub tts_up: bool,
@@ -232,9 +233,52 @@ fn may_install(configured: bool, force: bool) -> bool {
     force || !configured
 }
 
+/// Whether the weights need pushing even when the worker already has a stamp.
+fn weights_need_push(remote: Option<&ProvisionStamp>, local: &ProvisionStamp, force: bool) -> bool {
+    force || !remote.is_some_and(|stamp| stamp.tts_in_sync(local))
+}
+
+/// Whether the voice store changed since the worker's stamp.
+fn voices_need_push(remote: Option<&ProvisionStamp>, local: &ProvisionStamp) -> bool {
+    !remote.is_some_and(|stamp| stamp.voices_in_sync(local))
+}
+
 /// Whether the model/voice store must be pushed even when the worker already
 fn models_need_push(remote: Option<&ProvisionStamp>, local: &ProvisionStamp, force: bool) -> bool {
-    force || !remote.is_some_and(|stamp| stamp.tts_in_sync(local) && stamp.voices_in_sync(local))
+    weights_need_push(remote, local, force) || voices_need_push(remote, local)
+}
+
+/// HF engines can keep their weights on the worker, so a voice change only
+/// needs the small derived store. An empty box or changed weights still get
+/// the full tree: pushing only the store would start the sidecar without its
+/// model files and let a stamp hide them on the next run.
+fn can_push_store_only(
+    engine: &str,
+    release_present: bool,
+    remote_models_present: bool,
+    remote: Option<&ProvisionStamp>,
+    local: &ProvisionStamp,
+    force: bool,
+) -> bool {
+    !release_present
+        && remote_models_present
+        && crate::voices::hf_source(engine).is_some()
+        && !weights_need_push(remote, local, force)
+}
+
+/// Whether the models directory on the box is complete enough to skip the
+/// push. A stamp alone is not enough: a failed earlier run could have written
+/// it before the weights landed, and the probe's `models/manifest.json` check
+/// is the only direct evidence that the tree exists.
+fn models_synced(
+    probe: &Probe,
+    local: &ProvisionStamp,
+    manifest: &std::collections::BTreeMap<String, String>,
+    force: bool,
+) -> bool {
+    probe.models_present
+        && !models_need_push(probe.stamp.as_ref(), local, force)
+        && (probe.voices.is_empty() || voice_store_covers(&probe.voices, manifest))
 }
 
 /// Whether the remote voice store actually contains every clone declared by the

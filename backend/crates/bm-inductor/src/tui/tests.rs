@@ -43,6 +43,7 @@ fn roster_fixture() -> Roster {
             // Keys come from the real catalogue, so the fixture cannot drift
             key: bm_core::voices::key_for_name("vieneu", name).unwrap_or_default(),
             name: name.to_string(),
+            label: String::new(),
             gender: gender.to_string(),
             accent: accent.to_string(),
             language: "vi-VN".to_string(),
@@ -55,6 +56,7 @@ fn roster_fixture() -> Roster {
     let pooled = |name: &str, tags: &[&str]| VoiceInfo {
         key: String::new(),
         name: name.to_string(),
+        label: String::new(),
         gender: "unknown".into(),
         accent: "unknown".into(),
         language: "vi-VN".to_string(),
@@ -133,6 +135,7 @@ fn beat(id: &str, addr: &str, age_secs: u64, alias: &str) -> Heartbeat {
         sidecar_keep: None,
         tts_threads: None,
         cores: None,
+        model: None,
     }
 }
 fn named_machine(addr: &str, name: &str) -> Machine {
@@ -307,9 +310,23 @@ fn sound_app(root: &std::path::Path) -> App {
     app
 }
 /// A checkout with one chapter's script and one rendered segment in it, for
+fn make_model_ready(layout: &bm_core::Layout) {
+    let dir = layout.models_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.bin"), b"a").unwrap();
+    std::fs::write(
+        dir.join("manifest.json"),
+        r#"{"files":{"a.bin":{"bytes":1,"sha256":"deadbeef"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("voices.json"), "{}").unwrap();
+}
 fn local_cache_layout() -> (tempfile::TempDir, bm_core::Layout) {
     let dir = tempfile::tempdir().unwrap();
-    let layout = bm_core::Layout::new(dir.path());
+    let layout = bm_core::Layout {
+        engine: "vieneu".into(),
+        ..bm_core::Layout::new(dir.path())
+    };
     layout.ensure().unwrap();
     std::fs::write(
         layout.script(1),
@@ -337,6 +354,7 @@ fn pooled_roster() -> Roster {
     let sample = |name: &str, tags: &[&str]| VoiceInfo {
         key: String::new(),
         name: name.to_string(),
+        label: String::new(),
         gender: "unknown".into(),
         accent: "unknown".into(),
         language: "vi-VN".into(),
@@ -351,6 +369,7 @@ fn pooled_roster() -> Roster {
         VoiceInfo {
             key: String::new(),
             name: "Võ Tắc Thiên".into(),
+            label: String::new(),
             gender: "male".into(),
             accent: "South".into(),
             language: "vi-VN".into(),
@@ -361,6 +380,7 @@ fn pooled_roster() -> Roster {
         VoiceInfo {
             key: String::new(),
             name: "Bắc Kỳ".into(),
+            label: String::new(),
             gender: "male".into(),
             accent: "Northern".into(),
             language: "vi-VN".into(),

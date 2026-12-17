@@ -632,3 +632,34 @@ fn the_cast_overview_without_a_roster_offers_the_retry_key() {
     let text = render_text(&mut app, 120, 32);
     assert!(text.contains("roster not loaded — press R"), "{text}");
 }
+
+#[test]
+fn footer_and_workers_show_the_model_state() {
+    let mut app = App::new("http://127.0.0.1:8901");
+    app.model = Some(bm_proto::ModelStatus::new(
+        "pocket",
+        bm_proto::ModelState::NeedsLogin,
+    ));
+    app.machines = vec![named_machine("192.168.2.2", "hawk")];
+    let mut b = beat("thang-marmot", "192.168.2.2", 2, "marmot");
+    b.model = Some(bm_proto::ModelStatus::new(
+        "pocket",
+        bm_proto::ModelState::Missing,
+    ));
+    app.beats = vec![b];
+    let text = render_text(&mut app, 160, 44);
+    assert!(
+        hint_visible(&text, "model: needs Hugging Face login"),
+        "the footer says what blocks renders:\n{text}"
+    );
+    assert!(
+        text.contains("model missing"),
+        "the worker row says its model is missing:\n{text}"
+    );
+    app.screen = Screen::Cast(CastView::new());
+    let text = render_text(&mut app, 160, 44);
+    assert!(
+        text.contains("T held"),
+        "the cast overlay carries the model banner:\n{text}"
+    );
+}

@@ -48,6 +48,7 @@ struct Reachable<'a> {
     /// Global: every chapter is mixed through these.
     layers: &'a Layers,
     duck: &'a Duck,
+    voice: &'a ambience::VoiceRange,
     pause: &'a PausePlan,
     /// The migration shim for scripts that predate the `music` field. A chapter
     legacy_scene_music: &'a LegacyMusic,
@@ -147,6 +148,7 @@ impl MergeDesign {
             injects,
             layers: &self.map.layers,
             duck: &self.map.duck,
+            voice: &self.map.voice,
             pause: &self.map.pause,
             legacy_scene_music: &self.map.legacy_scene_music,
         };
@@ -682,6 +684,23 @@ mod tests {
             reload(&layout).fingerprint(&mountain_script(), knobs()),
             mountain,
             "without an id the key is the identity, so a rename is a new design"
+        );
+    }
+
+    #[test]
+    fn moving_the_voice_range_moves_the_stamp() {
+        let (root, layout) = fixture("voice-range");
+        let design = MergeDesign::load(&layout);
+        let before = design.fingerprint(&mountain_script(), knobs());
+        let path = root.join("assets/scene-map.json");
+        let mut map: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        map["voice"] = serde_json::json!({"min_db": -23.0, "max_db": -22.0});
+        std::fs::write(&path, serde_json::to_string(&map).unwrap()).unwrap();
+        assert_ne!(
+            reload(&layout).fingerprint(&mountain_script(), knobs()),
+            before,
+            "changing the voice range must invalidate the chapter's merge"
         );
     }
 }

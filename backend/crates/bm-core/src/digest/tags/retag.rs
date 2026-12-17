@@ -1,6 +1,6 @@
 use super::validate::has_diacritic;
 use super::*;
-use crate::voices::NonverbalKind;
+use crate::voices::{Nonverbal, NonverbalKind};
 
 /// EN policy is trust-based; flag obvious violations for the review gate.
 pub fn warn_vietnamese(data: &Value, bible: &Value) -> Vec<String> {
@@ -71,6 +71,9 @@ fn needs_company(w: &str) -> bool {
 /// voices none leaves the text alone: its prompt asks for no tags, and a tag
 /// written for another engine's checkpoint would only be read aloud.
 pub fn retag_text(text: &str, engine: &str) -> Option<String> {
+    if !crate::voices::retags(engine) {
+        return None;
+    }
     let decls = crate::voices::nonverbals(engine);
     if decls.is_empty() {
         return None;
@@ -92,12 +95,11 @@ pub fn retag_text(text: &str, engine: &str) -> Option<String> {
                 }
             }
             let run = match n.kind {
-                NonverbalKind::Laugh => match_sound_run(&rest[k..], NonverbalKind::Laugh),
                 NonverbalKind::Sigh => ["một hơi rồi", "một tiếng", "một hơi"]
                     .iter()
                     .find_map(|suffix| rest[k..].strip_prefix(suffix).map(|_| k + suffix.len()))
-                    .or_else(|| match_sound_run(&rest[k..], NonverbalKind::Sigh)),
-                NonverbalKind::Cough => match_sound_run(&rest[k..], NonverbalKind::Cough),
+                    .or_else(|| match_sound_at(&rest[k..], n)),
+                _ => match_sound_at(&rest[k..], n),
             };
             if let Some(len) = run {
                 let rs = k;
@@ -123,7 +125,7 @@ pub fn retag_text(text: &str, engine: &str) -> Option<String> {
     // No tag: convert the first literal run found, if any.
     let mut best: Option<(usize, usize, &'static str)> = None;
     for n in decls {
-        if let Some((start, len)) = find_sound_run(text, n.kind) {
+        if let Some((start, len)) = find_sound_run(text, n) {
             if best.map(|(s, _, _)| start < s).unwrap_or(true) {
                 best = Some((start, len, n.tag));
             }
@@ -140,6 +142,17 @@ pub fn retag_text(text: &str, engine: &str) -> Option<String> {
     } else {
         " "
     };
+    let prose_before = text[..start].chars().any(|c| c.is_alphanumeric());
+    if prose_before {
+        if let Some(punct) = final_sentence_punct(text, start + len) {
+            let mut out = String::with_capacity(text.len() + 8);
+            out.push_str(&text[..from]);
+            out.push_str(sep);
+            out.push_str(tag);
+            out.push_str(&text[punct..]);
+            return Some(out);
+        }
+    }
     let mut end = start + len;
     while text[end..].starts_with([' ', '\t', '.', ',', '…', '!', ';', ':']) {
         end += text[end..]
@@ -164,7 +177,62 @@ pub fn retag_text(text: &str, engine: &str) -> Option<String> {
     Some(out)
 }
 
+/// Byte index of a lone sentence-ending `.`, `!` or `?` after a prose sound
+/// run, so `He sighs.` keeps its period instead of losing it with the verb.
+fn final_sentence_punct(text: &str, at: usize) -> Option<usize> {
+    let tail = &text[at..];
+    let trimmed = tail.trim_start_matches([' ', '\t']);
+    let first = trimmed.chars().next()?;
+    if !matches!(first, '.' | '!' | '?') {
+        return None;
+    }
+    let rest = &trimmed[first.len_utf8()..];
+    if first == '.' && rest.starts_with('.') {
+        return None;
+    }
+    let closes_only = rest
+        .chars()
+        .all(|c| matches!(c, '"' | '”' | ')' | ']' | ' ' | '\t'));
+    closes_only.then(|| at + (tail.len() - trimmed.len()))
+}
+
 /// Byte length of the sound run starting at `s` (words only, no trailing
+/// Match a declared spelling at the start of `s`, on a word boundary.
+/// Repetition runs use the matcher below.
+fn match_written(s: &str, written: &[&str]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for phrase in written {
+        if phrase.is_empty() || s.len() < phrase.len() {
+            continue;
+        }
+        let Some(head) = s.get(..phrase.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(phrase) {
+            continue;
+        }
+        let boundary = s[phrase.len()..]
+            .chars()
+            .next()
+            .map(|c| !c.is_alphabetic())
+            .unwrap_or(true);
+        if boundary && best.is_none_or(|b| phrase.len() > b) {
+            best = Some(phrase.len());
+        }
+    }
+    best
+}
+
+/// Either matcher for one declaration at the start of `s`, longest first.
+fn match_sound_at(s: &str, n: &Nonverbal) -> Option<usize> {
+    let written = match_written(s, n.written);
+    let run = match_sound_run(s, n.kind);
+    match (written, run) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 fn match_sound_run(s: &str, kind: NonverbalKind) -> Option<usize> {
     if kind == NonverbalKind::Sigh {
         // The corpus spells a sigh both as the engine tag's own name and as a
@@ -252,6 +320,7 @@ fn match_sound_run(s: &str, kind: NonverbalKind) -> Option<usize> {
                     && w[2..].contains('z')
             }
             NonverbalKind::Cough => w == "khụ",
+            _ => false,
         };
         if !ok {
             break;
@@ -285,7 +354,7 @@ fn byte_idx(chars: &[(usize, char)], b: usize, len: usize) -> usize {
 }
 
 /// Earliest `(byte start, byte len)` of a sound run anywhere in `text`,
-fn find_sound_run(text: &str, kind: NonverbalKind) -> Option<(usize, usize)> {
+fn find_sound_run(text: &str, n: &Nonverbal) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < text.len() {
@@ -300,7 +369,7 @@ fn find_sound_run(text: &str, kind: NonverbalKind) -> Option<(usize, usize)> {
                 .unwrap_or(true)
         };
         if boundary {
-            if let Some(len) = match_sound_run(&text[i..], kind) {
+            if let Some(len) = match_sound_at(&text[i..], n) {
                 // Trailing boundary: end of string or non-alphabetic next.
                 let end_ok = text[i + len..]
                     .chars()

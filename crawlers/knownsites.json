@@ -110,6 +110,22 @@
       "shape": "—",
       "language": "Vietnamese",
       "caveat": "Upstream is broken: 500."
+    },
+    {
+      "host": "re-library.com",
+      "script": "known/relibrary.lua",
+      "params": [
+        [
+          "entry",
+          "https://re-library.com/translations/vampire-princess-rose-colored-dream/"
+        ]
+      ],
+      "url_template": "",
+      "max_fetches": 8,
+      "max_seconds": 300,
+      "shape": "One WordPress index page with `.su-spoiler` groups (Prologue, Volume 1..N, Extra) and `ul.rl-subpages` chapter links. Chapter numbers restart in each volume, so discover() assigns dense numbers in page order and carries the group title as the section.",
+      "language": "English",
+      "caveat": "The voices and G2P are Vietnamese, so English text will be pronounced against Vietnamese syllable rules."
     }
   ]
 }

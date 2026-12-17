@@ -4,7 +4,7 @@ use crate::tui::{
     app::App,
     input::audition::{cast_current, cast_pointed},
     jobs::Job,
-    model::filtered_cast_rows,
+    model::{filtered_cast_rows, voice_display},
     screen::{CastView, Confirm, ConfirmAction, Screen, TextKind, TextPrompt},
     style::Level,
 };
@@ -47,7 +47,11 @@ pub(crate) async fn key_cast(
                 // One user already: there is nothing to break apart.
                 Some(r) if !r.shared() => app.set_status(
                     Level::Info,
-                    format!("“{}” already speaks “{}” alone", r.character, r.voice),
+                    format!(
+                        "“{}” already speaks “{}” alone",
+                        r.character,
+                        voice_display(&r.voice, &r.label)
+                    ),
                 ),
                 Some(r) => {
                     let others = r.shared_with.len();
@@ -55,7 +59,11 @@ pub(crate) async fn key_cast(
                         title: "Make a voice exclusive".into(),
                         danger: true,
                         body: vec![
-                            format!("“{}” keeps “{}”.", r.character, r.voice),
+                            format!(
+                                "“{}” keeps “{}”.",
+                                r.character,
+                                voice_display(&r.voice, &r.label)
+                            ),
                             format!(
                                 "The other {others} speaker(s) on it take a free voice of their"
                             ),

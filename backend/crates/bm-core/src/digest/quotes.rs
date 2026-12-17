@@ -1,6 +1,7 @@
 use super::attribution::replace_or_miss;
 use super::attribution::warn_missing_sections;
 use super::json::parse_json_repaired;
+use super::prepare::closes_quote;
 use super::prepare::prepare_chapter;
 use super::run::GCalls;
 use super::*;
@@ -77,6 +78,7 @@ pub fn quote_findings(text: &str) -> Vec<QuoteFinding> {
                 .strip_suffix('"')
                 .or_else(|| before.strip_suffix('\u{201c}'))
                 .or_else(|| before.strip_suffix('\u{300c}'))
+                .or_else(|| before.strip_suffix('\u{300e}'))
                 .unwrap_or(before)
                 .trim_end();
             let hands_over = before
@@ -112,6 +114,7 @@ pub(crate) fn needs_proofread(layout: &Layout, n: u32, original: &str) -> bool {
 /// proofread that left a mis-split is not read back over either.
 pub(crate) fn proofread(layout: &Layout, n: u32, original: &str) -> Option<String> {
     let text = std::fs::read_to_string(repaired_txt(layout, n)).ok()?;
+    let text = crate::crawl::strip_decorative_marks(&text);
     if text.trim().is_empty() {
         return None;
     }
@@ -123,13 +126,17 @@ pub(crate) fn proofread(layout: &Layout, n: u32, original: &str) -> Option<Strin
 
 /// Where a proofread chapter is kept: beside the chapter, never over it.
 pub(crate) fn repaired_txt(layout: &Layout, n: u32) -> PathBuf {
-    layout.data().join(format!("ch{n:02}-repaired.txt"))
+    layout
+        .data()
+        .join(format!("{}-repaired.txt", layout.artifact_stem(n)))
 }
 
 /// Where that proofread's own change list is kept, with the hash of the chapter
 /// it was written against.
 pub(crate) fn repaired_record(layout: &Layout, n: u32) -> PathBuf {
-    layout.data().join(format!("ch{n:02}-repaired.json"))
+    layout
+        .data()
+        .join(format!("{}-repaired.json", layout.artifact_stem(n)))
 }
 
 /// The chapter text a proofread record is keyed by: the sanitized form, which is
@@ -190,16 +197,14 @@ pub(crate) fn split_paragraph_speeches(text: &str) -> String {
     let mut last = 0usize;
     let mut quote: Option<(char, usize, usize)> = None;
     for (at, ch) in clean.char_indices() {
-        let is_open = matches!(ch, '"' | '“' | '「');
-        let is_close = matches!(ch, '"' | '”' | '」');
-        if is_open && quote.is_none() {
+        if matches!(ch, '"' | '“' | '「' | '『') && quote.is_none() {
             quote = Some((ch, at, at + ch.len_utf8()));
             continue;
         }
         let Some((opener, opener_at, inner_start)) = quote else {
             continue;
         };
-        if !is_close {
+        if !closes_quote(opener, ch) {
             continue;
         }
         quote = None;

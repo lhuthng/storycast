@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use bm_proto::VoiceInfo;
 
-use super::consts::{VoicePolicy, CONTENT_LANGUAGE};
+use super::consts::{default_language, VoicePolicy};
 
 // --- the committed catalogue ------------------------------------------------
 
@@ -119,6 +119,7 @@ impl EngineRoster {
     /// The offline roster, built from the catalogue instead of the consts.
     pub fn to_offline_voices(&self, engine: &str) -> Vec<VoiceInfo> {
         let policy = self.to_policy(engine);
+        let language = default_language(engine);
         let mut out: Vec<VoiceInfo> = Vec::new();
         for (pool, gender) in [
             (&policy.male, "male"),
@@ -138,9 +139,10 @@ impl EngineRoster {
                 out.push(VoiceInfo {
                     key: declared.map(|v| v.key.clone()).unwrap_or_default(),
                     name: name.clone(),
+                    label: String::new(),
                     gender: gender.to_string(),
                     accent,
-                    language: CONTENT_LANGUAGE.to_string(),
+                    language: language.to_string(),
                     style,
                     // A catalogue preset is never auto-assigned: the pool is.
                     pool_tags: Vec::new(),

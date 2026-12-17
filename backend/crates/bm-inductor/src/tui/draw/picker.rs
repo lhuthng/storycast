@@ -2,8 +2,8 @@
 use crate::tui::{
     app::{App, HitTarget, ListTarget},
     model::{
-        clamp_scroll, filtered_characters, filtered_voices, gender_of, settle_cursor, used_by,
-        VoiceRow,
+        clamp_scroll, display_name, filtered_characters, filtered_voices, gender_of, settle_cursor,
+        used_by, VoiceRow,
     },
     screen::{PickStage, Picker},
     style::{centered, empty_body, style_bold_of, style_of},
@@ -98,7 +98,7 @@ pub(crate) fn draw_picker(f: &mut ratatui::Frame, app: &mut App, picker: &Picker
     );
 
     // Provenance: never let a fallback roster masquerade as the live one —
-    let provenance = match (&app.roster, &app.roster_error, app.roster_loading) {
+    let mut provenance = match (&app.roster, &app.roster_error, app.roster_loading) {
         (Some(r), _, _) => {
             let (label, colour) = if r.source == "live" {
                 ("live roster", Color::Green)
@@ -123,6 +123,12 @@ pub(crate) fn draw_picker(f: &mut ratatui::Frame, app: &mut App, picker: &Picker
             app.style(Color::Yellow),
         )),
     };
+    if let Some(m) = app.preview_block() {
+        provenance.spans.push(Span::styled(
+            format!("  ·  {} — T held", m.headline()),
+            app.style(Color::Red),
+        ));
+    }
     f.render_widget(Paragraph::new(provenance), rows[1]);
 
     // What an audition would play, and what it would replace. Both matter and
@@ -296,7 +302,7 @@ pub(crate) fn draw_picker(f: &mut ratatui::Frame, app: &mut App, picker: &Picker
                             Line::from(vec![
                                 Span::styled(marker.to_string(), style_of(colour, Color::Cyan)),
                                 Span::styled(
-                                    pad(&v.name, NAME_W),
+                                    pad(&display_name(v), NAME_W),
                                     if selected {
                                         style_bold_of(colour, Color::White)
                                     } else {

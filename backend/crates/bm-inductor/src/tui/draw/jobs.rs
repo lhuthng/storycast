@@ -137,7 +137,10 @@ pub(crate) fn draw_jobs(f: &mut ratatui::Frame, app: &mut App, scroll: usize) {
                         app.style(Color::Cyan),
                     ),
                     Span::styled(fit(state, STATE), app.style(colour)),
-                    Span::styled(format!("{:>TIME$}", secs_label(elapsed)), app.style(Color::Gray)),
+                    Span::styled(
+                        format!("{:>TIME$}", secs_label(elapsed)),
+                        app.style(Color::Gray),
+                    ),
                     Span::styled(format!("  {chunk}"), dim),
                 ]));
             } else {
@@ -169,11 +172,7 @@ pub(crate) fn draw_jobs(f: &mut ratatui::Frame, app: &mut App, scroll: usize) {
         // The hint owns the last inner row; the body stops above it so a long
         // activity never hides behind it.
         let room = area.height.saturating_sub(3) as usize;
-        let body: Vec<Line> = lines
-            .into_iter()
-            .skip(scroll)
-            .take(room)
-            .collect();
+        let body: Vec<Line> = lines.into_iter().skip(scroll).take(room).collect();
         f.render_widget(Paragraph::new(body).block(block), area);
     }
 

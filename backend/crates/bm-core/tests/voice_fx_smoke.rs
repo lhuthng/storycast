@@ -15,8 +15,8 @@ fn tool(bin: &str, probe: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// A mono 48 kHz WAV with a 150 ms 880 Hz burst at each `beeps_at` second,
-fn beeped_wav(path: &Path, seconds: f64, beeps_at: &[f64]) {
+/// A mono 48 kHz WAV with a 150 ms 660 Hz burst at each `beeps_at` second.
+fn beeped_wav(path: &Path, seconds: f64, beeps_at: &[f64], amplitude: f64) {
     let rate = 48_000usize;
     let n = (seconds * rate as f64) as usize;
     let mut data = vec![0u8; n * 2];
@@ -29,7 +29,8 @@ fn beeped_wav(path: &Path, seconds: f64, beeps_at: &[f64]) {
                 break;
             }
             let t = i as f64 / rate as f64;
-            let v = ((t * 660.0 * std::f64::consts::TAU).sin() * 0.8 * i16::MAX as f64) as i16;
+            let v =
+                ((t * 660.0 * std::f64::consts::TAU).sin() * amplitude * i16::MAX as f64) as i16;
             data[idx * 2..idx * 2 + 2].copy_from_slice(&v.to_le_bytes());
         }
     }
@@ -111,8 +112,8 @@ fn a_cave_tail_is_reserved_and_the_speech_does_not_drift() {
     // them for the slot clock; the concat of their samples is the voice wav.
     let a = dir.join("a.wav");
     let b = dir.join("b.wav");
-    beeped_wav(&a, 3.0, &[0.3]);
-    beeped_wav(&b, 3.0, &[0.3]);
+    beeped_wav(&a, 3.0, &[0.3], 0.8);
+    beeped_wav(&b, 3.0, &[0.3], 0.8);
     let turns = vec![
         Turn {
             wav: a.clone(),
@@ -182,5 +183,123 @@ fn a_cave_tail_is_reserved_and_the_speech_does_not_drift() {
         "the second line should speak at 3.3 (no drift), peaked at {second:.2}"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Active speech RMS over `[from, to)`, using 20 ms frames above -45 dBFS.
+fn active_rms_db(w: &Wav, from: f64, to: f64) -> f64 {
+    let rate = w.sample_rate as f64;
+    let block = (0.02 * rate) as usize;
+    let start = (from * rate) as usize;
+    let end = (to * rate).min(w.frames() as f64) as usize;
+    let gate = 10f64.powf(-45.0 / 20.0);
+    let gate_power = gate * gate;
+    let mut energy_sum = 0.0;
+    let mut count = 0usize;
+    let mut at = start;
+    while at + block <= end {
+        let mut energy = 0.0;
+        for i in at..at + block {
+            let s = i16::from_le_bytes([w.data[i * 2], w.data[i * 2 + 1]]) as f64 / 32768.0;
+            energy += s * s;
+        }
+        if energy / block as f64 >= gate_power {
+            energy_sum += energy;
+            count += block;
+        }
+        at += block;
+    }
+    if count == 0 {
+        f64::NEG_INFINITY
+    } else {
+        20.0 * (energy_sum / count as f64).sqrt().log10()
+    }
+}
+
+#[test]
+#[ignore = "runs ffmpeg; run with --ignored where it is installed"]
+fn the_voice_range_lifts_a_reverbed_character_to_the_narrator_level() {
+    if !tool("ffmpeg", "-version") {
+        eprintln!("skipping: ffmpeg is not on PATH");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("bm-voice-range-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let assets = dir.join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(
+        assets.join("scene-map.json"),
+        r#"{
+          "rules": [
+            {"match": ["corridor"], "effect": [], "level": 0.0, "reverb": "corridor"}
+          ],
+          "reverb_presets": {
+            "corridor": "aecho=0.8:0.7:70|150:0.14|0.08,lowpass=f=3600,alimiter=limit=0.9"
+          },
+          "voice": {"min_db": -24.0, "max_db": -21.0}
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(assets.join("effect-pool.json"), "{}").unwrap();
+    std::fs::write(assets.join("music-pool.json"), "{}").unwrap();
+
+    let a = dir.join("a.wav");
+    let b = dir.join("b.wav");
+    beeped_wav(&a, 2.0, &[0.3], 0.1);
+    beeped_wav(&b, 2.0, &[0.3], 0.1);
+    let turns = vec![
+        Turn {
+            wav: a.clone(),
+            scene: "palace corridor".into(),
+            music: String::new(),
+            speaker: "Narrator".into(),
+            injects: Vec::new(),
+        },
+        Turn {
+            wav: b.clone(),
+            scene: "palace corridor".into(),
+            music: String::new(),
+            speaker: "Hiyuki".into(),
+            injects: Vec::new(),
+        },
+    ];
+    let slots = timeline(&turns, 0, &BTreeMap::new()).unwrap();
+    let voice = dir.join("voice.wav");
+    let mut data = read_wav(&a).unwrap().data;
+    data.extend_from_slice(&read_wav(&b).unwrap().data);
+    write_wav(
+        &voice,
+        &Wav {
+            channels: 1,
+            sample_rate: 48_000,
+            bits: 16,
+            data,
+        },
+    )
+    .unwrap();
+    let out = dir.join("mix.wav");
+    let work = dir.join("work");
+    let merged = apply_layers(
+        &voice,
+        &slots,
+        1,
+        LayerSwitch::new(true, false, 1.0, 0.0, 0.0),
+        &out,
+        &work,
+        &assets,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let w = read_wav(&merged).unwrap();
+    let narrator = active_rms_db(&w, 0.3, 0.5);
+    let character = active_rms_db(&w, 2.3, 2.5);
+    assert!(
+        (-24.5..=-20.5).contains(&narrator) && (-24.5..=-20.5).contains(&character),
+        "narrator {narrator:.2} dBFS, character {character:.2} dBFS"
+    );
+    assert!(
+        (narrator - character).abs() < 2.0,
+        "narrator {narrator:.2} dBFS, character {character:.2} dBFS"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

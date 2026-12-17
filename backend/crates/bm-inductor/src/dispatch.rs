@@ -103,6 +103,7 @@ async fn drive(state: Shared, layout: Layout, peer: Peer, http: reqwest::Client)
     let mut job: Option<(String, Stage, tokio::task::JoinHandle<()>)> = None;
     // What this dispatcher has told this box about its sidecar, and what the
     let mut sidecar_book = SidecarBook::default();
+    let mut sent_grant: Option<String> = None;
     loop {
         // The registry entry is gone (an operator dropped this box). `targets`
         // no longer starts a driver for it, but this one is already running and
@@ -132,12 +133,39 @@ async fn drive(state: Shared, layout: Layout, peer: Peer, http: reqwest::Client)
             }
         };
         // One entry point for liveness, shared with the pull protocol's
-        let dirty = {
+        let (dirty, grant) = {
             let mut inner = state.lock().await;
-            inner.observe(&beat)
+            let dirty = inner.observe(&beat);
+            let grant = inner.model_grant_for(&beat.worker_id);
+            (dirty, grant)
         };
         if dirty {
             state.lock().await.save();
+        }
+        if beat
+            .model
+            .as_ref()
+            .map(|m| m.state.is_ready())
+            .unwrap_or(true)
+        {
+            sent_grant = None;
+        }
+        let needs_grant = beat
+            .model
+            .as_ref()
+            .is_some_and(|m| m.state == bm_proto::ModelState::NeedsGrant);
+        if !needs_grant {
+            sent_grant = None;
+        } else if let Some(g) = grant {
+            if sent_grant.as_deref() != Some(g.id.as_str())
+                && tell_model_grant(&http, &peer, &g).await.is_ok()
+            {
+                sent_grant = Some(g.id.clone());
+                println!(
+                    "dispatch: {} got model grant for {}",
+                    beat.worker_id, g.engine
+                );
+            }
         }
 
         // The sidecar-policy instruction is converged here, on the poll that
@@ -247,6 +275,26 @@ impl SidecarBook {
 
 /// Pushes per desired value before giving up until the value changes. Five
 const SIDECAR_PUSH_TRIES: u8 = 5;
+
+/// Deliver a short-lived model download grant to a push-mode worker.
+async fn tell_model_grant(
+    http: &reqwest::Client,
+    peer: &Peer,
+    grant: &bm_proto::ModelGrant,
+) -> Result<(), String> {
+    let resp = http
+        .post(format!("{}/model-grant", peer.base()))
+        .bearer_auth(&peer.token)
+        .json(grant)
+        .send()
+        .await
+        .map_err(|e| format!("no answer ({e:#})"))?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("worker answered {}", resp.status()))
+    }
+}
 
 /// Tell a worker whether it keeps a TTS sidecar, as a consequence of its
 async fn tell_sidecar_policy(

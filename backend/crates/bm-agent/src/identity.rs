@@ -72,6 +72,15 @@ pub(crate) fn heartbeat_now(
         cores: std::thread::available_parallelism()
             .ok()
             .map(|n| n.get() as u32),
+        model: if who.root.as_os_str().is_empty() {
+            p.model.clone()
+        } else {
+            Some(
+                p.model
+                    .clone()
+                    .unwrap_or_else(|| bm_core::model::worker_status_at(&who.root, &who.engine)),
+            )
+        },
     }
 }
 

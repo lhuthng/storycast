@@ -4,7 +4,9 @@ use crate::tui::{
     app::App,
     input::audition::{pick_current, pick_pointed},
     jobs::Job,
-    model::{filtered_characters, filtered_voices, settle_cursor, settle_cursor_back},
+    model::{
+        display_name, filtered_characters, filtered_voices, settle_cursor, settle_cursor_back,
+    },
     screen::{Confirm, ConfirmAction, PickStage, Picker, Screen, TextKind, TextPrompt},
     style::Level,
 };
@@ -111,7 +113,8 @@ pub(crate) async fn key_picker(
                                 body: vec![
                                     format!(
                                         "Repoint “{}” from its current voice to “{}”.",
-                                        p.character, v.name
+                                        p.character,
+                                        display_name(v)
                                     ),
                                     String::new(),
                                     "This deletes only that speaker's cached segments, drops the"

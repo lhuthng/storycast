@@ -35,7 +35,7 @@ impl LoadProbe {
         if count > 1 && !self.warned_extra_sidecar {
             self.warned_extra_sidecar = true;
             eprintln!(
-                "WARNING: {count} bm-tts processes are alive ({rss_gb:.1} GB resident) — this box is a duplicate model away from the OOM killer; the cluster sweep (`X`) clears it"
+                "WARNING: {count} TTS sidecar processes are alive ({rss_gb:.1} GB resident) — this box is a duplicate model away from the OOM killer; the cluster sweep (`X`) clears it"
             );
         } else if count <= 1 {
             self.warned_extra_sidecar = false;
@@ -75,7 +75,7 @@ pub(crate) fn census_refresh_kind() -> sysinfo::ProcessRefreshKind {
         .without_tasks()
 }
 
-/// `(count, total RSS bytes)` of the `bm-tts` processes on this box.
+/// `(count, total RSS bytes)` of the TTS sidecars on this box.
 pub(crate) fn sidecar_processes(sys: &mut sysinfo::System) -> (u32, u64) {
     sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, census_refresh_kind());
     let (mut count, mut bytes) = (0u32, 0u64);
@@ -84,7 +84,8 @@ pub(crate) fn sidecar_processes(sys: &mut sysinfo::System) -> (u32, u64) {
         if p.thread_kind().is_some() {
             continue;
         }
-        if p.name().to_string_lossy().contains("bm-tts") {
+        let name = p.name().to_string_lossy().to_lowercase();
+        if name.contains("bm-tts") {
             count += 1;
             bytes = bytes.saturating_add(p.memory());
         }

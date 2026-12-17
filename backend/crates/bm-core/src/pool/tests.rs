@@ -262,31 +262,16 @@ fn add_sample_registers_pool_and_enrollment_together() {
 }
 
 #[test]
-fn venv_order_prefers_the_managed_store() {
-    // Enrollment and serving must resolve the same interpreter, or a
+fn legacy_venv_is_only_read_when_it_exists() {
     let d = std::env::temp_dir().join("bm-pool-venvs");
     let _ = std::fs::remove_dir_all(&d);
-    let managed = d.join("python/.venv/bin/python");
     let legacy = d.join(".venv/bin/python");
-    std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
     std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-    std::fs::write(&managed, b"x").unwrap();
     std::fs::write(&legacy, b"x").unwrap();
     let layout = crate::Layout::new(&d);
-    assert_eq!(layout.venv_python().as_deref(), Some(managed.as_path()));
-    std::fs::remove_file(&managed).unwrap();
     assert_eq!(layout.venv_python().as_deref(), Some(legacy.as_path()));
     std::fs::remove_file(&legacy).unwrap();
     assert_eq!(layout.venv_python(), None);
-}
-
-#[test]
-fn preview_without_a_venv_says_so_instead_of_500ing() {
-    let d = std::env::temp_dir().join("bm-pool-no-venv-preview");
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    let err = synth_preview(&d, "Đức Trí", "xin chào", &d.join("p.wav")).unwrap_err();
-    assert!(err.to_string().contains("no local voice store"), "{err}");
 }
 
 #[test]
@@ -394,7 +379,11 @@ fn bake_merges_only_manifest_voices_missing_from_the_store() {
     let d = std::env::temp_dir().join("bm-pool-bake");
     let _ = std::fs::remove_dir_all(&d);
     let assets = d.join(".venv/lib/python3.12/site-packages/vieneu/assets");
-    let store = crate::Layout::new(&d).tts_voices();
+    let layout = crate::Layout {
+        engine: "vieneu".into(),
+        ..crate::Layout::new(&d)
+    };
+    let store = layout.tts_voices();
     std::fs::create_dir_all(&assets).unwrap();
     std::fs::create_dir_all(store.parent().unwrap()).unwrap();
     std::fs::create_dir_all(d.join(".venv/bin")).unwrap();
@@ -415,7 +404,6 @@ fn bake_merges_only_manifest_voices_missing_from_the_store() {
     )
     .unwrap();
 
-    let layout = crate::Layout::new(&d);
     assert_eq!(bake_missing_voices(&layout), vec!["Want".to_string()]);
     let bake: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(layout.tts_voices()).unwrap()).unwrap();
@@ -471,7 +459,10 @@ fn bake_never_writes_vieneu_presets_into_another_engines_store() {
 fn a_missing_store_is_restored_from_the_local_source_before_a_download() {
     let d = std::env::temp_dir().join("bm-pool-restore");
     let _ = std::fs::remove_dir_all(&d);
-    let layout = crate::Layout::new(&d);
+    let layout = crate::Layout {
+        engine: "vieneu".into(),
+        ..crate::Layout::new(&d)
+    };
     std::fs::create_dir_all(d.join("engines/vieneu/models")).unwrap();
     assert!(
         !can_restore_voice_store(&layout),
@@ -556,5 +547,43 @@ fn bake_without_a_venv_or_bake_is_a_quiet_noop() {
     // No bake file at all: also nothing, not an error.
     std::fs::remove_file(layout.tts_voices()).unwrap();
     assert!(bake_missing_voices(&layout).is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn chatterbox_short_reference_clips_are_padded_past_five_seconds() {
+    let d = std::env::temp_dir().join("bm-pool-chatterbox-pad");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let clip = d.join("short.wav");
+    crate::assemble::silent_wav(&clip, 1.0, 24_000).unwrap();
+
+    let cb = d.join("cb.wav");
+    write_clone_source(&clip, &cb, "chatterbox").unwrap();
+    let info = crate::assemble::wav_info(&cb).unwrap();
+    assert_eq!(info.channels, 1);
+    assert_eq!(info.sample_rate, 24_000);
+    assert_eq!(info.bits, 16);
+    let floor = crate::voices::ref_clip_floor_secs("chatterbox").expect("chatterbox floor");
+    assert!(info.seconds() >= floor);
+    assert!((info.seconds() - floor).abs() < 0.001);
+
+    // Pocket keeps the original short clip byte for byte.
+    let pocket = d.join("pocket.wav");
+    write_clone_source(&clip, &pocket, "pocket").unwrap();
+    assert_eq!(
+        std::fs::read(&pocket).unwrap(),
+        std::fs::read(&clip).unwrap()
+    );
+
+    // A clip already over the floor is copied unchanged.
+    let long = d.join("long.wav");
+    crate::assemble::silent_wav(&long, 6.0, 24_000).unwrap();
+    let cb_long = d.join("cb-long.wav");
+    write_clone_source(&long, &cb_long, "chatterbox").unwrap();
+    assert_eq!(
+        std::fs::read(&cb_long).unwrap(),
+        std::fs::read(&long).unwrap()
+    );
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -236,7 +236,11 @@ async fn audition_without_a_backend_synthesizes_locally() {
     let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
     let mut app = audition_app();
     app.conn = Conn::Unknown;
-    app.layout = bm_core::Layout::new("/tmp/bm-offline-audition");
+    let dir = tempfile::tempdir().unwrap();
+    let layout = bm_core::Layout::new(dir.path());
+    layout.ensure().unwrap();
+    make_model_ready(&layout);
+    app.layout = layout;
 
     do_command(&mut app, Command::AuditionTry, &http, &job_tx);
     match job_rx
@@ -752,7 +756,10 @@ async fn a_missing_model_offers_a_yes_no_download_and_dispatches_it() {
     let mut app = audition_app();
     let dir = std::env::temp_dir().join(format!("bmaud-model-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let layout = bm_core::Layout::new(&dir);
+    let layout = bm_core::Layout {
+        engine: "vieneu".into(),
+        ..bm_core::Layout::new(&dir)
+    };
     layout.ensure().unwrap();
     std::fs::create_dir_all(layout.settings().parent().unwrap()).unwrap();
     std::fs::write(
@@ -782,7 +789,10 @@ async fn a_missing_model_offers_a_yes_no_download_and_dispatches_it() {
         line_text: None,
     }));
 
-    assert!(app.audition.is_none(), "the failed render releases the slot");
+    assert!(
+        app.audition.is_none(),
+        "the failed render releases the slot"
+    );
     let confirm = match &app.screen {
         Screen::Confirm(c) => c.clone(),
         other => panic!("expected a yes/no download prompt, got {other:?}"),
@@ -809,11 +819,7 @@ async fn a_missing_model_offers_a_yes_no_download_and_dispatches_it() {
         Job::DownloadModels { .. } => {}
         other => panic!("expected DownloadModels, got {other:?}"),
     }
-    assert!(
-        app.status.text.contains("downloading"),
-        "{:?}",
-        app.status
-    );
+    assert!(app.status.text.contains("downloading"), "{:?}", app.status);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -822,7 +828,10 @@ async fn a_missing_model_without_a_release_says_how_to_configure_one() {
     let mut app = audition_app();
     let dir = std::env::temp_dir().join(format!("bmaud-norelease-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let layout = bm_core::Layout::new(&dir);
+    let layout = bm_core::Layout {
+        engine: "vieneu".into(),
+        ..bm_core::Layout::new(&dir)
+    };
     layout.ensure().unwrap();
     app.layout = layout;
     let key = op_key(&OpRequest {
@@ -871,4 +880,49 @@ async fn tasks_filter_accepts_j_and_k_instead_of_moving() {
         job_rx.try_recv().is_err(),
         "a filter keystroke must not dispatch"
     );
+}
+
+#[tokio::test]
+async fn a_blocked_model_holds_audition_before_dispatch() {
+    let http = reqwest::Client::new();
+    let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
+    let mut app = audition_app();
+    app.model = Some(bm_proto::ModelStatus::new(
+        "pocket",
+        bm_proto::ModelState::NeedsLogin,
+    ));
+    handle_key(&mut app, key(KeyCode::Char('T')), &http, &job_tx).await;
+    assert!(
+        job_rx.try_recv().is_err(),
+        "the preview op must not be dispatched"
+    );
+    assert!(app.audition.is_none());
+    assert!(
+        app.status.text.contains("Hugging Face login"),
+        "say why: {:?}",
+        app.status
+    );
+}
+
+#[tokio::test]
+async fn a_local_missing_model_holds_audition_and_names_release() {
+    let http = reqwest::Client::new();
+    let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
+    let mut app = audition_app();
+    let dir = std::env::temp_dir().join(format!("bmaud-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let layout = bm_core::Layout {
+        engine: "vieneu".into(),
+        ..bm_core::Layout::new(&dir)
+    };
+    layout.ensure().unwrap();
+    app.layout = layout;
+    handle_key(&mut app, key(KeyCode::Char('T')), &http, &job_tx).await;
+    assert!(
+        job_rx.try_recv().is_err(),
+        "a missing local model blocks before dispatch"
+    );
+    assert!(app.audition.is_none());
+    assert!(app.status.text.contains(":release"), "{:?}", app.status);
+    let _ = std::fs::remove_dir_all(&dir);
 }

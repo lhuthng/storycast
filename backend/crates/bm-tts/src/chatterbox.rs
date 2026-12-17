@@ -6,7 +6,9 @@
 
 use crate::codec::normalize_loudness;
 use anyhow::{bail, Context, Result};
-use chatterbox_rs::{config, ChatterboxTurbo, GenerateOptions, LoadOptions, VoiceConditioning};
+use chatterbox_rs::{
+    config, ChatterboxTurbo, GenerateOptions, LoadOptions, ParalinguisticTag, VoiceConditioning,
+};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -103,7 +105,9 @@ impl Chatterbox {
         voice: &str,
         temperature: f64,
         seed: u64,
+        expression: &[String],
     ) -> Result<(Vec<f32>, usize)> {
+        let prefix = expression_prefix(expression)?;
         let key = self.resolve(Some(voice))?.name.clone();
         if self
             .voices
@@ -124,7 +128,7 @@ impl Chatterbox {
             .as_ref()
             .with_context(|| format!("voice {key:?} was not enrolled"))?;
         let cleaned = clean_text(text);
-        let chunks = split_chunks(&cleaned);
+        let chunks = tagged_chunks(&cleaned, &prefix);
         let pause = (self.model.sample_rate as f32 * CHUNK_PAUSE_SECS).round() as usize;
         let mut options = GenerateOptions {
             temperature: temperature as f32,
@@ -161,8 +165,11 @@ fn is_decorative_mark(c: char) -> bool {
     )
 }
 
-/// Clean text the way the reference Turbo pipeline does before tokenizing.
-/// Pacing marks that matter, such as `...`, `?!` and CAPITAL emphasis, stay.
+/// Prepare text for the GPT-2 byte-level tokenizer. The prompt makes lines
+/// TTS-speakable; this is the engine's backstop for plain ASCII punctuation.
+/// Pacing marks that matter, such as `...`, `?!` and CAPITAL emphasis, stay,
+/// and an ellipsis before `?` or `!` is dropped so the question/exclamation
+/// keeps its intonation.
 fn clean_text(text: &str) -> String {
     let stripped: String = text.chars().filter(|c| !is_decorative_mark(*c)).collect();
     let trimmed = stripped.trim();
@@ -170,18 +177,38 @@ fn clean_text(text: &str) -> String {
         return "You need to add some text for me to talk.".into();
     }
     let mut out = trimmed.to_string();
-    if let Some(first) = out.chars().next() {
-        if first.is_lowercase() {
-            let upper: String = first.to_uppercase().collect();
-            out.replace_range(..first.len_utf8(), &upper);
-        }
+    while out.contains("……") {
+        out = out.replace("……", "…");
+    }
+    while out.contains("…?")
+        || out.contains("…!")
+        || out.contains("… ?")
+        || out.contains("… !")
+    {
+        out = out
+            .replace("…?", "?")
+            .replace("…!", "!")
+            .replace("… ?", "?")
+            .replace("… !", "!");
     }
     out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    out = out
+        .chars()
+        .map(|c| if is_dash_punctuation(c) { '-' } else { c })
+        .collect();
     for (from, to) in [
         ("…", ", "),
+        ("～", ""),
+        ("~", ""),
+        ("：", ", "),
+        ("，", ", "),
+        ("。", "."),
+        ("！", "!"),
+        ("？", "?"),
+        ("；", ", "),
+        ("、", ", "),
+        ("▼", ""),
         (":", ","),
-        ("—", "-"),
-        ("–", "-"),
         (" ,", ","),
         ("“", "\""),
         ("”", "\""),
@@ -191,10 +218,136 @@ fn clean_text(text: &str) -> String {
         out = out.replace(from, to);
     }
     out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    // A run of commas or a comma before ?/! is a pause, not a spoken comma.
+    loop {
+        let next = out
+            .replace(", ,", ",")
+            .replace(",,", ",")
+            .replace(", ?", "?")
+            .replace(", !", "!")
+            .replace(",?", "?")
+            .replace(",!", "!");
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+    // Collapse repeated dashes left by stretched or doubled marks.
+    let mut collapsed = String::with_capacity(out.len());
+    let mut last_dash = false;
+    for ch in out.chars() {
+        if ch == '-' {
+            if last_dash {
+                continue;
+            }
+            last_dash = true;
+        } else {
+            last_dash = false;
+        }
+        collapsed.push(ch);
+    }
+    out = collapsed;
+    // A dash touching sentence punctuation is a pause, not a spoken word.
+    for mark in ['?', '!', '.', ','] {
+        out = out.replace(&format!("-{mark}"), &mark.to_string());
+    }
+    // A leading dash is a speech marker. A negative number keeps its sign.
+    if let Some(rest) = out.strip_prefix('-') {
+        let rest = rest.trim_start();
+        if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+            out = rest.to_string();
+        }
+    }
+    // A leading ellipsis was turned into a leading comma; neither is spoken.
+    out = out
+        .trim_start_matches(|c: char| c == ',' || c.is_whitespace())
+        .to_string();
+    for mark in [',', '.', '!', '?'] {
+        out = out.replace(&format!(" {mark}"), &mark.to_string());
+    }
+    out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(first) = out.chars().next() {
+        if first.is_lowercase() {
+            let upper: String = first.to_uppercase().collect();
+            out.replace_range(..first.len_utf8(), &upper);
+        }
+    }
+    if out.is_empty() {
+        return "You need to add some text for me to talk.".into();
+    }
     if !out.ends_with(['.', '!', '?', '-', ',']) {
         out.push('.');
     }
     out
+}
+
+/// Dash punctuation the tokenizer does not know; the prompt writes ASCII `-`.
+fn is_dash_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '‐' | '‑' | '‒' | '–' | '—' | '―' | '−' | '﹘' | '﹣' | '－'
+    )
+}
+
+/// Validate engine expression directives against Chatterbox's tag vocabulary.
+fn expression_prefix(expression: &[String]) -> Result<String> {
+    let mut tags = Vec::with_capacity(expression.len());
+    for raw in expression {
+        let Some(tag) = parse_expression_tag(raw) else {
+            bail!("unsupported Chatterbox expression tag {raw:?}");
+        };
+        tags.push(tag);
+    }
+    Ok(tags
+        .iter()
+        .map(ParalinguisticTag::as_str)
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+fn parse_expression_tag(tag: &str) -> Option<ParalinguisticTag> {
+    Some(match tag {
+        "[angry]" => ParalinguisticTag::Angry,
+        "[fear]" => ParalinguisticTag::Fear,
+        "[surprised]" => ParalinguisticTag::Surprised,
+        "[whispering]" => ParalinguisticTag::Whispering,
+        "[advertisement]" => ParalinguisticTag::Advertisement,
+        "[dramatic]" => ParalinguisticTag::Dramatic,
+        "[narration]" => ParalinguisticTag::Narration,
+        "[crying]" => ParalinguisticTag::Crying,
+        "[happy]" => ParalinguisticTag::Happy,
+        "[sarcastic]" => ParalinguisticTag::Sarcastic,
+        "[clear throat]" => ParalinguisticTag::ClearThroat,
+        "[sigh]" => ParalinguisticTag::Sigh,
+        "[shush]" => ParalinguisticTag::Shush,
+        "[cough]" => ParalinguisticTag::Cough,
+        "[groan]" => ParalinguisticTag::Groan,
+        "[sniff]" => ParalinguisticTag::Sniff,
+        "[gasp]" => ParalinguisticTag::Gasp,
+        "[chuckle]" => ParalinguisticTag::Chuckle,
+        "[laugh]" => ParalinguisticTag::Laugh,
+        _ => return None,
+    })
+}
+
+/// Validate client directives before synthesis, so a bad tag is a 400.
+pub(crate) fn validate_expression(expression: &[String]) -> Result<()> {
+    expression_prefix(expression).map(|_| ())
+}
+
+fn expression_input(prefix: &str, chunk: &str) -> String {
+    if prefix.is_empty() {
+        chunk.to_string()
+    } else {
+        format!("{prefix} {chunk}")
+    }
+}
+
+fn tagged_chunks(text: &str, prefix: &str) -> Vec<String> {
+    split_chunks(text)
+        .into_iter()
+        .map(|chunk| expression_input(prefix, &chunk))
+        .collect()
 }
 
 /// Split cleaned text into model-sized chunks, keeping bracket tags whole and

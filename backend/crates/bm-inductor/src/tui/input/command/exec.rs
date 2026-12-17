@@ -471,17 +471,18 @@ pub(crate) fn do_command(
         }
         Command::SwapVoice => {
             app.screen = Screen::Pick(Picker::new());
-            if app.roster.is_none() {
-                app.load_roster(job_tx, http);
-            }
+            // Always refresh: a pack installed from the command line, or a
+            // voice added by another process, must show in the picker even
+            // when this TUI already has a cached roster.
+            app.load_roster(job_tx, http);
             // The audition keys need the line index, and building it takes
             app.ensure_lines(job_tx);
         }
         Command::Cast => {
             app.screen = Screen::Cast(CastView::new());
-            if app.roster.is_none() {
-                app.load_roster(job_tx, http);
-            }
+            // Same refresh as the picker: cached voices go stale when a pack
+            // is installed outside the TUI.
+            app.load_roster(job_tx, http);
             // Start the audition line index now: it is seconds of file reads, and
             app.ensure_lines(job_tx);
         }

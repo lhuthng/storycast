@@ -20,11 +20,11 @@ the spec check passes through anything already at its layer's target.
         --tags courtyard,dawn,stone --alias apothecary-courtyard
 
 What it does, in order:
-  1. **spec check** — measures the clip (codec, sample rate, channels,
-     integrated LUFS). A clip that is not 48k mono mp3 at its layer's target
-     goes through `tools/normalize-audio.sh` (-26 LUFS for a place, -20 for a
-     moment, the same rungs the pool's docs pin) into gitignored staging; a
-     clip already at spec passes untouched. A recording the member already
+  1. **spec check** — measures the clip (codec, sample rate, channels, bitrate,
+     integrated LUFS, true peak). A clip that is not 48k mono 64k mp3 at its
+     layer's target goes through `tools/normalize-audio.sh` (-26 LUFS for a
+     place, -20 for a moment, -3 dBTP, the same spec the pool's docs pin) into
+     gitignored staging; a clip already at spec passes untouched. A recording the member already
      holds (same content hash) is refused — two takes of one recording defeat
      the picker's second roll.
   2. **place the file(s)** — `effects/<key>-<N>.mp3` / `injects/<key>-<N>.mp3`,
@@ -79,6 +79,11 @@ STAGING = ROOT / "refs" / "temp" / "clips" / "add-sound"
 LUFS_TARGET = {"place": "-26", "moment": "-20"}
 LUFS_TOLERANCE = 0.7  # measured within this of target -> already normalized
 SPEC_RATE = 48000
+SPEC_BITRATE = 64000
+TP_TARGET = -3.0
+TP_TOLERANCE = 0.1  # decoded true peak must sit at or under the ceiling
+PEAK_UNDER = 0.5  # normalize-audio.sh peak-normalizes clips shorter than this
+PEAK_PAD = 0.06  # mp3 frame padding can push a peak-placed clip past PEAK_UNDER
 POOL_FILE = {"place": "effect-pool.json", "moment": "inject-pool.json"}
 SUBDIR = {"place": "effects", "moment": "injects"}
 
@@ -98,41 +103,72 @@ def sha(p):
 
 def ffprobe(p, entries):
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", entries, "-of", "json", str(p)],
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", entries, "-of", "json", str(p)],
         capture_output=True, text=True, check=True).stdout
     return json.loads(out)
 
 
+def duration(p):
+    return float(ffprobe(p, "format=duration")["format"]["duration"])
+
+
 def dur_s(p):
-    return round(float(ffprobe(p, "format=duration")["format"]["duration"]), 1)
+    return round(duration(p), 1)
+
+
+def stream(p):
+    return ffprobe(p, "stream=codec_name,sample_rate,channels,bit_rate")["streams"][0]
 
 
 def spec(p):
-    st = ffprobe(p, "stream=sample_rate,channels")["streams"][0]
+    st = stream(p)
     return int(st["sample_rate"]), int(st["channels"])
 
 
-def lufs(p):
-    """Integrated loudness — the measurement normalize-audio.sh applies."""
+def loudness(p):
+    """Integrated loudness and true peak — what normalize-audio.sh measures."""
     out = subprocess.run(
         ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-i", str(p),
          "-af", "loudnorm=print_format=json", "-f", "null", "-"],
         capture_output=True, text=True, check=True).stderr
     m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", out, re.S)
-    return float(json.loads(m.group(0))["input_i"]) if m else None
+    if not m:
+        return None, None
+    d = json.loads(m.group(0))
+    try:
+        return float(d["input_i"]), float(d["input_tp"])
+    except (KeyError, ValueError):
+        return None, None
+
+
+def lufs(p):
+    return loudness(p)[0]
 
 
 def at_spec(p, level):
-    """True when the clip is already a pool clip: 48k mono mp3 at the layer's
-    rung. Nothing is re-normalized in that case — double loudnorm drifts, and
-    a clip gen-sound.sh landed is already on spec."""
+    """True when the clip is already a pool clip: 48k mono 64k mp3 at the
+    layer's loudness rung and peak ceiling. Nothing is re-normalized in that
+    case — double loudnorm drifts, and a clip gen-sound.sh landed is on spec."""
     if p.suffix.lower() != ".mp3":
         return False
-    rate, channels = spec(p)
+    st = stream(p)
+    if st.get("codec_name") != "mp3":
+        return False
+    rate, channels = int(st["sample_rate"]), int(st["channels"])
     if rate != SPEC_RATE or channels != 1:
         return False
-    measured = lufs(p)
-    return measured is not None and abs(measured - float(LUFS_TARGET[level])) <= LUFS_TOLERANCE
+    if int(st.get("bit_rate") or 0) != SPEC_BITRATE:
+        return False
+    measured, peak = loudness(p)
+    if duration(p) < PEAK_UNDER + PEAK_PAD:
+        # Short clips are placed by peak, not by an integrated measurement
+        # (normalize-audio.sh leaves 0.5 dB under the ceiling for mp3 ringing,
+        # so a peak-placed clip sits a little below TP_TARGET).
+        return peak is not None and -6.0 <= peak <= TP_TARGET + TP_TOLERANCE
+    if measured is None or abs(measured - float(LUFS_TARGET[level])) > LUFS_TOLERANCE:
+        return False
+    return peak is not None and peak <= TP_TARGET + TP_TOLERANCE
 
 
 def bring_to_spec(src, level):

@@ -427,5 +427,10 @@
     "attack": 20,
     "release": 400,
     "head_key": 0.0
+  },
+  "voice": {
+    "_note": "The dBFS RMS band every processed voice slot is kept in after its room treatment.",
+    "min_db": -24.0,
+    "max_db": -21.0
   }
 }

@@ -34,7 +34,7 @@ pub use track::FADE_S;
 pub use types::{
     Duck, EffectLayer, FxEngine, InjectLayer, LayerSwitch, Layers, LegacyMusic, LegacyMusicRule,
     MusicLayer, MusicPalette, PaletteEntry, PausePlan, Rule, SceneMap, SceneRule, ThoughtRule,
-    VoiceFx, VoiceFxSpec, NARRATOR_DEPTH,
+    VoiceFx, VoiceFxSpec, VoiceRange, NARRATOR_DEPTH,
 };
 pub use usage::{effect_usage, inject_usage, music_usage, Usage, UseOf};
 

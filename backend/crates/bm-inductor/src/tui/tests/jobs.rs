@@ -134,6 +134,7 @@ async fn same_box_jobs_queue_but_another_box_does_not() {
         api: "unused".into(),
         machine: Machine::new(addr, "u", 22, None, "worker"),
         force: false,
+        rebuild_agent: true,
         settings_key: None,
         cancel: None,
     };
@@ -206,6 +207,7 @@ fn a_queued_row_says_what_it_is_waiting_for() {
             api: "unused".into(),
             machine: Machine::new("10.0.0.5", "u", 22, None, "worker"),
             force: false,
+            rebuild_agent: true,
             settings_key: None,
             cancel: None,
         },
@@ -265,6 +267,7 @@ fn resources_name_what_a_job_actually_touches() {
         api: "unused".into(),
         machine: Machine::new(addr, "u", 22, None, "worker"),
         force: false,
+        rebuild_agent: true,
         settings_key: None,
         cancel: None,
     };
@@ -398,6 +401,7 @@ async fn a_free_job_does_not_wait_for_a_long_one() {
         api: "unused".into(),
         machine: Machine::new(addr, "u", 22, None, "worker"),
         force: false,
+        rebuild_agent: true,
         settings_key: None,
         cancel: None,
     };

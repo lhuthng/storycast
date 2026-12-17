@@ -22,6 +22,11 @@ impl Inner {
     /// The retag body, shared by the direct op (which gates on
     fn retag_chapters(&mut self, scope: Option<Vec<u32>>, dry_run: bool) -> anyhow::Result<String> {
         let engine = self.settings.engine.clone();
+        if !bm_core::voices::retags(&engine) {
+            anyhow::bail!(
+                "retag is not available for {engine}: declare a sound beside the text instead"
+            );
+        }
         let mut chapters: Vec<u32> = Vec::new();
         let mut edits = 0u32;
         let mut files = 0u32;

@@ -172,11 +172,10 @@ preset-manager:
 #     arrives and the link fails on `std::filesystem`. Both env vars below are
 #     required — `ORT_LIB_LOCATION` alone is ignored.
 
-ORT_VERSION := 1.30.0
-# Pinned so the runtime is a verified artifact, not whatever the CDN serves
-# today. Verified a drop-in for the pip wheel's library: same binary, same
-# request, byte-identical wav.
-ORT_TARBALL_SHA256 := a5ed5a3cac51fbb2e90da632ae43d19212faaa20e76484e62bcb7c23ddb3b3fd
+ORT_VERSION := 1.31.0
+# Must match the `ort` crate's default API version (rc.15 needs API 31/1.31).
+# Pinned so the runtime is a verified artifact, not whatever the CDN serves.
+ORT_TARBALL_SHA256 := cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57
 ORT_URL := https://github.com/microsoft/onnxruntime/releases/download/v$(ORT_VERSION)/onnxruntime-linux-x64-$(ORT_VERSION).tgz
 # Absolute: `ort-sys` resolves this relative to the *crate* directory, not to
 # wherever make was invoked from, so a relative path fails with "Failed to read
@@ -191,7 +190,7 @@ TTS_BIN := $(BACKEND_DIR)/target/$(TTS_TARGET)/release/bm-tts
 # The engine -> feature fact lives in `voices::consts::EngineDecl::tts_features`
 # and `bm-inductor provision` reads the same one; override with
 # `make tts TTS_FEATURES="--features pocket"`.
-ACTIVE_ENGINE := $(shell python3 -c "import json,pathlib;r=pathlib.Path('.');p=r/'.bm'/'active-workspace';n=p.read_text().strip() if p.exists() else '';s=r/'workspaces'/n/'settings.json';print(json.load(s.open()).get('engine','') if s.exists() else '')" 2>/dev/null)
+ACTIVE_ENGINE := $(shell n=$$(cat .bm/active-workspace 2>/dev/null); s=workspaces/$$n/settings.json; [ -f "$$s" ] && sed -n 's/^[[:space:]]*"engine":[[:space:]]*"\([^"]*\)".*/\1/p' "$$s" | head -1)
 ifeq ($(ACTIVE_ENGINE),pocket)
 TTS_FEATURES ?= --features pocket
 else
@@ -202,11 +201,13 @@ endif
 
 runtime:
 	@mkdir -p "$(ORT_DIR)"
-	@if [ -e "$(ORT_DIR)/libonnxruntime.so" ] && [ -e "$(ORT_DIR)/libonnxruntime.so.1" ]; then \
+	@if [ -e "$(ORT_DIR)/libonnxruntime.so.$(ORT_VERSION)" ] && [ -e "$(ORT_DIR)/libonnxruntime.so" ] && [ -e "$(ORT_DIR)/libonnxruntime.so.1" ]; then \
 		echo "onnxruntime $(ORT_VERSION) already staged in $(ORT_DIR)"; \
 	else \
 		set -e; \
 		echo "fetching onnxruntime $(ORT_VERSION)"; \
+		rm -rf "$(ORT_DIR)"; \
+		mkdir -p "$(ORT_DIR)"; \
 		cd "$(ORT_DIR)"; \
 		curl -fsSL -o ort.tgz "$(ORT_URL)"; \
 		echo "$(ORT_TARBALL_SHA256)  ort.tgz" | shasum -a 256 -c -; \

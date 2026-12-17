@@ -22,6 +22,10 @@ pub(crate) fn s(v: impl ToString) -> String {
 /// The edge fade every spoken slot gets: a line must not begin or end on a hard
 pub const FADE_S: f64 = 0.1;
 
+const VOICE_FRAME_S: f64 = 0.02;
+const VOICE_GATE_DB: f64 = -45.0;
+const PEAK_CEILING: f64 = 0.98;
+
 /// `sox`, the second audio engine the merge shells out to. A voice treatment
 fn sox(args: &[String]) -> Result<()> {
     let out = Command::new("sox")
@@ -72,16 +76,88 @@ fn fade_edges(raw: &Path, out: &Path, span_len: f64) -> Result<()> {
     ])
 }
 
+fn speech_level(wav: &crate::assemble::Wav) -> Option<(f64, f64)> {
+    if wav.bits != 16 || wav.data.len() < 2 {
+        return None;
+    }
+    let channels = wav.channels.max(1) as usize;
+    let frame_bytes = channels * 2;
+    let frames = wav.data.len() / frame_bytes;
+    if frames == 0 {
+        return None;
+    }
+    let block_frames = ((wav.sample_rate as f64 * VOICE_FRAME_S).round() as usize).max(1);
+    let gate = 10f64.powf(VOICE_GATE_DB / 20.0);
+    let gate_power = gate * gate;
+    let mut peak = 0f64;
+    let mut active_energy = 0f64;
+    let mut active_samples = 0usize;
+    let mut start = 0usize;
+    while start < frames {
+        let end = (start + block_frames).min(frames);
+        let mut energy = 0f64;
+        let mut samples = 0usize;
+        for frame in start..end {
+            let offset = frame * frame_bytes;
+            for channel in 0..channels {
+                let at = offset + channel * 2;
+                let sample = i16::from_le_bytes([wav.data[at], wav.data[at + 1]]) as f64 / 32768.0;
+                peak = peak.max(sample.abs());
+                energy += sample * sample;
+                samples += 1;
+            }
+        }
+        if energy / samples as f64 >= gate_power {
+            active_energy += energy;
+            active_samples += samples;
+        }
+        start = end;
+    }
+    if active_samples == 0 || active_energy <= 0.0 {
+        return None;
+    }
+    let rms = (active_energy / active_samples as f64).sqrt();
+    Some((20.0 * rms.log10(), peak))
+}
+
+pub(crate) fn range_gain_db(level_db: f64, peak: f64, range: &VoiceRange) -> f64 {
+    let (lo, hi) = range.bounds();
+    let wanted = if level_db < lo {
+        lo - level_db
+    } else if level_db > hi {
+        hi - level_db
+    } else {
+        return 0.0;
+    };
+    if wanted <= 0.0 {
+        return wanted;
+    }
+    if peak <= 0.0 {
+        return 0.0;
+    }
+    let headroom = 20.0 * (PEAK_CEILING / peak).log10();
+    wanted.min(headroom.max(0.0))
+}
+
+pub(crate) fn voice_gain_db(path: &Path, range: &VoiceRange) -> Result<f64> {
+    let wav = crate::assemble::read_wav(path)?;
+    let Some((level_db, peak)) = speech_level(&wav) else {
+        return Ok(0.0);
+    };
+    Ok(range_gain_db(level_db, peak, range))
+}
+
 /// The whole voice track: every slot's piece treated and placed at its own
 pub(crate) fn build_voice_track(
     voice_wav: &Path,
     slots: &[Slot],
     spans: &[Span],
     presets: &BTreeMap<String, VoiceFx>,
+    range: &VoiceRange,
     total: f64,
     work: &Path,
 ) -> Result<PathBuf> {
-    let pieces: Vec<(PathBuf, f64)> = crate::util::parallel_map(slots, |n, slot| {
+    let pieces: Vec<(PathBuf, f64, f64)> = crate::util::parallel_map(slots, |n, slot| {
         let len = (slot.end - slot.start).max(0.0);
         if len <= 0.0 {
             return Ok(None);
@@ -117,7 +193,8 @@ pub(crate) fn build_voice_track(
             }
             None => fade_edges(&raw, &p, span_len)?,
         }
-        Ok(Some((p, slot.start)))
+        let gain_db = voice_gain_db(&p, range)?;
+        Ok(Some((p, slot.start, gain_db)))
     })?
     .into_iter()
     .flatten()
@@ -263,7 +340,7 @@ fn apply_voice_fx(
 }
 
 /// Sum the slot pieces at their absolute offsets, then pad the whole track out
-fn place_voice(pieces: &[(PathBuf, f64)], out: &Path, total: f64) -> Result<()> {
+fn place_voice(pieces: &[(PathBuf, f64, f64)], out: &Path, total: f64) -> Result<()> {
     if pieces.is_empty() {
         return ffmpeg(&[
             "-y".into(),
@@ -281,14 +358,20 @@ fn place_voice(pieces: &[(PathBuf, f64)], out: &Path, total: f64) -> Result<()> 
         ]);
     }
     let mut args: Vec<String> = vec!["-y".into(), "-loglevel".into(), "error".into()];
-    for (p, _) in pieces {
+    for (p, _, _) in pieces {
         args.push("-i".into());
         args.push(s(p.display()));
     }
     let mut graph = String::new();
-    for (i, (_, start)) in pieces.iter().enumerate() {
+    for (i, (_, start, gain_db)) in pieces.iter().enumerate() {
         let ms = (start * 1000.0).round().max(0.0) as i64;
-        graph.push_str(&format!("[{i}:a]adelay={ms}[p{i}];"));
+        let trim = if gain_db.abs() < 1e-6 {
+            String::new()
+        } else {
+            let gain = 10f64.powf(gain_db / 20.0);
+            format!("volume={gain:.6},")
+        };
+        graph.push_str(&format!("[{i}:a]{trim}adelay={ms}[p{i}];"));
     }
     let labels: String = (0..pieces.len()).map(|i| format!("[p{i}]")).collect();
     if pieces.len() == 1 {

@@ -96,6 +96,8 @@ pub(crate) async fn run_offer(
             };
             // The backend name travels in `offer.analyzer`; what it runs
             let mut digest_settings = settings.with_analyzer_settings(&offer.analyzer_settings);
+            // The offer's engine is authoritative, just like its adapter.
+            digest_settings.engine = offer.engine.clone();
             // The id rides the offer; the overlay carries model, endpoint and
             digest_settings.analyzer = analyzer.clone();
             // **The judge lives in the sidecar**, so a digest that will ask it
@@ -145,6 +147,10 @@ pub(crate) async fn run_offer(
                 return Err(anyhow::Error::new(PolicyRefusal(
                     "render skipped: this box's policy turns render off, so the TTS sidecar is not kept",
                 )));
+            }
+            let model = bm_core::model::worker_status_at(&layout.root, &offer.engine);
+            if model.blocked() {
+                anyhow::bail!("{}: {}", bm_core::model::REFUSAL_MARKER, model.headline());
             }
             // The memory guard, and this is the only place it can safely run:
             sidecar.recycle_if_over_budget().await;

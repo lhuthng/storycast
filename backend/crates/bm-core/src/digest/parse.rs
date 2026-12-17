@@ -3,6 +3,7 @@ use super::gate::validate_source_alignment;
 use super::json::parse_json_repaired;
 use super::json::strip_fences;
 use super::manual::Vocabulary;
+use super::prepare::has_thought_mark;
 use super::prompts::PreparedChapter;
 use super::prompts::PreparedEvent;
 use super::run::Complaint;
@@ -42,6 +43,13 @@ pub(crate) fn merge_rounds(context: &Value, script: &Value) -> Value {
 
 /// The one reserved speaker name for a person the source never names.
 pub(crate) const ANONYMOUS_SPEAKER: &str = "Anonymous";
+
+/// The one reserved speaker name for game-system status readouts.
+pub(crate) const SYSTEM_SPEAKER: &str = "System";
+
+pub(crate) fn is_system_speaker(speaker: &str) -> bool {
+    speaker == SYSTEM_SPEAKER
+}
 
 pub(crate) fn is_anonymous_speaker(speaker: &str) -> bool {
     if speaker == ANONYMOUS_SPEAKER {
@@ -140,6 +148,8 @@ fn normalize_attribution_metadata(
         let resolved = resolve_speaker(bible, owner);
         if !is_anonymous_speaker(owner)
             && !is_anonymous_speaker(&resolved)
+            && !is_system_speaker(owner)
+            && !is_system_speaker(&resolved)
             && resolved != "Narrator"
             && canon::is_descriptive_epithet(form)
             && !canon::named_in_source(&source, &resolved, bible, &raw_mentions)
@@ -159,12 +169,17 @@ fn normalize_attribution_metadata(
         candidates.extend(speakers.values().filter_map(Value::as_str).map(str::trim));
     }
     for name in candidates {
-        if name.is_empty() || name == "Narrator" || is_anonymous_speaker(name) {
+        if name.is_empty()
+            || name == "Narrator"
+            || is_anonymous_speaker(name)
+            || is_system_speaker(name)
+        {
             continue;
         }
         let resolved = resolve_speaker(bible, name);
         if resolved == "Narrator"
             || is_anonymous_speaker(&resolved)
+            || is_system_speaker(&resolved)
             || canon::named_in_source(&source, &resolved, bible, &raw_mentions)
         {
             continue;
@@ -206,7 +221,9 @@ fn normalize_attribution_metadata(
             .get("name")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|name| !name.is_empty() && !is_anonymous_speaker(name))
+            .filter(|name| {
+                !name.is_empty() && !is_anonymous_speaker(name) && !is_system_speaker(name)
+            })
             .map(str::to_string)
         else {
             continue;
@@ -273,6 +290,7 @@ fn normalize_attribution_metadata(
     for name in roster.clone() {
         if name == "Narrator"
             || is_anonymous_speaker(&name)
+            || is_system_speaker(&name)
             || known_bible_name(&name)
             || new_names.contains(&name)
         {
@@ -293,6 +311,9 @@ fn normalize_attribution_metadata(
     }
 
     let known_owner = |owner: &str| {
+        if is_system_speaker(owner) {
+            return false;
+        }
         owner == "Narrator"
             || roster.iter().any(|name| name == owner)
             || known_bible_name(owner)
@@ -359,6 +380,183 @@ fn normalize_attribution_metadata(
 /// `split` says the answer is for one part of a chapter staged in windows,
 pub(crate) const EXCERPT_CHARS: usize = 600;
 
+/// Validate the optional `thoughts` map: narration event id -> thinker.
+fn thought_nominations(
+    data: &Value,
+    prepared: &PreparedChapter,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let Some(raw) = data.get("thoughts") else {
+        return Ok(BTreeMap::new());
+    };
+    if raw.is_null() {
+        return Ok(BTreeMap::new());
+    }
+    let map = raw.as_object().ok_or_else(|| {
+        anyhow::anyhow!("attribution `thoughts` must be an object mapping source id to thinker")
+    })?;
+    let not_speech = not_speech_ids(data)?;
+    let mut out = BTreeMap::new();
+    for (id, value) in map {
+        let thinker = value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "attribution `thoughts[{id:?}]` must be a non-empty canonical character name"
+                )
+            })?;
+        let event = prepared
+            .events
+            .iter()
+            .find(|e| &e.id == id)
+            .ok_or_else(|| {
+                anyhow::anyhow!("attribution `thoughts` names unknown source id {id:?}")
+            })?;
+        if event.kind != "narration" {
+            return Err(anyhow::anyhow!(
+                "source {id:?} is {} — `thoughts` may nominate only a narration event; \
+                 dialogue, thought and system events are already classified",
+                event.kind
+            ));
+        }
+        if not_speech.contains(id) {
+            return Err(anyhow::anyhow!(
+                "source {id:?} is listed in `not_speech` as narration and cannot also be a thought"
+            ));
+        }
+        if event
+            .text
+            .chars()
+            .any(|c| matches!(c, '"' | '“' | '”' | '「' | '」' | '『' | '』'))
+        {
+            return Err(anyhow::anyhow!(
+                "source {id:?} contains quote marks — nominate only an unquoted thought \
+                 paragraph, not a span with dialogue or quoted terms"
+            ));
+        }
+        if !has_thought_mark(&event.text) {
+            return Err(anyhow::anyhow!(
+                "source {id:?} does not open with a dash or ellipsis ({:?}); `thoughts` may \
+                 nominate only a standalone thought or reaction paragraph that opens with a dash \
+                 or ellipsis (optionally inside parentheses) — first-person narration stays with \
+                 the Narrator",
+                crate::util::head_chars(&event.text, 60)
+            ));
+        }
+        if thinker == "Narrator" || is_system_speaker(thinker) {
+            return Err(anyhow::anyhow!(
+                "source {id:?} is nominated as a thought but its thinker is {thinker:?} — \
+                 name the character thinking it"
+            ));
+        }
+        out.insert(id.clone(), thinker.to_string());
+    }
+    let narration = prepared
+        .events
+        .iter()
+        .filter(|e| e.kind == "narration")
+        .count();
+    if out.len() >= 3 && out.len() * 5 >= narration {
+        return Err(anyhow::anyhow!(
+            "attribution `thoughts` nominates {} of {narration} narration events — too many \
+             paragraphs for the thought lane; nominate only the clear standalone thoughts",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Merge validated nominations into `speakers` so the normal attribution
+/// checks see one map, and record the normalized `thoughts` object.
+fn merge_thought_nominations(
+    data: &mut Value,
+    nominations: &BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    if nominations.is_empty() {
+        return Ok(());
+    }
+    let Some(object) = data.as_object_mut() else {
+        return Err(anyhow::anyhow!("attribution is not a JSON object"));
+    };
+    let speakers = object.entry("speakers").or_insert_with(|| json!({}));
+    let speakers = speakers
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("attribution `speakers` must be an object"))?;
+    for (id, thinker) in nominations {
+        if let Some(existing) = speakers.get(id) {
+            let existing = existing
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("source {id:?} has an empty speaker"))?;
+            if existing != thinker {
+                return Err(anyhow::anyhow!(
+                    "source {id:?} is nominated in `thoughts` as {thinker:?} but listed in \
+                     `speakers` as {existing:?} — name one thinker"
+                ));
+            }
+        } else {
+            speakers.insert(id.clone(), json!(thinker));
+        }
+    }
+    object.insert("thoughts".into(), json!(nominations));
+    Ok(())
+}
+
+/// Make the validated attribution thoughts visible to staging: the events the
+/// model nominated become `thought` kinds, and the prompt JSON is rebuilt to
+/// match.
+pub(crate) fn apply_thought_nominations(
+    prepared: &mut PreparedChapter,
+    context: &Value,
+) -> Result<()> {
+    let Some(raw) = context.get("thoughts") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+    let map = raw
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("attribution `thoughts` must be an object"))?;
+    if map.is_empty() {
+        return Ok(());
+    }
+    for (id, thinker) in map {
+        let thinker = thinker
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("thought {id:?} has no thinker"))?;
+        if thinker == "Narrator" || is_system_speaker(thinker) {
+            return Err(anyhow::anyhow!(
+                "source {id:?} is nominated as a thought but its thinker is {thinker:?}"
+            ));
+        }
+        let event = prepared
+            .events
+            .iter_mut()
+            .find(|e| &e.id == id)
+            .ok_or_else(|| anyhow::anyhow!("thought {id:?} is not a source event"))?;
+        if event.kind == "narration" {
+            event.kind = "thought".into();
+        } else if event.kind != "thought" {
+            return Err(anyhow::anyhow!(
+                "source {id:?} is {} and cannot become a thought",
+                event.kind
+            ));
+        }
+    }
+    let value: Vec<Value> = prepared
+        .events
+        .iter()
+        .map(|e| json!({"id": e.id, "kind": e.kind, "text": e.text}))
+        .collect();
+    prepared.prompt_json = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "[]".into());
+    Ok(())
+}
+
 pub(crate) fn parse_attribution(
     raw: &str,
     bible: &Value,
@@ -384,18 +582,40 @@ pub(crate) fn parse_attribution_gated(
     let mut data = parse_json_repaired(cleaned)
         .with_context(|| "attribution is not valid JSON".to_string())
         .map_err(mine)?;
+    let mut nominations = thought_nominations(&data, prepared).map_err(mine)?;
+    merge_thought_nominations(&mut data, &nominations).map_err(mine)?;
     let undescribed = normalize_attribution_metadata(&mut data, bible, prepared);
+    if !nominations.is_empty() {
+        for (id, slot) in nominations.iter_mut() {
+            if let Some(who) = data
+                .get("speakers")
+                .and_then(|s| s.get(id))
+                .and_then(Value::as_str)
+            {
+                *slot = who.trim().to_string();
+            }
+        }
+        data["thoughts"] = json!(nominations);
+    }
     if !tolerate && !undescribed.is_empty() {
         return Err(mine(anyhow::anyhow!(
             "roster names {undescribed:?} have no new_characters entry — describe each (name, \
              personality, and a voice_hint head) or drop it from roster"
         )));
     }
+    // The validated map is written back with the narration rows the preparer
+    // names; nominated thoughts take their thinker from `thoughts`.
+    let mut effective = prepared.clone();
+    for id in nominations.keys() {
+        if let Some(event) = effective.events.iter_mut().find(|e| &e.id == id) {
+            event.kind = "thought".into();
+        }
+    }
     // Unambiguous aliases are corrected here, before a single check runs, and
     for fix in canonicalize_aliases(&mut data, bible) {
         eprintln!("attribution alias corrected: {fix}");
     }
-    for fix in complete_roster(&mut data, bible, prepared) {
+    for fix in complete_roster(&mut data, bible, &effective) {
         eprintln!("attribution roster completed: {fix}");
     }
     // The excerpt is a **soft** field: absent, blank, or over-long is
@@ -410,9 +630,24 @@ pub(crate) fn parse_attribution_gated(
     if split {
         take_summary(&data).map_err(mine)?;
     }
-    // The validated map is written back with the narration rows the preparer
-    let speakers = validate_attributions(&data, bible, prepared).map_err(mine)?;
+    let speakers = validate_attributions(&data, bible, &effective).map_err(mine)?;
     data["speakers"] = json!(speakers);
+    let Some(object) = data.as_object_mut() else {
+        return Err(mine(anyhow::anyhow!("attribution is not a JSON object")));
+    };
+    if nominations.is_empty() {
+        object.remove("thoughts");
+    } else {
+        let mut thoughts = serde_json::Map::new();
+        for id in nominations.keys() {
+            let who = speakers
+                .get(id)
+                .cloned()
+                .ok_or_else(|| mine(anyhow::anyhow!("nominated thought {id:?} has no speaker")))?;
+            thoughts.insert(id.clone(), json!(who));
+        }
+        object.insert("thoughts".into(), Value::Object(thoughts));
+    }
     Ok(data)
 }
 
@@ -528,6 +763,7 @@ pub(crate) fn parse_staged_script(
     )
     .map_err(theirs)?;
     resolve_nonverbals(&mut data, &vocab.engine);
+    super::split::split_long_segments(&mut data, super::split::MAX_LINE_CHARS);
     lift_thought_stingers(&mut data, vocab.thought_stinger.as_deref());
     validate_script(&data, bible, context, &vocab.palette).map_err(mine)?;
     validate_inline_tags(&data, &vocab.engine).map_err(mine)?;

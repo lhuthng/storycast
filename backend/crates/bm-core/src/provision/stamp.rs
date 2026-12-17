@@ -31,9 +31,9 @@ impl ProvisionStamp {
         self.voices_hash == want.voices_hash
     }
 
-    /// Whether the worker's sources (prompts, requirements, casts, assets, and
+    /// Whether the worker's sources (prompts, casts, assets, and
     pub fn sources_in_sync(&self, want: &ProvisionStamp) -> bool {
-        self.sources_hash == want.sources_hash && self.agent_version == want.agent_version
+        self.sources_hash == want.sources_hash
     }
 
     /// Whether the Rust sidecar's artifacts still match ours.
@@ -80,8 +80,6 @@ pub fn compute_provision_stamp(
     let plan = super::sources::Sources::plan_for(layout, stages, pack)?;
     let sources_manifest = plan.manifest()?;
     let mut sources = Sha256::new();
-    sources.update(agent_version.as_bytes());
-    sources.update([0]);
     sources.update(super::sources::Sources::hash(&sources_manifest).as_bytes());
     sources.update([0]);
     // The Rust sidecar's *weights*, by directory signature rather than content:
@@ -95,10 +93,27 @@ pub fn compute_provision_stamp(
     tts.update(signature_of_dir_skipping(&models, &[VOICE_STORE]).as_bytes());
     tts.update([0]);
 
-    // The sidecar *binary*, by content, in a digest of its own.
+    // The sidecar binary, by content, in a digest of its own.
     let mut tts_bin = Sha256::new();
     let mut tts_bin_staged = false;
     for p in tts_bin_candidates(repo_root) {
+        let Ok(bytes) = std::fs::read(&p) else {
+            continue;
+        };
+        tts_bin_staged = true;
+        let rel = p
+            .strip_prefix(repo_root)
+            .unwrap_or(&p)
+            .display()
+            .to_string();
+        tts_bin.update(rel.as_bytes());
+        tts_bin.update([0]);
+        tts_bin.update(hex_digest(Sha256::digest(&bytes)).as_bytes());
+        tts_bin.update([0]);
+    }
+    // The runtime library rides the same push as the sidecar. Hash it too, or
+    // a runtime-only upgrade (ORT ABI bump) never redeploys to existing boxes.
+    for p in tts_runtime_candidates(repo_root) {
         let Ok(bytes) = std::fs::read(&p) else {
             continue;
         };
@@ -157,6 +172,37 @@ fn tts_bin_candidates(repo_root: &Path) -> Vec<std::path::PathBuf> {
     .into_iter()
     .map(|rel| repo_root.join(rel))
     .collect()
+}
+
+/// The staged ONNX Runtime libraries pushed beside the cross sidecar: regular
+/// files only, not the `libonnxruntime.so{,.1}` symlinks that point at them.
+fn tts_runtime_candidates(repo_root: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for rel in [
+        "backend/target/ort-linux-x64",
+        "backend/target/ort-linux-aarch64",
+    ] {
+        let Ok(entries) = std::fs::read_dir(repo_root.join(rel)) else {
+            continue;
+        };
+        let mut files: Vec<_> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("libonnxruntime.so"))
+            })
+            .filter(|p| {
+                std::fs::symlink_metadata(p)
+                    .map(|m| m.file_type().is_file())
+                    .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        out.extend(files);
+    }
+    out
 }
 
 /// Hex-encode a digest by hand: the repo takes no hex dependency for one call.

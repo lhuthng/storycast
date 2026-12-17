@@ -10,8 +10,27 @@ impl Layout {
         self.data().join("chapters")
     }
 
+    /// The outline's short key (`s02-05`), or `None` for a flat book.
+    pub fn chapter_key(&self, n: u32) -> Option<String> {
+        crate::outline::Outline::load(self)?
+            .chapter(n)
+            .map(|c| c.key.clone())
+    }
+
+    /// The chapter's file stem for data sidecars: `s02-05` when sectioned,
+    /// `ch05` for a flat book.
+    pub fn artifact_stem(&self, n: u32) -> String {
+        self.chapter_key(n).unwrap_or_else(|| format!("ch{n:02}"))
+    }
+
     pub fn chapter_txt(&self, n: u32) -> PathBuf {
-        self.chapters().join(format!("ch{n:02}.txt"))
+        self.chapters()
+            .join(format!("{}.txt", self.artifact_stem(n)))
+    }
+
+    /// The optional section tree: `data/outline.json`.
+    pub fn outline(&self) -> PathBuf {
+        self.data().join("outline.json")
     }
 
     /// The chapter index: the frozen `n -> url` mapping a crawl run works from.
@@ -34,13 +53,26 @@ impl Layout {
         self.work.join("crawl")
     }
 
-    /// The chapter's script: `data/script/NN.json`.
+    /// The chapter's script: `data/script/NN.json`, or `data/script/sNN-MM.json`.
     pub fn script(&self, n: u32) -> PathBuf {
-        self.script_dir().join(format!("{n:02}.json"))
+        let stem = self.chapter_key(n).unwrap_or_else(|| format!("{n:02}"));
+        self.script_dir().join(format!("{stem}.json"))
     }
 
     /// Every script in the workspace, in chapter order.
     pub fn scripts(&self) -> Vec<PathBuf> {
+        if let Some(outline) = crate::outline::Outline::load(self) {
+            let mut pairs: Vec<(u32, PathBuf)> = outline
+                .chapters
+                .keys()
+                .filter_map(|n| {
+                    let path = self.script(*n);
+                    path.is_file().then_some((*n, path))
+                })
+                .collect();
+            pairs.sort_by_key(|(n, _)| *n);
+            return pairs.into_iter().map(|(_, path)| path).collect();
+        }
         let mut out = chapter_files(&self.script_dir());
         out.sort_by_key(|p| chapter_of(p).unwrap_or(u32::MAX));
         out
@@ -48,6 +80,14 @@ impl Layout {
 
     /// Chapter numbers that have a script, ascending.
     pub fn script_chapters(&self) -> Vec<u32> {
+        if let Some(outline) = crate::outline::Outline::load(self) {
+            return outline
+                .chapters
+                .keys()
+                .copied()
+                .filter(|n| self.script(*n).is_file())
+                .collect();
+        }
         self.scripts()
             .iter()
             .filter_map(|p| chapter_of(p))
@@ -66,7 +106,8 @@ impl Layout {
 
     /// The recorded render plan: the single namer for a chapter's audio. See
     pub fn plan(&self, n: u32) -> PathBuf {
-        self.render_dir().join(format!("{n:02}.json"))
+        let stem = self.chapter_key(n).unwrap_or_else(|| format!("{n:02}"));
+        self.render_dir().join(format!("{stem}.json"))
     }
 
     /// The plans, one directory: `data/render/` — the sibling of
@@ -100,8 +141,9 @@ impl Layout {
 
     /// Per-chapter segment cache, keyed the same way.
     pub fn seg_dir(&self, engine: &str, n: u32) -> PathBuf {
+        let chapter = self.chapter_key(n).unwrap_or_else(|| format!("{n:02}"));
         self.audio().join(format!(
-            "segments-{}-{}-{n:02}",
+            "segments-{}-{}-{chapter}",
             self.adapter,
             engine_key(engine)
         ))
@@ -148,7 +190,10 @@ impl Layout {
         } else {
             None
         };
-        let raw = from_script.unwrap_or_else(|| {
+        let outline_title = crate::outline::Outline::load(self)
+            .and_then(|o| o.chapter(n).map(|c| c.title.trim().to_string()))
+            .filter(|t| !t.is_empty());
+        let raw = from_script.or(outline_title).unwrap_or_else(|| {
             let raw = std::fs::read_to_string(self.chapter_txt(n)).unwrap_or_default();
             let first = raw.lines().next().unwrap_or("").trim().to_string();
             match first.split_once(':') {
@@ -166,16 +211,24 @@ impl Layout {
             .collect();
         let title = squeeze_ws(&title);
         if title.is_empty() {
-            format!("Chapter {n}")
+            crate::outline::Outline::load(self)
+                .and_then(|o| o.chapter(n).map(|c| c.title.clone()))
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| format!("Chapter {n}"))
         } else {
             title
         }
     }
 
-    /// Final per-chapter deliverable: `output/Ch.N - Title.mp3`.
+    /// Final per-chapter deliverable: `output/Ch.N - Title.mp3`, or
+    /// `output/S02-05 - Title.mp3` when an outline gives the chapter a key.
     pub fn final_mp3(&self, n: u32) -> PathBuf {
+        let prefix = self
+            .chapter_key(n)
+            .map(|k| k.to_ascii_uppercase())
+            .unwrap_or_else(|| format!("Ch.{n}"));
         self.output()
-            .join(format!("Ch.{n} - {}.mp3", self.chapter_title(n)))
+            .join(format!("{prefix} - {}.mp3", self.chapter_title(n)))
     }
 
     /// Every deliverable the chapter may have left in `output/`: the mp3s and
@@ -183,7 +236,10 @@ impl Layout {
     /// mp3 or a `.cues.json` extension. A re-merge writes a new pair under the
     /// current title; the older ones are orphans the merge should take with it.
     pub fn chapter_outputs(&self, n: u32) -> Vec<PathBuf> {
-        let prefix = format!("Ch.{n} - ");
+        let prefix = self
+            .chapter_key(n)
+            .map(|key| format!("{} - ", key.to_ascii_uppercase()))
+            .unwrap_or_else(|| format!("Ch.{n} - "));
         let Ok(entries) = std::fs::read_dir(self.output()) else {
             return Vec::new();
         };

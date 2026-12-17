@@ -6,9 +6,22 @@ use super::sidecar::audio_result;
 use super::sidecar::sidecar_serving;
 use super::*;
 
+fn settings() -> bm_core::config::Settings {
+    bm_core::config::Settings {
+        engine: "vieneu".into(),
+        ..Default::default()
+    }
+}
+
+fn test_layout(dir: &std::path::Path) -> bm_core::Layout {
+    let mut layout = bm_core::Layout::new(dir);
+    layout.engine = "vieneu".into();
+    layout
+}
+
 fn scratch() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     layout.ensure().unwrap();
     std::fs::write(layout.bible(), r#"{"characters":[]}"#).unwrap();
     d
@@ -78,9 +91,9 @@ fn render_policy(enabled: bool) -> Vec<bm_proto::TaskPref> {
 #[tokio::test]
 async fn a_policy_edit_persists_and_leaves_delivery_to_the_dispatcher() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     let st: Shared = std::sync::Arc::new(tokio::sync::Mutex::new(
-        crate::state::Inner::distributing(layout, bm_core::config::Settings::default()),
+        crate::state::Inner::distributing(layout, settings()),
     ));
     {
         let mut inner = st.lock().await;
@@ -111,11 +124,11 @@ async fn a_policy_edit_persists_and_leaves_delivery_to_the_dispatcher() {
 #[test]
 fn an_offline_drop_takes_the_box_out_of_both_files() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     let m = Machine::new("192.168.2.9", "thang", 22, None, "worker");
     {
         let mut inner =
-            crate::state::Inner::distributing(layout.clone(), bm_core::config::Settings::default());
+            crate::state::Inner::distributing(layout.clone(), settings());
         inner.machines.insert(m.addr.clone(), m.clone());
         inner.save();
         let (bxo, _) = bm_core::provision::split_machine(&m, "box");
@@ -145,10 +158,10 @@ fn an_offline_drop_takes_the_box_out_of_both_files() {
 #[tokio::test]
 async fn the_claim_op_hands_the_voice_to_one_speaker_and_moves_the_rest() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     std::fs::write(layout.cast("vieneu"), r#"{"A":"Adam","B":"Adam"}"#).unwrap();
     let st: Shared = std::sync::Arc::new(tokio::sync::Mutex::new(
-        crate::state::Inner::distributing(layout.clone(), bm_core::config::Settings::default()),
+        crate::state::Inner::distributing(layout.clone(), settings()),
     ));
     let Json(res) = op(
         State(st.clone()),
@@ -174,7 +187,7 @@ async fn the_claim_op_hands_the_voice_to_one_speaker_and_moves_the_rest() {
 /// A plannable chapter: one run by A, so `0000_Adam.wav` is the whole
 fn one_run_layout() -> (tempfile::TempDir, bm_core::Layout) {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     std::fs::write(
         layout.script(1),
         r#"{"segments":[{"speaker":"A","text":"a full sentence for synthesis here"}]}"#,
@@ -213,7 +226,7 @@ async fn seg_put(
 fn segment_state(layout: &bm_core::Layout) -> Shared {
     std::sync::Arc::new(tokio::sync::Mutex::new(crate::state::Inner::distributing(
         layout.clone(),
-        bm_core::config::Settings::default(),
+        settings(),
     )))
 }
 
@@ -265,9 +278,9 @@ async fn put_segment_rejects_unknown_names_and_bad_sizes() {
 #[tokio::test]
 async fn register_and_heartbeat_flip_a_machine_online() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     let st: Shared = std::sync::Arc::new(tokio::sync::Mutex::new(
-        crate::state::Inner::distributing(layout, bm_core::config::Settings::default()),
+        crate::state::Inner::distributing(layout, settings()),
     ));
     register(
         State(st.clone()),
@@ -311,6 +324,7 @@ async fn register_and_heartbeat_flip_a_machine_online() {
             sidecar_keep: None,
             tts_threads: None,
             cores: None,
+            model: None,
         }),
     )
     .await;
@@ -326,7 +340,7 @@ async fn register_and_heartbeat_flip_a_machine_online() {
 async fn register_carries_the_registry_handle_to_the_panes() {
     // The hawk hunt, server side: provision logs the registry handle
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     bm_core::provision::save_box(
         &layout.machines(),
         &bm_core::provision::LinkedBox {
@@ -347,7 +361,7 @@ async fn register_carries_the_registry_handle_to_the_panes() {
     )
     .unwrap();
     let st: Shared = std::sync::Arc::new(tokio::sync::Mutex::new(
-        crate::state::Inner::distributing(layout, bm_core::config::Settings::default()),
+        crate::state::Inner::distributing(layout, settings()),
     ));
     register(
         State(st.clone()),
@@ -377,9 +391,9 @@ async fn dropping_a_machine_refuses_it_and_rebinding_undoes_that() {
     // *and* refuses its address, and only the add can lift that refusal —
     // otherwise a dropped box could never be brought back.
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     let st: Shared = std::sync::Arc::new(tokio::sync::Mutex::new(
-        crate::state::Inner::distributing(layout, bm_core::config::Settings::default()),
+        crate::state::Inner::distributing(layout, settings()),
     ));
     {
         let mut inner = st.lock().await;
@@ -422,9 +436,9 @@ async fn dropping_a_machine_refuses_it_and_rebinding_undoes_that() {
 async fn a_beating_worker_clears_a_stale_would_not_start_note() {
     // Provision's verdict outlives its launch: the worker did start
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     let st: Shared = std::sync::Arc::new(tokio::sync::Mutex::new(
-        crate::state::Inner::distributing(layout, bm_core::config::Settings::default()),
+        crate::state::Inner::distributing(layout, settings()),
     ));
     {
         let mut inner = st.lock().await;
@@ -458,6 +472,7 @@ async fn a_beating_worker_clears_a_stale_would_not_start_note() {
         sidecar_keep: None,
         tts_threads: None,
         cores: None,
+        model: None,
     };
     heartbeat(State(st.clone()), Json(beat())).await;
     {
@@ -487,10 +502,10 @@ async fn a_beating_worker_clears_a_stale_would_not_start_note() {
 #[tokio::test]
 async fn the_accepting_route_parks_a_box_and_the_park_outlives_a_restart() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     let machines_path = layout.machines();
     let st: Shared = std::sync::Arc::new(tokio::sync::Mutex::new(
-        crate::state::Inner::distributing(layout, bm_core::config::Settings::default()),
+        crate::state::Inner::distributing(layout, settings()),
     ));
     {
         let mut inner = st.lock().await;
@@ -546,9 +561,9 @@ async fn the_accepting_route_parks_a_box_and_the_park_outlives_a_restart() {
 #[tokio::test]
 async fn machine_state_route_updates_known_boxes_only() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     let st: Shared = std::sync::Arc::new(tokio::sync::Mutex::new(
-        crate::state::Inner::distributing(layout, bm_core::config::Settings::default()),
+        crate::state::Inner::distributing(layout, settings()),
     ));
     {
         let mut inner = st.lock().await;
@@ -594,7 +609,7 @@ async fn machine_state_route_updates_known_boxes_only() {
 #[tokio::test]
 async fn the_roster_handler_answers_the_books_speakers() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     std::fs::write(layout.cast("vieneu"), r#"{"A":"Đức Trí"}"#).unwrap();
     std::fs::write(
         layout.script(1),
@@ -616,7 +631,7 @@ async fn the_roster_handler_answers_the_books_speakers() {
 #[test]
 fn local_roster_reads_cast_and_speakers_from_disk() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     std::fs::write(layout.cast("vieneu"), r#"{"A":"Đức Trí"}"#).unwrap();
     std::fs::write(
         layout.script(1),
@@ -637,7 +652,7 @@ fn local_roster_reads_cast_and_speakers_from_disk() {
 #[test]
 fn offline_swap_applies_the_same_invalidation_as_live() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     std::fs::write(
         layout.script(1),
         r#"{"segments":[{"speaker":"A","text":"x"},{"speaker":"B","text":"z"}]}"#,
@@ -667,7 +682,7 @@ fn offline_swap_applies_the_same_invalidation_as_live() {
 #[tokio::test]
 async fn offline_remix_applies_the_same_invalidation_as_live() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     std::fs::create_dir_all(layout.output()).unwrap();
     std::fs::write(layout.final_mp3(1), b"old mix").unwrap();
     // A published merge implies a script existed: the design fingerprint is
@@ -702,7 +717,7 @@ async fn offline_remix_applies_the_same_invalidation_as_live() {
         (1.5, 0.5, 0.0, 0.25)
     );
     offline_remix_apply(
-        &bm_core::Layout::new(d.path()),
+        &test_layout(d.path()),
         Some(1.0),
         Some(1.0),
         Some(1.0),
@@ -742,7 +757,7 @@ fn tree(root: &std::path::Path) -> Vec<String> {
 fn a_rendered_sample_comes_back_as_bytes_and_leaves_no_file() {
     // The complaint this answers: auditioning wrote a clip per voice into
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     let before = tree(d.path());
 
     // A few bytes that are not valid UTF-8, to catch a lossy round trip.
@@ -912,10 +927,10 @@ fn dispatch_req(go: bool) -> Json<bm_proto::OpRequest> {
 #[tokio::test]
 async fn dispatch_holds_goes_and_refuses_to_invent_a_range() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     let st: Shared = std::sync::Arc::new(tokio::sync::Mutex::new(crate::state::Inner::new(
         layout,
-        bm_core::config::Settings::default(),
+        settings(),
     )));
 
     let Json(res) = op(State(st.clone()), dispatch_req(false)).await;
@@ -942,10 +957,10 @@ async fn dispatch_holds_goes_and_refuses_to_invent_a_range() {
 #[tokio::test]
 async fn dispatch_queues_the_remainder_of_the_range() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     let st: Shared = std::sync::Arc::new(tokio::sync::Mutex::new(crate::state::Inner::new(
         layout,
-        bm_core::config::Settings::default(),
+        settings(),
     )));
     {
         let mut inner = st.lock().await;
@@ -978,10 +993,10 @@ async fn dispatch_queues_the_remainder_of_the_range() {
 #[tokio::test]
 async fn translate_authors_the_range_that_go_measures() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     let st: Shared = std::sync::Arc::new(tokio::sync::Mutex::new(crate::state::Inner::new(
         layout,
-        bm_core::config::Settings::default(),
+        settings(),
     )));
     {
         // The saved run config says the whole book, and nothing is queued.
@@ -1017,10 +1032,10 @@ async fn translate_authors_the_range_that_go_measures() {
 async fn state_reports_dispatch_and_the_range() {
     use axum::response::IntoResponse;
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     let st: Shared = std::sync::Arc::new(tokio::sync::Mutex::new(crate::state::Inner::new(
         layout,
-        bm_core::config::Settings::default(),
+        settings(),
     )));
     {
         let mut inner = st.lock().await;
@@ -1046,7 +1061,7 @@ async fn state_reports_dispatch_and_the_range() {
 #[test]
 fn a_stale_roster_is_reloaded_rather_than_provisioned() {
     let d = scratch();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = test_layout(d.path());
     let store = layout.tts_voices();
     std::fs::create_dir_all(store.parent().unwrap()).unwrap();
     std::fs::write(
@@ -1080,4 +1095,87 @@ fn a_stale_roster_is_reloaded_rather_than_provisioned() {
         other.contains("internal error") && other.contains("500"),
         "{other}"
     );
+}
+
+#[tokio::test]
+async fn heartbeat_delivers_a_model_grant_only_while_the_worker_needs_one() {
+    use axum::response::IntoResponse;
+    let d = scratch();
+    let layout = test_layout(d.path());
+    let st: Shared = Arc::new(tokio::sync::Mutex::new({
+        let mut inner = Inner::new(layout, settings());
+        inner.workers.insert("w1".into(), "192.168.2.2".into());
+        inner.issue_model_grant_with("w1", "pocket", true).unwrap();
+        inner
+    }));
+    let beat = |state: bm_proto::ModelState| Heartbeat {
+        worker_id: "w1".into(),
+        addr: "192.168.2.2".into(),
+        task_id: None,
+        stage: None,
+        chapter: None,
+        progress: 0.0,
+        activity: "idle".into(),
+        eta_secs: None,
+        ts: bm_proto::now_secs(),
+        hostname: "box".into(),
+        alias: String::new(),
+        cpu_pct: None,
+        mem_pct: None,
+        mem_gb: None,
+        sidecars: None,
+        sidecar_gb: None,
+        capabilities: vec![],
+        sources_stages: Vec::new(),
+        voices_hash: None,
+        sidecar_keep: None,
+        tts_threads: None,
+        cores: None,
+        model: Some(bm_proto::ModelStatus::new("pocket", state)),
+    };
+    let resp = heartbeat(
+        State(st.clone()),
+        Json(beat(bm_proto::ModelState::NeedsGrant)),
+    )
+    .await
+    .into_response();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["model_grant"]["engine"], "pocket");
+
+    let resp = heartbeat(
+        State(st.clone()),
+        Json(beat(bm_proto::ModelState::Fetching)),
+    )
+    .await
+    .into_response();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        v.get("model_grant").is_none(),
+        "no grant while fetching: {v}"
+    );
+}
+
+#[tokio::test]
+async fn model_file_proxy_rejects_an_unknown_grant() {
+    let d = scratch();
+    let layout = test_layout(d.path());
+    let st: Shared = Arc::new(tokio::sync::Mutex::new(Inner::new(
+        layout,
+        settings(),
+    )));
+    let resp = model_file(
+        State(st),
+        axum::extract::Path((
+            "no-such-grant".to_string(),
+            "pocket.safetensors".to_string(),
+        )),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

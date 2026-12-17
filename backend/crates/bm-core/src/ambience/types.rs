@@ -138,6 +138,38 @@ impl Default for Duck {
     }
 }
 
+/// Loudness band for processed voice slots, in dBFS RMS.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+pub struct VoiceRange {
+    #[serde(default = "d_voice_min_db")]
+    pub min_db: f64,
+    #[serde(default = "d_voice_max_db")]
+    pub max_db: f64,
+}
+
+fn d_voice_min_db() -> f64 {
+    -24.0
+}
+
+fn d_voice_max_db() -> f64 {
+    -21.0
+}
+
+impl VoiceRange {
+    pub fn bounds(&self) -> (f64, f64) {
+        (self.min_db.min(self.max_db), self.min_db.max(self.max_db))
+    }
+}
+
+impl Default for VoiceRange {
+    fn default() -> Self {
+        VoiceRange {
+            min_db: d_voice_min_db(),
+            max_db: d_voice_max_db(),
+        }
+    }
+}
+
 /// How sparse the effect layer must be.
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
 pub struct EffectLayer {
@@ -401,6 +433,8 @@ pub struct SceneMap {
     pub reverb_presets: BTreeMap<String, VoiceFx>,
     #[serde(default)]
     pub duck: Duck,
+    #[serde(default)]
+    pub voice: VoiceRange,
     #[serde(default)]
     pub layers: Layers,
     #[serde(default)]

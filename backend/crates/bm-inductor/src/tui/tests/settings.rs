@@ -441,10 +441,33 @@ async fn cast_opens_only_from_the_command_line() {
 }
 
 #[tokio::test]
+async fn opening_the_picker_or_cast_refreshes_a_cached_roster() {
+    // A pack installed outside this TUI (a CLI `pack-install`) must show the
+    // next time either voice screen opens, not only in a fresh TUI process.
+    let http = reqwest::Client::new();
+    for (word, is_picker) in [("swap", true), ("cast", false)] {
+        let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
+        let mut app = App::new("http://127.0.0.1:8901");
+        app.roster = Some(roster_fixture());
+        app.screen = Screen::Text(TextPrompt::new(TextKind::Command, ":", "", word));
+        handle_key(&mut app, key(KeyCode::Enter), &http, &job_tx).await;
+        assert_eq!(matches!(app.screen, Screen::Pick(_)), is_picker, ":{word}");
+        let job = job_rx.try_recv().expect("opening must reload the roster");
+        assert!(
+            matches!(job.into_bare(), Job::LoadRoster { .. }),
+            ":{word} must refresh a cached roster"
+        );
+    }
+}
+
+#[tokio::test]
 async fn roster_job_shows_disk_first_without_contacting_anyone() {
     use std::time::Duration;
     let d = tempfile::tempdir().unwrap();
-    let layout = bm_core::Layout::new(d.path());
+    let layout = bm_core::Layout {
+        engine: "vieneu".into(),
+        ..bm_core::Layout::new(d.path())
+    };
     layout.ensure().unwrap();
     std::fs::write(layout.cast("vieneu"), r#"{"A":"Đức Trí"}"#).unwrap();
     let http = reqwest::Client::builder()
@@ -806,7 +829,10 @@ async fn a_finished_upload_offers_the_wipe_and_enter_sends_it() {
         }
         other => panic!("the push should offer the wipe, got {other:?}"),
     }
-    assert!(job_rx.try_recv().is_err(), "nothing dispatches before Enter");
+    assert!(
+        job_rx.try_recv().is_err(),
+        "nothing dispatches before Enter"
+    );
 
     handle_key(&mut app, key(KeyCode::Enter), &http, &job_tx).await;
     match job_rx.try_recv().map(Job::into_bare) {

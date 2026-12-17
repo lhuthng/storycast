@@ -1,11 +1,13 @@
 //! `bm-tts` — the sidecar's inference paths, without Python.
 //!
-//! Two engines behind one HTTP surface (see [`server`]):
+//! Three engines behind one HTTP surface (see [`server`]):
 //!
 //! * [`engine`] — VieNeu-TTS v3 Turbo: prompt build, prefill, the per-frame
 //!   loop.
 //! * [`pocket`] — Kyutai's Pocket TTS, ported from the community ONNX runtime
 //!   whose bundle the engine ships (`engines/pocket/`).
+//! * [`chatterbox`] — Resemble AI's Chatterbox Turbo ONNX graphs, with
+//!   workspace reference clips enrolled from the engine's `voices.json`.
 //!
 //! Plus the parts both share:
 //!
@@ -18,6 +20,7 @@
 //! have to know it is a path dependency.
 
 pub mod babble;
+pub mod chatterbox;
 pub mod codec;
 pub mod engine;
 pub mod f32le;

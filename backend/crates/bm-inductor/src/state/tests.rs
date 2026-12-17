@@ -7,22 +7,35 @@ use serde_json::Value;
 mod perf;
 mod reclaim;
 
+fn test_layout(dir: &std::path::Path) -> Layout {
+    let mut layout = Layout::new(dir);
+    layout.engine = "vieneu".into();
+    layout
+}
+
+fn test_settings() -> Settings {
+    Settings {
+        engine: "vieneu".into(),
+        ..Settings::default()
+    }
+}
+
 fn fixture() -> (tempfile::TempDir, Inner) {
     let d = tempfile::tempdir().unwrap();
-    let layout = Layout::new(d.path());
+    let layout = test_layout(d.path());
     layout.ensure().unwrap();
     std::fs::write(layout.bible(), r#"{"characters":[]}"#).unwrap();
-    let inner = Inner::distributing(layout, Settings::default());
+    let inner = Inner::distributing(layout, test_settings());
     (d, inner)
 }
 
 /// The same fixture, born the way a real process is: **held**.
 fn held_fixture() -> (tempfile::TempDir, Inner) {
     let d = tempfile::tempdir().unwrap();
-    let layout = Layout::new(d.path());
+    let layout = test_layout(d.path());
     layout.ensure().unwrap();
     std::fs::write(layout.bible(), r#"{\"characters\":[]}"#).unwrap();
-    let inner = Inner::new(layout, Settings::default());
+    let inner = Inner::new(layout, test_settings());
     (d, inner)
 }
 
@@ -125,7 +138,7 @@ fn ledger_splits_config_from_runtime_and_migrates_old_shape() {
     );
 
     // Idempotent: a second load over the migrated file changes nothing.
-    let mut again = Inner::distributing(layout.clone(), Settings::default());
+    let mut again = Inner::distributing(layout.clone(), test_settings());
     again.load_ledger();
     assert_eq!(again.machines.len(), 2);
     assert_eq!(
@@ -262,7 +275,7 @@ fn a_ledger_row_this_build_cannot_read_is_kept_not_dropped() {
     );
 
     // Reloading must not duplicate it: the preserved set is re-derived from
-    let mut again = Inner::distributing(inner.layout.clone(), Settings::default());
+    let mut again = Inner::distributing(inner.layout.clone(), test_settings());
     again.load_ledger();
     assert_eq!(
         again.unreadable_tasks.len(),
@@ -355,7 +368,7 @@ fn a_real_ledger_round_trips() {
     );
 
     // A second cycle must be stable: no growth, no loss.
-    let mut again = Inner::distributing(layout.clone(), Settings::default());
+    let mut again = Inner::distributing(layout.clone(), test_settings());
     again.load_ledger();
     again.save();
     let after2: Value = bm_core::read_json(&layout.ledger()).unwrap();
@@ -444,7 +457,7 @@ fn migration_holds_for_the_live_ledger() {
     let layout = Layout::new(dir.path());
     std::fs::create_dir_all(layout.bm_state()).unwrap();
     std::fs::write(layout.bm_state().join("ledger.json"), &raw).unwrap();
-    let mut inner = Inner::distributing(layout, Settings::default());
+    let mut inner = Inner::distributing(layout, test_settings());
     inner.load_ledger();
 
     assert_eq!(inner.tasks.len(), tasks_n, "no task lost");
@@ -771,7 +784,10 @@ fn a_delivered_chapter_is_not_rebuilt_when_its_files_are_gone() {
 
     // No files, no delivery record: reconcile asks for the merge again.
     inner.reconcile(ch, 1);
-    assert_eq!(inner.tasks[&format!("merge:{ch}")].state, TaskState::Pending);
+    assert_eq!(
+        inner.tasks[&format!("merge:{ch}")].state,
+        TaskState::Pending
+    );
 
     let mut t = Task::new(ch, Stage::Merge);
     t.state = TaskState::Done;
@@ -849,7 +865,10 @@ fn cache_off_drops_the_takes_after_the_merge() {
     std::fs::write(layout.final_mp3(8), vec![0u8; 2000]).unwrap();
 
     inner.complete(&completion("w1", "merge:8", true, "merge ch8 -> out.mp3"));
-    assert!(!dir.exists(), "takes are dropped once the chapter is merged");
+    assert!(
+        !dir.exists(),
+        "takes are dropped once the chapter is merged"
+    );
 }
 
 #[test]
@@ -2132,6 +2151,28 @@ fn retag_dry_run_reports_without_writing() {
 }
 
 #[test]
+fn offered_take_spec_carries_expression_directives() {
+    let (_d, mut inner) = fixture();
+    let layout = inner.layout.clone();
+    inner.settings.engine = "chatterbox".into();
+    std::fs::write(
+        layout.script(9),
+        serde_json::json!({"segments": [{"speaker": "A", "text": "Why did you come along too?!", "mood": "angry"}]})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        layout.cast("chatterbox"),
+        r#"{"A":"j-game/unnamed-19"}"#,
+    )
+    .unwrap();
+    let plan = inner.materialize_render_takes(9).expect("plannable");
+    assert_eq!(plan.takes[0].expression, vec!["[angry]"]);
+    let (unit, _, _) = inner.take_spec(9, Some(0)).expect("a spec per take");
+    assert_eq!(unit.expression, vec!["[angry]"]);
+}
+
+#[test]
 fn a_chapter_becomes_one_task_per_take_and_adopts_its_cache() {
     // The unit of render work is a **take**, not a chapter. A local edit
     let (_d, mut inner) = fixture();
@@ -3034,6 +3075,7 @@ fn busy_inner() -> (tempfile::TempDir, Inner) {
             sidecar_keep: None,
             tts_threads: None,
             cores: None,
+            model: None,
         },
     );
     (d, inner)
@@ -3287,6 +3329,7 @@ fn beat_on(worker: &str, task_id: &str, chapter: u32) -> bm_proto::Heartbeat {
         sidecar_keep: None,
         tts_threads: None,
         cores: None,
+        model: None,
     }
 }
 
@@ -3877,6 +3920,7 @@ fn reap_frees_dead_workers_tasks_but_not_after_a_reboot() {
             sidecar_keep: None,
             tts_threads: None,
             cores: None,
+            model: None,
         },
     );
     assert!(inner.reap().is_empty(), "live worker untouched");
@@ -4067,6 +4111,7 @@ fn requeue_orphans_frees_dead_workers_tasks_only() {
             sidecar_keep: None,
             tts_threads: None,
             cores: None,
+            model: None,
         },
     );
     let msg = inner.op_requeue_orphans();
@@ -4109,6 +4154,7 @@ fn live_beat(id: &str) -> bm_proto::Heartbeat {
         sidecar_keep: None,
         tts_threads: None,
         cores: None,
+        model: None,
     }
 }
 
@@ -4464,6 +4510,7 @@ fn the_index_closes_chapters_that_are_not_on_the_site() {
         bm_core::crawl::index::Chapter {
             url: None,
             title: "past the end of the book".into(),
+            section: String::new(),
             absent: true,
         },
     );
@@ -4485,6 +4532,7 @@ fn the_index_closes_chapters_that_are_not_on_the_site() {
         bm_core::crawl::index::Chapter {
             url: None,
             title: String::new(),
+            section: String::new(),
             absent: true,
         },
     );
@@ -7536,4 +7584,159 @@ fn remerge_takes_the_old_titled_outputs_and_the_cues_with_it() {
         "the old-titled cues go"
     );
     assert_eq!(inner.tasks["merge:5"].state, TaskState::Pending);
+}
+
+fn a_render_ready(inner: &mut Inner) {
+    let layout = inner.layout.clone();
+    std::fs::write(
+        layout.script(1),
+        r#"{"segments":[{"speaker":"A","text":"xin chào"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(layout.cast("vieneu"), r#"{"A":"Adam"}"#).unwrap();
+    for (stage, state) in [
+        (Stage::Crawl, TaskState::Done),
+        (Stage::Digest, TaskState::Done),
+    ] {
+        let mut t = Task::new(1, stage);
+        t.state = state;
+        inner.tasks.insert(format!("{stage}:1"), t);
+    }
+    inner.materialize_render_takes(1).expect("chapter plans");
+    inner.workers.insert("w".into(), "127.0.0.1".into());
+    inner.caps.insert(
+        "w".into(),
+        vec![
+            "crawl".into(),
+            "digest".into(),
+            "render".into(),
+            "render-segments".into(),
+            "merge".into(),
+        ],
+    );
+}
+
+#[test]
+fn renders_wait_for_a_model_ready_worker_but_legacy_beats_still_render() {
+    let cases = [
+        (None, true),
+        (Some(bm_proto::ModelStatus::ready("vieneu", None)), true),
+        (
+            Some(bm_proto::ModelStatus::new(
+                "vieneu",
+                bm_proto::ModelState::Missing,
+            )),
+            false,
+        ),
+        (
+            Some(bm_proto::ModelStatus::new(
+                "pocket",
+                bm_proto::ModelState::NeedsGrant,
+            )),
+            false,
+        ),
+    ];
+    for (model, expected) in cases {
+        let (_d, mut inner) = fixture();
+        a_render_ready(&mut inner);
+        let mut beat = live_beat("w");
+        beat.model = model.clone();
+        inner.beats.insert("w".into(), beat);
+        let got = inner.offer("w");
+        assert_eq!(
+            got.is_some(),
+            expected,
+            "model {model:?} should offer render = {expected}"
+        );
+    }
+}
+
+#[test]
+fn a_model_not_ready_render_failure_requeues_without_strikes() {
+    let (_d, mut inner) = fixture();
+    let mut t = Task::new_take(1, 0);
+    t.assigned_to = Some("w".into());
+    inner.tasks.insert(t.id(), t);
+    for _ in 0..4 {
+        {
+            let row = inner.tasks.get_mut("render:1:0").unwrap();
+            row.state = TaskState::Assigned;
+            row.assigned_to = Some("w".into());
+        }
+        let line = inner.complete(&completion(
+            "w",
+            "render:1:0",
+            false,
+            "render ch1 failed: model not ready: pocket model needs a grant",
+        ));
+        assert!(line.contains("requeued"), "{line}");
+        let row = &inner.tasks["render:1:0"];
+        assert_eq!(row.state, TaskState::Pending, "back in the queue");
+        assert_eq!(row.attempts, 0, "never a strike");
+    }
+}
+
+#[test]
+fn model_grants_are_scoped_to_one_worker_engine_and_file() {
+    let (_d, mut inner) = fixture();
+    inner.workers.insert("w".into(), "127.0.0.1".into());
+    let err = inner
+        .issue_model_grant_with("w", "pocket", false)
+        .unwrap_err();
+    assert!(err.contains("HF_TOKEN"), "{err}");
+    assert!(inner
+        .issue_model_grant_with("missing", "pocket", true)
+        .is_err());
+    assert!(inner.issue_model_grant_with("w", "vieneu", true).is_err());
+
+    let grant = inner.issue_model_grant_with("w", "pocket", true).unwrap();
+    assert_eq!(grant.engine, "pocket");
+    assert!(grant.expires_at > now_secs());
+    assert_eq!(
+        inner
+            .model_file_target(&grant.id, "pocket.safetensors")
+            .unwrap(),
+        "pocket"
+    );
+    assert!(inner.model_file_target(&grant.id, "tokenizer.json").is_ok());
+    assert!(inner.model_file_target(&grant.id, "voices.json").is_err());
+    assert!(inner
+        .model_file_target("no-such-id", "tokenizer.json")
+        .is_err());
+    assert_eq!(
+        inner.model_grant_for("w").map(|g| g.id),
+        Some(grant.id.clone())
+    );
+    assert_eq!(
+        inner
+            .issue_model_grant_with("w", "pocket", true)
+            .unwrap()
+            .id,
+        grant.id,
+        "an active grant is reused"
+    );
+
+    inner.model_grants[0].expires_at = 0;
+    assert!(inner
+        .model_file_target(&grant.id, "pocket.safetensors")
+        .is_err());
+    assert!(inner.model_grant_for("w").is_none());
+}
+
+#[test]
+fn go_withholds_render_when_no_worker_has_the_model() {
+    let (_d, mut inner) = held_fixture();
+    let mut b = live_beat("w");
+    b.model = Some(bm_proto::ModelStatus::new(
+        "pocket",
+        bm_proto::ModelState::NeedsLogin,
+    ));
+    inner.beats.insert("w".into(), b);
+    let line = inner.set_dispatch(true);
+    assert!(line.contains("render withheld"), "{line}");
+    assert!(line.contains("Hugging Face login"), "{line}");
+
+    inner.beats.get_mut("w").unwrap().model = Some(bm_proto::ModelStatus::ready("pocket", None));
+    let line = inner.set_dispatch(true);
+    assert!(!line.contains("render withheld"), "{line}");
 }

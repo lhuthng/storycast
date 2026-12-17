@@ -1,5 +1,31 @@
 use super::*;
 
+/// The name a person reads for a voice: its clone label when it has one,
+/// prefixed by the pack for pack ids; otherwise the id itself.
+pub(crate) fn voice_display(id: &str, label: &str) -> String {
+    if label.is_empty() {
+        return id.to_string();
+    }
+    match id.split_once('/') {
+        Some((pack, _)) => format!("{pack}/{label}"),
+        None => label.to_string(),
+    }
+}
+
+/// [`voice_display`] for a roster entry.
+pub(crate) fn display_name(v: &VoiceInfo) -> String {
+    voice_display(&v.name, &v.label)
+}
+
+/// The label a roster entry shows, falling back to the id when unknown.
+pub(crate) fn roster_label(app: &App, voice: &str) -> String {
+    app.roster
+        .as_ref()
+        .and_then(|r| r.voices.iter().find(|v| v.name == voice))
+        .map(display_name)
+        .unwrap_or_else(|| voice.to_string())
+}
+
 /// The group heading a voice is filed under: its tags, sorted and
 fn tag_group(tags: &[String]) -> String {
     let mut t: Vec<&str> = tags.iter().map(String::as_str).collect();
@@ -64,6 +90,7 @@ pub(crate) fn filtered_voices(app: &App, filter: &str) -> Vec<VoiceRow> {
     let mut groups: BTreeMap<String, Vec<(Vec<String>, VoiceInfo)>> = BTreeMap::new();
     for v in r.voices.iter().filter(|v| {
         matches(filter, &v.name)
+            || matches(filter, &v.label)
             || matches(filter, &v.gender)
             || matches(filter, &v.accent)
             || matches(filter, &v.style)
@@ -85,15 +112,14 @@ pub(crate) fn filtered_voices(app: &App, filter: &str) -> Vec<VoiceRow> {
         };
         if tags.is_empty() {
             voices.sort_by(|a, b| {
-                fold(&a.1.name)
-                    .cmp(&fold(&b.1.name))
-                    .then_with(|| a.1.name.cmp(&b.1.name))
+                let (an, bn) = (display_name(&a.1), display_name(&b.1));
+                fold(&an).cmp(&fold(&bn)).then_with(|| an.cmp(&bn))
             });
         } else {
             voices.sort_by(|a, b| {
                 a.0.len()
                     .cmp(&b.0.len())
-                    .then_with(|| a.1.name.cmp(&b.1.name))
+                    .then_with(|| display_name(&a.1).cmp(&display_name(&b.1)))
             });
         }
         out.push(VoiceRow::Group {

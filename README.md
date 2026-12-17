@@ -14,7 +14,7 @@ one language.
 
 ## Run it
 
-Prerequisites: Rust, ffmpeg, sox, Python 3.
+Prerequisites: Rust, ffmpeg, sox. Python 3 is used only by maintainer scripts under `tools/`; the app itself is pure Rust.
 
 ```bash
 git clone lhuthng/storycast.git && cd storycast

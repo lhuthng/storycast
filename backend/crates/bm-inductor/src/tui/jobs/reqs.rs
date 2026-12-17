@@ -57,6 +57,9 @@ pub(crate) enum Job {
         api: String,
         machine: Machine,
         force: bool,
+        /// False for a `:B` catch-up: reuse the staged agent instead of
+        /// rebuilding a stale one.
+        rebuild_agent: bool,
         settings_key: Option<String>,
         cancel: Option<Arc<AtomicBool>>,
     },

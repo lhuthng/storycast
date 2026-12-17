@@ -21,6 +21,15 @@ impl Inner {
             .unwrap_or(&self.settings.profile)
     }
 
+    /// A render needs the engine model on that box. Legacy beats with no
+    /// model field (older agents) keep their old eligibility.
+    fn model_ready_for_render(&self, worker_id: &str) -> bool {
+        match self.beats.get(worker_id).and_then(|b| b.model.as_ref()) {
+            None => true,
+            Some(m) => m.state.is_ready(),
+        }
+    }
+
     /// The box speaks what local speaks: its beat's voice-store hash matches
     /// this checkout's. Unknown either side is "no opinion", as before: a box
     /// mid-sync waits for render, it is not starved of every other stage.
@@ -115,6 +124,9 @@ impl Inner {
             // an add lands here first and on the box a sync later: render
             // waits for the box's hash to match, every other stage proceeds.
             if stage == Stage::Render && !self.voices_in_sync(worker_id) {
+                continue;
+            }
+            if stage == Stage::Render && !self.model_ready_for_render(worker_id) {
                 continue;
             }
             let shelved = self.shelved_chapters();

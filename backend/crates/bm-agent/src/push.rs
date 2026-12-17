@@ -113,6 +113,7 @@ pub(crate) fn router(push: Arc<Push>) -> Router {
         .route("/unit", get(unit))
         .route("/segment", put(put_segment))
         .route("/sidecar-policy", post(sidecar_policy))
+        .route("/model-grant", post(model_grant))
         .route("/shutdown", post(shutdown))
         .layer(DefaultBodyLimit::max(TAKE_PUSH_MAX))
         .with_state(push)
@@ -137,6 +138,22 @@ async fn status(
     Ok(Json(heartbeat_now(
         &p, &push.who, &mut probe, keep, threads,
     )))
+}
+
+/// `POST /model-grant` — accept a short-lived download grant from the host.
+async fn model_grant(
+    State(push): State<Arc<Push>>,
+    headers: HeaderMap,
+    Json(grant): Json<bm_proto::ModelGrant>,
+) -> Response {
+    if let Err(e) = check(&headers, &push.token) {
+        return e.into_response();
+    }
+    push.touch();
+    if let Ok(mut p) = push.shared.lock() {
+        p.model_grant = Some(grant.clone());
+    }
+    Json(serde_json::json!({"ok": true, "engine": grant.engine})).into_response()
 }
 
 /// `Authorization: Bearer <token>`, compared without short-circuiting.

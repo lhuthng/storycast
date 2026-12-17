@@ -538,6 +538,7 @@ async fn current_word_while_disconnected_reads_the_local_cache() {
     let http = reqwest::Client::new();
     let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
     let (_dir, layout) = local_cache_layout();
+    make_model_ready(&layout);
     let mut app = audition_app();
     app.conn = Conn::Down("inductor down".into());
     app.layout = layout.clone();

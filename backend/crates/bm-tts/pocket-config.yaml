@@ -1,9 +1,9 @@
-# Architecture contract for the Pocket TTS checkpoint `b6369a24`.
+# Architecture contract for the official Pocket TTS English 2026-10 checkpoint.
 #
-# Taken from the `pocket-tts` crate's own `config/b6369a24.yaml`. The two paths
-# are the only things that differ: upstream points them at the Hugging Face hub
-# (`kyutai/pocket-tts`, a gated repo), and `Pocket::load` rewrites them to
-# absolute local paths so a render needs no network and no HF token.
+# Taken from Kyutai's `english_2026-10.yaml`. The two paths are the only things
+# that differ: upstream points them at the Hugging Face hub (`kyutai/pocket-tts`,
+# a gated repo), and `Pocket::load` rewrites them to absolute local paths so a
+# render needs no network and no HF token.
 #
 # `__WEIGHTS__` and `__TOKENIZER__` are substituted by `pocket::load_model`.
 #
@@ -15,6 +15,7 @@ weights_path: __WEIGHTS__
 weights_path_without_voice_cloning: __WEIGHTS__
 
 flow_lm:
+  insert_bos_before_voice: true
   dtype: float32
   flow:
     depth: 6
@@ -28,12 +29,14 @@ flow_lm:
   lookup_table:
     dim: 1024
     n_bins: 4000
-    tokenizer: sentencepiece
+    tokenizer: tokenizers
     tokenizer_path: __TOKENIZER__
 
 mimi:
   dtype: float32
   sample_rate: 24000
+  inner_dim: 32
+  outer_dim: 512
   channels: 1
   frame_rate: 12.5
   seanet:

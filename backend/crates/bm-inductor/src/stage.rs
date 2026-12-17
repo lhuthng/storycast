@@ -129,7 +129,7 @@ fn build_tts_binary(cand: &std::path::Path, layout: &Layout) -> anyhow::Result<(
         "bm-tts",
     ]);
     // The engine's own cargo features, or the sidecar is built for the wrong
-    let engine = bm_core::config::Settings::load(&layout.settings()).engine;
+    let engine = crate::settings_for(layout).engine;
     let features: Vec<&str> = bm_core::voices::tts_features(engine.trim())
         .unwrap_or(&[])
         .to_vec();
@@ -217,6 +217,25 @@ pub(crate) fn agent_binary_for(
             Err(staged)
         }
     }
+}
+
+/// The agent binary already on disk, without rebuilding a stale one.
+/// The flag says whether it is fresh against the agent sources.
+/// Falls back to a build only when nothing is staged yet.
+pub(crate) fn agent_binary_on_disk(
+    os: &str,
+    arch: &str,
+    layout: &Layout,
+) -> anyhow::Result<(std::path::PathBuf, bool)> {
+    if let Ok(fresh) = agent_binary_staged(os, arch, layout) {
+        return Ok((fresh, true));
+    }
+    for cand in agent_candidates(os, arch, layout) {
+        if cand.is_file() {
+            return Ok((cand, false));
+        }
+    }
+    Ok((agent_binary_for(os, arch, layout)?, true))
 }
 
 /// The pick among binaries already on disk. Platform-pure, no side effects

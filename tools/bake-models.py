@@ -230,6 +230,9 @@ def main() -> int:
         if dst.parent != out:
             dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+        # The Hub cache keeps blobs read-only and copy2 keeps the mode, so the
+        # next bake would fail writing over its own output.
+        dst.chmod(0o644)
         size = dst.stat().st_size
         if name in DERIVED:
             # Copied, so the sidecar can load it — never recorded. See DERIVED.

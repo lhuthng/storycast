@@ -14,5 +14,13 @@
     "adapter": "jnovel-en-US",
     "engine": "pocket",
     "crawler": { "type": "custom" }
+  },
+  "fantasy-isekai": {
+    "label": "Fantasy Isekai (en) — standard isekai packs, Chatterbox, English prompts",
+    "pack": "isekai",
+    "pack_deps": ["common", "isekai", "weapons", "arcane"],
+    "adapter": "fantasy-isekai-en-US",
+    "engine": "chatterbox",
+    "crawler": { "type": "known", "file": "re-library.com" }
   }
 }

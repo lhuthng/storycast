@@ -90,7 +90,7 @@ version = "0.17"
 version = "0.2"
 
 [dependencies.ort]
-version = "2.0.0-rc.14"
+version = "=2.0.0-rc.15"
 features = ["half"]
 
 [dependencies.reqwest]

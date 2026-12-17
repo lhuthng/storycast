@@ -4,7 +4,7 @@ use crate::framecap::max_expected_frames;
 use crate::npz::{read_npz, Array};
 use crate::sample::{Rng, Sampling, DEFAULT_REP_WINDOW};
 use anyhow::{anyhow, bail, Context, Result};
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel};
 use ort::session::Session;
 use ort::value::{DynValue, Tensor};
 use serde::Deserialize;
@@ -577,12 +577,32 @@ struct Frame {
     eos: bool,
 }
 
+/// The one ONNX Runtime environment this process shares across engines.
+pub(crate) fn environment() -> Result<ort::environment::Environment> {
+    use std::sync::OnceLock;
+    static ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+    if let Some(env) = ENV.get() {
+        return Ok(env.clone());
+    }
+    let env = ort::init()
+        .with_name("bm-tts")
+        .build()
+        .map_err(|e| anyhow!("{e}"))?;
+    let _ = ENV.set(env.clone());
+    Ok(env)
+}
+
 /// Open one graph with the settings the reference uses.
 pub(crate) fn open_session(path: &Path, intra: usize) -> Result<Session> {
     fn msg<E: std::fmt::Display>(e: E) -> anyhow::Error {
         anyhow!("{e}")
     }
-    let b = Session::builder().map_err(msg)?;
+    let env = environment()?;
+    let b = Session::builder(&env).map_err(msg)?;
+    // CPU only: macOS defaults to CoreML, which rejects several ONNX graphs.
+    let b = b
+        .with_auto_device(AutoDevicePolicy::PreferCPU)
+        .map_err(msg)?;
     let b = b
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(msg)?;

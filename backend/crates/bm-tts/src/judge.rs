@@ -9,7 +9,7 @@
 //! Nothing here knows a vocabulary. The caller supplies the sound's name.
 
 use anyhow::{anyhow, Context, Result};
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel};
 use ort::session::Session;
 use ort::value::Tensor;
 use std::path::Path;
@@ -80,7 +80,10 @@ impl Judge {
         let tok = Tokenizer::from_file(&tokenizer)
             .map_err(|e| anyhow!("loading {}: {e}", tokenizer.display()))?;
         // ort's builder errors are not `Send`, so anyhow cannot take them with `?`.
-        let session = Session::builder()
+        let env = crate::engine::environment()?;
+        let session = Session::builder(&env)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_auto_device(AutoDevicePolicy::PreferCPU)
             .map_err(|e| anyhow!("{e}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| anyhow!("{e}"))?

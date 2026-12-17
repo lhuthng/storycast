@@ -609,7 +609,10 @@ fn a_model_download_needs_a_release_and_picks_the_newest_models_tag() {
         }),
     ];
     let picked = super::pick_models_release(&releases).expect("a models release exists");
-    assert_eq!(picked, ("https://x/new".to_string(), "models-vnew".to_string()));
+    assert_eq!(
+        picked,
+        ("https://x/new".to_string(), "models-vnew".to_string())
+    );
     assert_eq!(super::pick_models_release(&releases[1..2]), None);
 }
 

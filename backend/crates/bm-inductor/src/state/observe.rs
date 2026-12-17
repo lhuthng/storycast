@@ -133,7 +133,7 @@ impl Inner {
                         format!(
                             "[{}] policy covers {} but the sources bundle on this box does not \
                              (it reports [{}]) — that work is withheld until the box is \
-                             provisioned (p)",
+                             provisioned (:prov)",
                             h.worker_id,
                             missing.join("+"),
                             h.sources_stages.join("+"),
@@ -144,6 +144,7 @@ impl Inner {
         }
 
         self.beats.insert(h.worker_id.clone(), h.clone());
+        self.maybe_auto_grant(h);
 
         // The "unknown"-user placeholder carries no configured values, so it
         if first_sighting

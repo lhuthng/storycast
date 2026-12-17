@@ -79,6 +79,9 @@ pub struct Take {
     pub text: String,
     pub temperature: f64,
     pub silence_p: f64,
+    /// Engine expression directives hashed into the take key; empty when none.
+    #[serde(default)]
+    pub expression: Vec<String>,
     /// Hash of the inputs that decide the audio. The identity that survives a
     pub take_key: String,
     /// The name in the store. Content-addressed for a new take; a legacy
@@ -136,7 +139,14 @@ impl RenderPlan {
             .map(|(pos, u)| {
                 let voice_key = crate::voices::key_for_name(engine, &u.voice)
                     .unwrap_or_else(|| fold_voice(&u.voice));
-                let key = take_key(engine, &voice_key, &u.text, u.temperature, u.silence_p);
+                let key = take_key(
+                    engine,
+                    &voice_key,
+                    &u.text,
+                    u.temperature,
+                    u.silence_p,
+                    &u.expression,
+                );
                 Take {
                     pos,
                     tag: u.tag.clone(),
@@ -146,6 +156,7 @@ impl RenderPlan {
                     text: u.text.clone(),
                     temperature: u.temperature,
                     silence_p: u.silence_p,
+                    expression: u.expression.clone(),
                     take_key: key.clone(),
                     file: take_file(&key, quality),
                     legacy: u
@@ -293,6 +304,7 @@ pub fn take_key(
     text: &str,
     temperature: f64,
     silence_p: f64,
+    expression: &[String],
 ) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -309,6 +321,14 @@ pub fn take_key(
     h.update(format!("{temperature:.4}|{silence_p:.4}").as_bytes());
     h.update([0]);
     h.update(text.as_bytes());
+    if !expression.is_empty() {
+        h.update([0]);
+        h.update(b"expression");
+        for directive in expression {
+            h.update([0]);
+            h.update(directive.as_bytes());
+        }
+    }
     let digest = h.finalize();
     digest
         .iter()
@@ -366,6 +386,9 @@ fn now_secs() -> u64 {
 }
 
 #[cfg(test)]
+mod expression_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::assemble::{plan_render, Planned};
@@ -393,7 +416,7 @@ mod tests {
         cast: &Cast,
         seg_dir: &Path,
     ) -> Vec<super::super::plan::RenderUnit> {
-        plan_render(&Planned::plan(segs), cast, seg_dir, true, None).unwrap()
+        plan_render(&Planned::plan(segs), cast, seg_dir, "vieneu", None).unwrap()
     }
 
     fn plan_of(segs: &[serde_json::Value], cast: &Cast, seg_dir: &Path) -> RenderPlan {
@@ -407,35 +430,35 @@ mod tests {
 
     #[test]
     fn take_key_is_stable_and_input_sensitive() {
-        let base = take_key("vieneu", "duc-tri", "xin chào", 0.5, 0.15);
+        let base = take_key("vieneu", "duc-tri", "xin chào", 0.5, 0.15, &[]);
         assert_eq!(
             base,
-            take_key("vieneu", "duc-tri", "xin chào", 0.5, 0.15),
+            take_key("vieneu", "duc-tri", "xin chào", 0.5, 0.15, &[]),
             "a key that moved on its own would re-render the book every pass"
         );
         assert_ne!(
             base,
-            take_key("vieneu", "duc-tri", "xin chào!", 0.5, 0.15),
+            take_key("vieneu", "duc-tri", "xin chào!", 0.5, 0.15, &[]),
             "text"
         );
         assert_ne!(
             base,
-            take_key("vieneu", "adam", "xin chào", 0.5, 0.15),
+            take_key("vieneu", "adam", "xin chào", 0.5, 0.15, &[]),
             "voice"
         );
         assert_ne!(
             base,
-            take_key("vieneu", "duc-tri", "xin chào", 0.6, 0.15),
+            take_key("vieneu", "duc-tri", "xin chào", 0.6, 0.15, &[]),
             "temperature"
         );
         assert_ne!(
             base,
-            take_key("vieneu", "duc-tri", "xin chào", 0.5, 0.20),
+            take_key("vieneu", "duc-tri", "xin chào", 0.5, 0.20, &[]),
             "silence"
         );
         assert_ne!(
             base,
-            take_key("gemini", "duc-tri", "xin chào", 0.5, 0.15),
+            take_key("gemini", "duc-tri", "xin chào", 0.5, 0.15, &[]),
             "engine"
         );
         assert_eq!(base.len(), TAKE_KEY_CHARS);
@@ -468,17 +491,39 @@ mod tests {
                 .collect::<String>()
         };
         let text = "On that day, it was snowing.";
+        let current_untagged = |engine: &str| {
+            let mut h = Sha256::new();
+            h.update(b"bm-take-v1");
+            h.update([0]);
+            h.update(engine.as_bytes());
+            if engine == "chatterbox" {
+                h.update([0]);
+                h.update(CHATTERBOX_SAMPLER_REVISION.as_bytes());
+            }
+            h.update([0]);
+            h.update(b"j-game/unnamed-1");
+            h.update([0]);
+            h.update(b"0.7200|0.1200");
+            h.update([0]);
+            h.update(text.as_bytes());
+            h.finalize()
+                .iter()
+                .take(TAKE_KEY_CHARS / 2)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
         assert_eq!(
-            take_key("vieneu", "j-game/unnamed-1", text, 0.72, 0.12),
+            take_key("vieneu", "j-game/unnamed-1", text, 0.72, 0.12, &[]),
             legacy_key("vieneu"),
             "non-Chatterbox takes keep their cache keys"
         );
         assert_eq!(
-            take_key("chatterbox", "j-game/unnamed-1", text, 0.72, 0.12),
-            take_key("chatterbox", "j-game/unnamed-1", text, 0.72, 0.12)
+            take_key("chatterbox", "j-game/unnamed-1", text, 0.72, 0.12, &[]),
+            current_untagged("chatterbox"),
+            "an untagged Chatterbox take keeps its pre-expression key"
         );
         assert_ne!(
-            take_key("chatterbox", "j-game/unnamed-1", text, 0.72, 0.12),
+            take_key("chatterbox", "j-game/unnamed-1", text, 0.72, 0.12, &[]),
             legacy_key("chatterbox")
         );
     }

@@ -1,4 +1,4 @@
-use super::mood::{mood_cluster, mood_take, run_text, take_for_mood};
+use super::mood::{run_text, Delivery};
 use crate::cast::Cast;
 use crate::paths::Layout;
 use anyhow::Result;
@@ -140,12 +140,16 @@ fn speak_as_declared(seg: &Value) -> Value {
     out
 }
 
-/// True when a segment is an embedded chapter headline (`Chương 12: …` or
+/// True when a segment is an embedded chapter headline (`Chương 12: …`,
+/// `Chapter 12: …`, `Prologue 1 – …` or `Interlude 1 – …`) so the title
+/// renderer never speaks it twice.
 pub fn is_headline(text: &str) -> bool {
     let t = text.trim_start();
     let rest = match t
         .strip_prefix("Chương")
         .or_else(|| t.strip_prefix("Chapter"))
+        .or_else(|| t.strip_prefix("Prologue"))
+        .or_else(|| t.strip_prefix("Interlude"))
     {
         Some(r) => r,
         None => return false,
@@ -214,10 +218,13 @@ pub struct RenderUnit {
     pub text: String,
     pub temperature: f64,
     pub silence_p: f64,
+    /// Engine expression directives; empty for prosody-only engines.
+    pub expression: Vec<String>,
     pub indices: Vec<usize>,
 }
 
-/// The spoken chapter headline ("Chương 46, <title>" / "Chapter 46, <title>",
+/// The spoken chapter title: the title kept in the book, with no added
+/// chapter number or heading word.
 pub struct TitleSpeech {
     pub voice: String,
     pub text: String,
@@ -239,24 +246,7 @@ pub fn title_speech(
         return None;
     }
     let voice = cast.get("Narrator")?.clone();
-    Some(TitleSpeech {
-        voice,
-        text: format!("{} {n}, {title}", heading_word(layout)),
-    })
-}
-
-/// The word a chapter's spoken headline is announced with, in the content
-fn heading_word(layout: &Layout) -> &'static str {
-    let language = crate::adapter::in_force(layout)
-        .ok()
-        .flatten()
-        .map(|m| m.language)
-        .unwrap_or_default();
-    if language.trim().to_ascii_lowercase().starts_with("en") {
-        "Chapter"
-    } else {
-        "Chương"
-    }
+    Some(TitleSpeech { voice, text: title })
 }
 
 /// Same, when only the script path is known (merge path): the chapter number
@@ -280,6 +270,7 @@ fn title_unit(seg_dir: &Path, title: &TitleSpeech) -> RenderUnit {
         text: title.text.clone(),
         temperature: 0.80,
         silence_p: 0.15,
+        expression: Vec::new(),
         indices: Vec::new(),
     }
 }
@@ -289,9 +280,10 @@ pub fn plan_render(
     planned: &Planned,
     cast: &Cast,
     seg_dir: &Path,
-    local: bool,
+    engine: &str,
     title: Option<&TitleSpeech>,
 ) -> Result<Vec<RenderUnit>> {
+    let local = crate::voices::speaks_runs(engine);
     let segments = &planned.speech;
     for (i, segment) in segments.iter().enumerate() {
         if !crate::util::has_speakable_content(seg_text(segment)) {
@@ -317,15 +309,19 @@ pub fn plan_render(
             } else {
                 format!("{a:04}-{b:04}")
             };
-            let (temperature, silence_p) = mood_take(segments, &run.idx);
+            let delivery = Delivery::for_segments(segments, &run.idx);
             units.push(RenderUnit {
                 dest: seg_dir.join(format!("{tag}_{voice}.wav")),
                 tag,
                 speaker: run.speaker.clone(),
                 voice,
                 text: run_text(segments, &run.idx),
-                temperature,
-                silence_p,
+                temperature: delivery.temperature(),
+                silence_p: delivery.silence_p(),
+                expression: crate::voices::expression(engine, delivery.mood())
+                    .iter()
+                    .map(|tag| (*tag).to_string())
+                    .collect(),
                 indices: run.idx.clone(),
             });
         }
@@ -341,15 +337,19 @@ pub fn plan_render(
                 .ok_or_else(|| anyhow::anyhow!("cast has no voice for {speaker:?}"))?
                 .clone();
             let mood = s.get("mood").and_then(|m| m.as_str()).unwrap_or("neutral");
-            let (temperature, silence_p) = take_for_mood(&mood_cluster(mood));
+            let delivery = Delivery::for_mood(mood);
             units.push(RenderUnit {
                 dest: seg_dir.join(format!("{i:04}_{voice}.wav")),
                 tag: format!("{i:04}"),
                 speaker,
                 voice,
                 text: seg_text(s).to_string(),
-                temperature,
-                silence_p,
+                temperature: delivery.temperature(),
+                silence_p: delivery.silence_p(),
+                expression: crate::voices::expression(engine, delivery.mood())
+                    .iter()
+                    .map(|tag| (*tag).to_string())
+                    .collect(),
                 indices: vec![i],
             });
         }
@@ -391,7 +391,7 @@ pub fn segments_complete(
     ) else {
         return false;
     };
-    let local = engine == "vieneu";
+    let local = crate::voices::speaks_runs(engine);
     let title = title_speech_for_script(script_path, &cast, segments);
     let Ok(wavs) = expected_wavs(
         &Planned::plan(segments),

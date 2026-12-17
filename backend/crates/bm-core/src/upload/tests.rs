@@ -63,7 +63,10 @@ fn an_empty_manifest_creates_every_chapter() {
 
 #[test]
 fn only_the_published_name_is_a_chapter() {
-    assert_eq!(parse_output_name("Ch.17 - Bí Tịch.mp3"), Some((17, "Bí Tịch")));
+    assert_eq!(
+        parse_output_name("Ch.17 - Bí Tịch.mp3"),
+        Some((17, "Bí Tịch"))
+    );
     assert_eq!(parse_output_name("Ch.7 - A - B.mp3"), Some((7, "A - B")));
     assert_eq!(parse_output_name("Ch.7 - A.mp3.cues.json"), None);
     assert_eq!(parse_output_name("chapter-17.mp3"), None);
@@ -90,7 +93,11 @@ fn the_output_folder_is_hashed_newest_title_wins() {
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].number, 1);
     assert_eq!(found[0].sha256, sha256_hex(b"new bytes"));
-    assert_eq!(found[1].duration_s, Some(2413), "the sidecar's clock, rounded");
+    assert_eq!(
+        found[1].duration_s,
+        Some(2413),
+        "the sidecar's clock, rounded"
+    );
     assert_eq!(found[1].sha256, sha256_hex(b"second"));
 }
 
@@ -122,4 +129,42 @@ fn one_chapter_is_found_by_number() {
     assert_eq!(found.sha256, sha256_hex(b"newer"));
     assert_eq!(found.path.file_name().unwrap(), "Ch.4 - New.mp3");
     assert!(chapter(&layout, 9).unwrap().is_none());
+}
+
+#[test]
+fn a_sectioned_output_name_maps_back_through_the_outline() {
+    let root = tmpdir("sectioned");
+    let layout = crate::Layout::new(&root);
+    let outline = crate::outline::Outline {
+        version: 1,
+        sections: vec![crate::outline::Section {
+            title: "Volume 1 - A New Season".into(),
+            first: 9,
+            last: 9,
+        }],
+        chapters: [(
+            9,
+            crate::outline::Chapter {
+                key: "s02-05".into(),
+                section: 1,
+                title: "Interlude 1 - Her Loyal Subject".into(),
+                url: None,
+            },
+        )]
+        .into(),
+    };
+    crate::write_json(&layout.outline(), &outline).unwrap();
+    let out = layout.output();
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(
+        out.join("S02-05 - Interlude 1 - Her Loyal Subject.mp3"),
+        b"audio",
+    )
+    .unwrap();
+
+    let found = chapters(&layout).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].number, 9);
+    assert_eq!(found[0].title, "Interlude 1 - Her Loyal Subject");
+    assert_eq!(chapter(&layout, 9).unwrap().unwrap().size, 5);
 }

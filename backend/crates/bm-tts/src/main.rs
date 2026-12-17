@@ -1,4 +1,4 @@
-//! `bm-tts` — the VieNeu-TTS v3 Turbo sidecar, without Python.
+//! `bm-tts` — the pure-Rust TTS sidecar (VieNeu, Pocket, Chatterbox).
 
 use anyhow::{Context, Result};
 use bm_tts::server::{router, Backend, Server};
@@ -13,7 +13,7 @@ use std::sync::Mutex;
 #[command(
     name = "bm-tts",
     version,
-    about = "VieNeu-TTS v3 Turbo sidecar (ONNX, no Python)"
+    about = "Local TTS sidecar: VieNeu, Pocket and Chatterbox (ONNX, no Python)"
 )]
 struct Args {
     /// The backbone: config.json, tokenizer.json, vieneu_v3_heads.npz, the graphs.
@@ -87,6 +87,7 @@ async fn serve() -> Result<()> {
     let _ = &codec;
     let threads = args.threads;
     let is_pocket = models.join("pocket.safetensors").is_file();
+    let is_chatterbox = chatterbox_tree(&models);
     let (backend, voices, default) = tokio::task::spawn_blocking(move || -> Result<_, _> {
         // A Pocket tree handed to a VieNeu-only build is refused rather than
         #[cfg(not(feature = "pocket"))]
@@ -106,6 +107,19 @@ async fn serve() -> Result<()> {
             let default = engine.default_voice.clone().unwrap_or_else(|| "?".into());
             return Ok((
                 Backend::Pocket {
+                    engine: Box::new(Mutex::new(engine)),
+                },
+                voices,
+                default,
+            ));
+        }
+
+        if is_chatterbox {
+            let engine = bm_tts::chatterbox::Chatterbox::load(&models, &voices_path, threads)?;
+            let voices = engine.voices.len();
+            let default = engine.default_voice.clone().unwrap_or_else(|| "?".into());
+            return Ok((
+                Backend::Chatterbox {
                     engine: Box::new(Mutex::new(engine)),
                 },
                 voices,
@@ -179,4 +193,16 @@ async fn serve() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether the models directory carries a Chatterbox ONNX tree.
+fn chatterbox_tree(models: &std::path::Path) -> bool {
+    [
+        "speech_encoder.onnx",
+        "embed_tokens.onnx",
+        "language_model_q4.onnx",
+        "conditional_decoder.onnx",
+    ]
+    .into_iter()
+    .any(|name| models.join(name).is_file())
 }

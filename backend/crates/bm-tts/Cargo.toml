@@ -113,7 +113,7 @@ bm-proto = { workspace = true }
 # `download-binaries` + `copy-dylibs` (both on by default) fetch ONNX Runtime
 # 1.28 and stage its shared library next to the binary, which is exactly what
 # provisioning needs to push to a worker: no ONNX Runtime installed there.
-ort = "2.0.0-rc.14"
+ort = "=2.0.0-rc.15"
 
 # Resemble AI's Chatterbox Turbo ONNX graphs, pure Rust through the same `ort`
 # runtime VieNeu already uses. Always compiled so any bm-tts build (native,

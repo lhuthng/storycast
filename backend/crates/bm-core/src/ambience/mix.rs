@@ -197,16 +197,22 @@ pub fn apply_layers(
         Vec::new()
     };
 
+    let voice_spans: &[Span] = if on.effects { &spans } else { &[] };
+
     // The beds are laid on their own tracks and never read each other, so they
     // run beside the voice pass; only the duck at the end joins them.
     let (voice_fx, (effect_mix, fx_log), music_mix, (inject_mix, events)) =
         std::thread::scope(|scope| {
             let voice = scope.spawn(|| {
-                if on.effects {
-                    build_voice_track(voice_wav, slots, &spans, &cfg.reverb_presets, total, &work)
-                } else {
-                    Ok(voice_wav.to_path_buf())
-                }
+                build_voice_track(
+                    voice_wav,
+                    slots,
+                    voice_spans,
+                    &cfg.reverb_presets,
+                    &cfg.voice,
+                    total,
+                    &work,
+                )
             });
             let effect = scope.spawn(|| {
                 effect_layer(&windows, &effect_pool, &cfg, chapter, total, &work, assets)

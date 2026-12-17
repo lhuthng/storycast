@@ -78,8 +78,7 @@ pub(crate) async fn key_digest(
             KeyCode::Enter => {
                 if let Some(n) = v.selected(&digested) {
                     // The engine, because round 2's prompt carries the
-                    let engine =
-                        app.setting_str("engine", &bm_core::config::Settings::default().engine);
+                    let engine = app.engine_name();
                     match open_chapter(&layout, &engine, n, &digested) {
                         Ok(ch) => {
                             app.set_status(
@@ -131,8 +130,7 @@ pub(crate) async fn key_digest(
                     app.set_status(Level::Error, e);
                 }
                 Ok(pasted) => {
-                    let engine =
-                        app.setting_str("engine", &bm_core::config::Settings::default().engine);
+                    let engine = app.engine_name();
                     match accept(&layout, &engine, &mut ch, &pasted, &app.api, http) {
                         Ok(Some(job)) => {
                             dispatch(app, job_tx, job);

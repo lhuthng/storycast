@@ -23,6 +23,8 @@ fn push_at(token: &str, root: &std::path::Path) -> Arc<Push> {
             frac: 0.5,
             activity: "render ch7".into(),
             pending: None,
+            model: None,
+            model_grant: None,
         })),
         probe: Mutex::new(LoadProbe::new()),
         layout: Layout::new(root),
@@ -91,7 +93,13 @@ async fn a_pushed_take_lands_where_the_merge_looks_for_it() {
     )
     .await;
     assert_eq!(unauthorised.status(), StatusCode::UNAUTHORIZED);
-    let bad = put_segment(State(p.clone()), headers(Some("s3cret")), Query(climb()), bytes).await;
+    let bad = put_segment(
+        State(p.clone()),
+        headers(Some("s3cret")),
+        Query(climb()),
+        bytes,
+    )
+    .await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
     assert!(!p.layout.seg_dir("vieneu", 7).join("../escape.mp3").exists());
     let _ = std::fs::remove_dir_all(&root);
@@ -417,4 +425,32 @@ async fn a_second_task_is_refused_while_one_runs() {
         .await
         .unwrap();
     assert_eq!(unauth.status(), 401);
+}
+
+#[tokio::test]
+async fn model_grant_requires_the_token_and_lands_in_shared_progress() {
+    let p = push("s3cret");
+    let grant = bm_proto::ModelGrant {
+        id: "g1".into(),
+        engine: "pocket".into(),
+        expires_at: bm_proto::now_secs() + 60,
+    };
+    let bad = model_grant(
+        State(p.clone()),
+        headers(Some("wrong")),
+        Json(grant.clone()),
+    )
+    .await;
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    let ok = model_grant(State(p.clone()), headers(Some("s3cret")), Json(grant)).await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(
+        p.shared
+            .lock()
+            .unwrap()
+            .model_grant
+            .as_ref()
+            .map(|g| g.id.clone()),
+        Some("g1".into())
+    );
 }

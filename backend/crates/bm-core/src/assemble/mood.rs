@@ -1,7 +1,9 @@
+//! Canonical acting mood, sampling cluster and per-unit delivery.
+
 use super::plan::seg_text;
 use serde_json::Value;
 
-/// Mood -> (temperature, silence_p). Calm reads steady; hot moods swing wider
+/// Mood -> (temperature, silence_p). Calm reads steady; hot moods swing wider.
 pub const MOOD_TAKE: [(&str, f64, f64); 18] = [
     ("neutral", 0.80, 0.15),
     ("calm", 0.72, 0.12),
@@ -23,39 +25,99 @@ pub const MOOD_TAKE: [(&str, f64, f64); 18] = [
     ("gossipy", 0.88, 0.10),
 ];
 
-/// Normalize free-form digest moods onto the small acting vocabulary.
-pub fn mood_cluster(mood: &str) -> String {
-    let first = mood
-        .split_whitespace()
-        .next()
-        .unwrap_or("neutral")
-        .to_lowercase();
-    let first = first.trim_matches(|c| c == ',' || c == '.').to_string();
-    let first = if first.is_empty() {
-        "neutral".to_string()
-    } else {
-        first
-    };
-    match first.as_str() {
-        "flat" | "monotone" | "expository" | "narrative" | "matter-of-fact" | "mildly"
-        | "observant" | "descriptive" | "indifferent" | "awkward" | "pragmatic" | "casual" => {
-            "neutral".into()
+/// Canonical acting mood. Keeps distinctions that the sampling cluster loses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mood {
+    Neutral,
+    Calm,
+    Reflective,
+    Grand,
+    Sarcastic,
+    Ironic,
+    Amused,
+    Excited,
+    Happy,
+    Smug,
+    Sad,
+    Angry,
+    Cold,
+    Stern,
+    Urgent,
+    Surprised,
+    Shocked,
+    Gossipy,
+    Panicked,
+    Whispering,
+    Other(String),
+}
+
+impl Mood {
+    /// Parse the script's free-form mood string.
+    pub fn parse(raw: &str) -> Mood {
+        let first = raw
+            .split_whitespace()
+            .next()
+            .unwrap_or("neutral")
+            .to_lowercase();
+        let first = first.trim_matches(|c| c == ',' || c == '.');
+        match first {
+            "" | "flat" | "monotone" | "expository" | "narrative" | "matter-of-fact" | "mildly"
+            | "observant" | "descriptive" | "indifferent" | "awkward" | "pragmatic" | "casual"
+            | "neutral" => Mood::Neutral,
+            "calm" | "serene" | "unconcerned" => Mood::Calm,
+            "reflective" => Mood::Reflective,
+            "grand" => Mood::Grand,
+            "sarcastic" => Mood::Sarcastic,
+            "ironic" => Mood::Ironic,
+            "amused" => Mood::Amused,
+            "excited" | "amazed" | "earnest" | "playful" | "pleading" | "warm" | "admiring" => {
+                Mood::Excited
+            }
+            "happy" => Mood::Happy,
+            "smug" | "satisfied" | "self-satisfied" => Mood::Smug,
+            "sad" | "helpless" | "resigned" | "subdued" | "pouting" => Mood::Sad,
+            "angry" | "annoyed" => Mood::Angry,
+            "cold" | "aloof" | "arrogant" | "strict" => Mood::Cold,
+            "stern" => Mood::Stern,
+            "urgent" | "hasty" => Mood::Urgent,
+            "surprised" => Mood::Surprised,
+            "shocked" => Mood::Shocked,
+            "gossipy" => Mood::Gossipy,
+            "panicked" | "panic" | "fear" | "fearful" | "terrified" | "scared" | "afraid" => {
+                Mood::Panicked
+            }
+            "whispering" | "whisper" => Mood::Whispering,
+            other => Mood::Other(other.to_string()),
         }
-        "serene" | "unconcerned" | "reflective" => "calm".into(),
-        "ironic" | "sarcastic" => "amused".into(),
-        "helpless" | "resigned" | "subdued" | "pouting" => "sad".into(),
-        "amazed" | "earnest" | "playful" | "pleading" | "happy" | "warm" | "grand" | "admiring" => {
-            "excited".into()
+    }
+
+    /// The coarse cluster used by [`take_for_mood`] and the take key.
+    pub fn take_mood(&self) -> &str {
+        match self {
+            Mood::Neutral => "neutral",
+            Mood::Calm | Mood::Reflective => "calm",
+            Mood::Grand | Mood::Excited | Mood::Happy => "excited",
+            Mood::Sarcastic | Mood::Ironic | Mood::Amused => "amused",
+            Mood::Smug => "smug",
+            Mood::Sad => "sad",
+            Mood::Angry => "angry",
+            Mood::Cold | Mood::Stern => "cold",
+            Mood::Urgent => "urgent",
+            Mood::Surprised => "surprised",
+            Mood::Shocked => "shocked",
+            Mood::Gossipy => "gossipy",
+            Mood::Panicked => "panicked",
+            Mood::Whispering => "whispering",
+            Mood::Other(raw) => raw,
         }
-        "satisfied" | "self-satisfied" => "smug".into(),
-        "hasty" => "urgent".into(),
-        "aloof" | "arrogant" | "stern" | "strict" => "cold".into(),
-        "annoyed" => "angry".into(),
-        other => other.to_string(),
+    }
+
+    pub fn take_params(&self) -> (f64, f64) {
+        take_for_mood(self.take_mood())
     }
 }
 
-/// The acting-mood vocabulary rendered for the digest prompt: the canonical
+/// The acting-mood vocabulary rendered for the digest prompt.
 pub fn mood_palette() -> String {
     MOOD_TAKE
         .iter()
@@ -72,20 +134,61 @@ pub fn take_for_mood(cluster: &str) -> (f64, f64) {
         .unwrap_or((0.80, 0.15))
 }
 
-/// Hottest mood in the run wins — one expressive line should lift the whole breath.
-pub fn mood_take(segments: &[Value], idx: &[usize]) -> (f64, f64) {
-    let mut best: Option<(f64, f64)> = None;
-    for i in idx {
-        let mood = segments[*i]
-            .get("mood")
-            .and_then(|m| m.as_str())
-            .unwrap_or("neutral");
-        let cand = take_for_mood(&mood_cluster(mood));
-        if best.is_none_or(|(t, _)| cand.0 > t) {
-            best = Some(cand);
+/// One render unit's resolved delivery: canonical mood and sampling values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delivery {
+    mood: Mood,
+    temperature: f64,
+    silence_p: f64,
+}
+
+impl Delivery {
+    /// Resolve a script mood string.
+    pub fn for_mood(raw: &str) -> Delivery {
+        let mood = Mood::parse(raw);
+        let (temperature, silence_p) = mood.take_params();
+        Delivery {
+            mood,
+            temperature,
+            silence_p,
         }
     }
-    best.unwrap_or((0.80, 0.15))
+
+    /// Resolve a run of segments: the hottest mood wins, as before.
+    pub fn for_segments(segments: &[Value], idx: &[usize]) -> Delivery {
+        let mut best: Option<Delivery> = None;
+        for i in idx {
+            let mood = segments
+                .get(*i)
+                .and_then(|s| s.get("mood"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("neutral");
+            let cand = Delivery::for_mood(mood);
+            if best
+                .as_ref()
+                .is_none_or(|b| cand.temperature > b.temperature)
+            {
+                best = Some(cand);
+            }
+        }
+        best.unwrap_or_else(|| Delivery::for_mood("neutral"))
+    }
+
+    pub fn mood(&self) -> &Mood {
+        &self.mood
+    }
+
+    pub fn take_mood(&self) -> &str {
+        self.mood.take_mood()
+    }
+
+    pub fn temperature(&self) -> f64 {
+        self.temperature
+    }
+
+    pub fn silence_p(&self) -> f64 {
+        self.silence_p
+    }
 }
 
 /// Plain joined text for local engines (the acting style is baked into the
@@ -97,50 +200,4 @@ pub fn run_text(segments: &[Value], idx: &[usize]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn mood_cluster_normalizes_and_the_hottest_line_wins() {
-        assert_eq!(mood_cluster("lazy calm"), "lazy");
-        assert_eq!(mood_cluster("sarcastic"), "amused");
-        assert_eq!(mood_cluster("descriptive, flat"), "neutral");
-        assert_eq!(mood_cluster(""), "neutral");
-
-        let segs = vec![
-            json!({"speaker": "A", "text": "x", "mood": "calm"}),
-            json!({"speaker": "A", "text": "y", "mood": "urgent"}),
-        ];
-        let (t, _s) = mood_take(&segs, &[0, 1]);
-        assert_eq!(t, take_for_mood("urgent").0, "hottest mood must win");
-    }
-
-    /// **The regression this table's range once caused.** Every temperature here
-    #[test]
-    fn every_mood_temperature_is_speakable_by_every_declared_engine() {
-        use crate::voices::{clamp_temperature, ENGINES};
-        for (mood, wanted, _) in MOOD_TAKE {
-            assert!(
-                wanted >= 0.70,
-                "the table moved: {mood} is {wanted}, and the pocket measurement was \
-                 taken against this range — re-measure before widening the ceiling"
-            );
-        }
-        for engine in ENGINES {
-            let capped = clamp_temperature(engine.name, take_for_mood("urgent").0);
-            if engine.name == "pocket" {
-                assert_eq!(capped, 0.0, "pocket cannot take the table's range at all");
-            } else {
-                assert_eq!(
-                    capped,
-                    take_for_mood("urgent").0,
-                    "{} took the table as written",
-                    engine.name
-                );
-            }
-        }
-        // And the unknown engine is not the broken one: no ceiling, the way every
-        assert_eq!(clamp_temperature("whoever", 0.9), 0.9);
-    }
-}
+mod tests;

@@ -135,6 +135,18 @@ pub fn parse_output_name(name: &str) -> Option<(u32, &str)> {
     Some((number.parse().ok()?, title))
 }
 
+/// The same for a sectioned output name: `S02-05 - Title.mp3` maps through
+/// the outline to the internal chapter number.
+pub fn parse_chapter_name(layout: &crate::Layout, name: &str) -> Option<(u32, String)> {
+    if let Some((n, title)) = parse_output_name(name) {
+        return Some((n, title.to_string()));
+    }
+    let (key, rest) = name.split_once(" - ")?;
+    let title = rest.strip_suffix(".mp3")?;
+    let (n, _) = crate::outline::Outline::load(layout)?.chapter_by_key(key)?;
+    Some((n, title.to_string()))
+}
+
 /// Every finished chapter in the output folder, hashed, in chapter order.
 /// A chapter left under an older title keeps its newest file.
 pub fn chapters(layout: &crate::Layout) -> Result<Vec<Local>> {
@@ -147,8 +159,7 @@ pub fn chapters(layout: &crate::Layout) -> Result<Vec<Local>> {
         let Some((number, title)) = path
             .file_name()
             .and_then(|s| s.to_str())
-            .and_then(parse_output_name)
-            .map(|(n, t)| (n, t.to_string()))
+            .and_then(|s| parse_chapter_name(layout, s))
         else {
             continue;
         };
@@ -191,8 +202,7 @@ pub fn chapter(layout: &crate::Layout, number: u32) -> Result<Option<Local>> {
         let Some((n, title)) = path
             .file_name()
             .and_then(|s| s.to_str())
-            .and_then(parse_output_name)
-            .map(|(n, t)| (n, t.to_string()))
+            .and_then(|s| parse_chapter_name(layout, s))
         else {
             continue;
         };

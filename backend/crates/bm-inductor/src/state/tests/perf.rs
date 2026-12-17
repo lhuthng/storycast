@@ -70,6 +70,7 @@ fn unit(i: usize) -> bm_core::assemble::RenderUnit {
         text: format!("line {i} of the chapter, spoken by somebody"),
         temperature: 0.7,
         silence_p: 0.2,
+        expression: Vec::new(),
         indices: vec![i],
     }
 }

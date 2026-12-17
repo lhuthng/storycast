@@ -3,6 +3,7 @@ use super::attribution::Continuity;
 use super::excerpt::previous_excerpts;
 use super::manual::vocabulary;
 use super::manual::Vocabulary;
+use super::parse::apply_thought_nominations;
 use super::parse::merge_rounds;
 use super::parse::parse_attribution_gated;
 use super::parse::parse_staged_script;
@@ -51,7 +52,7 @@ pub(crate) async fn run_g(
                 build_attribution_prompt(
                     ctx.layout,
                     ctx.bible,
-                    ctx.slice,
+                    &ctx.slice,
                     ctx.continuity,
                     previously.as_deref(),
                 )
@@ -61,7 +62,7 @@ pub(crate) async fn run_g(
                 &ctx.settings.engine,
                 ctx.bible,
                 context.expect("staging is only ever run against a cast"),
-                ctx.slice,
+                &ctx.slice,
                 ctx.continuity,
                 false,
             ),
@@ -114,7 +115,7 @@ pub(crate) async fn run_g(
             Round::Attribution => parse_attribution_gated(
                 &raw,
                 ctx.bible,
-                ctx.slice,
+                &ctx.slice,
                 ctx.continuity.is_some(),
                 // The first answer gets the gate's one ask; the repair's answer
                 // is tolerated, so an unnamed-gender speaker never kills it.
@@ -124,7 +125,7 @@ pub(crate) async fn run_g(
                 &raw,
                 ctx.bible,
                 context.expect("staging is only ever run against a cast"),
-                ctx.slice,
+                &ctx.slice,
                 ctx.vocab,
             ),
             Round::Repair | Round::Sound => {
@@ -413,10 +414,14 @@ pub(crate) fn assemble_outcome(
 
     let mut log = Vec::new();
     // First line, before anything the model said. The split is decided from the
-    log.push(prepare_chapter(text).split_summary());
+    // text plus the thoughts the attribution pass nominated, so the log counts
+    // the same kinds the script carries.
+    let mut prepared = prepare_chapter(text);
+    let _ = apply_thought_nominations(&mut prepared, context);
+    log.push(prepared.split_summary());
     let warnings = warn_vietnamese(&data, bible);
 
-    // Grammar fixes must reference text that is actually in the chapter.
+    // Declared fixes must reference text that is actually in the chapter.
     let fixes = data
         .get("fixes")
         .and_then(|f| f.as_array())
@@ -436,7 +441,7 @@ pub(crate) fn assemble_outcome(
         }
     }
     if !fixes.is_empty() {
-        log.push(format!("   grammar fixes: {}", fixes.len()));
+        log.push(format!("   text fixes: {}", fixes.len()));
     }
 
     let segments = data

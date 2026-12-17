@@ -121,11 +121,12 @@ async fn run_loop(
             // A workspace switch or profile load moved the tree under us:
             let relayout = matches!(ev, Ev::Done(DoneKind::Relayout));
             // A voice write rewrites the cast, and the picker and cast screen
-            // are looking at it.
+            // are looking at it. `:v` (Voices) may refill gaps, so refresh it
+            // too.
             let recast = matches!(
                 &ev,
                 Ev::Done(DoneKind::Op { op, ok: true, .. })
-                    if matches!(op, Op::SwapVoice | Op::ClaimVoice)
+                    if matches!(op, Op::SwapVoice | Op::ClaimVoice | Op::Voices)
             );
             let had_roster = app.roster.is_some();
             app.apply(ev);
@@ -181,6 +182,7 @@ async fn run_loop(
                         api: api.clone(),
                         machine,
                         force: false,
+                        rebuild_agent: false,
                         settings_key: settings_key.clone(),
                         cancel: Some(cancel.clone()),
                     },
@@ -214,6 +216,7 @@ async fn run_loop(
                         api: api.clone(),
                         machine,
                         force: false,
+                        rebuild_agent: true,
                         settings_key: settings_key.clone(),
                         cancel: None,
                     },

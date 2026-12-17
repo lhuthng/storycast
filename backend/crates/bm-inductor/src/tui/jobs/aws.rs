@@ -296,7 +296,7 @@ pub(crate) async fn job_cloud_up(
                 "packs: --from-machine — the box takes its files from this machine's uplink".into(),
             );
         } else {
-            let settings = bm_core::config::Settings::load(&layout.settings());
+            let settings = crate::settings_for(&layout);
             let gaps = crate::cloud::pack_gaps(&layout, &settings);
             for gap in &gaps {
                 send(&work_tx, Level::Warn, format!("packs: {}", gap.line()));

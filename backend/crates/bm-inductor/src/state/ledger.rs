@@ -31,6 +31,7 @@ impl Inner {
             intents: Vec::new(),
             upload_pending: Vec::new(),
             delivered: std::collections::BTreeMap::new(),
+            model_grants: Vec::new(),
         }
     }
 

@@ -42,6 +42,8 @@ use super::run::Route;
 use super::sound::build_sound_prompt;
 use super::sound_fields::carry_forward_fields;
 use super::sound_fields::expand_sound_fields;
+use super::sound_fields::fill_music_holes;
+use super::sound_fields::music_holes;
 use super::sound_fields::sound_design_gap;
 use super::validate::canonicalize_aliases;
 use super::validate::complete_roster;
@@ -49,6 +51,8 @@ use super::validate::validate_attributions;
 use super::validate::validate_digest_identity;
 use super::*;
 use crate::assemble::Planned;
+
+mod thoughts;
 
 /// A bible that knows one character, for the tests that need a named
 fn bible_with_phong() -> Value {
@@ -303,9 +307,9 @@ fn omitted_staging_fields_carry_forward_from_the_previous_segment() {
     assert_eq!(segs[1]["text"], json!("Hai."));
 }
 
-/// The head of a chapter whose first bed arrives mid-way.
+/// The head of a chapter inherits the first track instead of opening silent.
 #[test]
-fn the_lines_before_the_first_music_declaration_are_none() {
+fn the_lines_before_the_first_music_declaration_inherit_it() {
     let prepared = prepare_chapter("Một.\n\nHai.\n\nBa.");
     let mut data = json!({
         "segments": [
@@ -316,9 +320,30 @@ fn the_lines_before_the_first_music_declaration_are_none() {
     });
     carry_forward_fields(&mut data, &prepared);
     let segs = data["segments"].as_array().unwrap();
-    assert_eq!(segs[0]["music"], json!("none"), "the silent head is `none`");
+    assert_eq!(
+        segs[0]["music"],
+        json!("battle"),
+        "the head gets the first track"
+    );
     assert_eq!(segs[1]["music"], json!("battle"));
     assert_eq!(segs[2]["music"], json!("battle"), "and it still carries on");
+
+    // An explicit `none` later does not hide the track the chapter first names.
+    let mut skipped = json!({
+        "segments": [
+            {"source_id": "e0001", "text": "Một."},
+            {"source_id": "e0002", "text": "Hai.", "music": "none"},
+            {"source_id": "e0003", "text": "Ba.", "music": "battle"}
+        ]
+    });
+    carry_forward_fields(&mut skipped, &prepared);
+    let segs = skipped["segments"].as_array().unwrap();
+    assert_eq!(segs[0]["music"], json!("battle"));
+    assert_eq!(
+        segs[1]["music"],
+        json!("none"),
+        "explicit `none` is left to the gate"
+    );
 
     // A chapter with no `music` anywhere is left alone: it predates the
     let mut legacy = json!({"segments": [
@@ -332,6 +357,59 @@ fn the_lines_before_the_first_music_declaration_are_none() {
             "nothing to say about a legacy script"
         );
     }
+}
+
+#[test]
+fn music_holes_catch_silent_openings_runs_and_same_track_gaps() {
+    let seg = |music: &str| json!({"speaker": "Narrator", "text": "x", "music": music});
+    let opening = json!({"segments": [seg("none"), seg("quiet")]});
+    let why = music_holes(&opening).expect("a silent opening");
+    assert!(why.contains("line 1") && why.contains("silence"), "{why}");
+
+    let run = json!({"segments": [seg("quiet"), seg("none"), seg("none"), seg("battle")]});
+    let why = music_holes(&run).expect("a run of none");
+    assert!(
+        why.contains("2 consecutive") && why.contains("2-3"),
+        "{why}"
+    );
+
+    let gap = json!({"segments": [seg("quiet"), seg("none"), seg("quiet")]});
+    let why = music_holes(&gap).expect("a same-track hole");
+    assert!(why.contains("line 2") && why.contains("quiet"), "{why}");
+
+    let beat = json!({"segments": [seg("quiet"), seg("none"), seg("battle")]});
+    assert!(
+        music_holes(&beat).is_none(),
+        "one dry line between two tracks is a real beat"
+    );
+    let legacy = json!({"segments": [{"speaker": "Narrator", "text": "x"}]});
+    assert!(music_holes(&legacy).is_none());
+}
+
+#[test]
+fn fill_music_holes_closes_the_holes_and_keeps_a_single_dry_beat() {
+    let seg = |music: &str| json!({"speaker": "Narrator", "text": "x", "music": music});
+    let mut data = json!({"segments": [
+        seg("none"),
+        seg("quiet"),
+        seg("none"),
+        seg("none"),
+        seg("quiet"),
+        seg("none"),
+        seg("battle")
+    ]});
+    assert_eq!(fill_music_holes(&mut data), 3);
+    let values: Vec<&str> = data["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["music"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        values,
+        vec!["quiet", "quiet", "quiet", "quiet", "quiet", "none", "battle"]
+    );
+    assert!(music_holes(&data).is_none());
 }
 
 /// A reworded template must surface as a miss, not vanish. This is the
@@ -461,11 +539,17 @@ fn the_two_prompts_render_their_own_placeholders() {
         !staging.contains("{scene_words}") && !staging.contains("{effect_tags}"),
         "placeholder leaked into the staging prompt: {staging}"
     );
-    // A contract that offers `text` for a "typo" is the one that hands back a
-    // corrected chapter: text is a split's, and a correction is nobody's.
+    // `text` is for a split or a change rule 5 allows; arbitrary typo
+    // correction is still not offered.
     let flat_staging = staging.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        flat_staging.contains("`text` is for a SPLIT and nothing else"),
+        flat_staging.contains(
+            "`text` is for a SPLIT or for an event changed under rule 5's allowed fixes"
+        ),
+        "{staging}"
+    );
+    assert!(
+        flat_staging.contains("`fixes` lists the edits rule 5 allows"),
         "{staging}"
     );
     assert!(!flat_staging.contains("fix a typo"), "{staging}");
@@ -854,6 +938,11 @@ fn narration_is_attached_by_code_and_the_map_holds_only_dialogue() {
 
     let view: Value = serde_json::from_str(&attribution_view(&prepared)).unwrap();
     assert_eq!(view["narration_ids"], json!(["e0001"]));
+    assert_eq!(view["narration_events"][0]["id"], json!("e0001"));
+    assert!(view["narration_events"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Dịch Phong"));
     assert_eq!(view["dialogue_events"][0]["id"], json!("e0002"));
     assert_eq!(view["dialogue_events"][1]["id"], json!("e0003"));
     assert_eq!(view["dialogue_events"][1]["text"], json!("Dịch sư phụ."));
@@ -943,7 +1032,7 @@ fn the_quote_that_a_handoff_tag_belongs_to_says_so_itself() {
     let flat = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(flat.contains("decided_by"), "{prompt}");
     assert!(
-        flat.contains("Huyền Vũ tông ta"),
+        flat.contains("seal of House Ren"),
         "the worked example is the whole point and must survive: {prompt}"
     );
     assert!(
@@ -1473,6 +1562,62 @@ fn the_digest_does_not_edit_a_chapters_words() {
 }
 
 #[test]
+fn a_scoped_fix_changes_only_its_own_source_event() {
+    let prepared = prepare_chapter(
+        "Chương 1: Tiếng sói\n\n\"――Guaah!!\"\n\n\"Guaah!! This hurts!\"",
+    );
+    let spoken: Vec<_> = prepared
+        .events
+        .iter()
+        .filter(|e| e.kind == "dialogue")
+        .collect();
+    assert_eq!(spoken.len(), 2, "{:?}", prepared.events);
+    let answer = json!({"segments": [
+        {"source_id": spoken[0].id, "speaker": "Anonymous", "text": "Agh!!"},
+        {"source_id": spoken[1].id, "speaker": "Anonymous", "text": "Guaah!! This hurts!"}
+    ], "fixes": [
+        {"source_id": spoken[0].id, "before": "Guaah", "after": "Agh"}
+    ]});
+    validate_source_alignment_no_retractions(&answer, &prepared).unwrap();
+
+    let mut unscoped = answer.clone();
+    unscoped["fixes"][0].as_object_mut().unwrap().remove("source_id");
+    assert!(
+        validate_source_alignment_no_retractions(&unscoped, &prepared).is_err(),
+        "an unscoped fix must not be accepted while another event still has the source word"
+    );
+}
+
+#[test]
+fn tts_speakable_fixes_rewrite_the_source_before_the_gate_compares_words() {
+    let prepared = prepare_chapter(
+        "Chương 1: Tiếng sói\n\n\"――Guaah!!\"\n\n\"…I, I was saved…?\"\n\n\"A wyv…wyvern?! N, no…It, it’s an ancient dragon!\"",
+    );
+    let spoken: Vec<_> = prepared
+        .events
+        .iter()
+        .filter(|e| e.kind == "dialogue")
+        .collect();
+    assert_eq!(spoken.len(), 3, "{:?}", prepared.events);
+    let answer = json!({"segments": [
+        {"source_id": spoken[0].id, "speaker": "Anonymous", "text": "Agh!!"},
+        {"source_id": spoken[1].id, "speaker": "Anonymous", "text": "I, I was saved?"},
+        {"source_id": spoken[2].id, "speaker": "Anonymous", "text": "A wyv... wyvern?! N-no... It, it's an ancient dragon!"}
+    ], "fixes": [
+        {"source_id": spoken[0].id, "before": "Guaah", "after": "Agh"},
+        {"source_id": spoken[2].id, "before": "N, no", "after": "N-no"}
+    ]});
+    validate_source_alignment_no_retractions(&answer, &prepared).unwrap();
+
+    let mut undeclared = answer.clone();
+    undeclared["fixes"] = json!([]);
+    assert!(
+        validate_source_alignment_no_retractions(&undeclared, &prepared).is_err(),
+        "a word change without a declared fix must be refused"
+    );
+}
+
+#[test]
 fn a_decoded_quot_becomes_a_dialogue_boundary() {
     // `&quot;` survived the old crawler too, only as raw markup. Decoding
     let prepared =
@@ -1635,6 +1780,126 @@ fn a_marker_under_two_commas_is_narration_not_a_thought() {
     // One comma of headroom is still a thought: an adverbial opening does
     let opening = prepare_chapter("In that case, I will go.");
     assert_eq!(opening.events[0].kind, "thought", "{:?}", opening.events);
+}
+
+/// A dash-led paragraph in a first-person chapter is still monologue: the
+/// sparse-carving guard must not let the viewpoint novel swallow it.
+#[test]
+fn a_dash_led_first_person_monologue_carves_in_a_first_person_chapter() {
+    let chapter = concat!(
+        "I woke up. I ate breakfast. I left the house.\n\n",
+        "-Where is this? Since I was in a coffin, that means this is a funeral house or crematory right!? If I woke up when they had started cremating that wouldn’t be funny at all!"
+    );
+    let prepared = prepare_chapter(chapter);
+    let kinds: Vec<&str> = prepared.events.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, vec!["narration", "thought"], "{:?}", prepared.events);
+    assert!(prepared.events[1].text.starts_with("-Where is this?"));
+    let view: Value = serde_json::from_str(&attribution_view(&prepared)).unwrap();
+    assert_eq!(view["thought_events"].as_array().unwrap().len(), 1);
+    assert!(view["thought_events"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("-Where"));
+}
+
+/// Status readouts are one System event, including fullwidth colons and the
+/// trailing arrow, and never leak into the narration evidence for attribution.
+#[test]
+fn a_status_readout_block_gets_the_reserved_system_speaker() {
+    let chapter = concat!(
+        "He pointed.\n\n",
+        "Race: Golden Dragon {Naga Raja}\n\n",
+        "Name: Tengai\n\n",
+        "Owner: Hiyuki\n\n",
+        "HP: 556,800(Human Form)/1,948,800(Half Dragon Form)\n\n",
+        "MP: 767,800(Human Form)\n\n▼\n\n",
+        "He blinked.\n\n",
+        "Race: Vampire Princess {Ancestor God}\n\n",
+        "Name： Hiyuki\n\nHP：78,000\n\n▼\n"
+    );
+    let prepared = prepare_chapter(chapter);
+    let kinds: Vec<&str> = prepared.events.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["narration", "system", "narration", "system"],
+        "{:?}",
+        prepared.events
+    );
+    assert_eq!(prepared.system_count(), 2);
+    let first = &prepared.events[1].text;
+    assert!(first.contains("Race: Golden Dragon"), "{first:?}");
+    assert!(
+        first.contains("MP: 767,800(Human Form)"),
+        "the whole block reads as one System event: {first:?}"
+    );
+    assert!(prepared.events[3].text.contains("Name： Hiyuki"));
+    assert!(prepared.events[3].text.contains("HP：78,000"));
+
+    let view: Value = serde_json::from_str(&attribution_view(&prepared)).unwrap();
+    assert_eq!(view["system_events"].as_array().unwrap().len(), 2);
+    assert!(view["narration_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| !e["text"].as_str().unwrap().contains("HP:")));
+
+    let bible = json!({"characters": []});
+    let mut data = json!({"roster": ["Narrator"], "speakers": {}});
+    let fixes = complete_roster(&mut data, &bible, &prepared);
+    assert!(fixes.iter().any(|f| f.contains("System")), "{fixes:?}");
+    let speakers = validate_attributions(&data, &bible, &prepared).unwrap();
+    assert_eq!(speakers[&prepared.events[1].id], "System");
+    assert_eq!(speakers[&prepared.events[3].id], "System");
+    assert_eq!(speakers[&prepared.events[0].id], "Narrator");
+}
+
+/// A quoted value inside a status panel is part of the panel, not dialogue.
+#[test]
+fn a_quoted_status_value_stays_inside_the_system_block() {
+    let chapter = concat!(
+        "He opened the panel.\n\n",
+        "Title: \"The Graceful Lady\"\n\n",
+        "Luck: 99\n\n",
+        "HP: 100\n\n",
+        "He closed it."
+    );
+    let prepared = prepare_chapter(chapter);
+    let kinds: Vec<&str> = prepared.events.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["narration", "system", "narration"],
+        "{:?}",
+        prepared.events
+    );
+    assert_eq!(prepared.dialogue_count(), 0);
+    let block = &prepared.events[1].text;
+    assert!(block.contains("Title: \"The Graceful Lady\""), "{block:?}");
+    assert!(block.contains("Luck: 99"), "{block:?}");
+    assert!(block.contains("HP: 100"), "{block:?}");
+}
+
+/// The source gate accepts a system block on `System`, and refuses another
+/// speaker such as Narrator.
+#[test]
+fn the_source_gate_accepts_a_system_block_only_on_the_system_speaker() {
+    let prepared =
+        prepare_chapter("He pointed.\n\nRace: Golden Dragon\n\nName: Tengai\n\nHe blinked.");
+    assert_eq!(prepared.events.len(), 3, "{:?}", prepared.events);
+    let system = &prepared.events[1];
+    let good = json!({
+        "segments": [
+            {"source_id": prepared.events[0].id, "speaker": "Narrator", "text": "He pointed."},
+            {"source_id": system.id, "speaker": "System", "text": system.text},
+            {"source_id": prepared.events[2].id, "speaker": "Narrator", "text": "He blinked."}
+        ],
+        "fixes": []
+    });
+    validate_source_alignment_no_retractions(&good, &prepared).unwrap();
+
+    let mut wrong = good.clone();
+    wrong["segments"][1]["speaker"] = json!("Narrator");
+    let err = validate_source_alignment_no_retractions(&wrong, &prepared).unwrap_err();
+    assert!(err.to_string().contains("System"), "{err}");
 }
 
 /// A first-person novel is voiced `I` throughout: carving it would turn
@@ -2075,7 +2340,8 @@ fn the_prompt_contract_offers_the_retraction_not_only_the_note() {
     );
 }
 
-/// A chapter whose prose says `Ninh Huyền Vũ` while the bible's canonical
+/// A chapter whose prose says `Kaito Ren` while the bible's canonical name is
+/// `Kaito`: the adapter contract has to name the exact case.
 #[test]
 fn the_contract_says_which_string_a_speaker_is() {
     let root = crate::paths::Layout::find_root().unwrap();
@@ -2089,10 +2355,55 @@ fn the_contract_says_which_string_a_speaker_is() {
          the chapter's spelling: {prompt}"
     );
     assert!(
-        flat.contains("Ninh Huyền Vũ"),
+        flat.contains("Kaito Ren"),
         "the rule needs the exact case that cost the round, or it reads as \
          a general caution nobody applies: {prompt}"
     );
+}
+
+/// The shipped English adapter owns its attribution rules and contract, and no
+/// xianxia-vi text leaks into the built English prompt.
+#[test]
+fn the_shipped_english_attribution_prompt_is_english_only() {
+    let root = crate::paths::Layout::find_root().unwrap();
+    let src = root.join("adapters/fantasy-isekai-en-US/prompts");
+    let dir = std::env::temp_dir().join("bm-en-attribution-prompt");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("prompts")).unwrap();
+    for file in [
+        "analyze.txt",
+        "attribution-rules.txt",
+        "attribution-contract.txt",
+    ] {
+        std::fs::copy(src.join(file), dir.join("prompts").join(file)).unwrap();
+    }
+    let layout = Layout::new(&dir);
+    let prepared = prepare_chapter("\"What is this place?\" I asked.");
+    let prompt = build_attribution_prompt(&layout, &json!({}), &prepared, None, None).unwrap();
+    assert!(prompt.contains("seal of House Ren"), "{prompt}");
+    assert!(prompt.contains("Kaito Ren"), "{prompt}");
+    assert!(prompt.contains("system_events"), "{prompt}");
+    assert!(prompt.contains("dash-led"), "{prompt}");
+    assert!(prompt.contains("`System`"), "{prompt}");
+    assert!(
+        !prompt.contains("Never invent a `System` speaker"),
+        "{prompt}"
+    );
+    for foreign in [
+        "Huyền Vũ tông",
+        "sư tôn",
+        "Đồ nhi",
+        "Chấn Thiên Thạch",
+        "Vân mẫu",
+        "Hệ thống",
+        "Yêu Linh Nhi",
+        "Dịch sư phụ",
+    ] {
+        assert!(
+            !prompt.contains(foreign),
+            "the English attribution prompt still carries xianxia-vi text ({foreign})"
+        );
+    }
 }
 
 /// The prompt has to offer the field, or the model cannot use it. The
@@ -2767,7 +3078,9 @@ fn sound_design_gap_catches_an_empty_and_an_unclosed_design() {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
-    let line = |t: &str| json!({"speaker": "Narrator", "text": t});
+    let line = |t: &str| {
+        json!({"speaker": "Narrator", "text": t, "scene": "kitchen-day", "music": "quiet"})
+    };
     let chapter = "Sau một hồi cảm khái, hai người liền đi đến phòng bếp. Thanh Sơn lão tổ tìm thấy chiếc dao phay.";
 
     // 1. Nothing placed at all, in a chapter that stages plenty.
@@ -2843,7 +3156,9 @@ fn sound_design_gap_catches_a_bed_that_runs_too_long() {
     )]
     .into_iter()
     .collect();
-    let line = |t: &str| json!({"speaker": "Narrator", "text": t});
+    let line = |t: &str| {
+        json!({"speaker": "Narrator", "text": t, "scene": "kitchen-day", "music": "quiet"})
+    };
     let body: Vec<Value> = (1..=10).map(|i| line(&format!("Line {i}."))).collect();
     let chapter =
         "Line 1. Line 2. Line 3. Line 4. Line 5. Line 6. Line 7. Line 8. Line 9. Line 10.";
@@ -2872,7 +3187,9 @@ fn sound_design_gap_catches_a_bed_that_runs_too_long() {
 fn bare_chem_is_no_sound_cue() {
     use crate::audio_pool::ClipPool;
     let pool = ClipPool::new();
-    let line = |t: &str| json!({"speaker": "Narrator", "text": t});
+    let line = |t: &str| {
+        json!({"speaker": "Narrator", "text": t, "scene": "kitchen-day", "music": "quiet"})
+    };
     let chapter = "Muốn chém muốn giết, người cứ nói thẳng ra một lời.";
     let silent = json!({"segments": [line(chapter)]});
     assert!(sound_design_gap(&silent, chapter, &pool, &vi_cues()).is_none());
@@ -2992,6 +3309,43 @@ fn shipped_prompts_render_every_placeholder() {
     );
     assert!(!none.contains("laugh"), "{none}");
     assert!(!none.contains("{tag_"), "placeholder leaked: {none}");
+
+    // The fantasy adapter's non-verbal rule follows the active engine.
+    let fantasy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../adapters/fantasy-isekai-en-US/prompts/script.txt");
+    let copy = std::fs::read_to_string(&fantasy).unwrap();
+    std::fs::write(layout.script_prompt(), &copy).unwrap();
+    let cb = build_script_prompt(&layout, "chatterbox", &bible, &context, &text).unwrap();
+    assert!(cb.contains("NON-VERBAL"), "{cb}");
+    for key in [
+        "laugh", "chuckle", "sigh", "cough", "throat", "groan", "gasp", "sniff", "shush",
+    ] {
+        assert!(cb.contains(key), "Chatterbox must offer {key}: {cb}");
+    }
+    assert!(!cb.contains("[laugh]"), "a tag must never be taught: {cb}");
+    assert!(cb.contains("punctuation"), "delivery hint missing: {cb}");
+    assert!(cb.contains("CAPITAL"), "capitalization hint missing: {cb}");
+    assert!(
+        cb.contains("verbatim"),
+        "copy-verbatim contract missing: {cb}"
+    );
+    assert!(
+        cb.contains("TTS-SPEAKABLE FIXES"),
+        "prompt-level TTS fix rule missing: {cb}"
+    );
+    assert!(
+        cb.contains("Guaah"),
+        "wordless cry examples missing: {cb}"
+    );
+    assert!(!cb.contains("{voice_tags}"), "placeholder leaked: {cb}");
+    assert!(!cb.contains("{tag_"), "placeholder leaked: {cb}");
+    let pocket = build_script_prompt(&layout, "pocket", &bible, &context, &text).unwrap();
+    assert!(!pocket.contains("NON-VERBAL"), "{pocket}");
+    assert!(!pocket.contains("laugh"), "{pocket}");
+    assert!(!pocket.contains("{tag_"), "placeholder leaked: {pocket}");
+    let gem = build_script_prompt(&layout, "gemini", &bible, &context, &text).unwrap();
+    assert!(!gem.contains("NON-VERBAL"), "{gem}");
+    assert!(!gem.contains("laugh"), "{gem}");
 
     // The sound vocabulary moved to its own layer (`sound.txt`), so it renders
     // there now, and the staging template no longer carries it.
@@ -3117,6 +3471,11 @@ fn the_manual_rounds_ask_for_the_right_prompt_and_refuse_a_paste_out_of_order() 
         staging.text.contains("fixed_speakers"),
         "the staging prompt is rendered against the map the cast round fixed"
     );
+    assert!(
+        staging.text.contains("the fixes rule 5 allows"),
+        "the staging contract must allow prompt-level fixes: {}",
+        staging.text
+    );
     for ph in ["{cast_json}", "{music_palette}", "{inject_sounds}"] {
         assert!(!staging.text.contains(ph), "placeholder leaked: {ph}");
     }
@@ -3176,7 +3535,7 @@ fn a_valid_pair_of_pastes_finishes_the_chapter() {
         51,
         Round::Staging,
         r#"{"segments": [
-            {"source_id": "e0001", "text": "Hắn gật đầu.", "music": "calm"},
+            {"source_id": "e0001", "text": "Hắn gật đầu.", "scene": "study-room-day", "music": "calm"},
             {"source_id": "e0002", "text": "Ừm!", "music": "calm"}],
             "fixes": []}"#,
         Some(&cast),
@@ -3185,6 +3544,19 @@ fn a_valid_pair_of_pastes_finishes_the_chapter() {
     let outcome = done.outcome.expect("round 2 finishes the chapter");
 
     assert_eq!(outcome.segments, 2, "two spoken segments");
+    let err = manual_accept(
+        &layout,
+        "vieneu",
+        51,
+        Round::Staging,
+        r#"{"segments": [
+            {"source_id": "e0001", "text": "Hắn gật đầu.", "music": "calm"},
+            {"source_id": "e0002", "text": "Ừm!", "music": "calm"}],
+            "fixes": []}"#,
+        Some(&cast),
+    )
+    .expect_err("a staging answer with no scene is refused even in the manual flow");
+    assert!(err.to_string().contains("scene"), "{err:#}");
     assert_eq!(outcome.script["title"], json!("Dao Phay Trong Bếp"));
     let segments = outcome.script["segments"].as_array().unwrap();
     assert_eq!(segments[0]["speaker"], json!("Narrator"));
@@ -3293,7 +3665,15 @@ fn script_answer(slice: &PreparedChapter) -> String {
     let segments: Vec<Value> = slice
         .events
         .iter()
-        .map(|e| json!({"source_id": e.id, "text": e.text}))
+        .enumerate()
+        .map(|(i, e)| {
+            let mut segment = json!({"source_id": e.id, "text": e.text});
+            if i == 0 {
+                segment["scene"] = json!("courtyard-dusk");
+                segment["music"] = json!("quiet");
+            }
+            segment
+        })
         .collect();
     json!({"segments": segments, "fixes": []}).to_string()
 }
@@ -3846,7 +4226,9 @@ fn the_gate_names_the_part_that_owes_an_answer() {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
-    let line = |t: &str| json!({"speaker": "Narrator", "text": t});
+    let line = |t: &str| {
+        json!({"speaker": "Narrator", "text": t, "scene": "kitchen-day", "music": "quiet"})
+    };
 
     // Rule 1 across a part boundary: opened in part 2, never closed. The
     let quiet = json!({"segments": [line("Trời tối."), {"sound": "coin"}]});

@@ -4,11 +4,10 @@ use super::*;
 fn stamp_fixture(name: &str) -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!("bm-stamp-{name}"));
     let _ = std::fs::remove_dir_all(&root);
-    for d in ["prompts", "refs", "python", "data", "assets"] {
+    for d in ["prompts", "refs", "data", "assets"] {
         std::fs::create_dir_all(root.join(d)).unwrap();
     }
     std::fs::write(root.join("prompts/digest.md"), "prompt v1").unwrap();
-    std::fs::write(root.join("python/requirements.txt"), "torch\n").unwrap();
     std::fs::write(
         root.join("data/cast-default-vieneu.json"),
         r#"{"Narrator":"Đức Trí"}"#,
@@ -77,7 +76,7 @@ fn workspace_layout(root: &std::path::Path, name: &str) -> crate::Layout {
         root: root.to_path_buf(),
         work: root.join("workspaces").join(name),
         adapter: crate::paths::DEFAULT_ADAPTER.into(),
-        engine: crate::paths::DEFAULT_ENGINE.into(),
+        engine: "vieneu".into(),
     }
 }
 
@@ -107,9 +106,14 @@ fn a_stamp_is_stable_and_content_addressed() {
         "…and must not re-enroll voices"
     );
 
-    // A version bump redeploys the agent even when every file is identical.
+    // A version bump redeploys the agent even when every file is identical,
+    // but it must not resend the sources bundle.
     let d = stamp_v(&root, "0.3.0");
-    assert!(!a.sources_in_sync(&d), "a new agent build must redeploy");
+    assert_eq!(
+        c.sources_hash, d.sources_hash,
+        "the agent version is not source content"
+    );
+    assert!(c.sources_in_sync(&d), "a new agent build must not resend sources");
     assert!(
         a.voices_in_sync(&d),
         "the agent version says nothing about voices"
@@ -319,6 +323,32 @@ fn a_rebuilt_sidecar_drifts_only_the_binary_hash() {
     )
     .unwrap();
     assert!(base.tts_bin_in_sync(&none));
+}
+
+/// A runtime-only upgrade must redeploy the sidecar too, not silently keep an
+/// ABI-incompatible library on the box.
+#[test]
+fn a_rebuilt_runtime_drifts_the_sidecar_hash() {
+    let root = stamp_fixture("runtime-drift");
+    let bin = root.join("backend/target/x86_64-unknown-linux-gnu/release/bm-tts");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, b"sidecar-bytes-v1").unwrap();
+    let lib = root.join("backend/target/ort-linux-x64/libonnxruntime.so.1.31.0");
+    std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+    std::fs::write(&lib, b"ort-lib-v1").unwrap();
+    let base = stamp(&root);
+
+    std::fs::write(&lib, b"ort-lib-v2").unwrap();
+    let upgraded = stamp(&root);
+    assert!(
+        !base.tts_bin_in_sync(&upgraded),
+        "a new runtime library must redeploy the sidecar"
+    );
+    assert!(
+        base.sources_in_sync(&upgraded) && base.tts_in_sync(&upgraded),
+        "…without resending sources or weights"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A registered clip is a source; a clip nobody registers is not.

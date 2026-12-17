@@ -9,6 +9,8 @@ fn a_completed_activity_without_a_task_is_reported_as_idle() {
         frac: 1.0,
         activity: "digest ch7 done (12 segments)".into(),
         pending: None,
+        model: None,
+        model_grant: None,
     };
     let who = WorkerIdentity {
         worker_id: "w1".into(),
@@ -57,6 +59,137 @@ fn the_beat_carries_the_voice_store_hash() {
         "a store on disk is never silent"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A mirror worker root bound to `chatterbox` (no active workspace).
+fn bound_worker_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".bm")).unwrap();
+    std::fs::write(
+        dir.join(".bm/profile"),
+        r#"{"pack":{"name":"isekai","hash":"p","version":""},"adapter":{"name":"fantasy-isekai-en-US","hash":"a","version":""},"engine":{"name":"chatterbox","hash":"","version":""}}"#,
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn a_provisioned_worker_takes_its_engine_from_the_bound_profile() {
+    let dir = bound_worker_dir("bm-worker-engine");
+    let layout = Layout::resolve(&dir).unwrap();
+    let settings = load_worker_settings(&layout);
+    assert_eq!(
+        settings.engine, "chatterbox",
+        "a box with no workspace settings inherits the bound engine, not the vieneu default"
+    );
+    for (engine, store) in [
+        ("vieneu", r#"{"presets":{"A":{}}}"#),
+        ("chatterbox", r#"{"presets":{"B":{}}}"#),
+    ] {
+        let models = dir.join(format!("engines/{engine}/models"));
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("voices.json"), store).unwrap();
+    }
+    let who = WorkerIdentity {
+        worker_id: "w1".into(),
+        addr: "127.0.0.1".into(),
+        hostname: "box".into(),
+        alias: "owl".into(),
+        root: dir.clone(),
+        engine: settings.engine.clone(),
+    };
+    let mut probe = LoadProbe::new();
+    let beat = heartbeat_now(&Progress::default(), &who, &mut probe, true, None);
+    assert_eq!(
+        beat.voices_hash,
+        bm_core::pool::voices_store_hash(&dir, "chatterbox"),
+        "the beat reports the bound profile's store, so render is not gated off"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mirror_worker_settings_never_override_the_bound_profile_engine() {
+    let dir = bound_worker_dir("bm-worker-settings");
+    for (engine, store) in [
+        ("vieneu", r#"{"presets":{"A":{}}}"#),
+        ("chatterbox", r#"{"presets":{"B":{}}}"#),
+    ] {
+        let models = dir.join(format!("engines/{engine}/models"));
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("voices.json"), store).unwrap();
+    }
+    let layout = Layout::resolve(&dir).unwrap();
+    // A provisioned box can carry tool state only, with no engine key.
+    std::fs::write(dir.join("settings.json"), r#"{"title_mode":"default"}"#).unwrap();
+    let settings = load_worker_settings(&layout);
+    assert_eq!(
+        settings.engine, "chatterbox",
+        "a settings file naming no engine must not hide the bound profile's engine"
+    );
+    let who = WorkerIdentity {
+        worker_id: "w1".into(),
+        addr: "127.0.0.1".into(),
+        hostname: "box".into(),
+        alias: "owl".into(),
+        root: dir.clone(),
+        engine: settings.engine.clone(),
+    };
+    let mut probe = LoadProbe::new();
+    let beat = heartbeat_now(&Progress::default(), &who, &mut probe, true, None);
+    assert_eq!(
+        beat.voices_hash,
+        bm_core::pool::voices_store_hash(&dir, "chatterbox"),
+        "the beat reports the bound engine's store for a mirror box"
+    );
+    // Even a stale explicit engine in a mirror's settings cannot hide it.
+    std::fs::write(dir.join("settings.json"), r#"{"engine":"vieneu"}"#).unwrap();
+    assert_eq!(load_worker_settings(&layout).engine, "chatterbox");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_worker_with_no_engine_anywhere_keeps_it_empty_for_the_worker_gate() {
+    let dir = std::env::temp_dir().join(format!("bm-worker-no-engine-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".bm")).unwrap();
+    std::fs::write(
+        dir.join(".bm/profile"),
+        r#"{"pack":{"name":"isekai","hash":"p","version":""},"adapter":{"name":"a","hash":"","version":""},"engine":{"name":"","hash":"","version":""}}"#,
+    )
+    .unwrap();
+    let layout = Layout::resolve(&dir).unwrap();
+    let settings = load_worker_settings(&layout);
+    assert_eq!(settings.engine, "", "no engine is invented for the box");
+    let err = settings.engine_name().unwrap_err();
+    assert!(err.to_string().contains("no engine"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_explicit_run_engine_needs_no_settings_engine() {
+    let empty = Settings::default();
+    assert_eq!(
+        run_engine(Some("vieneu".into()), &empty).unwrap(),
+        "vieneu"
+    );
+    assert_eq!(
+        run_engine(Some(" vieneu ".into()), &empty).unwrap(),
+        "vieneu"
+    );
+    assert!(run_engine(None, &empty).is_err());
+    assert!(run_engine(Some("   ".into()), &empty).is_err());
+    let named = Settings {
+        engine: "chatterbox".into(),
+        ..Settings::default()
+    };
+    assert_eq!(run_engine(None, &named).unwrap(), "chatterbox");
+    assert_eq!(
+        run_engine(Some("vieneu".into()), &named).unwrap(),
+        "vieneu",
+        "the flag beats the settings value"
+    );
 }
 
 #[test]
@@ -340,7 +473,8 @@ fn segment_manifest_wire_format_round_trips() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("0000_Adam.wav"), b"RIFF-fake").unwrap();
 
-    let text = serde_json::to_string(&segment_manifest(&root.join("data/audio"))).unwrap();
+    let layout = bm_core::Layout::new(&root);
+    let text = serde_json::to_string(&segment_manifest(&layout)).unwrap();
     let back: Vec<bm_core::segments::SegmentEntry> = serde_json::from_str(&text).unwrap();
     assert_eq!(back.len(), 1);
     assert_eq!(
@@ -364,6 +498,7 @@ fn render_action_pins_the_empty_offer_to_noop() {
         text: "hi".into(),
         temperature: 0.8,
         silence_p: 0.15,
+        expression: Vec::new(),
         take_key: "0123456789abcdef".into(),
         mp3_kbps: 0,
     }];
@@ -388,6 +523,7 @@ fn pending_units_skips_what_this_box_already_holds() {
         text: "hi".into(),
         temperature: 0.8,
         silence_p: 0.15,
+        expression: Vec::new(),
         take_key: String::new(),
         mp3_kbps: 0,
     };
@@ -434,26 +570,42 @@ async fn a_batched_offer_renders_every_take_it_carries() {
     let root = std::env::temp_dir().join(format!("bmbatch{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let layout = Layout::new(&root);
+    let layout = Layout {
+        engine: "vieneu".into(),
+        ..Layout::new(&root)
+    };
     layout.ensure().unwrap();
+    let models = layout.models_dir();
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(models.join("a.bin"), b"a").unwrap();
+    std::fs::write(
+        models.join("manifest.json"),
+        r#"{"files":{"a.bin":{"bytes":1,"sha256":"deadbeef"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(models.join("voices.json"), "{}").unwrap();
 
     let calls = std::sync::Arc::new(AtomicU32::new(0));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let app = {
         let calls = calls.clone();
+        let seen = seen.clone();
         axum::Router::new()
             .route("/health", axum::routing::get(|| async { "ok" }))
             .route(
                 "/policy",
                 axum::routing::get(|| async {
-                    axum::Json(serde_json::json!({"allowed_voices": []}))
+                    axum::Json(serde_json::json!({"allowed_voices": [], "expression": true}))
                 }),
             )
             .route(
                 "/infer",
-                axum::routing::post(move || {
+                axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                     let calls = calls.clone();
+                    let seen = seen.clone();
                     async move {
                         calls.fetch_add(1, Ordering::SeqCst);
+                        seen.lock().unwrap().push(body);
                         // `Tts::infer` refuses a body under 1000 bytes, so
                         vec![0u8; 4096]
                     }
@@ -476,6 +628,11 @@ async fn a_batched_offer_renders_every_take_it_carries() {
             text: format!("line {i}"),
             temperature: 0.8,
             silence_p: 0.15,
+            expression: if i == 3 {
+                vec!["[angry]".to_string()]
+            } else {
+                Vec::new()
+            },
             take_key: format!("{i:016}"),
             mp3_kbps: 0,
         })
@@ -540,6 +697,10 @@ async fn a_batched_offer_renders_every_take_it_carries() {
         sidecar.served, 10,
         "and all ten counted against the model, which is what the guard reads"
     );
+    let bodies = seen.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 10);
+    assert_eq!(bodies[3]["expression"], serde_json::json!(["[angry]"]));
+    assert_eq!(bodies[0]["expression"], serde_json::json!([]));
     // **Under the offer's adapter, not this box's own.** The root this
     let seg = layout
         .rebind(&offer.adapter, &offer.engine)
@@ -553,6 +714,7 @@ async fn a_batched_offer_renders_every_take_it_carries() {
     // The second half of the contract: a take this box already holds is
     std::fs::remove_file(seg.join(&units[4].name)).unwrap();
     calls.store(0, Ordering::SeqCst);
+    seen.lock().unwrap().clear();
     let res = run_offer(
         &layout,
         &Settings::default(),
@@ -567,6 +729,11 @@ async fn a_batched_offer_renders_every_take_it_carries() {
     .expect("the retry renders");
     assert_eq!(res.units, 1, "only the missing take is re-spoken");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        seen.lock().unwrap()[0]["expression"],
+        serde_json::json!([]),
+        "the retried untagged take stays untagged"
+    );
     assert!(seg.join(&units[4].name).is_file(), "and it landed");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -622,7 +789,10 @@ fn worker_alias_is_drawn_once_then_kept() {
 fn the_sidecar_argv_points_at_this_box_s_own_tree() {
     // Was `sidecar_python_prefers_the_managed_venv`. The venv order is gone,
     let root = std::env::temp_dir().join(format!("bmtts{}", std::process::id()));
-    let layout = Layout::new(&root);
+    let layout = Layout {
+        engine: "vieneu".into(),
+        ..Layout::new(&root)
+    };
     let engine = layout.engine_dir();
     let models = engine.join("models");
     let (bin, args) = layout.sidecar_command(8818, 0);
@@ -843,4 +1013,99 @@ async fn a_digest_runs_on_the_inductors_analyzer_settings_not_the_boxes_own() {
         "this box's own model must not be used: {bodies:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_beat_reports_the_worker_model_state() {
+    let root = std::env::temp_dir().join(format!("bm-beat-model-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let p = Progress::default();
+    let who = WorkerIdentity {
+        worker_id: "w1".into(),
+        addr: "127.0.0.1".into(),
+        hostname: "box".into(),
+        alias: "owl".into(),
+        root: root.clone(),
+        engine: "pocket".into(),
+    };
+    let mut probe = LoadProbe::new();
+    let beat = heartbeat_now(&p, &who, &mut probe, true, None);
+    let model = beat.model.expect("the beat carries the model state");
+    assert_eq!(model.state, bm_proto::ModelState::NeedsGrant);
+
+    let p = Progress {
+        model: Some(bm_proto::ModelStatus::new(
+            "pocket",
+            bm_proto::ModelState::Fetching,
+        )),
+        ..Progress::default()
+    };
+    let beat = heartbeat_now(&p, &who, &mut probe, true, None);
+    assert_eq!(
+        beat.model.unwrap().state,
+        bm_proto::ModelState::Fetching,
+        "the keeper's live progress wins over disk"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_render_without_a_model_refuses_before_the_sidecar() {
+    let root = std::env::temp_dir().join(format!("bm-render-model-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let layout = Layout::new(&root);
+    layout.ensure().unwrap();
+    let offer = TaskOffer {
+        task_id: "render:1:0".into(),
+        chapter: 1,
+        stage: bm_proto::Stage::Render,
+        root: root.display().to_string(),
+        url: None,
+        crawl: None,
+        attempt: 1,
+        tts_url: Some("http://127.0.0.1:1".into()),
+        adapter: "vi-VN".into(),
+        pack: "xianxia".into(),
+        engine: "vieneu".into(),
+        model_order: vec![],
+        analyzer: "local".into(),
+        analyzer_settings: bm_proto::AnalyzerSettings::default(),
+        credentials: bm_proto::Credentials::default(),
+        bible: None,
+        script: None,
+        cast: None,
+        text: None,
+        gap_ms: 300,
+        speed: 1.0,
+        ambience: false,
+        music: false,
+        effect_volume: 1.0,
+        music_volume: 1.0,
+        inject_volume: 1.0,
+        render_units: None,
+        render_force: vec![],
+        cast_hash: "cast".into(),
+        merge_takes: vec![],
+        local_node: false,
+    };
+    let shared: Shared = Arc::new(Mutex::new(Progress::default()));
+    let mut sidecar = Sidecar::new("http://127.0.0.1:1");
+    let err = run_offer(
+        &layout,
+        &Settings::default(),
+        &offer,
+        &shared,
+        &mut sidecar,
+        None,
+        true,
+        None,
+    )
+    .await
+    .expect_err("a missing model must refuse render");
+    assert!(
+        err.to_string().contains(bm_core::model::REFUSAL_MARKER),
+        "{err:#}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

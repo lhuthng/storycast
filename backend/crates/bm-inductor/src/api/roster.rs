@@ -8,12 +8,12 @@ fn disk_voices(
     effective: &bm_core::voices::EngineRoster,
 ) -> Vec<VoiceInfo> {
     let mut voices = effective.to_offline_voices(engine);
-    for clone in bm_core::voices::enrolled_voices(&layout.voices_manifest()) {
+    for clone in bm_core::voices::enrolled_voices(engine, &layout.voices_manifest()) {
         if !voices.iter().any(|v| v.name == clone.name) {
             voices.push(clone);
         }
     }
-    merge_pool(layout, &mut voices);
+    merge_pool(layout, engine, &mut voices);
     // Assignable voices first, then by gender then name: a stable order means
     voices.sort_by(|a, b| (&a.gender, &a.name).cmp(&(&b.gender, &b.name)));
     voices
@@ -22,7 +22,8 @@ fn disk_voices(
 /// Fold the workspace's pool into the roster: a voice the engine already lists
 /// keeps its metadata and gains its tags; one it does not is an enrolled clone.
 /// A pool entry's label is the clone's own name — display only, never identity.
-fn merge_pool(layout: &bm_core::Layout, voices: &mut Vec<VoiceInfo>) {
+fn merge_pool(layout: &bm_core::Layout, engine: &str, voices: &mut Vec<VoiceInfo>) {
+    let language = bm_core::voices::default_language(engine);
     for (name, entry) in bm_core::pool::load_pool(&layout.voice_pool()) {
         let style = if !entry.label.is_empty() {
             entry.label.clone()
@@ -33,15 +34,17 @@ fn merge_pool(layout: &bm_core::Layout, voices: &mut Vec<VoiceInfo>) {
         };
         match voices.iter_mut().find(|v| v.name == name) {
             Some(v) => {
+                v.label = entry.label.clone();
                 v.style = style;
                 v.pool_tags = entry.tags;
             }
             None => voices.push(VoiceInfo {
                 key: String::new(),
                 name,
+                label: entry.label,
                 gender: "unknown".into(),
                 accent: "unknown".into(),
-                language: "vi-VN".into(),
+                language: language.to_string(),
                 style,
                 pool_tags: entry.tags,
                 enrolled: true,
@@ -52,7 +55,7 @@ fn merge_pool(layout: &bm_core::Layout, voices: &mut Vec<VoiceInfo>) {
 
 /// Roster with no scheduler and no sidecar: what the picker shows instantly.
 pub(crate) fn local_roster(layout: &bm_core::Layout) -> Roster {
-    let settings = bm_core::config::Settings::load(&layout.settings());
+    let settings = crate::settings_for(layout);
     let engine = settings.engine.clone();
     // No ledger load: the roster reads the cast file, the bible and the
     // scripts, and deserializing a whole book's tasks to get at none of them
@@ -115,12 +118,12 @@ pub(crate) async fn build_roster(
         voices = disk_voices(layout, engine, &effective);
     }
     // The merges below are no-ops on the disk path (same names, same styles)
-    for clone in bm_core::voices::enrolled_voices(&layout.voices_manifest()) {
+    for clone in bm_core::voices::enrolled_voices(engine, &layout.voices_manifest()) {
         if !voices.iter().any(|v| v.name == clone.name) {
             voices.push(clone);
         }
     }
-    merge_pool(layout, &mut voices);
+    merge_pool(layout, engine, &mut voices);
     // Assignable voices first, then by gender then name: a stable order means
     voices.sort_by(|a, b| (&a.gender, &a.name).cmp(&(&b.gender, &b.name)));
     Roster {

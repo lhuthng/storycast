@@ -89,15 +89,6 @@ impl Binding {
         }
     }
 
-    /// The engine name a cache path and an `engines/<name>/` tree are keyed by.
-    pub fn cache_engine(&self) -> String {
-        if self.engine.name.is_empty() {
-            crate::paths::DEFAULT_ENGINE.to_string()
-        } else {
-            self.engine.name.clone()
-        }
-    }
-
     /// The shim, in one place: a pre-split `{name, hash}` becomes the pack.
     fn from_stored(stored: Stored) -> Self {
         match stored {

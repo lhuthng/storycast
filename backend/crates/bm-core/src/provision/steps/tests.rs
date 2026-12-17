@@ -128,12 +128,14 @@ fn configured_requires_a_matching_agent_and_the_tts_sidecar() {
     p.reachable = false;
     assert!(!p.configured("0.2.0"));
 
-    // A Python virtualenv is no longer a reason to call a box ready. This
+    // A reachable box with no sidecar or models is not ready.
     p.reachable = true;
     p.tts_bin_present = false;
     p.models_present = false;
-    p.python_present = true;
-    assert!(!p.configured("0.2.0"), "a venv cannot render");
+    assert!(
+        !p.configured("0.2.0"),
+        "a box without render files is not ready"
+    );
 }
 
 #[test]
@@ -166,6 +168,92 @@ fn a_new_voice_forces_a_model_store_push_on_an_already_configured_box() {
     assert!(
         models_need_push(Some(&enrolled), &local, false),
         "an enrollment must reach the box even though the weights are unchanged"
+    );
+}
+
+#[test]
+fn a_matching_stamp_cannot_hide_missing_weights() {
+    // The failed-provision state: the stamp records the local hashes, but the
+    // box has no models/manifest.json. Provision must push again, not trust it.
+    let local = ProvisionStamp {
+        tts_hash: "weights-v1".into(),
+        voices_hash: "store-v1".into(),
+        ..Default::default()
+    };
+    let manifest = std::collections::BTreeMap::new();
+    let mut probe = Probe {
+        reachable: true,
+        models_present: false,
+        stamp: Some(local.clone()),
+        ..Default::default()
+    };
+    assert!(!models_synced(&probe, &local, &manifest, false));
+    probe.models_present = true;
+    assert!(models_synced(&probe, &local, &manifest, false));
+}
+
+#[test]
+fn hf_engines_only_push_the_store_when_weights_are_already_in_sync() {
+    let local = ProvisionStamp {
+        tts_hash: "weights-v1".into(),
+        voices_hash: "store-v1".into(),
+        ..Default::default()
+    };
+    let synced = local.clone();
+    let voices_changed = ProvisionStamp {
+        voices_hash: "store-v2".into(),
+        ..local.clone()
+    };
+    let weights_changed = ProvisionStamp {
+        tts_hash: "weights-v2".into(),
+        ..local.clone()
+    };
+    assert!(can_push_store_only(
+        "chatterbox",
+        false,
+        true,
+        Some(&synced),
+        &local,
+        false
+    ));
+    assert!(can_push_store_only(
+        "chatterbox",
+        false,
+        true,
+        Some(&voices_changed),
+        &local,
+        false
+    ));
+    assert!(
+        !can_push_store_only("chatterbox", false, false, Some(&synced), &local, false),
+        "a box with no weights must get the full tree over the push"
+    );
+    assert!(
+        !can_push_store_only(
+            "chatterbox",
+            false,
+            true,
+            Some(&weights_changed),
+            &local,
+            false
+        ),
+        "re-baked weights must travel, not just the store"
+    );
+    assert!(
+        !can_push_store_only("chatterbox", false, true, None, &local, false),
+        "no remote stamp means the weights are not known to be in sync"
+    );
+    assert!(
+        !can_push_store_only("chatterbox", false, true, Some(&synced), &local, true),
+        "force re-pushes the weights"
+    );
+    assert!(
+        !can_push_store_only("chatterbox", true, true, Some(&synced), &local, false),
+        "a release supplies the weights"
+    );
+    assert!(
+        !can_push_store_only("vieneu", false, true, Some(&synced), &local, false),
+        "only Hugging Face engines have a worker-side weight path"
     );
 }
 
@@ -516,6 +604,24 @@ fn undeclared_voices_names_only_the_strays() {
     assert!(undeclared_voices(&[], &manifest, &pool, &catalogue).is_empty());
 }
 
+/// `/voices` sends `[label, name]` pairs and labels carry commas; the probe
+/// must take names, not split labels into stray fragments.
+#[test]
+fn probe_voice_json_takes_names_not_label_fragments() {
+    let json = r#"[["e-game/unnamed-1 — Clone of e-game/unnamed-1 (24 kHz mono, 5.2 s)","e-game/unnamed-1"],["Minh Triết — Nam · Bắc","Minh Triết"]]"#;
+    let names = super::bootstrap::parse_voice_names(json);
+    assert_eq!(names, vec!["e-game/unnamed-1", "Minh Triết"]);
+    let catalogue = vec!["e-game/unnamed-1".to_string(), "Minh Triết".to_string()];
+    assert!(undeclared_voices(
+        &names,
+        &std::collections::HashMap::new(),
+        &crate::pool::Pool::new(),
+        &catalogue
+    )
+    .is_empty());
+    assert!(super::bootstrap::parse_voice_names("").is_empty());
+}
+
 /// The false positive this shape caused, in the numbers it produced.
 #[test]
 fn a_shipped_preset_is_never_reported_as_undeclared() {
@@ -691,7 +797,6 @@ fn both_sidecars_can_be_present_at_once() {
     let p = Probe {
         reachable: true,
         agent_version: Some("0.2.0".into()),
-        python_present: true,
         tts_bin_present: true,
         models_present: true,
         ..Default::default()

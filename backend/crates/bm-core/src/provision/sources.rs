@@ -129,6 +129,10 @@ impl Sources {
         // The clone manifest: 5 KB, and the inductor's warnings are computed
         out.push_file(root, "voices.json");
 
+        // The optional section tree decides workspace paths (`sNN-MM`) on a
+        // worker too; absent for a flat book, so nothing changes there.
+        out.push_file(&layout.work, "data/outline.json");
+
         // The prompts, on the same reasoning and with more force: a digest
         let homes = layout.adapter_homes();
         if homes.is_empty() {
@@ -156,7 +160,15 @@ impl Sources {
                 Stage::Digest => {}
                 Stage::Render | Stage::Merge => {
                     // The cast files decide the *filenames* a render writes and a
-                    for engine in ["vieneu", "gemini"] {
+                    // merge reads; ship every declared engine's cast plus the
+                    // resolved engine's, so a non-legacy engine is not left behind.
+                    let engines: std::collections::BTreeSet<&str> = crate::voices::ENGINES
+                        .iter()
+                        .map(|d| d.name)
+                        .chain(std::iter::once(layout.engine.as_str()))
+                        .filter(|e| !e.trim().is_empty())
+                        .collect();
+                    for engine in engines {
                         let src = layout.cast(engine);
                         if let Ok(rel) = src.strip_prefix(&layout.work) {
                             out.push_file(&layout.work, &rel.display().to_string());
@@ -279,6 +291,28 @@ impl Sources {
             }
         }
         out
+    }
+
+    /// What differs between this plan and a manifest already on the box.
+    pub fn delta(&self, manifest: &SourcesManifest, remote: &SourcesManifest) -> SourcesDelta {
+        let changed: Vec<Member> = self
+            .members
+            .iter()
+            .filter(|m| manifest.files.get(&m.to) != remote.files.get(&m.to))
+            .cloned()
+            .collect();
+        let removed: Vec<String> = remote
+            .files
+            .keys()
+            .filter(|p| !manifest.files.contains_key(*p))
+            .cloned()
+            .collect();
+        let bytes = changed.iter().map(|m| m.bytes).sum();
+        SourcesDelta {
+            changed,
+            removed,
+            bytes,
+        }
     }
 
     /// `path -> sha256`, plus the slots this set was built for.
@@ -424,6 +458,14 @@ impl Sources {
     }
 }
 
+/// The files a delta push must send and remove, with their uncompressed bytes.
+#[derive(Debug, Clone, Default)]
+pub struct SourcesDelta {
+    pub changed: Vec<Member>,
+    pub removed: Vec<String>,
+    pub bytes: u64,
+}
+
 /// The manifest inside the artifact: the slots it was built for, and one
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SourcesManifest {
@@ -454,7 +496,7 @@ fn extract_script_with(keep_assets: bool) -> String {
         r#"set -e
 D="$HOME/{d}"
 command -v zstd >/dev/null || {{ echo "zstd-missing on this box"; exit 6; }}
-rm -rf {owned} "$D/refs" "$D/data"/cast*.json
+rm -rf {owned} "$D/refs" "$D/data"/cast*.json "$D/data/outline.json"
 zstd -dc "$D/{bundle}" | tar -xf - -C "$D"
 rm -f "$D/{bundle}"
 test -f "$D/{manifest}" || {{ echo "bundle carried no {manifest}"; exit 8; }}

@@ -170,6 +170,8 @@ const SITES: &[(&str, &str)] = site_fixtures![
     "webnovel-catalog",
     "readnovelfull-book",
     "readnovelfull-chapter",
+    "relibrary-index",
+    "relibrary-chapter",
 ];
 
 /// A real Cloudflare challenge, kept as served.

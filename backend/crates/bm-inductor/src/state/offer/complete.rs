@@ -27,6 +27,11 @@ impl Inner {
                 task_id: String,
                 detail: String,
             },
+            /// Render refused before touching the sidecar: not the task's fault.
+            ModelNotReady {
+                task_id: String,
+                detail: String,
+            },
         }
         // **The operator is authoritative for the chapter they digested by hand.**
         let manual = c.worker_id == bm_proto::MANUAL_WORKER;
@@ -81,6 +86,12 @@ impl Inner {
                     mp3_b64: c.mp3_b64.clone(),
                     cues_b64: c.cues_b64.clone(),
                 },
+                (_, false) if c.detail.contains(bm_core::model::REFUSAL_MARKER) => {
+                    Outcome::ModelNotReady {
+                        task_id: c.task_id.clone(),
+                        detail: c.detail.clone(),
+                    }
+                }
                 _ => Outcome::Failed,
             },
         };
@@ -122,6 +133,33 @@ impl Inner {
             }
             Outcome::Shelved { task_id, detail } => {
                 return self.shelve_now(&task_id, &detail);
+            }
+            Outcome::ModelNotReady { task_id, detail } => {
+                let rows = self.covered_rows(&task_id);
+                for id in &rows {
+                    if let Some(t) = self.tasks.get_mut(id) {
+                        t.state = TaskState::Pending;
+                        t.assigned_to = None;
+                        t.racers.clear();
+                        t.lease_until = None;
+                        t.batch.clear();
+                        t.detail = detail.clone();
+                        t.updated = now_secs();
+                    }
+                }
+                self.push_event(
+                    "warn",
+                    format!(
+                        "{task_id} requeued without strike: {}",
+                        bm_core::util::head_chars(&detail, 160)
+                    ),
+                );
+                self.save();
+                self.maybe_auto_shutdown();
+                return format!(
+                    "{task_id} requeued: {}",
+                    bm_core::util::head_chars(&detail, 120)
+                );
             }
             Outcome::Done {
                 chapter,
@@ -256,8 +294,7 @@ impl Inner {
                         .drop_chapter_outputs(chapter, &[final_mp3, side]);
                     // Auto mode: the pair is on disk, so the push can start the
                     // moment the handler is out of this lock.
-                    if self.settings.upload.on_merge
-                        && !self.settings.upload.url.trim().is_empty()
+                    if self.settings.upload.on_merge && !self.settings.upload.url.trim().is_empty()
                     {
                         self.upload_pending.push(chapter);
                     }

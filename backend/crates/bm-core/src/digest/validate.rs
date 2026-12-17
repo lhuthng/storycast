@@ -1,8 +1,10 @@
 use super::parse::effective_kind;
 use super::parse::fixed_speakers;
 use super::parse::is_anonymous_speaker;
+use super::parse::is_system_speaker;
 use super::parse::is_voiced_kind;
 use super::parse::not_speech_ids;
+use super::parse::SYSTEM_SPEAKER;
 use super::prepare::first_person_singular;
 use super::prompts::PreparedChapter;
 use super::*;
@@ -17,6 +19,11 @@ pub(crate) fn validate_attributions(
     // A first-person-singular passage is the thinker's own voice, so the
     for id in &not_speech {
         if let Some(event) = prepared.events.iter().find(|e| &e.id == id) {
+            if event.kind == "system" {
+                anyhow::bail!(
+                    "source {id:?} is a game-system status readout assigned to `System` by code and cannot be retracted as narration"
+                );
+            }
             if event.kind == "thought" && first_person_singular(&event.text) {
                 anyhow::bail!(
                     "source {id:?} is a first-person thought ({:?}) and cannot be retracted as \
@@ -27,9 +34,14 @@ pub(crate) fn validate_attributions(
             }
         }
     }
-    // Narration is mechanical, so it is written here rather than read from the
+    // Narration and system readouts are mechanical, so they are written here
     for event in prepared.events.iter().filter(|e| !is_voiced_kind(&e.kind)) {
-        speakers.insert(event.id.clone(), "Narrator".to_string());
+        let speaker = if event.kind == "system" {
+            SYSTEM_SPEAKER
+        } else {
+            "Narrator"
+        };
+        speakers.insert(event.id.clone(), speaker.to_string());
     }
     let roster = data
         .get("roster")
@@ -63,6 +75,10 @@ pub(crate) fn validate_attributions(
                 "source {:?} is narration but attribution assigns {speaker:?}; narration must be Narrator",
                 event.id
             ),
+            "system" if speaker != SYSTEM_SPEAKER => anyhow::bail!(
+                "source {:?} is a game-system status readout but attribution assigns {speaker:?}; it must be System",
+                event.id
+            ),
             "dialogue" | "thought" if speaker == "Narrator" => anyhow::bail!(
                 "source {:?} is {kind} but attribution assigns Narrator; use a canonical character or the reserved `Anonymous` — a hail nobody on cast is tagged saying belongs to the crowd, not to Narrator, and a thought belongs to its thinker, not to the narrator. Only a span that is not somebody talking or thinking (a quoted title, a term, a panel label, a third-person sentence about its own subject) may be Narrator, and it must also be listed in `not_speech`",
                 event.id
@@ -73,6 +89,12 @@ pub(crate) fn validate_attributions(
             if speaker == "Narrator" {
                 anyhow::bail!(
                     "source {:?} is narration and this chapter has narration, but `roster` omits \"Narrator\" — add it to roster",
+                    event.id
+                );
+            }
+            if speaker == SYSTEM_SPEAKER {
+                anyhow::bail!(
+                    "source {:?} is a game-system status readout, but `roster` omits \"System\" — add it to roster",
                     event.id
                 );
             }
@@ -172,6 +194,11 @@ pub(crate) fn validate_digest_identity(data: &Value, bible: &Value) -> Result<()
             "new_character name {name:?} uses the reserved anonymous speaker namespace; unnamed dialogue is not a Bible character"
         );
     }
+    if let Some(name) = new_names.iter().find(|name| is_system_speaker(name)) {
+        anyhow::bail!(
+            "new_character name {name:?} is reserved for game-system status readouts; System is not a Bible character"
+        );
+    }
     let bible_names: Vec<&str> = bible
         .get("characters")
         .and_then(Value::as_array)
@@ -187,6 +214,7 @@ pub(crate) fn validate_digest_identity(data: &Value, bible: &Value) -> Result<()
     for (i, name) in roster.iter().filter_map(Value::as_str).enumerate() {
         if name != "Narrator"
             && !is_anonymous_speaker(name)
+            && !is_system_speaker(name)
             && !bible_names.contains(&name)
             && !new_names.contains(&name)
         {
@@ -206,6 +234,11 @@ pub(crate) fn validate_digest_identity(data: &Value, bible: &Value) -> Result<()
             if is_anonymous_speaker(owner) {
                 anyhow::bail!(
                     "mention {form:?} cannot be owned by the reserved anonymous speaker {owner:?}; mentions map named identities only"
+                );
+            }
+            if is_system_speaker(owner) {
+                anyhow::bail!(
+                    "mention {form:?} cannot be owned by the reserved system speaker {owner:?}; mentions map named characters only"
                 );
             }
             // Deliberately *not* checked against `roster`. `roster` is the
@@ -251,6 +284,7 @@ pub(crate) fn validate_digest_identity(data: &Value, bible: &Value) -> Result<()
         }
         let speaker = segment.get("speaker").and_then(Value::as_str).unwrap_or("");
         if speaker != "Narrator"
+            && !is_system_speaker(speaker)
             && !roster
                 .iter()
                 .filter_map(Value::as_str)
@@ -288,7 +322,11 @@ pub(crate) fn canonicalize_aliases(data: &mut Value, bible: &Value) -> Vec<Strin
         .collect();
 
     let resolve = |name: &str| -> Option<String> {
-        if name == "Narrator" || is_anonymous_speaker(name) || canonical.contains(name) {
+        if name == "Narrator"
+            || is_anonymous_speaker(name)
+            || is_system_speaker(name)
+            || canonical.contains(name)
+        {
             return None;
         }
         let owners = alias_owners(&characters, name);
@@ -339,6 +377,17 @@ pub(crate) fn canonicalize_aliases(data: &mut Value, bible: &Value) -> Vec<Strin
             }
         }
     }
+    if let Some(thoughts) = data.get_mut("thoughts").and_then(Value::as_object_mut) {
+        for slot in thoughts.values_mut() {
+            let Some(name) = slot.as_str().map(str::to_string) else {
+                continue;
+            };
+            if let Some(canon) = resolve(&name) {
+                fixes.push(format!("thoughts -> {canon:?} (was {name:?})"));
+                *slot = json!(canon);
+            }
+        }
+    }
     // A staged segment carries the speaker too, and it is checked against the
     if let Some(segments) = data.get_mut("segments").and_then(Value::as_array_mut) {
         for segment in segments.iter_mut() {
@@ -380,8 +429,12 @@ pub(crate) fn complete_roster(
                 .map(str::to_string),
         )
         .collect();
-    let speaks =
-        |name: &str| name == "Narrator" || is_anonymous_speaker(name) || legit.contains(name);
+    let speaks = |name: &str| {
+        name == "Narrator"
+            || is_anonymous_speaker(name)
+            || is_system_speaker(name)
+            || legit.contains(name)
+    };
 
     // Every name the answer puts on a line.
     let mut used: Vec<String> = data
@@ -393,8 +446,15 @@ pub(crate) fn complete_roster(
         .map(str::to_string)
         .collect();
     // Narration is spoken by the preparer, not the answer, so its speaker is
-    if prepared.events.iter().any(|e| !is_voiced_kind(&e.kind)) {
+    if prepared
+        .events
+        .iter()
+        .any(|e| !is_voiced_kind(&e.kind) && e.kind != "system")
+    {
         used.push("Narrator".to_string());
+    }
+    if prepared.events.iter().any(|e| e.kind == "system") {
+        used.push(SYSTEM_SPEAKER.to_string());
     }
     // A retracted span is read as narration too, which is the same `Narrator`.
     if !not_speech_ids(data).unwrap_or_default().is_empty() {

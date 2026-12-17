@@ -14,6 +14,8 @@ use super::sound_fields::cap_overlong_beds;
 use super::sound_fields::carry_forward_fields;
 use super::sound_fields::drop_open_bed_openings;
 use super::sound_fields::expand_sound_fields;
+use super::sound_fields::fill_music_holes;
+use super::sound_fields::missing_sound_fields;
 use super::sound_fields::seam_value;
 use super::sound_fields::sound_design_gap;
 use super::*;
@@ -173,10 +175,11 @@ pub(crate) fn parse_sound_script(
     Ok(data["segments"].as_array().cloned().unwrap_or_default())
 }
 
-/// The same answer re-read with the drifted bed settled, then the gates judged
-/// again on what is left. A seam the model re-drops through every try is one it
-/// cannot see: a still-open bed loses its opening, and a bed that keeps running
-/// past the cap is closed at the cap. The next gates still get their say.
+/// The same answer re-read with the drifted bed or music hole settled, then the
+/// gates judged again on what is left. A seam the model re-drops through every
+/// try is one it cannot see: a still-open bed loses its opening, a bed that
+/// keeps running past the cap is closed at the cap, and a music hole is filled
+/// from the track around it. The next gates still get their say.
 pub(crate) fn trim_open_beds(
     raw: &str,
     staged: &[Value],
@@ -185,9 +188,12 @@ pub(crate) fn trim_open_beds(
     refusal: &str,
 ) -> Result<Vec<Value>, String> {
     let mut data = parse_sound_raw(raw, staged, vocab)?;
-    if drop_open_bed_openings(&mut data, &vocab.injects)
-        || cap_overlong_beds(&mut data, &vocab.injects) > 0
-    {
+    let mut repaired = drop_open_bed_openings(&mut data, &vocab.injects);
+    if !repaired {
+        repaired = cap_overlong_beds(&mut data, &vocab.injects) > 0;
+    }
+    repaired |= fill_music_holes(&mut data) > 0;
+    if repaired {
         if let Some(gap) = sound_design_gap(&data, chapter_text, &vocab.injects, &vocab.sound_cues)
         {
             return Err(gap);
@@ -195,8 +201,8 @@ pub(crate) fn trim_open_beds(
         return Ok(data["segments"].as_array().cloned().unwrap_or_default());
     }
     Err(format!(
-        "no drift repair fits this refusal ({refusal}): the answer has no unclosed bed to trim \
-         and no overlong bed to drop"
+        "no drift repair fits this refusal ({refusal}): the answer has no unclosed bed to trim, \
+         no overlong bed to drop and no music hole to fill"
     ))
 }
 
@@ -293,6 +299,9 @@ fn parse_sound_raw(raw: &str, staged: &[Value], vocab: &Vocabulary) -> Result<Va
     validate_music(&data, &vocab.palette).map_err(|e| format!("{e:#}"))?;
     validate_effect_tags(&data, &vocab.effects).map_err(|e| format!("{e:#}"))?;
     validate_injects(&data, &vocab.injects).map_err(|e| format!("{e:#}"))?;
+    if let Some(gap) = missing_sound_fields(&data) {
+        return Err(gap);
+    }
     Ok(data)
 }
 

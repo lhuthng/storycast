@@ -1,38 +1,19 @@
 use super::net::{api_is_local, api_port, is_local_addr, worker_inductor_url};
 use super::process::{
-    is_alive, log_file, pid_file, read_pid, serve_args, shq, sibling_bin, signal, spawn_one,
+    is_alive, log_file, pid_file, read_pid, serve_args, sibling_bin, signal, spawn_one,
 };
-use bm_core::provision::{Ssh, REMOTE_DIR};
+use bm_core::provision::{worker_check_script, worker_launch_script, Ssh, WORKER_PATTERN};
 use bm_core::Layout;
 use bm_proto::Machine;
 use std::path::Path;
 
 /// Remote worker launch scripts. See `worker_kill_script` for why patterns
 fn remote_worker_check_script() -> String {
-    "pgrep -f 'bm-agent.*worke[r]' | tr '\\n' ',' | sed 's/,$//;s/^/ALREADY:/'".into()
+    worker_check_script()
 }
 
-/// The remote half of the launch. **No inductor URL is passed**, and that is
-///
-/// With a deadline, a watchdog also stops the worker and shuts the box down at
-/// that second: on EC2 `--instance-initiated-shutdown-behavior terminate` turns
-/// the shutdown into a termination, so the box cannot outlive its work even if
-/// this inductor is gone.
 fn remote_worker_launch_script(addr: &str, expires_at: Option<u64>) -> String {
-    let start = format!(
-        "cd \"$HOME/{d}\" && nohup ./bm-agent --root \"$HOME/{d}\" worker --serve-tasks {p} --addr {} >> agent.log 2>&1 & echo STARTED:$!",
-        shq(addr),
-        d = REMOTE_DIR,
-        p = bm_proto::DEFAULT_TASK_PORT,
-    );
-    let Some(at) = expires_at else {
-        return start;
-    };
-    let secs = at.saturating_sub(bm_proto::now_secs());
-    format!(
-        "{start}; ( sleep {secs}; pkill -f 'bm-agent.*worke[r]' >/dev/null 2>&1 || true; \
-         sync; sudo -n shutdown -h now >/dev/null 2>&1 || true ) >/dev/null 2>&1 &"
-    )
+    worker_launch_script(addr, expires_at)
 }
 
 /// Start a worker on each machine. **The one place a worker is started.**
@@ -101,7 +82,9 @@ pub fn start_remote_workers(machines: &[Machine], layout_root: &Path) -> (bool, 
         }
         // Past its deadline the box is going away: starting a worker on it is
         // work that would be thrown away, and the watchdog would kill it anyway.
-        if m.expires_at.is_some_and(|until| until <= bm_proto::now_secs()) {
+        if m.expires_at
+            .is_some_and(|until| until <= bm_proto::now_secs())
+        {
             lines.push(format!("[{at}] past its deadline — not starting a worker"));
             continue;
         }
@@ -251,10 +234,12 @@ pub async fn stop_backend(layout_root: &Path) -> Vec<String> {
 
 /// Kill script for worker processes. The `[r]` is load-bearing: `pkill -f`
 fn worker_kill_script() -> String {
-    "pkill -f 'bm-agent.*worke[r]' 2>/dev/null; sleep 1; \
-     pkill -9 -f 'bm-agent.*worke[r]' 2>/dev/null; sleep 1; \
-     echo left=$(pgrep -f 'bm-agent.*worke[r]' 2>/dev/null | wc -l)"
-        .into()
+    format!(
+        "pkill -f '{p}' 2>/dev/null; sleep 1; \
+         pkill -9 -f '{p}' 2>/dev/null; sleep 1; \
+         echo left=$(pgrep -f '{p}' 2>/dev/null | wc -l)",
+        p = WORKER_PATTERN
+    )
 }
 
 /// Same for the per-render TTS sidecar: orphaned servers hold the port and
@@ -663,7 +648,11 @@ mod tests {
         match crate::provision::transport_for(&layout, &m) {
             Ok(ssh) => {
                 assert!(ssh.exec.is_some(), "an InstaBox box has no ssh to dial");
-                assert!(!ssh.target.contains("://"), "target is a label: {}", ssh.target);
+                assert!(
+                    !ssh.target.contains("://"),
+                    "target is a label: {}",
+                    ssh.target
+                );
             }
             // No key on this checkout: refusing is the other correct answer.
             Err(e) => assert!(!e.is_empty()),
@@ -675,14 +664,21 @@ mod tests {
     fn a_box_with_no_address_is_not_dialable() {
         // An InstaBox box with no published port answers to nothing: sweeping it
         // would spend two 30 s timeouts to learn that, and `:X` would look hung.
-        let mut boxed =
-            Machine::new("m_agqzns2gx7lfvbhf7ddsayzq2m", "instabox", 22, None, "worker");
+        let mut boxed = Machine::new(
+            "m_agqzns2gx7lfvbhf7ddsayzq2m",
+            "instabox",
+            22,
+            None,
+            "worker",
+        );
         boxed.provider = Some(bm_core::cloud::Provider::InstaBox.as_str().to_string());
         assert!(!dialable(&boxed));
         boxed.base_url = Some("https://8917-x.instabox.tech".into());
         assert!(dialable(&boxed));
         // Any other provider is dialled by its address alone.
-        assert!(dialable(&Machine::new("18.1.2.3", "ubuntu", 22, None, "worker")));
+        assert!(dialable(&Machine::new(
+            "18.1.2.3", "ubuntu", 22, None, "worker"
+        )));
     }
 
     #[test]

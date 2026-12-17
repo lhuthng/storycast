@@ -73,7 +73,38 @@ pub struct SegmentEntry {
 }
 
 /// Walk an `audio/` directory, grouping `segments-<engine>-NN` directories.
+/// Sectioned segment dirs (`...-s02-05`) need the outline and are skipped.
 pub fn manifest(audio_dir: &Path) -> Vec<SegmentEntry> {
+    manifest_with(audio_dir, &|_| None)
+}
+
+/// As [`manifest`], using the workspace outline to map `sNN-MM` segment dirs
+/// back to their dense chapter numbers.
+pub fn manifest_for(layout: &crate::Layout) -> Vec<SegmentEntry> {
+    let outline = crate::outline::Outline::load(layout);
+    let mut out = manifest_with(&layout.audio(), &|key| {
+        outline
+            .as_ref()
+            .and_then(|o| o.chapter_by_key(key))
+            .map(|(n, _)| n)
+    });
+    // Segment dirs carry `{adapter}-{engine_key}`; the inventory compares the
+    // bare engine name settings use.
+    let prefix = format!("{}-", layout.adapter);
+    for e in &mut out {
+        if let Some(raw) = e.engine.strip_prefix(&prefix) {
+            e.engine = match raw {
+                "gemini-v2" => "gemini",
+                other => other,
+            }
+            .to_string();
+        }
+    }
+    out.sort_by(|a, b| (a.chapter, &a.engine, &a.name).cmp(&(b.chapter, &b.engine, &b.name)));
+    out
+}
+
+fn manifest_with(audio_dir: &Path, chapter_of: &dyn Fn(&str) -> Option<u32>) -> Vec<SegmentEntry> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(audio_dir) else {
         return out;
@@ -83,11 +114,29 @@ pub fn manifest(audio_dir: &Path) -> Vec<SegmentEntry> {
         let Some(rest) = dir_name.strip_prefix("segments-") else {
             continue;
         };
-        let Some((engine, num)) = rest.rsplit_once('-') else {
-            continue;
-        };
-        let Ok(chapter) = num.parse::<u32>() else {
-            continue;
+        // Sectioned dirs end in a short `sNN-MM` key; resolve it through the
+        // outline. Flat dirs end in the dense chapter number.
+        let section_key = rest.rsplitn(3, '-');
+        let parts: Vec<&str> = section_key.collect();
+        let (engine, chapter) = if parts.len() == 3
+            && parts[1].starts_with('s')
+            && parts[1].len() > 1
+            && parts[1][1..].chars().all(|c| c.is_ascii_digit())
+            && parts[0].chars().all(|c| c.is_ascii_digit())
+        {
+            let key = format!("{}-{}", parts[1], parts[0]);
+            match chapter_of(&key) {
+                Some(n) => (parts[2].to_string(), n),
+                None => continue,
+            }
+        } else {
+            let Some((engine, num)) = rest.rsplit_once('-') else {
+                continue;
+            };
+            let Ok(chapter) = num.parse::<u32>() else {
+                continue;
+            };
+            (engine.to_string(), chapter)
         };
         if !entry.path().is_dir() {
             continue;
@@ -107,7 +156,7 @@ pub fn manifest(audio_dir: &Path) -> Vec<SegmentEntry> {
             hasher.update(&bytes);
             out.push(SegmentEntry {
                 chapter,
-                engine: engine.to_string(),
+                engine: engine.clone(),
                 name: f.file_name().to_string_lossy().into_owned(),
                 bytes: bytes.len() as u64,
                 sha256: format!("{:x}", hasher.finalize()),
@@ -175,6 +224,46 @@ mod tests {
         assert_eq!(e.sha256.len(), 64, "hex sha256: {}", e.sha256);
 
         assert!(manifest(&root.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sectioned_segment_dir_maps_through_the_outline() {
+        let root = tmpdir("sectioned");
+        let layout = crate::Layout::new(&root);
+        layout.ensure().unwrap();
+        let outline = crate::outline::Outline {
+            version: 1,
+            sections: vec![crate::outline::Section {
+                title: "Volume 1".into(),
+                first: 9,
+                last: 9,
+            }],
+            chapters: [(
+                9,
+                crate::outline::Chapter {
+                    key: "s02-05".into(),
+                    section: 1,
+                    title: "Interlude".into(),
+                    url: None,
+                },
+            )]
+            .into(),
+        };
+        outline.save_checked(&layout).unwrap();
+        let dir = layout.seg_dir("vieneu", 9);
+        assert!(dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-s02-05"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0000_Adam.wav"), b"RIFF-fake").unwrap();
+
+        let got = manifest_for(&layout);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].chapter, 9);
+        assert!(manifest(&layout.audio()).is_empty(), "no outline, no guess");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

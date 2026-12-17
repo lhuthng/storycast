@@ -2,7 +2,7 @@
 use crate::tui::{
     app::{App, HitTarget, ListTarget},
     layout::{cols, size_class, Size, CAST_COLS_NARROW, CAST_COLS_WIDE, CAST_OVERLAY_W},
-    model::{clamp_scroll, filtered_cast_rows, Verdict},
+    model::{clamp_scroll, filtered_cast_rows, voice_display, Verdict},
     screen::CastView,
     style::{
         cell, centered_padded, dash_if_empty, empty_body, selection_bg, style_bold_of, style_of,
@@ -115,6 +115,12 @@ pub(crate) fn draw_cast(f: &mut ratatui::Frame, app: &mut App, view: &CastView) 
             ));
         }
     }
+    if let Some(m) = app.preview_block() {
+        summary.push(Span::styled(
+            format!("   {} — T held", m.headline()),
+            app.style_bold(Color::Red),
+        ));
+    }
     f.render_widget(Paragraph::new(Line::from(summary)), rows_area[0]);
 
     f.render_widget(
@@ -188,7 +194,7 @@ pub(crate) fn draw_cast(f: &mut ratatui::Frame, app: &mut App, view: &CastView) 
                 let mut voice_cells = vec![Span::styled(
                     format!(
                         "{:<width$}",
-                        dash_if_empty(&r.voice),
+                        dash_if_empty(&voice_display(&r.voice, &r.label)),
                         width = voice_w.saturating_sub(6)
                     ),
                     if r.unassigned() {

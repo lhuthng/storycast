@@ -400,6 +400,8 @@ fn a_bare_title_is_local_but_a_decorated_one_is_claimable() {
     assert!(!is_scenario_dependent("Trần công tử"));
     assert!(!is_scenario_dependent("Huyền Vũ lão tổ"));
     assert!(!is_scenario_dependent("Khô Lâu đại nhân"));
+    assert!(is_scenario_dependent("Princess"));
+    assert!(!is_scenario_dependent("Princess Hiyuki"));
 }
 
 #[test]

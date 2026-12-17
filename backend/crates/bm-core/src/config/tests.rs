@@ -134,7 +134,12 @@ fn settings_roundtrip_and_default_on_missing() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("settings.json");
-    assert_eq!(Settings::load(&p).engine, "vieneu");
+    assert_eq!(
+        Settings::load(&p).engine,
+        "",
+        "a missing settings file names no engine"
+    );
+    assert!(Settings::load(&p).engine_name().is_err());
 
     let s = Settings {
         engine: "gemini".into(),

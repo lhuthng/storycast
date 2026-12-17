@@ -17,6 +17,8 @@ pub(crate) struct CastRow {
     pub(crate) character: String,
     /// Empty when the speaker has no assignment yet.
     pub(crate) voice: String,
+    /// The clone's display name from the roster; empty when it has none.
+    pub(crate) label: String,
     pub(crate) gender: String,
     pub(crate) accent: String,
     /// The voice's style, used only as a filter key — the picker is where the
@@ -84,6 +86,7 @@ pub(crate) fn cast_rows(roster: &Roster) -> Vec<CastRow> {
             CastRow {
                 character: name.clone(),
                 voice,
+                label: v.map(|x| x.label.clone()).unwrap_or_default(),
                 gender: v.map(|x| x.gender.clone()).unwrap_or_default(),
                 accent: v.map(|x| x.accent.clone()).unwrap_or_default(),
                 style: v.map(|x| x.style.clone()).unwrap_or_default(),
@@ -102,7 +105,10 @@ pub(crate) fn filtered_cast_rows(rows: &[CastRow], filter: &str) -> Vec<CastRow>
     }
     rows.iter()
         .filter(|r| {
-            matches(filter, &r.character) || matches(filter, &r.voice) || matches(filter, &r.style)
+            matches(filter, &r.character)
+                || matches(filter, &r.voice)
+                || matches(filter, &r.label)
+                || matches(filter, &r.style)
         })
         .cloned()
         .collect()

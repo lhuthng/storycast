@@ -213,7 +213,11 @@ impl Inner {
                     continue;
                 }
                 let held = std::fs::read_dir(&path)
-                    .map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().is_file()).count())
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok())
+                            .filter(|e| e.path().is_file())
+                            .count()
+                    })
                     .unwrap_or(0);
                 if std::fs::remove_dir_all(&path).is_ok() {
                     folders += 1;

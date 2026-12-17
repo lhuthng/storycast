@@ -1,5 +1,70 @@
 use super::*;
 
+#[test]
+fn expression_directives_are_whitelisted_and_prefixed_per_chunk() {
+    assert_eq!(expression_prefix(&[]).unwrap(), "");
+    assert_eq!(expression_prefix(&["[angry]".into()]).unwrap(), "[angry]");
+    assert_eq!(
+        expression_prefix(&["[angry]".into(), "[sarcastic]".into()]).unwrap(),
+        "[angry] [sarcastic]"
+    );
+    let err = expression_prefix(&["angry".into()]).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unsupported Chatterbox expression tag"),
+        "{err}"
+    );
+    let err = expression_prefix(&["[not-a-tag]".into()]).unwrap_err();
+    assert!(err.to_string().contains("[not-a-tag]"), "{err}");
+    assert_eq!(expression_input("", "Hello."), "Hello.");
+    assert_eq!(expression_input("[angry]", "Hello."), "[angry] Hello.");
+
+    let long = format!("{} tail words.", "word ".repeat(40));
+    let chunks = tagged_chunks(&clean_text(&long), "[angry]");
+    assert!(chunks.len() > 1, "{chunks:?}");
+    assert!(
+        chunks.iter().all(|c| c.starts_with("[angry] ")),
+        "every chunk needs its own tag: {chunks:?}"
+    );
+}
+
+#[test]
+fn every_engine_expression_directive_parses_as_a_chatterbox_tag() {
+    use bm_core::assemble::Mood;
+    let moods = [
+        "angry",
+        "panicked",
+        "surprised",
+        "shocked",
+        "sarcastic",
+        "ironic",
+        "smug",
+        "excited",
+        "happy",
+        "grand",
+        "reflective",
+        "whispering",
+        "neutral",
+        "calm",
+        "amused",
+        "sad",
+        "cold",
+        "stern",
+        "urgent",
+        "gossipy",
+        "custom",
+    ];
+    for raw in moods {
+        let mood = Mood::parse(raw);
+        for directive in bm_core::voices::expression("chatterbox", &mood) {
+            assert!(
+                parse_expression_tag(directive).is_some(),
+                "{raw}: {directive}"
+            );
+        }
+    }
+}
+
 fn store_fixture(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!("bm-chatterbox-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -67,7 +132,7 @@ fn load_reports_missing_onnx_files_before_starting_runtime() {
 }
 
 #[test]
-fn clean_text_matches_the_reference_punctuation_cleanup() {
+fn clean_text_prepares_text_without_breaking_questions() {
     assert_eq!(
         clean_text("  hello   world…  it’s fine: “yes” — ok  "),
         "Hello world, it's fine, \"yes\" - ok."
@@ -86,6 +151,23 @@ fn clean_text_matches_the_reference_punctuation_cleanup() {
         clean_text("   "),
         "You need to add some text for me to talk."
     );
+    // An ellipsis before a question or exclamation must not become `, ?` or
+    // `, !`; a leading ellipsis becomes nothing, not a leading comma.
+    assert_eq!(clean_text("…I, I was saved…?"), "I, I was saved?");
+    assert_eq!(
+        clean_text("A wyv…wyvern?! N, no…It, it’s an ancient dragon!"),
+        "A wyv, wyvern?! N, no, It, it's an ancient dragon!"
+    );
+    // Unicode speech dashes, fullwidth punctuation and decorative symbols are
+    // the tokenizer's blind spots; drop or transliterate them.
+    assert_eq!(clean_text("――Guaah!!"), "Guaah!!");
+    assert_eq!(clean_text("Uwaah――!?"), "Uwaah!?");
+    assert_eq!(clean_text("MILADY――――――――!!!!!"), "MILADY!!!!!");
+    assert_eq!(clean_text("S-scary～～～～～!!!"), "S-scary!!!");
+    assert_eq!(clean_text("HP：6,255,000"), "HP, 6,255,000.");
+    assert_eq!(clean_text("Wait……!"), "Wait!");
+    assert_eq!(clean_text("saved,?"), "Saved?");
+    assert_eq!(clean_text("―buhaaaah!!!"), "Buhaaaah!!!");
 }
 
 #[test]

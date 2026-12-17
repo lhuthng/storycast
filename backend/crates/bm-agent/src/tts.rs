@@ -124,14 +124,19 @@ impl Tts {
         temperature: f64,
         silence_p: f64,
         engine: &str,
+        expression: &[String],
     ) -> Result<Vec<u8>> {
         validate_request_text(text)?;
+        if !expression.is_empty() {
+            self.require_expression_support().await?;
+        }
         let body = json!({
             "text": text,
             "voice": voice,
             "temperature": temperature,
             "silence_p": silence_p,
             "engine": engine,
+            "expression": expression,
         });
         let resp = self
             .http
@@ -157,6 +162,18 @@ impl Tts {
         }
         Ok(bytes.to_vec())
     }
+
+    /// Refuse to send tags to a sidecar that ignores them: it would cache
+    /// untagged audio under the tagged take's key.
+    async fn require_expression_support(&self) -> Result<()> {
+        let policy = self.policy().await?;
+        if policy.get("expression").and_then(|v| v.as_bool()) != Some(true) {
+            anyhow::bail!(
+                "TTS sidecar does not advertise expression support; update the sidecar before rendering expression tags"
+            );
+        }
+        Ok(())
+    }
 }
 
 fn validate_request_text(text: &str) -> Result<()> {
@@ -181,5 +198,98 @@ mod tests {
         assert!(punctuation_error.contains("punctuation-only"));
         validate_request_text("Ừm!").unwrap();
         validate_request_text("[cười]").unwrap();
+    }
+
+    #[tokio::test]
+    async fn infer_sends_expression_directives_to_the_sidecar() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+        let seen: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let app = Router::new()
+            .route(
+                "/policy",
+                axum::routing::get(|| async {
+                    Json(json!({"allowed_voices": [], "expression": true}))
+                }),
+            )
+            .route(
+                "/infer",
+                post(
+                    |State(seen): State<Arc<Mutex<Option<serde_json::Value>>>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        *seen.lock().unwrap() = Some(body);
+                        vec![0u8; 1200]
+                    },
+                ),
+            )
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let tts = Tts::new(&format!("http://{addr}"));
+        let bytes = tts
+            .infer(
+                "Shit, this fucking dog!",
+                "j-game/unnamed-19",
+                0.9,
+                0.18,
+                "chatterbox",
+                &["[angry]".to_string()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 1200);
+        let body = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(body["expression"], serde_json::json!(["[angry]"]));
+        assert_eq!(body["text"], "Shit, this fucking dog!");
+        assert_eq!(body["engine"], "chatterbox");
+    }
+
+    #[tokio::test]
+    async fn infer_refuses_expression_when_the_sidecar_predates_the_capability() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+        let calls = Arc::new(AtomicU32::new(0));
+        let app = Router::new()
+            .route(
+                "/policy",
+                axum::routing::get(|| async { Json(json!({"allowed_voices": []})) }),
+            )
+            .route(
+                "/infer",
+                post({
+                    let calls = calls.clone();
+                    move || {
+                        let calls = calls.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            vec![0u8; 1200]
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let tts = Tts::new(&format!("http://{addr}"));
+        let err = tts
+            .infer(
+                "Shit, this fucking dog!",
+                "j-game/unnamed-19",
+                0.9,
+                0.18,
+                "chatterbox",
+                &["[angry]".to_string()],
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expression support"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no request was sent");
     }
 }

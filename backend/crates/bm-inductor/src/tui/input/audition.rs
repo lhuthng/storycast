@@ -27,6 +27,11 @@ pub(crate) fn audition(
         );
         return held.cloned();
     }
+    if let Some(model) = app.preview_block() {
+        app.set_status(Level::Warn, format!("audition held — {}", model.headline()));
+        app.offer_missing_model();
+        return held.cloned();
+    }
     // One render at a time: the sidecar is a single model on one machine, and two
     if let Some(v) = app.audition.clone() {
         app.set_status(
@@ -158,6 +163,11 @@ pub(crate) fn segment(
         );
         return;
     }
+    if let Some(model) = app.preview_block() {
+        app.set_status(Level::Warn, format!("audition held — {}", model.headline()));
+        app.offer_missing_model();
+        return;
+    }
     if let Some(v) = app.audition.clone() {
         app.set_status(
             Level::Warn,
@@ -199,7 +209,10 @@ pub(crate) fn segment(
         );
         app.set_status(
             Level::Info,
-            format!("testing {voice} on the shown line, locally…{}", app.cache_note()),
+            format!(
+                "testing {voice} on the shown line, locally…{}",
+                app.cache_note()
+            ),
         );
         return;
     }

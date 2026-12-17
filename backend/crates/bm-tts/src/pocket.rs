@@ -25,8 +25,8 @@ const EOS_THRESHOLD: f32 = -4.0;
 /// The weights file, vendored beside the voices.
 const WEIGHTS: &str = "pocket.safetensors";
 
-/// The SentencePiece model this checkpoint's lookup table was trained with.
-const TOKENIZER: &str = "tokenizer.model";
+/// The tokenizer this checkpoint's lookup table was trained with.
+const TOKENIZER: &str = "tokenizer.json";
 
 /// Target loudness for a rendered segment, in dBFS RMS.
 const TARGET_RMS_DBFS: f32 = -23.0;
@@ -40,7 +40,10 @@ pub struct PocketVoice {
     pub description: String,
     /// The file this state came from — reported, never re-read after load.
     pub source: String,
-    state: ModelState,
+    path: PathBuf,
+    /// Encoded on first use, so a box with many packs starts without
+    /// encoding every voice in the store.
+    state: Option<ModelState>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,15 +90,20 @@ impl Pocket {
         let mut voices = BTreeMap::new();
         for (name, v) in raw.presets {
             let path = models_dir.join(&v.file);
-            let state = voice_state(&model, &path)
-                .with_context(|| format!("enrolling voice {name:?} from {}", path.display()))?;
+            if !path.is_file() {
+                bail!(
+                    "voice {name:?} points at {}, which is missing",
+                    path.display()
+                );
+            }
             voices.insert(
                 name.clone(),
                 PocketVoice {
                     name,
                     description: v.description,
                     source: path.display().to_string(),
-                    state,
+                    path,
+                    state: None,
                 },
             );
         }
@@ -150,8 +158,19 @@ impl Pocket {
         seed: u64,
     ) -> Result<(Vec<f32>, usize)> {
         let _ = (temperature, seed);
-        // Cloned out because `resolve` borrows `self` immutably and the crate's
-        let state = self.resolve(Some(voice))?.state.clone();
+        let key = self.resolve(Some(voice))?.name.clone();
+        if self.voices.get(&key).is_some_and(|v| v.state.is_none()) {
+            let path = self.voices[&key].path.clone();
+            let state = voice_state(&self.model, &path)
+                .with_context(|| format!("enrolling voice {key:?} from {}", path.display()))?;
+            if let Some(v) = self.voices.get_mut(&key) {
+                v.state = Some(state);
+            }
+        }
+        let state = self.voices[&key]
+            .state
+            .clone()
+            .with_context(|| format!("voice {key:?} was not enrolled"))?;
         let audio = self
             .model
             .generate(text, &state)
@@ -413,7 +432,7 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(err.contains(WEIGHTS), "{err}");
-        assert!(err.contains("tokenizer.model"), "{err}");
+        assert!(err.contains("tokenizer.json"), "{err}");
     }
 
     #[test]

@@ -92,7 +92,7 @@ fn render_nonverbal(body: &mut String, engine: &str, missed: &mut Vec<String>) {
         }
         return;
     }
-    *body = body.replace("{voice_tags}", &vocabulary_block(tags));
+    *body = body.replace("{voice_tags}", &vocabulary_block(engine, tags));
     for n in tags {
         // The placeholder names are the rule's, but what the answer writes is the
         // *key*: a tag is the engine's spelling and never reaches a segment.
@@ -131,11 +131,20 @@ const NONVERBAL_PLACEHOLDERS: [&str; 4] =
 
 /// The key list the rule renders: the key to name, then what sound it stands for.
 /// The answer declares a key — which tag that key renders to is the engine's.
-fn vocabulary_block(tags: &[crate::voices::Nonverbal]) -> String {
-    tags.iter()
+fn vocabulary_block(engine: &str, tags: &[crate::voices::Nonverbal]) -> String {
+    let mut out = tags
+        .iter()
         .map(|n| format!("  {:<8}{}", n.key, n.gloss))
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    if let Some(hint) = crate::voices::declaration(engine)
+        .map(|d| d.delivery_hint)
+        .filter(|hint| !hint.is_empty())
+    {
+        out.push_str("\n\n");
+        out.push_str(hint);
+    }
+    out
 }
 
 /// A deterministic, source-aware view of one chapter.
@@ -177,6 +186,11 @@ impl PreparedChapter {
         self.events.iter().filter(|e| e.kind == "thought").count()
     }
 
+    /// How many game-system status blocks the preparer assigned to System.
+    pub(crate) fn system_count(&self) -> usize {
+        self.events.iter().filter(|e| e.kind == "system").count()
+    }
+
     /// One line saying how this chapter was split, and what to check if the
     /// split looks wrong.
     ///
@@ -202,9 +216,10 @@ impl PreparedChapter {
     pub(crate) fn split_summary(&self) -> String {
         let dialogue = self.dialogue_count();
         let thought = self.thought_count();
-        let narration = self.events.len() - dialogue - thought;
+        let system = self.system_count();
+        let narration = self.events.len() - dialogue - thought - system;
         let mut s = format!(
-            "   prepared {} event(s): {narration} narration, {dialogue} dialogue, {thought} thought",
+            "   prepared {} event(s): {narration} narration, {dialogue} dialogue, {thought} thought, {system} system",
             self.events.len()
         );
         if self.events.is_empty() {
@@ -214,7 +229,7 @@ impl PreparedChapter {
                 " — no dialogue found, so all of it will be read in one voice. That is correct \
                  if the chapter really is narration. If people are talking in it, the quote \
                  marks are not in the text: check the crawler's container selector, and \
-                 whether this site marks speech with something other than \" or “",
+                 whether this site marks speech with something other than \" or “, 「, 『",
             );
         } else if self.unbalanced_at.is_some() {
             s.push_str(
@@ -280,18 +295,24 @@ pub(crate) fn build_staging_prompt(
     // The acting-mood vocabulary, rendered from the one table the mixer reads
     let mood_palette = crate::assemble::mood_palette();
     let mut body = template;
-    replace_or_miss(
+    // Section-bounded, so the English adapters' own INPUT 2/3 wording is
+    // replaced too and no language-specific anchor has to match.
+    if !replace_prompt_section(
         &mut body,
-        "INPUT 2 — the CAST of THIS chapter, already resolved by the context pass, and the\nonly speaker labels you may use. `mentions` maps every surface form the chapter\nuses to its canonical name — use it ONLY to resolve WHO a dialogue tag names,\nnever to decide who speaks a line: a sentence merely containing \"nàng\" or a\ncharacter's name is not spoken by them. Never invent a speaker who is\nnot on the cast list.",
-        "INPUT 2 — the chapter cast and `fixed_speakers`, the complete immutable source-id to speaker map returned by the attribution pass. Do not infer, change, or return a speaker.",
-        &mut missed,
-    );
-    replace_or_miss(
+        "INPUT 2 —",
+        "\nINPUT 3 —",
+        "INPUT 2 — the chapter cast and `fixed_speakers`, the complete immutable source-id to speaker map returned by the attribution pass. Do not infer, change, or return a speaker. A source event with kind `system` is a game-system status readout already assigned to the reserved `System` speaker; read it as a panel and reproduce it verbatim, never as narration or a character.",
+    ) {
+        missed.push("INPUT 2 (staging)".into());
+    }
+    if !replace_prompt_section(
         &mut body,
-        "INPUT 3 — one raw chapter text (Vietnamese). Mixes narration and dialogue in \"...\"\nquotes, with pronouns and descriptive aliases instead of names.",
+        "INPUT 3 —",
+        "\nTASK:",
         "INPUT 3 — the same prepared source events shown to the attribution pass. `kind` is authoritative; speakers are already fixed.",
-        &mut missed,
-    );
+    ) {
+        missed.push("INPUT 3 (staging)".into());
+    }
     replace_or_miss(
         &mut body,
         "{bible_json}",
@@ -340,7 +361,7 @@ pub(crate) fn build_staging_prompt(
         &mut body,
         "1. Split on speaker turns:",
         "4. Keep segments short for TTS:",
-        "1. Cover every prepared source event exactly once and in source order. A source\n   event may be split into consecutive segments for a long TTS line or a sound seam;\n   every split carries the same `source_id`. Never merge source events.\n2. `kind` is already decided. Use it only to understand the text. Do not return a\n   `kind`, `speaker`, roster, cast, or attribution field; the immutable map in INPUT 2\n   is attached by code after you return.\n3. Narrate every word exactly once. Never include the source headline. A dialogue\n   event and its surrounding narration are already separate source events.\n",
+        "1. Cover every prepared source event exactly once and in source order. A source\n   event may be split into consecutive segments for a long TTS line or a sound seam;\n   every split carries the same `source_id`. Never merge source events.\n2. `kind` is already decided. Use it only to understand the text. Do not return a\n   `kind`, `speaker`, roster, cast, or attribution field; the immutable map in INPUT 2\n   is attached by code after you return.\n3. Narrate every word exactly once. Never include the source headline. A dialogue\n   event and its surrounding narration are already separate source events. A\n   `system` event is a game-system status readout fixed to the `System` speaker:\n   keep its lines verbatim and never fold them into narration.\n",
     ) {
         missed.push("rules 1-3 (staging)".into());
     }
@@ -367,7 +388,7 @@ Return ONE strict JSON object containing only `segments` and `fixes`:
 {
   "segments": [{
     "source_id": "e0001",
-    "text": "exact speakable text for this source event",
+    "text": "fixed/split speakable text; omit when unchanged",
     "mood": "one token from the mood palette below",
     "scene": "English place-time label",
     "music": "one token from the music palette in rule 8",
@@ -379,33 +400,40 @@ Return ONE strict JSON object containing only `segments` and `fixes`:
 
 Emit a field only where it CHANGES. `mood`, `scene` and `music` are carried
 forward: omit the key and the previous segment's value is used. `text` is for a
-SPLIT and nothing else: omit it on every event you do not split, and code fills
-it from the prepared event character for character. Never restate an event's
-text in order to correct it — a tone mark or a spelling that looks wrong is the
-chapter's own, rule 5 has no exceptions, and a second copy of the line is how it
-gets lost. A value you do emit replaces the carried one for that segment and
-every segment after it until the next.
+SPLIT or for an event changed under rule 5's allowed fixes: return the fixed
+line in `text` when the event changed, and omit `text` on every other event
+(code fills it from the prepared event character for character). Never restate
+an event's text to correct a tone mark or a spelling outside rule 5. `fixes`
+lists the edits rule 5 allows: a `before`/`after` pair, plus `source_id` when
+rule 5 asks for it; leave it [] when no edits are needed. A value you do emit
+replaces the carried one for that segment and every segment after it until the
+next.
 
 ---MOOD PALETTE--- (one token, copied exactly)
 {mood_palette}
 
 Do not return `speaker`: `fixed_speakers` is authoritative and code attaches it.
-The staging pass may split a source event but may never change its identity,
-drop an event, duplicate one, or move one out of source order.
+The staging pass may split a source event or apply the fixes rule 5 allows, but
+may never change its identity, drop an event, duplicate one, or move one out of
+source order.
 
 A split PARTITIONS its event: the halves, in source order, concatenated, must
-spell the source text exactly. Never repeat the whole line on both halves, and
-never drop words — a split exists to put a sound seam between two different
+spell the event's speakable text (rule 5 changes applied) exactly. Never repeat
+the whole line on both halves, and never drop words — a split exists to put a sound seam between two different
 halves of one line. Two different source events may carry identical text (a
 street crowd hailing the same phrase on two lines); that is two events, not a
 duplicate — answer each, and never merge them.
 
 A source event whose `kind` is `thought` is a thought being thought, not a line
-being spoken: voice it as its speaker like any line, reproducing it exactly —
-never add quote marks around it, and never fold it into the narration. Thoughts
-read as interiority; a reflective mood suits them unless the feeling says
-otherwise. Do not write a `sound_after` for a thought just to mark it: the
+being spoken: voice it as its speaker like any line, reproducing it exactly
+except for the fixes rule 5 allows — never add quote marks around it, and
+never fold it into the narration. Thoughts read as interiority; a reflective
+mood suits them unless the feeling says otherwise. Do not write a `sound_after` for a thought just to mark it: the
 pack's own thought sound, if it declares one, is attached by code.
+
+A source event whose `kind` is `system` is a game-system status readout fixed to
+the `System` speaker: reproduce it exactly as written, including its line breaks,
+and never fold it into narration or give it quotation marks.
 
 Follow every audio, grammar, TTS, music and sound rule in this prompt.
 "#
@@ -416,39 +444,44 @@ Return ONE strict JSON object containing only `segments` and `fixes`:
 {
   "segments": [{
     "source_id": "e0001",
-    "text": "exact speakable text for this source event",
+    "text": "fixed/split speakable text; omit when unchanged",
     "mood": "one token from the mood palette below"
   }],
   "fixes": []
 }
 
 Emit a field only where it CHANGES. `mood` is carried forward: omit the key and
-the previous segment's value is used. `text` is for a SPLIT and nothing else:
-omit it on every event you do not split, and code fills it from the prepared
-event character for character. Never restate an event's text in order to correct
-it — a tone mark or a spelling that looks wrong is the chapter's own, rule 5 has
-no exceptions, and a second copy of the line is how it gets lost. A value you do
-emit replaces the carried one for that segment and every segment after it until
-the next.
+the previous segment's value is used. `text` is for a SPLIT or for an event
+changed under rule 5's allowed fixes: return the fixed line in `text` when the event changed, and omit `text` on every other event (code fills it from the
+prepared event character for character). Never restate an event's text to
+correct a tone mark or a spelling outside rule 5. `fixes` lists the edits rule 5
+allows: a `before`/`after` pair, plus `source_id` when rule 5 asks for it; leave
+it [] when no edits are needed. A value you do emit replaces the carried one for
+that segment and every segment after it until the next.
 
 ---MOOD PALETTE--- (one token, copied exactly)
 {mood_palette}
 
 Do not return `speaker`: `fixed_speakers` is authoritative and code attaches it.
-The staging pass may split a source event but may never change its identity,
-drop an event, duplicate one, or move one out of source order.
+The staging pass may split a source event or apply the fixes rule 5 allows, but
+may never change its identity, drop an event, duplicate one, or move one out of
+source order.
 
 A split PARTITIONS its event: the halves, in source order, concatenated, must
-spell the source text exactly. Never repeat the whole line on both halves, and
-never drop words. Two different source events may carry identical text (a
+spell the event's speakable text (rule 5 changes applied) exactly. Never repeat
+the whole line on both halves, and never drop words. Two different source events may carry identical text (a
 street crowd hailing the same phrase on two lines); that is two events, not a
 duplicate — answer each, and never merge them.
 
 A source event whose `kind` is `thought` is a thought being thought, not a line
-being spoken: voice it as its speaker like any line, reproducing it exactly —
-never add quote marks around it, and never fold it into the narration. Thoughts
-read as interiority; a reflective mood suits them unless the feeling says
-otherwise.
+being spoken: voice it as its speaker like any line, reproducing it exactly
+except for the fixes rule 5 allows — never add quote marks around it, and
+never fold it into the narration. Thoughts read as interiority; a reflective
+mood suits them unless the feeling says otherwise.
+
+A source event whose `kind` is `system` is a game-system status readout fixed to
+the `System` speaker: reproduce it exactly as written, including its line breaks,
+and never fold it into narration or give it quotation marks.
 
 Follow every grammar and TTS rule in this prompt. Where the chapter is set,
 what music plays under it, and which spot sounds fire at its seams are decided

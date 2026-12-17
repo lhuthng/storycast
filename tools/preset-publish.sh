@@ -83,7 +83,12 @@ done
 # over the bundle's own manifest.json with the same rule both manifest
 # shapes share — sorted `path + NUL + content-sha + NUL` lines, where a
 # pack entry *is* the sha and a models entry carries it under `sha256`.
-MANIFEST_HASH="$(tar --use-compress-program=unzstd -xOf "$1" manifest.json 2>/dev/null | python3 -c '
+# `tar -xOf` exits as soon as it has the member, breaking the zstd pipe on a
+# large archive whose manifest is first (models.tar.zst), so keep its output
+# even when the early close makes tar report an error.
+MANIFEST_JSON="$(tar --use-compress-program=unzstd -xOf "$1" manifest.json 2>/dev/null || true)"
+[ -n "$MANIFEST_JSON" ] || { echo "no manifest.json inside the bundle, cannot pin the tree" >&2; exit 1; }
+MANIFEST_HASH="$(printf '%s' "$MANIFEST_JSON" | python3 -c '
 import hashlib, json, sys
 m = json.load(sys.stdin)
 h = hashlib.sha256()

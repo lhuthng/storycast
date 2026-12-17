@@ -60,12 +60,14 @@ pub(crate) fn provision_stop_reason(stop: Option<&str>, lines: &[String]) -> Str
         .unwrap_or_else(|| "provision INCOMPLETE".to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn job_provision(
     tx: tokio::sync::mpsc::UnboundedSender<Ev>,
     layout: bm_core::Layout,
     api: String,
     machine: Machine,
     force: bool,
+    rebuild_agent: bool,
     settings_key: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
 ) {
@@ -118,6 +120,7 @@ pub(crate) async fn job_provision(
             &for_provision,
             &for_transport,
             force,
+            rebuild_agent,
             Some(live),
             // `None` reads `models_release` out of the workspace settings, which
             None,

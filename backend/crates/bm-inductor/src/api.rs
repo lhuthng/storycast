@@ -2,15 +2,15 @@
 
 use axum::{
     body::Bytes,
-    extract::{Query, State},
-    http::StatusCode,
+    extract::{Path, Query, State},
+    http::{header, StatusCode},
     response::{IntoResponse, Json},
     routing::{delete, get, post},
     Router,
 };
 use bm_proto::{
-    Complete, Heartbeat, Machine, MachineState, OpRequest, OpResult, Register, Roster, Task,
-    TaskRequest, VoiceInfo,
+    Complete, Heartbeat, Machine, MachineState, ModelStatus, OpRequest, OpResult, Register, Roster,
+    Task, TaskRequest, VoiceInfo,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -58,6 +58,7 @@ async fn register(State(st): State<Shared>, Json(r): Json<Register>) -> impl Int
         sidecar_keep: None,
         tts_threads: None,
         cores: None,
+        model: None,
     };
     inner.observe(&beat);
     inner.save();
@@ -68,14 +69,119 @@ async fn heartbeat(State(st): State<Shared>, Json(h): Json<Heartbeat>) -> impl I
     let mut inner = st.lock().await;
     // Whether the report arrived by post or by the dispatcher's poll, it lands
     inner.observe(&h);
+    let wants_grant = h
+        .model
+        .as_ref()
+        .is_some_and(|m| m.state == bm_proto::ModelState::NeedsGrant);
+    let model_grant = if wants_grant {
+        inner.model_grant_for(&h.worker_id)
+    } else {
+        None
+    };
     inner.save();
     Json(
         serde_json::to_value(&bm_proto::HeartbeatAck {
             ok: true,
             shutdown: inner.shutdown_requested,
+            model_grant,
         })
         .unwrap_or(serde_json::json!({"ok": true})),
     )
+}
+
+#[derive(Deserialize)]
+struct ModelGrantReq {
+    worker_id: String,
+    #[serde(default)]
+    engine: String,
+}
+
+/// Explicit operator grant for one worker's gated model download.
+async fn model_grant(State(st): State<Shared>, Json(r): Json<ModelGrantReq>) -> impl IntoResponse {
+    let mut inner = st.lock().await;
+    match inner.issue_model_grant(&r.worker_id, &r.engine) {
+        Ok(grant) => Json(serde_json::json!({
+            "ok": true,
+            "grant": grant,
+            "message": format!("model grant issued for {}", grant.engine),
+        })),
+        Err(e) => Json(serde_json::json!({
+            "ok": false,
+            "grant": null,
+            "message": e,
+        })),
+    }
+}
+
+/// Proxy one declared model file to a worker holding a live grant. The host
+/// adds its Hugging Face token here; it never travels to the worker.
+async fn model_file(
+    State(st): State<Shared>,
+    Path((id, file)): Path<(String, String)>,
+) -> axum::response::Response {
+    let engine = {
+        let inner = st.lock().await;
+        inner.model_file_target(&id, &file)
+    };
+    let engine = match engine {
+        Ok(e) => e,
+        Err(e) => return (StatusCode::NOT_FOUND, e).into_response(),
+    };
+    let Some(source) = bm_core::voices::hf_source(&engine) else {
+        return (StatusCode::NOT_FOUND, format!("{engine} has no HF source")).into_response();
+    };
+    let Some(decl) = source.files.iter().find(|f| f.name == file) else {
+        return (StatusCode::NOT_FOUND, "file is not declared".to_string()).into_response();
+    };
+    let Some(token) = bm_core::model::hf_token() else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "host has no Hugging Face token".to_string(),
+        )
+            .into_response();
+    };
+    let http = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(1800))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let url = bm_core::model::hf_url(source, decl);
+    let resp = match http.get(&url).bearer_auth(&token).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("Hugging Face unreachable: {e}"),
+            )
+                .into_response()
+        }
+    };
+    if matches!(resp.status().as_u16(), 401 | 403) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Hugging Face refused the host token".to_string(),
+        )
+            .into_response();
+    }
+    if !resp.status().is_success() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            format!("Hugging Face answered HTTP {}", resp.status().as_u16()),
+        )
+            .into_response();
+    }
+    let mut builder = axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream");
+    if let Some(len) = resp.content_length() {
+        builder = builder.header(header::CONTENT_LENGTH, len.to_string());
+    }
+    match builder.body(axum::body::Body::from_stream(resp.bytes_stream())) {
+        Ok(r) => r.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 async fn task(State(st): State<Shared>, Query(q): Query<TaskQuery>) -> impl IntoResponse {
@@ -560,6 +666,8 @@ struct StateDoc {
     /// Cloud deletes still owed: `:up` refuses while one is, because the
     /// provider has not released the capacity it frees yet.
     pending_deletes: usize,
+    /// This host's engine model state.
+    model: ModelStatus,
 }
 
 #[derive(serde::Serialize)]
@@ -588,6 +696,7 @@ async fn state(State(st): State<Shared>) -> Json<StateDoc> {
             remaining: inner.remaining(),
         },
         pending_deletes: inner.intents_pending(),
+        model: inner.layout.host_model_status(),
     })
 }
 
@@ -627,6 +736,8 @@ pub fn router(st: Shared) -> Router {
         .route("/api/cloud/reap", post(cloud_reap))
         .route("/api/state", get(state))
         .route("/api/roster", get(roster))
+        .route("/api/model/grant", post(model_grant))
+        .route("/api/model/file/{id}/{file}", get(model_file))
         // Merge reports carry base64 mp3s (~7MB); the 2MB default would 413 them.
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(st)

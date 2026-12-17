@@ -78,6 +78,7 @@ fn a_pool_samples_gender_comes_from_its_tag_when_the_roster_does_not_know() {
     let v = |gender: &str, tags: &[&str]| VoiceInfo {
         key: String::new(),
         name: "x".into(),
+        label: String::new(),
         gender: gender.into(),
         accent: String::new(),
         language: "vi-VN".into(),
@@ -110,6 +111,7 @@ fn the_picker_step_two_keeps_its_columns_aligned_however_long_a_voice_is() {
     roster.voices.push(VoiceInfo {
         key: String::new(),
         name: "a-considerably-longer-pooled-sample-name".into(),
+        label: String::new(),
         gender: "female".into(),
         accent: "Northern".into(),
         language: "vi-VN".into(),
@@ -158,12 +160,39 @@ fn the_picker_step_two_keeps_its_columns_aligned_however_long_a_voice_is() {
 }
 
 #[test]
+fn a_pack_voice_shows_its_clone_label_in_the_picker() {
+    let mut roster = pooled_roster();
+    roster.voices.push(VoiceInfo {
+        key: String::new(),
+        name: "j-game/unnamed-17".into(),
+        label: "Yuela".into(),
+        gender: "female".into(),
+        accent: "unknown".into(),
+        language: "en-US".into(),
+        style: "Yuela".into(),
+        pool_tags: vec!["female".into(), "adult".into()],
+        enrolled: true,
+    });
+    let mut app = voice_app(roster);
+    let text = render_text(&mut app, 140, 44);
+    assert!(
+        text.contains("j-game/Yuela"),
+        "the label is what the row shows:\n{text}"
+    );
+    assert!(
+        !text.contains("j-game/unnamed-17"),
+        "the positional id is not the display name:\n{text}"
+    );
+}
+
+#[test]
 fn step_one_shows_the_incumbent_voice_and_its_gender_and_no_column_that_repeats_itself() {
     // The character list answers "who do I swap?", so the only thing worth
     let mut roster = roster_fixture();
     roster.voices.push(VoiceInfo {
         key: String::new(),
         name: "young-female-9".into(),
+        label: String::new(),
         gender: "unknown".into(),
         accent: "unknown".into(),
         language: "vi-VN".into(),

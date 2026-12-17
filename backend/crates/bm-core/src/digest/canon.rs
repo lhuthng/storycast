@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 /// Surface forms that may NEVER join the bible: pronouns, bare role nouns,
 /// proper-name token ("Lý cô nương", "Dịch sư phụ", "lão Ngô", "nữ tử áo
 /// trắng") stay: the name does the identifying.
-const ALIAS_STOP: [&str; 75] = [
+const ALIAS_STOP: [&str; 93] = [
     "hắn",
     "nàng",
     "ta",
@@ -88,6 +88,26 @@ const ALIAS_STOP: [&str; 75] = [
     "cẩu nhi",
     "quạ đen",
     "con rết",
+    // English bare titles and address terms: "Princess" names whoever holds
+    // the role, not a person.
+    "princess",
+    "prince",
+    "king",
+    "queen",
+    "duke",
+    "duchess",
+    "lord",
+    "lady",
+    "master",
+    "mistress",
+    "miss",
+    "sir",
+    "madam",
+    "your highness",
+    "your majesty",
+    "your grace",
+    "young master",
+    "young miss",
 ];
 
 /// Vietnamese letters carrying a diacritic — the tell-tale of un-translated text.

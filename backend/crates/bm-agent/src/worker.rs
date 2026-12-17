@@ -77,6 +77,16 @@ pub(crate) async fn worker_loop(
         });
         channel = Some(push);
     }
+    let model_proxy_base = match (&channel, &inductor) {
+        (Some(push), _) => push.fetch_base.clone(),
+        (None, Some(ind)) => ind.clone(),
+        (None, None) => String::new(),
+    };
+    tokio::spawn(model::model_keeper(
+        layout.clone(),
+        shared.clone(),
+        model_proxy_base,
+    ));
 
     // ── Serve-only ──────────────────────────────────────────────────────────
     let Some(inductor) = inductor else {

@@ -10,6 +10,15 @@ impl Settings {
         read_json::<Settings>(path).unwrap_or_default()
     }
 
+    /// The engine this workspace names, or an error when it names none.
+    pub fn engine_name(&self) -> Result<&str> {
+        let engine = self.engine.trim();
+        if engine.is_empty() {
+            anyhow::bail!(super::NO_ENGINE_SELECTED);
+        }
+        Ok(engine)
+    }
+
     /// Whether the digest's own `title` is this chapter's title.
     pub fn auto_title(&self) -> bool {
         !self.title_mode.trim().eq_ignore_ascii_case("default")

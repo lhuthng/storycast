@@ -19,11 +19,6 @@ if [ -x "$HOME/{dir}/bm-agent" ]; then
 else
   echo "agent=absent"
 fi
-if [ -x "$HOME/{dir}/python/.venv/bin/python" ]; then
-  echo "python=present"
-else
-  echo "python=absent"
-fi
 if [ -x "$HOME/{dir}/{rel}/bm-tts" ]; then
   echo "tts_bin=present"
 else
@@ -50,14 +45,11 @@ else
   echo "sox=absent"
 fi
 # The roster the sidecar is *serving*, asked of the process that owns the
-# answer rather than re-parsed out of the file it loaded. Two things fall out
-# of that: the list describes what a render will actually find, not what a file
-# says it should; and the probe's last `python3` is gone, which is what used to
-# let a stock box be described as needing Python. `-f` makes a 503 (still
-# loading) an empty answer instead of the error body read as a voice name.
-#
-# The octet 037 separator is `chr(31)`, which the Rust side splits on.
-echo "voices=$(curl -s -f --max-time 3 http://127.0.0.1:{port}/voices 2>/dev/null | tr -d '[]"' | tr ',' '\037')"
+# answer rather than re-parsed out of the file it loaded. `-f` makes a 503
+# (still loading) an empty answer instead of the error body read as a voice
+# name. Sent as raw JSON and parsed in Rust: labels contain commas, so a shell
+# delimiter split would chop them into bogus voice names.
+printf 'voices_json=%s\n' "$(curl -s -f --max-time 3 http://127.0.0.1:{port}/voices 2>/dev/null)"
 if [ -f "$HOME/{dir}/.provision_stamp.json" ]; then
   echo "stamp=$(tr '\n' ' ' < "$HOME/{dir}/.provision_stamp.json" 2>/dev/null)"
 fi
@@ -70,7 +62,7 @@ echo "probe=done"
 "#,
             dir = REMOTE_DIR,
             rel = engine_rel(engine),
-            port = TTS_PORT
+            port = TTS_PORT,
         );
 
         let mut probe = Probe::default();
@@ -97,22 +89,12 @@ echo "probe=done"
                         "mem_mb" => probe.mem_mb = v.parse().unwrap_or(0),
                         "disk_mb" => probe.disk_free_mb = v.parse().unwrap_or(0),
                         "agent" if v != "absent" => probe.agent_version = Some(v.to_string()),
-                        "python" => probe.python_present = v == "present",
                         "tts_bin" => probe.tts_bin_present = v == "present",
                         "tts_lib" => probe.tts_lib_present = v == "present",
                         "models" => probe.models_present = v == "present",
                         "ffmpeg" => probe.ffmpeg_present = v == "present",
                         "sox" => probe.sox_present = v == "present",
-                        "voices" => {
-                            // Names contain spaces ("Minh Triết"), the probe
-                            // joins them with \x1f, never whitespace.
-                            probe.voices = v
-                                .split('\u{1f}')
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                                .collect()
-                        }
+                        "voices_json" => probe.voices = parse_voice_names(v),
                         "stamp" => {
                             probe.stamp = parse_stamp(v);
                         }
@@ -182,6 +164,7 @@ echo "probe=done"
         layout: &crate::Layout,
         stages: &[bm_proto::Stage],
         pack: Option<&crate::artifact::PackRelease>,
+        remote_stamp: Option<&ProvisionStamp>,
         live: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> Result<Vec<String>> {
         let plan = super::super::sources::Sources::plan_for(layout, stages, pack)?;
@@ -189,10 +172,6 @@ echo "probe=done"
         let hash = super::super::sources::Sources::hash(&manifest);
         let dir = layout.root.join(".bm").join("sources");
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let bundle = dir.join(format!("{hash}.tar.zst"));
-        if !bundle.is_file() {
-            plan.pack(&manifest, &bundle)?;
-        }
 
         let mut lines = vec![format!(
             "sources: {} -> {}",
@@ -225,6 +204,88 @@ echo "probe=done"
             ));
         }
 
+        // A box that already holds a manifest only needs the files that moved.
+        let remote_manifest = if remote_stamp.is_some() {
+            match self.run(
+                &format!(
+                    "cat $HOME/{}/{}",
+                    REMOTE_DIR,
+                    super::super::sources::MANIFEST_NAME
+                ),
+                15,
+            ) {
+                Ok((0, stdout, _)) => serde_json::from_str::<
+                    super::super::sources::SourcesManifest,
+                >(&stdout)
+                .ok(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(remote) = remote_manifest {
+            let delta = plan.delta(&manifest, &remote);
+            let count = delta.changed.len() + delta.removed.len();
+            if count == 0 {
+                let text = serde_json::to_string_pretty(&manifest)?;
+                self.write_remote_file(super::super::sources::MANIFEST_NAME, &text)?;
+                lines.push("sources in sync (manifest match)".to_string());
+                return Ok(lines);
+            }
+            if count <= 64 || count * 2 <= manifest.files.len() {
+                let mut by_base: std::collections::BTreeMap<
+                    std::path::PathBuf,
+                    Vec<String>,
+                > = std::collections::BTreeMap::new();
+                for m in &delta.changed {
+                    by_base.entry(m.base.clone()).or_default().push(m.to.clone());
+                }
+                for (base, files) in by_base {
+                    self.rsync_push_files(&base, &files)?;
+                }
+                if !delta.removed.is_empty() {
+                    let mut script = String::from("set -e\n");
+                    for p in &delta.removed {
+                        if p.starts_with('/') || p.split('/').any(|part| part == "..") {
+                            anyhow::bail!(
+                                "refusing to remove {p:?}: manifest paths stay under the root"
+                            );
+                        }
+                        script.push_str(&format!(
+                            "rm -f \"$HOME/{}/{}\"\n",
+                            REMOTE_DIR,
+                            p.replace('\'', "'\\''")
+                        ));
+                    }
+                    let (code, _, stderr) = self.run(&script, 60)?;
+                    if code != 0 {
+                        anyhow::bail!(
+                            "removing {} stale source path(s): {}",
+                            delta.removed.len(),
+                            stderr.trim()
+                        );
+                    }
+                }
+                let text = serde_json::to_string_pretty(&manifest)?;
+                self.write_remote_file(super::super::sources::MANIFEST_NAME, &text)?;
+                lines.push(format!(
+                    "sources delta: {} file(s) in, {} out ({:.1} MB over the uplink)",
+                    delta.changed.len(),
+                    delta.removed.len(),
+                    delta.bytes as f64 / 1e6
+                ));
+                return Ok(lines);
+            }
+            lines.push(format!(
+                "sources delta is most of the tree ({count}/{} paths) — sending the bundle",
+                manifest.files.len()
+            ));
+        }
+
+        let bundle = dir.join(format!("{hash}.tar.zst"));
+        if !bundle.is_file() {
+            plan.pack(&manifest, &bundle)?;
+        }
         self.rsync_push_plain(
             &bundle,
             super::super::sources::BUNDLE_NAME,
@@ -270,13 +331,6 @@ echo "probe=done"
             }
         ));
 
-        // **After** the extract, so the log reads in delivery order. Either
-        // order is safe now — the pack-configured extract spares `$D/assets`
-        // — but the pack is the bigger story and belongs last in the report.
-        if let Some(r) = pack {
-            lines.push(self.install_pack(layout, r, live)?);
-        }
-
         // One bundle per policy, kept as a cache; anything a day old goes. Age
         // rather than "everything but mine": provisions run one per machine and
         // several can be in flight, so a sweep by name could delete the artifact
@@ -302,4 +356,23 @@ echo "probe=done"
         }
         Ok(lines)
     }
+}
+
+/// Parse `/voices` JSON into roster names. The sidecar sends `[label, name]`
+/// pairs; labels carry commas and descriptions, so only the name is kept.
+pub(super) fn parse_voice_names(json: &str) -> Vec<String> {
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(name) => Some(name),
+            serde_json::Value::Array(parts) => parts
+                .into_iter()
+                .nth(1)
+                .and_then(|v| v.as_str().map(str::to_string)),
+            _ => None,
+        })
+        .collect()
 }

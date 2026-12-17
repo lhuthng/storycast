@@ -356,7 +356,7 @@ fn a_workspace_owned_pack_manifests_the_workspace_tree_not_the_checkouts() {
         root: root.clone(),
         work: workspace.clone(),
         adapter: crate::paths::DEFAULT_ADAPTER.into(),
-        engine: crate::paths::DEFAULT_ENGINE.into(),
+        engine: "vieneu".into(),
     };
     assert!(layout.owns_assets(), "the fixture is the case under test");
 

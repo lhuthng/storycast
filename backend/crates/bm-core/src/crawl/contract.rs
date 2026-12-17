@@ -186,6 +186,10 @@ pub struct DiscoveredChapter {
     /// Display only: it is written into the index file next to the URL, so a
     #[serde(default)]
     pub title: String,
+    /// The readable group this chapter belongs to (Prologue, Volume 1, Extra).
+    /// Empty is the flat book every existing crawler returns.
+    #[serde(default)]
+    pub section: String,
     /// The site has no chapter at `n`.
     #[serde(default)]
     pub absent: bool,

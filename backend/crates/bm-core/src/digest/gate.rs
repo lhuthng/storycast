@@ -1,9 +1,10 @@
 use super::parse::effective_kind;
+use super::parse::SYSTEM_SPEAKER;
 use super::prompts::PreparedChapter;
 use super::prompts::PreparedEvent;
 use super::*;
 
-/// The source event's own text with the answer's declared grammar fixes applied.
+/// The source event's own text with the answer's declared fixes applied.
 ///
 /// The gate rewrites the *source* and nothing else. Which words stand for a
 /// non-verbal sound is a judgement about meaning, and the code does not get to
@@ -12,6 +13,11 @@ use super::*;
 pub(crate) fn corrected_source(event: &PreparedEvent, fixes: &[Value]) -> String {
     let mut text = event.text.clone();
     for fix in fixes {
+        if let Some(scoped) = fix.get("source_id").and_then(Value::as_str) {
+            if scoped != event.id.as_str() {
+                continue;
+            }
+        }
         let (Some(before), Some(after)) = (
             fix.get("before").and_then(Value::as_str),
             fix.get("after").and_then(Value::as_str),
@@ -244,6 +250,12 @@ fn validate_nonverbal(
              non-verbal sound"
         );
     }
+    if kind == "system" {
+        anyhow::bail!(
+            "source {id:?} is a system readout: it is read as written, so it declares no non-verbal \
+             sound"
+        );
+    }
     let replaces = sound.get("replaces").and_then(Value::as_str).unwrap_or("");
     if replaces.trim().is_empty() {
         anyhow::bail!(
@@ -257,6 +269,25 @@ fn validate_nonverbal(
              be the one stretch the sound stands for"
         ),
     }
+}
+
+/// Quote delimiters left inside a speech segment mean the split failed. Corner
+/// brackets may be a balanced nested quotation; anything else is a stray mark.
+fn dialogue_delimiters_strayed(text: &str) -> bool {
+    if text.chars().any(|c| matches!(c, '"' | '“' | '”')) {
+        return true;
+    }
+    let mut stack: Vec<char> = Vec::new();
+    for ch in text.chars() {
+        match ch {
+            '「' => stack.push('」'),
+            '『' => stack.push('』'),
+            '」' | '』' if stack.pop() != Some(ch) => return true,
+            '」' | '』' => {}
+            _ => {}
+        }
+    }
+    !stack.is_empty()
 }
 
 /// Check the source contract independently of the LLM's interpretation.
@@ -341,15 +372,16 @@ pub(crate) fn validate_source_alignment(
             "narration" if speaker != "Narrator" => anyhow::bail!(
                 "source {id:?} is narration but segment {i} is assigned to {speaker:?}; narration must be Narrator"
             ),
+            "system" if speaker != SYSTEM_SPEAKER => anyhow::bail!(
+                "source {id:?} is a game-system status readout but segment {i} is assigned to {speaker:?}; system readouts must be System"
+            ),
             "dialogue" | "thought" if speaker == "Narrator" => anyhow::bail!(
                 "source {id:?} is {kind} but segment {i} is assigned to Narrator"
             ),
             _ => {}
         }
         // A retracted span is narration now, so it is a narration segment and
-        if matches!(kind, "dialogue" | "thought")
-            && (text.contains('"') || text.contains('“') || text.contains('”'))
-        {
+        if matches!(kind, "dialogue" | "thought") && dialogue_delimiters_strayed(text) {
             anyhow::bail!("source {id:?}: quote delimiters must not be merged into segment {i}");
         }
         validate_nonverbal(segment, i, id, kind, text, engine)?;

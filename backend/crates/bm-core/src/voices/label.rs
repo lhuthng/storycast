@@ -1,7 +1,8 @@
 use bm_proto::VoiceInfo;
 
+use super::behavior::{label_style, policy_for, LabelStyle};
 use super::catalogue::key_for_name;
-use super::consts::{policy_for, CONTENT_LANGUAGE, PRESET_META};
+use super::consts::{default_language, PRESET_META};
 
 fn preset_meta(name: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
     PRESET_META.iter().find(|(n, _, _)| *n == name)
@@ -66,6 +67,28 @@ pub fn voice_name(label: &str) -> String {
 
 /// One voice from an SDK `(label, id)` pair.
 fn voice_from_label(label: &str, id: &str, engine: &str) -> VoiceInfo {
+    let language = default_language(engine).to_string();
+    if label_style(engine) == LabelStyle::ReferenceClip {
+        // Chatterbox labels are `name — Clone of … (24 kHz mono, …)`: the
+        // description is a clip summary, not Vietnamese gender/accent fields.
+        let name = voice_name(label);
+        let name = if name.is_empty() {
+            id.to_string()
+        } else {
+            name
+        };
+        return VoiceInfo {
+            key: key_for_name(engine, &name).unwrap_or_default(),
+            enrolled: true,
+            name,
+            label: String::new(),
+            gender: "unknown".into(),
+            accent: "unknown".into(),
+            language,
+            style: "reference clip".into(),
+            pool_tags: Vec::new(),
+        };
+    }
     let (name, fields) = split_label(label);
     let name = if name.is_empty() {
         id.to_string()
@@ -86,9 +109,10 @@ fn voice_from_label(label: &str, id: &str, engine: &str) -> VoiceInfo {
         key,
         enrolled,
         name,
+        label: String::new(),
         gender: gender.to_string(),
         accent: accent.to_string(),
-        language: CONTENT_LANGUAGE.to_string(),
+        language,
         style,
         // Labels come from the SDK, which knows nothing about the sample
         pool_tags: Vec::new(),
@@ -106,6 +130,7 @@ pub fn voices_from_labels(engine: &str, labels: &[(String, String)]) -> Vec<Voic
 /// The bundled roster: policy pools plus the metadata table above.
 pub fn offline_voices(engine: &str) -> Vec<VoiceInfo> {
     let policy = policy_for(engine);
+    let language = default_language(engine);
     let mut out: Vec<VoiceInfo> = Vec::new();
     for (pool, gender) in [
         (&policy.male, "male"),
@@ -124,9 +149,10 @@ pub fn offline_voices(engine: &str) -> Vec<VoiceInfo> {
             out.push(VoiceInfo {
                 key: key_for_name(engine, name).unwrap_or_default(),
                 name: name.clone(),
+                label: String::new(),
                 gender: gender.to_string(),
                 accent: accent.to_string(),
-                language: CONTENT_LANGUAGE.to_string(),
+                language: language.to_string(),
                 style: style.to_string(),
                 pool_tags: Vec::new(),
                 enrolled: false,
@@ -137,7 +163,7 @@ pub fn offline_voices(engine: &str) -> Vec<VoiceInfo> {
 }
 
 /// Operator-enrolled clones, read from `voices.json` (`name -> refs/clip.wav`).
-pub fn enrolled_voices(path: &std::path::Path) -> Vec<VoiceInfo> {
+pub fn enrolled_voices(engine: &str, path: &std::path::Path) -> Vec<VoiceInfo> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -147,16 +173,23 @@ pub fn enrolled_voices(path: &std::path::Path) -> Vec<VoiceInfo> {
     let Some(obj) = doc.as_object() else {
         return Vec::new();
     };
+    let language = default_language(engine);
+    let style = if label_style(engine) == LabelStyle::ReferenceClip {
+        "reference clip"
+    } else {
+        "enrolled clone"
+    };
     obj.keys()
         .filter(|k| !k.starts_with('_'))
         .map(|name| VoiceInfo {
             // No key: `voices.json` names clones but does not key them. Stage 3
             key: String::new(),
             name: name.clone(),
+            label: String::new(),
             gender: "unknown".into(),
             accent: "unknown".into(),
-            language: CONTENT_LANGUAGE.into(),
-            style: "enrolled clone".into(),
+            language: language.to_string(),
+            style: style.to_string(),
             // Enrolled, but not necessarily pooled: `voices.json` does not say
             pool_tags: Vec::new(),
             enrolled: true,
@@ -245,6 +278,42 @@ mod tests {
         let clone = voice_from_label("Suneo", "Suneo", "vieneu");
         assert_eq!(clone.key, "");
         assert!(clone.enrolled);
+    }
+
+    #[test]
+    fn chatterbox_clone_labels_keep_their_name_and_english_metadata() {
+        let v = voice_from_label(
+            "j-game/unnamed-16 — Clone of j-game/unnamed-16 (24 kHz mono, 5.2 s)",
+            "j-game/unnamed-16",
+            "chatterbox",
+        );
+        assert_eq!(v.name, "j-game/unnamed-16");
+        assert_eq!(v.gender, "unknown");
+        assert_eq!(v.accent, "unknown");
+        assert_eq!(v.language, "en-US");
+        assert_eq!(v.style, "reference clip");
+        assert!(v.enrolled);
+    }
+
+    #[test]
+    fn pocket_labels_default_to_english_not_vietnamese() {
+        let v = voice_from_label("Alba", "alba", "pocket");
+        assert_eq!(v.language, "en-US");
+    }
+
+    #[test]
+    fn enrolled_clone_metadata_follows_the_engine() {
+        let dir = std::env::temp_dir().join("bm-label-enrolled");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("voices.json");
+        std::fs::write(&path, r#"{"j-game/unnamed-1":"refs/a.wav"}"#).unwrap();
+        let box_voice = enrolled_voices("chatterbox", &path);
+        assert_eq!(box_voice[0].language, "en-US");
+        assert_eq!(box_voice[0].style, "reference clip");
+        let vi = enrolled_voices("vieneu", &path);
+        assert_eq!(vi[0].language, "vi-VN");
+        assert_eq!(vi[0].style, "enrolled clone");
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! The HTTP surface, replacing `python/tts_server.py`.
+//! The HTTP surface for the pure-Rust TTS sidecar.
 
+use crate::chatterbox::Chatterbox;
 use crate::codec::to_wav_bytes;
 use crate::engine::Request;
 use crate::judge::Judge;
@@ -23,6 +24,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const PREVIEW_TEXT_VIENEU: &str = "Xin chào, đây là giọng đọc thử của bộ truyện.";
 pub const PREVIEW_TEXT_POCKET: &str =
     "Hello, this is a storycast voice preview. The narrator reads the chapters.";
+pub const PREVIEW_TEXT_CHATTERBOX: &str =
+    "Hello, this is a storycast voice preview. The narrator reads the chapters.";
 
 /// The HTTP surface's shared state, constructed **empty** and filled once the
 pub struct Server {
@@ -38,7 +41,7 @@ struct Inner {
     judge: Option<tokio::sync::Mutex<Judge>>,
 }
 
-/// The two engines the one HTTP surface serves. The contract — `/infer` in,
+/// The engines the one HTTP surface serves. The contract — `/infer` in,
 #[allow(clippy::large_enum_variant)] // one Backend per process, behind a OnceLock
 pub enum Backend {
     Vieneu {
@@ -48,7 +51,12 @@ pub enum Backend {
     },
     // Absent entirely without the `pocket` feature, so a VieNeu-only build
     #[cfg(feature = "pocket")]
-    Pocket { engine: Box<Mutex<Pocket>> },
+    Pocket {
+        engine: Box<Mutex<Pocket>>,
+    },
+    Chatterbox {
+        engine: Box<Mutex<Chatterbox>>,
+    },
 }
 // The size difference between the variants is real but irrelevant: an `Inner`
 
@@ -101,6 +109,7 @@ impl Inner {
         voice: Option<&str>,
         temperature: f64,
         seed: u64,
+        expression: &[String],
     ) -> anyhow::Result<(Vec<f32>, usize)> {
         match &self.backend {
             Backend::Vieneu {
@@ -141,6 +150,20 @@ impl Inner {
                     .map_err(|e| anyhow::anyhow!("the render lock is poisoned: {e}"))?;
                 engine.generate(text, voice.unwrap_or_default(), temperature, seed)
             }
+            Backend::Chatterbox { engine } => {
+                let mut engine = engine
+                    .lock()
+                    .map_err(|e| anyhow::anyhow!("the render lock is poisoned: {e}"))?;
+                engine.generate(text, voice.unwrap_or_default(), temperature, seed, expression)
+            }
+        }
+    }
+
+    /// Reject malformed expression directives for engines that use them.
+    fn validate_expression(&self, expression: &[String]) -> anyhow::Result<()> {
+        match &self.backend {
+            Backend::Chatterbox { .. } => crate::chatterbox::validate_expression(expression),
+            _ => Ok(()),
         }
     }
 
@@ -150,6 +173,7 @@ impl Inner {
             Backend::Vieneu { .. } => "vieneu",
             #[cfg(feature = "pocket")]
             Backend::Pocket { .. } => "pocket",
+            Backend::Chatterbox { .. } => "chatterbox",
         }
     }
 
@@ -166,6 +190,14 @@ impl Inner {
                 .unwrap_or_default(),
             #[cfg(feature = "pocket")]
             Backend::Pocket { engine } => match engine.try_lock() {
+                Ok(engine) => engine
+                    .voices
+                    .values()
+                    .map(|v| (label(&v.name, &v.description), v.name.clone()))
+                    .collect(),
+                Err(_) => Vec::new(),
+            },
+            Backend::Chatterbox { engine } => match engine.try_lock() {
                 Ok(engine) => engine
                     .voices
                     .values()
@@ -190,6 +222,9 @@ pub struct InferBody {
     /// Accepted and ignored: this server is VieNeu-only, and the reference's
     #[serde(default)]
     pub engine: Option<String>,
+    /// Engine expression directives; empty for engines that use sampling only.
+    #[serde(default)]
+    pub expression: Vec<String>,
 }
 
 fn default_temperature() -> f64 {
@@ -291,6 +326,7 @@ struct PolicyResponse {
     female_voices: Vec<String>,
     allowed_voices: Vec<String>,
     default_cast: std::collections::BTreeMap<String, String>,
+    expression: bool,
 }
 
 async fn policy(State(s): State<Arc<Server>>) -> Response {
@@ -305,6 +341,11 @@ async fn policy(State(s): State<Arc<Server>>) -> Response {
         ),
         #[cfg(feature = "pocket")]
         Backend::Pocket { .. } => ("pocket", 24_000, bm_core::voices::pocket_policy()),
+        Backend::Chatterbox { .. } => (
+            "chatterbox",
+            crate::chatterbox::sample_rate() as u32,
+            bm_core::voices::chatterbox_policy(),
+        ),
     };
     let mut cast = std::collections::BTreeMap::new();
     for (character, voice) in pools.default_cast {
@@ -318,6 +359,7 @@ async fn policy(State(s): State<Arc<Server>>) -> Response {
         // Always empty: the field stays because `bm-agent` probes for it to
         allowed_voices: Vec::new(),
         default_cast: cast,
+        expression: true,
     })
     .into_response()
 }
@@ -333,7 +375,20 @@ async fn infer(State(s): State<Arc<Server>>, Json(body): Json<InferBody>) -> Res
         )
             .into_response();
     }
-    match inner.render(&body.text, body.voice.as_deref(), body.temperature, seed()) {
+    if let Err(error) = inner.validate_expression(&body.expression) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": format!("{error:#}")})),
+        )
+            .into_response();
+    }
+    match inner.render(
+        &body.text,
+        body.voice.as_deref(),
+        body.temperature,
+        seed(),
+        &body.expression,
+    ) {
         Ok((pcm, rate)) => wav(&pcm, rate),
         Err(e) => failed(e),
     }
@@ -347,8 +402,9 @@ async fn preview(State(s): State<Arc<Server>>, Json(body): Json<PreviewBody>) ->
         Backend::Vieneu { .. } => PREVIEW_TEXT_VIENEU,
         #[cfg(feature = "pocket")]
         Backend::Pocket { .. } => PREVIEW_TEXT_POCKET,
+        Backend::Chatterbox { .. } => PREVIEW_TEXT_CHATTERBOX,
     };
-    match inner.render(text, body.voice.as_deref(), 0.8, seed()) {
+    match inner.render(text, body.voice.as_deref(), 0.8, seed(), &[]) {
         Ok((pcm, rate)) => wav(&pcm, rate),
         Err(e) => failed(e),
     }
@@ -477,6 +533,7 @@ mod tests {
             // Always empty: the field stays because `bm-agent` probes for it to
             allowed_voices: Vec::new(),
             default_cast: Default::default(),
+            expression: true,
         })
         .unwrap();
         // `bm-agent` decides a server is current by finding this array.
@@ -486,6 +543,7 @@ mod tests {
             .is_some());
         assert!(body.get("male_voices").and_then(|v| v.as_array()).is_some());
         assert_eq!(body["sample_rate"], 48_000);
+        assert_eq!(body["expression"], true);
     }
 
     #[test]
@@ -497,6 +555,15 @@ mod tests {
         );
         assert_eq!(validate_infer_text("Ừm!"), Ok(()));
         assert_eq!(validate_infer_text("[cười]"), Ok(()));
+    }
+
+    #[test]
+    fn infer_body_expression_defaults_to_empty() {
+        let body: InferBody = serde_json::from_str(r#"{"text":"hi"}"#).unwrap();
+        assert!(body.expression.is_empty());
+        let body: InferBody =
+            serde_json::from_str(r#"{"text":"hi","expression":["[angry]"]}"#).unwrap();
+        assert_eq!(body.expression, vec!["[angry]"]);
     }
 
     #[test]

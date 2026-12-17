@@ -179,7 +179,11 @@ fn a_size_too_small_for_the_sidecar_is_refused_before_a_create() {
         .spec(&cfg, &org, 2)
         .expect_err("2 GiB cannot hold the sidecar");
     assert_eq!(s.code, "box_too_small");
-    assert_eq!(s.reason, Reason::Stop, "no spend on a box that cannot render");
+    assert_eq!(
+        s.reason,
+        Reason::Stop,
+        "no spend on a box that cannot render"
+    );
     assert_eq!(s.want, 2);
     assert!(s.message.contains("2048"), "{}", s.message);
     let fix = s.fix.expect("a fix");

@@ -85,6 +85,11 @@
         { "key": "caro-davy", "name": "Caro Davy", "gender": "neutral", "accent": "en", "style": "" }
       ],
       "default_cast": {}
+    },
+    "chatterbox": {
+      "label": "Chatterbox Turbo — local (ONNX, pure Rust)",
+      "voices": [],
+      "default_cast": {}
     }
   }
 }

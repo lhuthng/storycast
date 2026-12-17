@@ -101,7 +101,7 @@ echo "TTS-RUNTIME-OK ($(LD_LIBRARY_PATH="$D" ./bm-tts --version))"
         let rel = engine_rel(engine);
         if !src.is_dir() {
             anyhow::bail!(
-                "no {}, run the bake first (`python3 tools/bake-models.py`)",
+                "no model files at {} — download the {engine} model in the app first",
                 src.display()
             );
         }
@@ -249,14 +249,13 @@ fi
     /// Start the TTS sidecar detached, unless it is already answering, and
     pub fn start_tts(&self, engine: &str) -> Result<String> {
         // The engine's tree holds the binary, its runtime and its weights; the
-        let dict = match crate::voices::dictionary(engine) {
-            Some(name) => format!("--dict \"$E/models/{name}\" "),
-            None => String::new(),
-        };
-        // The per-box ONNX thread override rides the launch too, so a
         let threads = match crate::config::tts_threads() {
             0 => String::new(),
             n => format!("--threads {n} "),
+        };
+        let dict = match crate::voices::dictionary(engine) {
+            Some(name) => format!("--dict \"$E/models/{name}\" "),
+            None => String::new(),
         };
         let script = format!(
             r#"D="$HOME/{d}"
@@ -294,10 +293,12 @@ echo "TTS-STARTING (not ready after 240s, check $D/tts.log)"
     pub fn stop_tts(&self) -> Result<()> {
         let script = format!(
             // `pkill -x`, never `-f`: the pattern for a command-line match is
-            r#"if [ -f "$HOME/{d}/tts.pid" ]; then kill "$(cat "$HOME/{d}/tts.pid")" 2>/dev/null || true; rm -f "$HOME/{d}/tts.pid"; fi
+            r#"curl -s --max-time 2 -X POST http://127.0.0.1:{port}/shutdown >/dev/null 2>&1 || true
+if [ -f "$HOME/{d}/tts.pid" ]; then kill "$(cat "$HOME/{d}/tts.pid")" 2>/dev/null || true; rm -f "$HOME/{d}/tts.pid"; fi
 pkill -x bm-tts 2>/dev/null || true
 echo stopped"#,
-            d = REMOTE_DIR
+            d = REMOTE_DIR,
+            port = TTS_PORT
         );
         let _ = self.run(&script, 30)?;
         Ok(())
@@ -357,6 +358,34 @@ echo stopped"#,
             self.start_tts(&layout.engine)?
         ));
         Ok(log)
+    }
+
+    /// Push only the small derived voice store to a box whose weights are
+    /// already in sync; the weight files on the box stay in place.
+    pub fn install_voice_store(
+        &self,
+        layout: &Layout,
+        live: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<String> {
+        let store = baked_store_files(layout);
+        if store.is_empty() {
+            anyhow::bail!(
+                "no baked voice store at {} — add a voice in the app first",
+                layout.tts_voices().display()
+            );
+        }
+        self.rsync_push_files(&layout.root, &store)?;
+        if let Some(l) = live {
+            let _ = l.send(format!(
+                "[{}] voice store only ({} file(s)); weights already on the box",
+                self.target,
+                store.len()
+            ));
+        }
+        Ok(format!(
+            "voice store ({} file(s)) pushed — weights already on the box",
+            store.len()
+        ))
     }
 }
 

@@ -13,6 +13,7 @@ pub(crate) struct StateSnap {
     settings: Option<serde_json::Value>,
     events: Vec<crate::state::EventRecord>,
     pending_deletes: usize,
+    model: Option<Box<ModelStatus>>,
 }
 
 /// The payload as the server writes it, deserialized straight into the types
@@ -38,6 +39,8 @@ struct RawDoc {
     events: Vec<crate::state::EventRecord>,
     #[serde(default)]
     pending_deletes: usize,
+    #[serde(default)]
+    model: Option<ModelStatus>,
 }
 
 impl RawDoc {
@@ -52,6 +55,7 @@ impl RawDoc {
             settings,
             events,
             pending_deletes,
+            model,
         } = self;
         // The API serialises HashMaps, whose iteration order is not
         machines.sort_by(|a, b| a.addr.cmp(&b.addr));
@@ -67,6 +71,7 @@ impl RawDoc {
             settings,
             events,
             pending_deletes,
+            model: model.map(Box::new),
         }
     }
 }
@@ -114,6 +119,11 @@ impl StateSnap {
                 .get("pending_deletes")
                 .and_then(|n| n.as_u64())
                 .unwrap_or_default() as usize,
+            model: v
+                .get_mut("model")
+                .map(std::mem::take)
+                .and_then(|m| serde_json::from_value::<ModelStatus>(m).ok())
+                .map(Box::new),
         }
     }
 }
@@ -190,6 +200,17 @@ impl App {
             .and_then(|v| v.as_str())
             .unwrap_or(default)
             .to_string()
+    }
+
+    /// The engine this run names: the settings value, else the layout's.
+    pub(crate) fn engine_name(&self) -> String {
+        let named = self.setting_str("engine", "");
+        let named = named.trim();
+        if named.is_empty() {
+            self.layout.engine.clone()
+        } else {
+            named.to_string()
+        }
     }
 
     /// App-wide ssh defaults from [`App::effective_settings`] (see
@@ -300,6 +321,7 @@ impl App {
             settings,
             events,
             pending_deletes,
+            model,
         } = snap;
         // Which launched boxes are waiting to be onboarded, read off the note
         self.onboarded.retain(|addr| {
@@ -322,6 +344,10 @@ impl App {
         self.dispatch = dispatch;
         self.settings = settings;
         self.pending_deletes = pending_deletes;
+        self.model = model.map(|m| *m);
+        if self.model.as_ref().is_some_and(|m| m.state.is_ready()) {
+            self.model_downloading = false;
+        }
         self.ingest_events(events);
         if self.selected >= self.machines.len() {
             self.selected = self.machines.len().saturating_sub(1);
@@ -411,23 +437,107 @@ impl App {
         }
     }
 
-    /// After a failed audition, tell the user when the local model is absent
-    /// and offer a yes/no download from the configured release.
-    fn offer_missing_model(&mut self) {
+    /// The local checkout's model state, from disk, environment and settings.
+    fn local_model_status(&self) -> Option<ModelStatus> {
+        if self.layout.root.as_os_str().is_empty() {
+            return None;
+        }
+        let disk = self.layout.model_status();
+        let release = self.setting_str("models_release", "");
+        let mut m = bm_core::model::host_view(disk, &release, bm_core::model::hf_token().is_some());
+        if self.model_downloading && !m.state.is_ready() {
+            m.state = bm_proto::ModelState::Downloading;
+            m.detail = None;
+        }
+        Some(m)
+    }
+
+    /// The model state shown in the footer and used to gate local previews.
+    pub(crate) fn model_status(&self) -> Option<ModelStatus> {
+        if let Some(m) = &self.model {
+            let mut m = m.clone();
+            if self.model_downloading && !m.state.is_ready() {
+                m.state = bm_proto::ModelState::Downloading;
+                m.detail = None;
+            }
+            return Some(m);
+        }
+        if !self.inductor_is_local() {
+            return None;
+        }
+        self.local_model_status()
+    }
+
+    /// `Some` when a voice preview must not start because the model is not
+    /// ready. An empty layout and no server model means "no opinion" so tests
+    /// and remote layouts keep their old path.
+    pub(crate) fn preview_block(&self) -> Option<ModelStatus> {
+        if let Some(m) = &self.model {
+            if m.blocked() {
+                return Some(m.clone());
+            }
+            if self.inductor_is_local() {
+                if let Some(local) = self.local_model_status() {
+                    if local.blocked() {
+                        return Some(local);
+                    }
+                }
+            }
+            return None;
+        }
+        if !self.inductor_is_local() {
+            return None;
+        }
+        self.local_model_status().filter(|m| m.blocked())
+    }
+
+    /// Tell the user why voice preview is blocked and offer the local
+    /// download/login action.
+    pub(crate) fn offer_missing_model(&mut self) {
         if !self.inductor_is_local() {
             return;
         }
-        let Some(missing) = self.layout.missing_tts_model_file() else {
+        if !matches!(self.screen, Screen::Pick(_) | Screen::Cast(_)) {
+            return;
+        }
+        let Some(status) = self.local_model_status() else {
             return;
         };
-        if !matches!(self.screen, Screen::Pick(_) | Screen::Cast(_)) {
+        if !status.blocked() {
             return;
         }
         let engine = self.layout.engine.clone();
         let dir = self.layout.models_dir().display().to_string();
+        let missing = status
+            .missing
+            .clone()
+            .unwrap_or_else(|| "models/".to_string());
         let source = self.setting_str("models_release", "");
-        let source = source.trim();
-        if source.is_empty() {
+        let source = source.trim().to_string();
+        let hf = bm_core::voices::hf_source(&engine);
+        if status.state == bm_proto::ModelState::NeedsLogin && source.is_empty() {
+            self.set_status(
+                Level::Error,
+                format!(
+                    "{engine} TTS model needs Hugging Face login — set HF_TOKEN or run `hf auth login` on this host, then press T again"
+                ),
+            );
+            return;
+        }
+        let label = if !source.is_empty() {
+            source.clone()
+        } else if let Some(src) = hf {
+            if src.gated && bm_core::model::hf_token().is_none() {
+                self.set_status(
+                    Level::Error,
+                    format!(
+                        "{engine} TTS model needs Hugging Face login — set HF_TOKEN or run `hf auth login` on this host"
+                    ),
+                );
+                return;
+            }
+            format!("Hugging Face {}", src.repo)
+        } else {
             self.set_status(
                 Level::Error,
                 format!(
@@ -435,13 +545,16 @@ impl App {
                 ),
             );
             return;
-        }
+        };
         let prev = self.screen.clone();
         self.back.push(prev);
-        self.screen = Screen::Confirm(Confirm::download_models(&engine, &dir, &missing, source));
+        self.screen = Screen::Confirm(Confirm::download_models(&engine, &dir, &missing, &label));
         self.set_status(
             Level::Warn,
-            format!("{engine} TTS model is missing — download it? (y/n)"),
+            format!(
+                "{engine} TTS model is {} — download it? (y/n)",
+                status.state.as_str()
+            ),
         );
     }
 
@@ -604,10 +717,18 @@ impl App {
                 self.cloud_error = Some(e);
             }
             Ev::ModelsDownloaded(Ok(msg)) => {
+                self.model_downloading = false;
+                if self.inductor_is_local() {
+                    self.model = self.local_model_status();
+                }
                 self.log_at(Level::Ok, msg.clone());
                 self.set_status(Level::Ok, format!("{msg} — press T again to audition"));
             }
             Ev::ModelsDownloaded(Err(e)) => {
+                self.model_downloading = false;
+                if self.inductor_is_local() {
+                    self.model = self.local_model_status();
+                }
                 self.log_at(Level::Error, format!("model download failed: {e}"));
                 self.set_status(Level::Error, format!("model download failed: {e}"));
             }
@@ -669,7 +790,7 @@ impl App {
                                 }
                             }
                             self.play_audition(ok, audio_b64);
-                            if !ok && self.layout.missing_tts_model_file().is_some() {
+                            if !ok && self.preview_block().is_some() {
                                 self.offer_missing_model();
                             }
                         }

@@ -373,7 +373,10 @@ fn the_policy_is_the_catalogue_with_no_overlay() {
 #[test]
 fn a_cast_only_ever_names_voices_the_engine_store_holds() {
     let d = tmpdir("installed-only");
-    let layout = crate::Layout::new(&d);
+    let layout = crate::Layout {
+        engine: "vieneu".into(),
+        ..crate::Layout::new(&d)
+    };
     std::fs::create_dir_all(d.join("data")).unwrap();
     let cast_path = layout.cast("vieneu");
     // An engine tree holding three of the female presets the catalogue
@@ -492,7 +495,7 @@ fn a_variant_speaker_name_resolves_to_the_assigned_voice() {
         &crate::assemble::Planned::plan(&segs),
         &cast,
         Path::new("segs"),
-        true,
+        "vieneu",
         None,
     )
     .expect("a variant speaker must plan");

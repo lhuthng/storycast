@@ -94,7 +94,7 @@ fn music_and_scene_carry_until_they_change() {
 fn a_split_places_a_sound_inside_the_line() {
     let segments = vec![staged("e0001", "Ta rút kiếm, chém thẳng.")];
     let answer = json!({"segments": [
-        {"id": 1, "text": "Ta rút kiếm,", "music": "battle", "sound_after": "page-turn"},
+        {"id": 1, "text": "Ta rút kiếm,", "scene": "hall-night", "music": "battle", "sound_after": "page-turn"},
         {"id": 1, "text": "chém thẳng."}
     ]})
     .to_string();
@@ -111,6 +111,26 @@ fn a_split_places_a_sound_inside_the_line() {
 }
 
 #[test]
+fn a_music_hole_is_refused_then_filled_by_the_drift_fallback() {
+    let segments = vec![
+        staged("e0001", "Một."),
+        staged("e0002", "Hai."),
+        staged("e0003", "Ba."),
+    ];
+    let answer = json!({"segments": [
+        {"id": 1, "scene": "hall-night", "music": "none"},
+        {"id": 2, "music": "quiet"},
+        {"id": 3, "music": "quiet"}
+    ]})
+    .to_string();
+    let err = parse_sound_script(&answer, &segments, "Một. Hai. Ba.", &vocab()).unwrap_err();
+    assert!(err.contains("line 1") && err.contains("silence"), "{err}");
+    let got = trim_open_beds(&answer, &segments, "Một. Hai. Ba.", &vocab(), &err)
+        .expect("the hole settles");
+    assert!(got.iter().all(|s| s["music"] == json!("quiet")), "{got:?}");
+}
+
+#[test]
 fn a_music_token_outside_the_palette_is_refused() {
     let segments = vec![staged("e0001", "Một.")];
     let answer = json!({"segments": [
@@ -122,13 +142,33 @@ fn a_music_token_outside_the_palette_is_refused() {
 }
 
 #[test]
+fn a_sound_answer_without_scene_or_music_is_refused() {
+    let segments = vec![staged("e0001", "Một.")];
+    let answer = json!({"segments": [{"id": 1}]}).to_string();
+    let err = parse_sound_script(&answer, &segments, "Một.", &vocab()).unwrap_err();
+    assert!(
+        err.contains("line 1") && err.contains("scene") && err.contains("music"),
+        "{err}"
+    );
+    let answer = json!({"segments": [{"id": 1, "music": "quiet"}]}).to_string();
+    let err = parse_sound_script(&answer, &segments, "Một.", &vocab()).unwrap_err();
+    assert!(
+        err.contains("line 1") && err.contains("scene") && !err.contains("no `music`"),
+        "{err}"
+    );
+    let answer = json!({"segments": [{"id": 1, "scene": "hall-night"}]}).to_string();
+    let err = parse_sound_script(&answer, &segments, "Một.", &vocab()).unwrap_err();
+    assert!(err.contains("line 1") && err.contains("music"), "{err}");
+}
+
+#[test]
 fn a_combo_seam_lifts_every_name_in_order() {
     let segments = vec![
         staged("e0001", "Hai người liền đi đến phòng bếp."),
         staged("e0002", "Rồi họ đi ra."),
     ];
     let answer = json!({"segments": [
-        {"id": 1, "sound_after": "food-prep,page-turn"},
+        {"id": 1, "scene": "kitchen-day", "music": "quiet", "sound_after": "food-prep,page-turn"},
         {"id": 2, "stop_after": "food-prep,page-turn"}
     ]})
     .to_string();
@@ -149,7 +189,7 @@ fn a_combo_seam_accepts_the_array_form() {
         staged("e0002", "Rồi họ đi ra."),
     ];
     let answer = json!({"segments": [
-        {"id": 1, "sound_after": ["food-prep", "page-turn"]},
+        {"id": 1, "scene": "kitchen-day", "music": "quiet", "sound_after": ["food-prep", "page-turn"]},
         {"id": 2, "stop_after": ["food-prep", "page-turn"]}
     ]})
     .to_string();
@@ -172,7 +212,7 @@ fn a_tag_query_seam_lifts_as_a_query() {
         staged("e0002", "Rồi họ đi ra ngoài."),
     ];
     let answer = json!({"segments": [
-        {"id": 1, "sound_after": "tags:kitchen"},
+        {"id": 1, "scene": "kitchen-day", "music": "quiet", "sound_after": "tags:kitchen"},
         {"id": 2, "stop_after": "tags:kitchen"}
     ]})
     .to_string();
@@ -183,7 +223,7 @@ fn a_tag_query_seam_lifts_as_a_query() {
     // A bed the pool chose is still a bed: one nobody stops is refused, and the
     // query opens every looped clip it can draw.
     let answer = json!({"segments": [
-        {"id": 1, "sound_after": "tags:kitchen"},
+        {"id": 1, "scene": "kitchen-day", "music": "quiet", "sound_after": "tags:kitchen"},
         {"id": 2}
     ]})
     .to_string();
@@ -192,7 +232,7 @@ fn a_tag_query_seam_lifts_as_a_query() {
     // A query no clip in this pool answers is refused before the script is
     // written, the same way an unknown name is.
     let answer = json!({"segments": [
-        {"id": 1, "sound_after": "tags:thunder"},
+        {"id": 1, "scene": "kitchen-day", "music": "quiet", "sound_after": "tags:thunder"},
         {"id": 2}
     ]})
     .to_string();
@@ -207,7 +247,7 @@ fn a_null_seam_field_fires_nothing() {
         staged("e0002", "Rồi họ đi ra ngoài."),
     ];
     let answer = json!({"segments": [
-        {"id": 1, "sound_after": "page-turn", "stop_after": null},
+        {"id": 1, "scene": "study-room-day", "music": "quiet", "sound_after": "page-turn", "stop_after": null},
         {"id": 2, "sound_after": null, "stop_after": null}
     ]})
     .to_string();
@@ -237,7 +277,7 @@ fn a_blank_sound_field_is_still_refused_by_name() {
 fn a_bed_opened_and_never_stopped_is_refused() {
     let segments = vec![staged("e0001", "Hai người đi đến phòng bếp.")];
     let answer = json!({"segments": [
-        {"id": 1, "sound_after": "food-prep"}
+        {"id": 1, "scene": "kitchen-day", "music": "quiet", "sound_after": "food-prep"}
     ]})
     .to_string();
     let err = parse_sound_script(&answer, &segments, CHAPTER, &vocab()).unwrap_err();
@@ -334,7 +374,7 @@ fn a_drifted_query_complaint_names_the_seam_it_opened() {
         staged("e0002", "Rồi họ đi ra ngoài."),
     ];
     let answer = json!({"segments": [
-        {"id": 1, "sound_after": "tags:kitchen"},
+        {"id": 1, "scene": "kitchen-day", "music": "quiet", "sound_after": "tags:kitchen"},
         {"id": 2}
     ]})
     .to_string();
@@ -356,7 +396,7 @@ fn the_drifted_seam_is_trimmed_and_the_rest_kept() {
         staged("e0002", "Rồi họ đi ra ngoài."),
     ];
     let answer = json!({"segments": [
-        {"id": 1, "sound_after": "tags:kitchen"},
+        {"id": 1, "scene": "kitchen-day", "music": "quiet", "sound_after": "tags:kitchen"},
         {"id": 2, "sound_after": "page-turn"}
     ]})
     .to_string();
@@ -368,7 +408,7 @@ fn the_drifted_seam_is_trimmed_and_the_rest_kept() {
     // A named bed that drifts trims the same way: the opening goes, the line
     // stays.
     let answer = json!({"segments": [
-        {"id": 1, "sound_after": "food-prep"},
+        {"id": 1, "scene": "kitchen-day", "music": "quiet", "sound_after": "food-prep"},
         {"id": 2}
     ]})
     .to_string();
@@ -384,7 +424,7 @@ fn a_trim_that_breaks_the_next_gate_is_refused() {
         .map(|i| staged(&format!("e{i:04}"), &format!("Dòng {i}.")))
         .collect::<Vec<_>>();
     let mut entries = (1..=20).map(|i| json!({"id": i})).collect::<Vec<_>>();
-    entries[0] = json!({"id": 1, "sound_after": "cooking"});
+    entries[0] = json!({"id": 1, "scene": "kitchen-day", "music": "quiet", "sound_after": "cooking"});
     entries[1] = json!({"id": 2, "sound_after": "food-prep"});
     entries[19] = json!({"id": 20, "stop_after": "food-prep"});
     let answer = json!({ "segments": entries }).to_string();
@@ -406,6 +446,7 @@ fn an_overlong_bed_that_drifts_is_closed_at_the_cap() {
         .map(|i| staged(&format!("e{i:04}"), &format!("Dòng {i}.")))
         .collect::<Vec<_>>();
     let mut entries = (1..=20).map(|i| json!({"id": i})).collect::<Vec<_>>();
+    entries[0] = json!({"id": 1, "scene": "kitchen-day", "music": "quiet"});
     entries[1] = json!({"id": 2, "sound_after": "food-prep"});
     entries[19] = json!({"id": 20, "stop_after": "food-prep"});
     let answer = json!({ "segments": entries }).to_string();
@@ -424,7 +465,7 @@ fn a_refusal_no_repair_fits_is_named_in_the_trim_error() {
     // A chapter that keeps answering with no sound at all: nothing the trim
     // can take out, so the error says what actually refused.
     let segments = vec![staged("e0001", CHAPTER)];
-    let answer = json!({"segments": [{"id": 1}]}).to_string();
+    let answer = json!({"segments": [{"id": 1, "scene": "study-room-day", "music": "quiet"}]}).to_string();
     let vocab = Vocabulary {
         sound_cues: vec!["võ thư".into()],
         ..vocab()

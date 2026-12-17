@@ -110,7 +110,12 @@ pub(crate) fn draw_workers(f: &mut ratatui::Frame, app: &mut App, area: Rect, co
                         }),
                     ]);
                 }
-                cells.push(cell(short_activity(b)));
+                let activity = match b.model.as_ref().filter(|m| m.blocked()) {
+                    Some(m) if b.task_id.is_none() => format!("model {}", m.state.as_str()),
+                    Some(m) => format!("{} · model {}", short_activity(b), m.state.as_str()),
+                    None => short_activity(b),
+                };
+                cells.push(cell(activity));
                 Row::new(cells)
             })
             .collect();

@@ -3,6 +3,7 @@
 //! this box" is the first question every worker brings.
 
 use anyhow::{bail, Context, Result};
+use ort::session::builder::AutoDevicePolicy;
 use ort::session::Session;
 use ort::value::{DynValue, Outlet, Tensor, TensorElementType, ValueType};
 use std::path::{Path, PathBuf};
@@ -39,9 +40,20 @@ fn main() -> Result<()> {
     }
 
     println!("{} graph(s):", graphs.len());
+    let env = ort::init()
+        .with_name("bm-tts-probe")
+        .build()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut loaded: Vec<(PathBuf, Session)> = Vec::new();
     for g in &graphs {
-        match Session::builder().and_then(|mut b| b.commit_from_file(g)) {
+        let session = Session::builder(&env)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .and_then(|b| {
+                b.with_auto_device(AutoDevicePolicy::PreferCPU)
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            })
+            .and_then(|mut b| b.commit_from_file(g).map_err(|e| anyhow::anyhow!("{e}")));
+        match session {
             Ok(s) => {
                 let ins: Vec<String> = s.inputs().iter().map(signature).collect();
                 let outs = s.outputs().len();

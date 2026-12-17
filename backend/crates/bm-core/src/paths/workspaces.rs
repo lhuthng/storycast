@@ -2,10 +2,13 @@ use super::*;
 
 pub fn chapter_of(path: &Path) -> Option<u32> {
     let stem = path.file_stem()?.to_str()?;
-    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+    if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+        return stem.parse().ok();
     }
-    stem.parse().ok()
+    // `data/script/s02-05.json` (or chapters/render): the outline is beside it.
+    let data = path.parent()?.parent()?;
+    let outline = crate::outline::Outline::load_file(&data.join("outline.json"))?;
+    outline.chapter_by_key(stem).map(|(n, _)| n)
 }
 
 /// The `NN.json` files in a chapter directory, in whatever order the

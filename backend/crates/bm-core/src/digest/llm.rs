@@ -405,6 +405,7 @@ fn staging_schema() -> Value {
                 "items": {
                     "type": "object",
                     "properties": {
+                        "source_id": {"type": "string"},
                         "before": {"type": "string"},
                         "after": {"type": "string"}
                     },

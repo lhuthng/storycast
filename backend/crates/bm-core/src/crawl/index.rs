@@ -22,6 +22,9 @@ pub struct Chapter {
     /// Display only: it is written here so the file reads like the site's own
     #[serde(default)]
     pub title: String,
+    /// The site's group for this chapter, empty on a flat book.
+    #[serde(default)]
+    pub section: String,
     /// The site has no chapter here. Terminal non-failure: the crawl task is
     #[serde(default)]
     pub absent: bool,
@@ -111,6 +114,7 @@ impl CrawlIndex {
                 Chapter {
                     url: Some(expand_template(template, n)),
                     title: String::new(),
+                    section: String::new(),
                     absent: false,
                 },
             );
@@ -136,6 +140,7 @@ impl CrawlIndex {
                     Chapter {
                         url: c.url.clone(),
                         title: c.title.clone(),
+                        section: c.section.clone(),
                         absent: c.absent,
                     },
                 )
@@ -390,6 +395,7 @@ mod tests {
             Chapter {
                 url: None,
                 title: String::new(),
+                section: String::new(),
                 absent: true,
             },
         );

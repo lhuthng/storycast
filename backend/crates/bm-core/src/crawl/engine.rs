@@ -290,6 +290,7 @@ fn discovered_chapter(v: Value) -> Result<super::contract::DiscoveredChapter> {
                 n: n as u32,
                 url,
                 title: String::new(),
+                section: String::new(),
                 absent: false,
             })
         }

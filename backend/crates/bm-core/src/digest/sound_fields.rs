@@ -168,23 +168,176 @@ pub(crate) fn carry_forward_fields(data: &mut Value, prepared: &PreparedChapter)
         }
     }
 
-    // The *head* of the chapter, which has nothing to inherit. The prompt asks
-    let first_declared = segments.iter().position(|s| {
-        !crate::util::is_sound_item(s)
-            && !field_is_blank(s.as_object().unwrap_or(&serde_json::Map::new()), "music")
-    });
-    if let Some(first) = first_declared {
-        for segment in segments.iter_mut().take(first) {
+    // The head has nothing to carry from. Give it the first track the chapter
+    // names, never a silent opening; `none` only when the chapter names no track.
+    let first_track = segments
+        .iter()
+        .filter(|s| !crate::util::is_sound_item(s))
+        .filter_map(|s| s.get("music").and_then(Value::as_str).map(str::trim))
+        .find(|m| !m.is_empty() && !m.eq_ignore_ascii_case("none"))
+        .map(str::to_string);
+    let first_any = segments
+        .iter()
+        .filter(|s| !crate::util::is_sound_item(s))
+        .filter_map(|s| s.get("music").and_then(Value::as_str).map(str::trim))
+        .find(|m| !m.is_empty())
+        .map(str::to_string);
+    if let Some(target) = first_track.or(first_any) {
+        for segment in segments.iter_mut() {
             if crate::util::is_sound_item(segment) {
                 continue;
             }
             if let Some(obj) = segment.as_object_mut() {
                 if field_is_blank(obj, "music") {
-                    obj.insert("music".into(), json!("none"));
+                    obj.insert("music".into(), json!(target.clone()));
                 }
             }
         }
     }
+}
+
+fn is_silent_music(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("none")
+}
+
+/// Speech-line music tokens, skipping sound items.
+fn music_values(script: &Value) -> Option<Vec<(usize, &str)>> {
+    let segments = script.get("segments")?.as_array()?;
+    let values: Vec<(usize, &str)> = segments
+        .iter()
+        .filter(|s| !crate::util::is_sound_item(s))
+        .enumerate()
+        .filter_map(|(line, s)| {
+            s.get("music")
+                .and_then(Value::as_str)
+                .map(|m| (line, m.trim()))
+        })
+        .collect();
+    (!values.is_empty()).then_some(values)
+}
+
+/// Music holes: an opening with no track, a run of `none`, or a one-line hole
+/// between two stretches of the same track.
+pub(crate) fn music_holes(script: &Value) -> Option<String> {
+    let values = music_values(script)?;
+    if values.iter().all(|(_, m)| m.is_empty()) {
+        return None;
+    }
+    let mut issues: Vec<String> = Vec::new();
+    let lead = values
+        .iter()
+        .take_while(|(_, m)| is_silent_music(m))
+        .count();
+    if lead > 0 {
+        let lines = if lead == 1 {
+            "line 1".to_string()
+        } else {
+            format!("lines 1-{lead}")
+        };
+        issues.push(format!(
+            "music is `none` on {lines}: start a palette track on line 1, never open a \
+             chapter in silence"
+        ));
+    }
+    let mut i = lead;
+    while i < values.len() {
+        if !is_silent_music(values[i].1) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < values.len() && is_silent_music(values[i].1) {
+            i += 1;
+        }
+        let end = i;
+        let count = end - start;
+        if count >= 2 {
+            issues.push(format!(
+                "music stays `none` for {count} consecutive lines ({}-{}): keep a track under \
+                 ordinary narration and save a dry beat for one line where the story demands it",
+                start + 1,
+                end
+            ));
+        } else {
+            let prev = values[..start]
+                .iter()
+                .rev()
+                .find_map(|(_, m)| (!m.is_empty() && !is_silent_music(m)).then_some(*m));
+            let next = values[end..]
+                .iter()
+                .find_map(|(_, m)| (!m.is_empty() && !is_silent_music(m)).then_some(*m));
+            if let (Some(prev), Some(next)) = (prev, next) {
+                if prev.eq_ignore_ascii_case(next) {
+                    issues.push(format!(
+                        "music drops to `none` at line {} between two `{prev}` stretches: carry \
+                         `{prev}` through instead of leaving a hole",
+                        start + 1
+                    ));
+                }
+            }
+        }
+    }
+    (!issues.is_empty()).then(|| issues.join(" "))
+}
+
+/// Replace the music holes [`music_holes`] complains about: leading silence,
+/// runs of `none`, and one-line holes inside the same track. A single dry line
+/// between two different tracks is kept.
+pub(crate) fn fill_music_holes(data: &mut Value) -> usize {
+    let Some(segments) = data.get_mut("segments").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let lines: Vec<(usize, String)> = segments
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !crate::util::is_sound_item(s))
+        .filter_map(|(i, s)| {
+            s.get("music")
+                .and_then(Value::as_str)
+                .map(|m| (i, m.trim().to_string()))
+        })
+        .collect();
+    if lines.is_empty() {
+        return 0;
+    }
+    let mut changes: Vec<(usize, String)> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if !is_silent_music(&lines[i].1) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < lines.len() && is_silent_music(&lines[i].1) {
+            i += 1;
+        }
+        let end = i;
+        let prev = (0..start)
+            .rev()
+            .find_map(|j| (!is_silent_music(&lines[j].1)).then_some(lines[j].1.clone()));
+        let next = (end..lines.len())
+            .find_map(|j| (!is_silent_music(&lines[j].1)).then_some(lines[j].1.clone()));
+        let replacement = if start == 0 {
+            next.clone()
+        } else if end - start >= 2 {
+            prev.clone().or(next)
+        } else if prev.is_some() && prev == next {
+            prev
+        } else {
+            None
+        };
+        if let Some(replacement) = replacement {
+            for line in &lines[start..end] {
+                changes.push((line.0, replacement.clone()));
+            }
+        }
+    }
+    for (index, music) in &changes {
+        if let Some(obj) = segments[*index].as_object_mut() {
+            obj.insert("music".into(), json!(music));
+        }
+    }
+    changes.len()
 }
 
 /// Whether a carried field is absent or empty, the two ways a model declines to
@@ -196,16 +349,46 @@ pub(crate) fn field_is_blank(obj: &serde_json::Map<String, Value>, key: &str) ->
         _ => false,
     }
 }
-/// Three sound-design answers that cannot be right, checked in that order: a
-/// `loop`ed bed started and never stopped, a closed bed that covers too much of
-/// the chapter, then a chapter that stages a sound and places none.
+/// Every sound line needs a place and a background track. `music_holes` and
+/// `validate_music` both skip an answer that names no music at all, so this
+/// gate is what stops a whole chapter shipping with no sound design.
+pub(crate) fn missing_sound_fields(script: &Value) -> Option<String> {
+    let segments = script.get("segments").and_then(Value::as_array)?;
+    let mut missing: Vec<String> = Vec::new();
+    for key in ["scene", "music"] {
+        let blank = segments
+            .iter()
+            .filter(|s| !crate::util::is_sound_item(s))
+            .enumerate()
+            .find(|(_, s)| s.as_object().is_none_or(|obj| field_is_blank(obj, key)))
+            .map(|(i, _)| i + 1);
+        if let Some(line) = blank {
+            missing.push(format!("line {line} has no `{key}`"));
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "sound design is incomplete: {} — state a `scene` label and a `music` token on line 1, \
+         and omit them later only to carry them forward",
+        missing.join("; ")
+    ))
+}
+
+/// Four sound-design answers that cannot be right, checked in that order: a
+/// blank `scene`/`music` field, a `loop`ed bed started and never stopped, a
+/// closed bed that covers too much of the chapter, then a chapter that stages a
+/// sound and places none.
 pub(crate) fn sound_design_gap(
     script: &Value,
     chapter_text: &str,
     pool: &crate::audio_pool::ClipPool,
     cues: &[String],
 ) -> Option<String> {
-    unclosed_beds(script, pool)
+    missing_sound_fields(script)
+        .or_else(|| music_holes(script))
+        .or_else(|| unclosed_beds(script, pool))
         .or_else(|| overlong_beds(script, pool))
         .or_else(|| silent_design(script, chapter_text, "chapter", cues))
 }

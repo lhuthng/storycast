@@ -88,7 +88,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--root", type=Path, default=None)
     ap.add_argument("--workspace", default="beyond-myriads")
-    ap.add_argument("--engine", default="vieneu")
+    ap.add_argument("--engine", default=None)
     ap.add_argument("--tts-url", default="http://127.0.0.1:8832")
     ap.add_argument("--chapter", type=int, default=None, help="one chapter only")
     ap.add_argument("--dry-run", action="store_true")
@@ -97,11 +97,14 @@ def main() -> int:
     root = args.root or repo_root()
     ws = root / "workspaces" / args.workspace
     settings = json.loads((ws / "settings.json").read_text())
+    engine = args.engine or str(settings.get("engine", "")).strip()
+    if not engine:
+        raise SystemExit("settings.json names no engine; pass --engine")
     kbps = MP3_KBPS.get(str(settings.get("take_quality", "balanced")).lower(), 96)
     if kbps is None:
         raise SystemExit("take_quality raw has no mp3 name; run the pipeline instead")
 
-    targets = take_targets(ws, args.engine)
+    targets = take_targets(ws, engine)
     if args.chapter is not None:
         targets = [t for t in targets if t[0] == args.chapter]
     todo = [t for t in targets if not (t[2].is_file() and t[2].stat().st_size > MIN_TAKE_BYTES)]
@@ -120,7 +123,7 @@ def main() -> int:
     for i, (chapter, take, dest) in enumerate(todo, 1):
         try:
             try:
-                wav = infer(args.tts_url, take, args.engine)
+                wav = infer(args.tts_url, take, engine)
             except urllib.error.HTTPError as e:
                 detail = e.read().decode("utf-8", "replace")[:200]
                 raise RuntimeError(f"HTTP {e.code}: {detail}") from e

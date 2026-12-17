@@ -11,6 +11,7 @@ pub(crate) async fn cmd_serve(
     count: u32,
     go: bool,
 ) -> anyhow::Result<()> {
+    settings.engine_name()?;
     // `Inner` takes the layout; the dispatcher needs its own handle on it.
     let drive_layout = layout.clone();
     let drive_root = drive_layout.root.clone();

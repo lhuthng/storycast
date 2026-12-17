@@ -70,7 +70,35 @@ impl Codec {
     }
 }
 
-/// A 16-bit mono PCM wav, byte for byte what `python/tts_server.py` sends.
+/// Target loudness for a rendered segment, in dBFS RMS.
+const TARGET_RMS_DBFS: f32 = -23.0;
+
+/// The most gain loudness normalization will ever apply.
+const MAX_GAIN_DB: f32 = 30.0;
+
+/// Scale mono samples toward the house loudness without clipping.
+pub fn normalize_loudness(pcm: &mut [f32]) {
+    if pcm.is_empty() {
+        return;
+    }
+    let energy: f32 = pcm.iter().map(|s| s * s).sum();
+    let rms = (energy / pcm.len() as f32).sqrt();
+    if rms <= f32::EPSILON {
+        return;
+    }
+    let wanted = 10f32.powf((TARGET_RMS_DBFS - 20.0 * rms.log10()) / 20.0);
+    let ceiling = 10f32.powf(MAX_GAIN_DB / 20.0);
+    let mut gain = wanted.min(ceiling);
+    let peak = pcm.iter().fold(0f32, |m, s| m.max(s.abs()));
+    if peak * gain > 0.99 {
+        gain = 0.99 / peak;
+    }
+    for s in pcm.iter_mut() {
+        *s *= gain;
+    }
+}
+
+/// A 16-bit mono PCM wav, the sidecar's response format.
 pub fn to_wav_bytes(pcm: &[f32], sample_rate: u32) -> Vec<u8> {
     let n = pcm.len();
     let data_len = (n * 2) as u32;

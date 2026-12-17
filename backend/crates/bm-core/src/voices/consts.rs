@@ -19,6 +19,10 @@ pub enum NonverbalKind {
     Laugh,
     Sigh,
     Cough,
+    Groan,
+    Gasp,
+    Sniff,
+    Shush,
 }
 
 /// One non-verbal sound an engine voices: the tag a script carries, the
@@ -40,10 +44,30 @@ pub struct Nonverbal {
     pub aliases: &'static [&'static str],
 }
 
+/// One file in a Hugging Face model repository, pinned by size and hash.
+pub struct HfFile {
+    /// The local file name inside `models/`, and the manifest key.
+    pub name: &'static str,
+    /// The path inside the Hugging Face repository (a repo subfolder here).
+    pub remote: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
+}
+
+/// Where an engine's weights live on Hugging Face.
+pub struct HfSource {
+    pub repo: &'static str,
+    pub revision: &'static str,
+    pub gated: bool,
+    pub files: &'static [HfFile],
+}
+
 /// What one engine declares about itself.
 pub struct EngineDecl {
     /// The `settings.engine` name, which is what every path keys on.
     pub name: &'static str,
+    /// The Hugging Face source, for engines whose weights are fetched there.
+    pub hf: Option<&'static HfSource>,
     /// The sounds it voices as tags, as [`Nonverbal`] declarations.
     pub nonverbal: &'static [Nonverbal],
     /// The languages it can voice, as BCP-47 tags (`vi-VN`, `en-US`).
@@ -66,6 +90,10 @@ pub struct EngineDecl {
     pub max_temperature: f64,
     /// The `bm-tts` cargo features this engine's sidecar must be built with.
     pub tts_features: &'static [&'static str],
+    /// Whether the legacy `:retag` command rewrites written sounds for it.
+    pub retag: bool,
+    /// Delivery guidance rendered with this engine's non-verbal vocabulary.
+    pub delivery_hint: &'static str,
 }
 
 /// `engine`'s sidecar cargo features, `None` when nothing declares that name.
@@ -76,6 +104,7 @@ pub fn tts_features(engine: &str) -> Option<&'static [&'static str]> {
 /// VieNeu-TTS v3 Turbo — the local engine, and the only one here that voices
 pub const VIENEU: EngineDecl = EngineDecl {
     name: "vieneu",
+    hf: None,
     nonverbal: &[
         Nonverbal {
             key: "laugh",
@@ -117,11 +146,14 @@ pub const VIENEU: EngineDecl = EngineDecl {
     store: VoiceStore::Presets,
     max_temperature: 1.0,
     tts_features: &[],
+    retag: true,
+    delivery_hint: "",
 };
 
 /// Gemini prebuilt TTS — cloud, and tagless. Every non-verbal sound stays as the
 pub const GEMINI: EngineDecl = EngineDecl {
     name: "gemini",
+    hf: None,
     nonverbal: &[],
     languages: &["vi-VN", "en-US"],
     cloning: false,
@@ -131,11 +163,36 @@ pub const GEMINI: EngineDecl = EngineDecl {
     store: VoiceStore::None,
     max_temperature: 1.0,
     tts_features: &[],
+    retag: false,
+    delivery_hint: "",
 };
 
 /// Kyutai's Pocket TTS — the second local engine, and the one the English
+const POCKET_HF: HfSource = HfSource {
+    repo: "kyutai/pocket-tts",
+    // The manifest hashes pin the bytes; the revision names the branch they
+    // resolve under.
+    revision: "main",
+    gated: true,
+    files: &[
+        HfFile {
+            name: "pocket.safetensors",
+            remote: "pocket.safetensors",
+            bytes: 219_029_196,
+            sha256: "bc96b82436c5ec00d3118ef3b01bc3358423e1766ecae3dca0aeea84789e7d74",
+        },
+        HfFile {
+            name: "tokenizer.json",
+            remote: "tokenizer.json",
+            bytes: 245_020,
+            sha256: "f498428e1eafee50492f7be13dc9bfafcfc12e508cd0eb1b01c92ecd5d8c6687",
+        },
+    ],
+};
+
 pub const POCKET: EngineDecl = EngineDecl {
     name: "pocket",
+    hf: Some(&POCKET_HF),
     // **Zero, and measured.** See `EngineDecl::max_temperature`: at the mood
     nonverbal: &[],
     languages: &["en-US"],
@@ -146,14 +203,178 @@ pub const POCKET: EngineDecl = EngineDecl {
     store: VoiceStore::Clips,
     max_temperature: 0.0,
     tts_features: &["pocket"],
+    retag: false,
+    delivery_hint: "",
+};
+
+/// ResembleAI's official Chatterbox Turbo ONNX export. The four graphs and
+/// their external data files live under `onnx/` on Hugging Face and are laid
+/// out flat in `models/` for `chatterbox-rs`. The CPU preset uses FP32 for the
+/// encoder, token table and decoder and Q4 for the language model.
+const CHATTERBOX_HF: HfSource = HfSource {
+    repo: "ResembleAI/chatterbox-turbo-ONNX",
+    revision: "d21799bd0354adb85e348b8a0442a8405110a2cf",
+    gated: false,
+    files: &[
+        HfFile {
+            name: "speech_encoder.onnx",
+            remote: "onnx/speech_encoder.onnx",
+            bytes: 1_172_072,
+            sha256: "4d66128037517dd51d370edc9b89ce36d42c75dcbd96e7216c7fb45dfae36045",
+        },
+        HfFile {
+            name: "speech_encoder.onnx_data",
+            remote: "onnx/speech_encoder.onnx_data",
+            bytes: 1_044_712_832,
+            sha256: "c9915ff6c529e7bb80983b525255e6744d6c39c7e35b12720925ba99ed0d0a2f",
+        },
+        HfFile {
+            name: "embed_tokens.onnx",
+            remote: "onnx/embed_tokens.onnx",
+            bytes: 2_058,
+            sha256: "27796e8252f36b463b0421cafdcc35b5f1e670ab0d96c9182f37ac6571c2f4bc",
+        },
+        HfFile {
+            name: "embed_tokens.onnx_data",
+            remote: "onnx/embed_tokens.onnx_data",
+            bytes: 232_812_544,
+            sha256: "a1c37edc6ec6adb655351f02e958da297221b50211c2c01b69312cb6f008a293",
+        },
+        HfFile {
+            name: "language_model_q4.onnx",
+            remote: "onnx/language_model_q4.onnx",
+            bytes: 274_572,
+            sha256: "b39d03d3f8b943b9e60c6fce3fb41191dbc1df4589f913291db1e214eef669b1",
+        },
+        HfFile {
+            name: "language_model_q4.onnx_data",
+            remote: "onnx/language_model_q4.onnx_data",
+            bytes: 204_456_572,
+            sha256: "2c029dc0acf48752473d8c74c72b5ceaaad76b9886fe106eaf2022142d5b5d5e",
+        },
+        HfFile {
+            name: "conditional_decoder.onnx",
+            remote: "onnx/conditional_decoder.onnx",
+            bytes: 1_889_468,
+            sha256: "8c43f3a1d0ddb1a86e226a244d7cda5396c67f5c6412789c23900c646e3ffc50",
+        },
+        HfFile {
+            name: "conditional_decoder.onnx_data",
+            remote: "onnx/conditional_decoder.onnx_data",
+            bytes: 768_593_792,
+            sha256: "05f162a519f3e9abaf0b7337ae037f4af8b2b30c4455d39b2c61ed3a9b2b5476",
+        },
+        HfFile {
+            name: "tokenizer.json",
+            remote: "tokenizer.json",
+            bytes: 3_562_272,
+            sha256: "3f04e34bea22f9144d1a19151154095bc9ce0430bf421304f5797e716288a906",
+        },
+    ],
+};
+
+const CHATTERBOX_NONVERBAL: [Nonverbal; 9] = [
+    Nonverbal {
+        key: "laugh",
+        gloss: "laugh",
+        tag: "[laugh]",
+        kind: NonverbalKind::Laugh,
+        written: &[],
+        aliases: &["laugh", "laughter"],
+    },
+    Nonverbal {
+        key: "chuckle",
+        gloss: "chuckle",
+        tag: "[chuckle]",
+        kind: NonverbalKind::Laugh,
+        written: &[],
+        aliases: &["chuckle", "chuckling"],
+    },
+    Nonverbal {
+        key: "sigh",
+        gloss: "sigh",
+        tag: "[sigh]",
+        kind: NonverbalKind::Sigh,
+        written: &[],
+        aliases: &["sigh"],
+    },
+    Nonverbal {
+        key: "cough",
+        gloss: "cough",
+        tag: "[cough]",
+        kind: NonverbalKind::Cough,
+        written: &[],
+        aliases: &["cough"],
+    },
+    Nonverbal {
+        key: "throat",
+        gloss: "throat-clear",
+        tag: "[clear throat]",
+        kind: NonverbalKind::Cough,
+        written: &[],
+        aliases: &["clear throat", "throat"],
+    },
+    Nonverbal {
+        key: "groan",
+        gloss: "groan",
+        tag: "[groan]",
+        kind: NonverbalKind::Groan,
+        written: &[],
+        aliases: &["groan"],
+    },
+    Nonverbal {
+        key: "gasp",
+        gloss: "gasp",
+        tag: "[gasp]",
+        kind: NonverbalKind::Gasp,
+        written: &[],
+        aliases: &["gasp"],
+    },
+    Nonverbal {
+        key: "sniff",
+        gloss: "sniff",
+        tag: "[sniff]",
+        kind: NonverbalKind::Sniff,
+        written: &[],
+        aliases: &["sniff"],
+    },
+    Nonverbal {
+        key: "shush",
+        gloss: "shush",
+        tag: "[shush]",
+        kind: NonverbalKind::Shush,
+        written: &[],
+        aliases: &["shush"],
+    },
+];
+
+pub const CHATTERBOX: EngineDecl = EngineDecl {
+    name: "chatterbox",
+    hf: Some(&CHATTERBOX_HF),
+    nonverbal: &CHATTERBOX_NONVERBAL,
+    languages: &["en-US"],
+    cloning: true,
+    dict: None,
+    sample_rate: 24_000,
+    channels: 1,
+    store: VoiceStore::Clips,
+    max_temperature: 1.0,
+    tts_features: &[],
+    retag: false,
+    delivery_hint: "   The list above is the complete sound vocabulary: declare a sound only for those cues, never for mood. Follow rule 5 for TTS-speakable fixes (punctuation and wordless cries); keep CAPITAL emphasis where it carries stress. The engine cleans spacing and splits long lines into chunks.",
 };
 
 /// Every engine this build declares, in declaration order.
-pub const ENGINES: &[EngineDecl] = &[VIENEU, GEMINI, POCKET];
+pub const ENGINES: &[EngineDecl] = &[VIENEU, GEMINI, POCKET, CHATTERBOX];
 
 /// `engine`'s declaration, or `None` when nothing here declares that name.
 pub fn declaration(engine: &str) -> Option<&'static EngineDecl> {
     ENGINES.iter().find(|d| d.name == engine)
+}
+
+/// The engine's Hugging Face model source, when it has one.
+pub fn hf_source(engine: &str) -> Option<&'static HfSource> {
+    declaration(engine).and_then(|d| d.hf)
 }
 
 /// The non-verbal vocabulary `engine` voices — empty when it voices none, **and
@@ -169,6 +390,19 @@ pub fn supports_nonverbal(engine: &str) -> bool {
 /// The languages `engine` can voice — empty when nothing declares it.
 pub fn languages(engine: &str) -> &'static [&'static str] {
     declaration(engine).map(|d| d.languages).unwrap_or(&[])
+}
+
+/// The language metadata defaults to when the engine declares one.
+pub fn default_language(engine: &str) -> &'static str {
+    languages(engine)
+        .first()
+        .copied()
+        .unwrap_or(CONTENT_LANGUAGE)
+}
+
+/// Whether the legacy written-sound retag op applies to `engine`.
+pub fn retags(engine: &str) -> bool {
+    declaration(engine).is_some_and(|d| d.retag)
 }
 
 /// Whether `engine` declares it can voice `language`.
@@ -410,13 +644,14 @@ pub fn pocket_policy() -> VoicePolicy {
     }
 }
 
-pub fn policy_for(engine: &str) -> VoicePolicy {
-    if engine == "vieneu" {
-        vieneu_policy()
-    } else if engine == "pocket" {
-        pocket_policy()
-    } else {
-        gemini_policy()
+/// The shipped Chatterbox policy: voices come from the workspace pool and store.
+pub fn chatterbox_policy() -> VoicePolicy {
+    VoicePolicy {
+        engine: "chatterbox".into(),
+        male: Vec::new(),
+        female: Vec::new(),
+        neutral: Vec::new(),
+        default_cast: Vec::new(),
     }
 }
 
@@ -600,6 +835,46 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(declared, catalogued);
+    }
+
+    #[test]
+    fn chatterbox_declares_nine_native_tags_and_onnx_model_files() {
+        let d = declaration("chatterbox").expect("chatterbox declaration");
+        assert_eq!(d.languages, &["en-US"]);
+        assert_eq!(d.store, VoiceStore::Clips);
+        assert!(d.cloning);
+        assert_eq!(d.nonverbal.len(), 9);
+        let tags: Vec<&str> = d.nonverbal.iter().map(|n| n.tag).collect();
+        assert_eq!(
+            tags,
+            vec![
+                "[laugh]",
+                "[chuckle]",
+                "[sigh]",
+                "[cough]",
+                "[clear throat]",
+                "[groan]",
+                "[gasp]",
+                "[sniff]",
+                "[shush]"
+            ]
+        );
+        let hf = hf_source("chatterbox").expect("chatterbox HF source");
+        assert!(!hf.gated);
+        assert_eq!(hf.revision, "d21799bd0354adb85e348b8a0442a8405110a2cf");
+        assert_eq!(hf.repo, "ResembleAI/chatterbox-turbo-ONNX");
+        let names: Vec<&str> = hf.files.iter().map(|f| f.name).collect();
+        assert_eq!(names.len(), 9);
+        assert!(names.contains(&"language_model_q4.onnx_data"));
+        assert!(names.contains(&"tokenizer.json"));
+        assert!(hf.files.iter().all(|f| f.name != "t3_turbo_v1.safetensors"));
+        assert_eq!(
+            hf.files
+                .iter()
+                .find(|f| f.name == "speech_encoder.onnx")
+                .map(|f| f.remote),
+            Some("onnx/speech_encoder.onnx")
+        );
     }
 
     #[test]

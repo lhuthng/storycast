@@ -97,14 +97,17 @@ async fn the_push_speaks_the_documented_author_api() {
     let get = &seen[0];
     assert!(get.starts_with("GET /api/author/audiobooks/id/1 "), "{get}");
     assert!(
-        get.to_lowercase().contains("authorization: bearer abk_test"),
+        get.to_lowercase()
+            .contains("authorization: bearer abk_test"),
         "{get}"
     );
 
     let put = &seen[1];
     let expected_sha = bm_core::upload::sha256_hex(bytes);
     assert!(
-        put.starts_with("PUT /api/author/audiobooks/id/1/chapters/1?title=One&duration_seconds=2413 "),
+        put.starts_with(
+            "PUT /api/author/audiobooks/id/1/chapters/1?title=One&duration_seconds=2413 "
+        ),
         "{put}"
     );
     let lower = put.to_lowercase();

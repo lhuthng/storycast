@@ -7,7 +7,7 @@ mod renderplan;
 mod wav;
 
 pub use self::cues::{cues_path, write as write_cues, Cue, Cues, CUES_VERSION};
-pub use self::mood::mood_palette;
+pub use self::mood::{mood_palette, Delivery, Mood};
 pub use self::plan::{
     character_has_lines, drop_headline, expected_wavs, is_headline, pick_exact, pick_rendered,
     plan_render, rendered_segments, segment_miss, segments_complete, title_speech,
@@ -371,7 +371,7 @@ pub fn assemble(
         .and_then(|s| s.as_array())
         .cloned()
         .unwrap_or_default();
-    let local = engine == "vieneu";
+    let local = crate::voices::speaks_runs(engine);
     let title = title_speech_for_script(script_path, &cast, &segments);
     // The script as the pipeline plans it: headline dropped, and the sound
     let planned = Planned::plan(&segments);

@@ -249,6 +249,11 @@ fn retag_text_converts_laughs_sighs_and_coughs() {
         "a quantifier after the tag is still part of the written sound"
     );
     assert_eq!(
+        retag_text("Anh ấy thở dài.", "vieneu"),
+        Some("Anh ấy [thở dài].".into()),
+        "a sentence ending stays after a prose sound"
+    );
+    assert_eq!(
         retag_text("\"Khụ khụ, thôi không được đâu.\"", "vieneu"),
         Some("\"[hắng giọng] thôi không được đâu.\"".into())
     );
@@ -263,6 +268,21 @@ fn retag_text_converts_laughs_sighs_and_coughs() {
     );
     // A tag already present blocks a second one: no change at all.
     assert_eq!(retag_text("[cười] Haizz...", "vieneu"), None);
+}
+
+#[test]
+fn retag_text_leaves_chatterbox_prose_alone() {
+    // Chatterbox tags are sound reactions, not a VieNeu-style written-sound
+    // rewrite; rewriting verbs like `sighs` into `[sigh]` is not a retag.
+    for text in [
+        "He sighs.",
+        "He chuckles softly.",
+        "She clears throat and continues.",
+        "Ha ha ha!",
+        "No sound here.",
+    ] {
+        assert_eq!(retag_text(text, "chatterbox"), None, "{text:?}");
+    }
 }
 
 #[test]
@@ -801,6 +821,17 @@ fn validate_title_takes_a_name_and_refuses_the_crawled_headline() {
     assert!(err.to_string().contains("empty"), "{err}");
     let err = validate_title(&doc("Chương 9 Thần Binh")).unwrap_err();
     assert!(err.to_string().contains("chapter number"), "{err}");
+    for titled in [
+        "Chapter 1 – The Round Table",
+        "chapter 1 - lowercase title",
+        "Prologue 2",
+        "Interlude 2 - Quiet Night",
+    ] {
+        let err = validate_title(&doc(titled)).unwrap_err();
+        assert!(err.to_string().contains("chapter heading"), "{err}");
+    }
+    validate_title(&doc("A Chapter of Secrets")).unwrap();
+    validate_title(&doc("Extra Care for the Princess")).unwrap();
     let err = validate_title(&doc("Dao")).unwrap_err();
     assert!(err.to_string().contains("one word"), "{err}");
     let err =

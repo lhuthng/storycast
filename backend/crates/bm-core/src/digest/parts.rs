@@ -1,11 +1,13 @@
 use super::attribution::Continuity;
 use super::manual::Vocabulary;
+use super::parse::apply_thought_nominations;
 use super::prompts::PreparedChapter;
 use super::run::run_g;
 use super::run::Fail;
 use super::run::GCalls;
 use super::run::Round;
 use super::sound_fields::field_is_blank;
+use super::sound_fields::missing_sound_fields;
 use super::sound_fields::open_beds;
 use super::sound_fields::silent_design;
 use super::sound_fields::sound_design_gap;
@@ -107,7 +109,7 @@ fn load_parts(path: &Path, key: &str, windows: &[Window]) -> Vec<Part> {
 /// What a stored part has to match to be reusable: the chapter text, the bible
 fn parts_key(text: &str, bible: &Value, windows: &[Window], settings: &Settings) -> String {
     let mut h = Sha256::new();
-    h.update(b"bm-digest-parts-v1");
+    h.update(b"bm-digest-parts-v2");
     h.update([0]);
     h.update(text.as_bytes());
     h.update([0]);
@@ -277,6 +279,9 @@ pub(crate) fn sound_gap(
         return Some((unclosed_beds(&merged, pool).unwrap_or_default(), owner));
     }
     for (i, script) in scripts.iter().enumerate() {
+        if let Some(gap) = missing_sound_fields(script) {
+            return Some((gap, i));
+        }
         let text = texts.get(i).copied().unwrap_or("");
         if let Some(gap) = silent_design(script, text, what, cues) {
             return Some((gap, i));
@@ -340,6 +345,14 @@ pub(crate) fn merge_contexts(parts: &[Part]) -> (Value, Vec<String>) {
         }
         union_characters(&mut characters, c.get("new_characters"));
     }
+    let mut thoughts = serde_json::Map::new();
+    for part in parts {
+        if let Some(map) = part.context.get("thoughts").and_then(Value::as_object) {
+            for (id, who) in map {
+                thoughts.insert(id.clone(), who.clone());
+            }
+        }
+    }
     let merged = json!({
         "title": title,
         "atmosphere": atmosphere,
@@ -349,6 +362,7 @@ pub(crate) fn merge_contexts(parts: &[Part]) -> (Value, Vec<String>) {
         "new_characters": characters,
         "new_aliases": Value::Object(aliases),
         "speakers": Value::Object(speakers),
+        "thoughts": Value::Object(thoughts),
     });
     (merged, conflicts)
 }
@@ -459,7 +473,7 @@ pub(crate) struct PartCtx<'a> {
     pub(crate) settings: &'a Settings,
     pub(crate) bible: &'a Value,
     pub(crate) vocab: &'a Vocabulary,
-    pub(crate) slice: &'a PreparedChapter,
+    pub(crate) slice: PreparedChapter,
     pub(crate) continuity: Option<&'a Continuity<'a>>,
     pub(crate) part: Option<(usize, usize)>,
     pub(crate) progress: &'a mut (dyn FnMut(f32, String) + Send),
@@ -508,6 +522,7 @@ pub(crate) async fn stage_part(
     mid: f32,
     to: f32,
 ) -> Result<(Value, Value), Fail> {
+    let base_slice = slice.clone();
     let mut ctx = PartCtx {
         layout,
         n,
@@ -515,7 +530,7 @@ pub(crate) async fn stage_part(
         settings,
         bible,
         vocab,
-        slice,
+        slice: base_slice.clone(),
         continuity,
         part,
         progress,
@@ -528,6 +543,7 @@ pub(crate) async fn stage_part(
     // told apart from a new fault: identical twice blames the text.
     let mut last_staging_why: Option<String> = None;
     loop {
+        ctx.slice = base_slice.clone();
         // G_attribution. Nothing can blame a later step from here, so a Back is
         // either the proofread (out of this loop's reach, carried upward) or a
         // bug, which dies naming it.
@@ -541,6 +557,11 @@ pub(crate) async fn stage_part(
                 )))
             }
         };
+        if let Err(e) = apply_thought_nominations(&mut ctx.slice, &context) {
+            return Err(Fail::Dead(anyhow::anyhow!(
+                "digest ch{n} could not apply the attribution thoughts: {e:#}"
+            )));
+        }
         match run_g(Round::Staging, &mut ctx, Some(&context), calls).await {
             Ok(script) => return Ok((context, script)),
             Err(Fail::Dead(e)) => return Err(Fail::Dead(e)),

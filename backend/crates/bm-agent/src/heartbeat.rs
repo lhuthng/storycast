@@ -15,6 +15,13 @@ pub(crate) async fn heartbeat_loop(
         // The inductor's only command channel: a shutdown latch read on
         if let Ok(resp) = http.post(&url).json(&body).send().await {
             if let Ok(bytes) = resp.bytes().await {
+                if let Ok(ack) = serde_json::from_slice::<bm_proto::HeartbeatAck>(&bytes) {
+                    if let Some(grant) = ack.model_grant {
+                        if let Ok(mut p) = shared.lock() {
+                            p.model_grant = Some(grant);
+                        }
+                    }
+                }
                 if wants_shutdown(&bytes) {
                     // No sidecar is stopped here, and it is a known gap rather
                     println!("inductor asked for shutdown — exiting");

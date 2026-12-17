@@ -9,7 +9,8 @@ pub struct Settings {
     /// How chapters are crawled. See [`CrawlSettings`].
     #[serde(default = "CrawlSettings::legacy_default")]
     pub crawl: CrawlSettings,
-    /// `vieneu` (local, unlimited) or `gemini` (cloud, quota-limited).
+    /// The voice engine this workspace names: `vieneu`, `gemini`, `pocket`,
+    /// `chatterbox` — empty until the workspace or its profile picks one.
     pub engine: String,
     /// Chapter range the cluster is currently working on.
     pub start: u32,
@@ -307,7 +308,8 @@ impl Default for Settings {
             // **No book by default.** A fresh workspace has named no source, and
             url_template: String::new(),
             crawl: CrawlSettings::default(),
-            engine: "vieneu".into(),
+            // **No engine by default.** A workspace must name one, or carry a
+            engine: String::new(),
             start: 1,
             count: 1,
             speed: 1.25,

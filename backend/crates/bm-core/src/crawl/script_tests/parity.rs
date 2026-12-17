@@ -1,6 +1,101 @@
 use super::*;
 
 #[test]
+fn relibrary_keeps_volume_sections_and_repeated_chapter_numbers() {
+    let index = site("relibrary-index");
+    let chapter = site("relibrary-chapter");
+    let first = "/translations/lantern-test/volume-1/chapter-1-the-lantern/";
+    let base = fixture::start(vec![
+        ("/index".into(), 200, index.to_string()),
+        (first.into(), 200, chapter.to_string()),
+    ]);
+    let mut s = spec("lua", "relibrary.lua", &template("relibrary.lua"));
+    s.params
+        .insert("entry".into(), serde_json::json!(format!("{base}/index")));
+    let found = Provider::new(&s)
+        .discover(1, 20)
+        .expect("discover")
+        .expect("a chapter list");
+    let sections: Vec<&str> = found.chapters.iter().map(|c| c.section.as_str()).collect();
+    assert_eq!(
+        sections,
+        [
+            "Prologue",
+            "Volume 1 - A New Season",
+            "Volume 1 - A New Season",
+            "Volume 1 - A New Season",
+            "Volume 2 - The City",
+            "Extra",
+        ]
+    );
+    assert_eq!(
+        found.chapters.iter().map(|c| c.n).collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6],
+        "the site's repeated chapter numbers are replaced by one dense run"
+    );
+    assert_eq!(found.total, Some(6));
+
+    let got = Provider::new(&s)
+        .crawl(found.chapters[1].n, found.chapters[1].url.as_deref(), 1)
+        .expect("crawl");
+    assert_eq!(text_of(got.outcome), site_golden("relibrary-chapter"));
+
+    // The same crawl through `chapter_index` freezes the outline on disk, so
+    // every workspace path and output name gets its short section key.
+    let root = std::env::temp_dir().join("bm-crawl-relibrary");
+    let _ = std::fs::remove_dir_all(&root);
+    let layout = Layout::new(&root);
+    layout.ensure().unwrap();
+    std::fs::create_dir_all(layout.crawlers_dir().join("known")).unwrap();
+    std::fs::write(
+        layout.crawlers_dir().join("known/relibrary.lua"),
+        template("relibrary.lua"),
+    )
+    .unwrap();
+    let settings = Settings {
+        url_template: String::new(),
+        crawl: CrawlSettings {
+            script: "crawlers/known/relibrary.lua".into(),
+            params: [(
+                "entry".to_string(),
+                serde_json::json!(format!("{base}/index")),
+            )]
+            .into_iter()
+            .collect(),
+            ..CrawlSettings::default()
+        },
+        ..Settings::default()
+    };
+    let indexed = chapter_index(&layout, &settings, 1, 6, false).expect("index");
+    assert_eq!(indexed.url(2).unwrap(), format!("{base}{first}"));
+    let outline = crate::outline::Outline::load(&layout).expect("outline written");
+    assert_eq!(outline.output_prefix(3).as_deref(), Some("S02-02"));
+    assert_eq!(
+        outline.label(3),
+        Some(("Volume 1 - A New Season", "Interlude 1 - Her Loyal Subject"))
+    );
+    assert_eq!(
+        layout.chapter_txt(3),
+        layout.data().join("chapters/s02-02.txt")
+    );
+    assert_eq!(
+        layout.final_mp3(3),
+        layout
+            .output()
+            .join("S02-02 - Interlude 1 - Her Loyal Subject.mp3")
+    );
+    // Once the chapter has text, the outline title still names the output.
+    std::fs::write(layout.chapter_txt(3), site_golden("relibrary-chapter")).unwrap();
+    assert_eq!(
+        layout.final_mp3(3),
+        layout
+            .output()
+            .join("S02-02 - Interlude 1 - Her Loyal Subject.mp3")
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn the_bundled_crawlers_reproduce_the_rust_extractors_goldens() {
     let routes: Vec<(String, u16, String)> = FIXTURES
         .iter()
@@ -595,7 +690,9 @@ fn the_storya_engines_drop_the_ad_appended_after_the_last_paragraph() {
                 .expect("crawl");
             let text = text_of(got.outcome);
             assert!(
-                !text.contains("Giang Chu") && !text.contains("khôi:") && !text.contains("kỹ năng bị động"),
+                !text.contains("Giang Chu")
+                    && !text.contains("khôi:")
+                    && !text.contains("kỹ năng bị động"),
                 "{file} on {name} kept the ad: {text:?}"
             );
             assert!(

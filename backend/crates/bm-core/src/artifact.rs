@@ -628,7 +628,10 @@ pub fn model_download_source(repo: &str, engine: &str) -> Result<ModelDownload> 
 fn pick_models_release(releases: &[Value]) -> Option<(String, String)> {
     let mut best: Option<(&str, String, String)> = None;
     for rel in releases {
-        let tag = rel.get("tag_name").and_then(Value::as_str).unwrap_or_default();
+        let tag = rel
+            .get("tag_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if !tag.starts_with("models-v") {
             continue;
         }

@@ -1,6 +1,6 @@
-use super::stage::agent_binary_for;
 use super::stage::tts_binary_for;
 use super::stage::tts_runtime_dir;
+use super::stage::{agent_binary_for, agent_binary_on_disk};
 use super::*;
 
 /// What one provision run concluded.
@@ -38,6 +38,9 @@ pub fn provision_machine(
     layout: &Layout,
     machine: &Machine,
     force: bool,
+    // A `:B` catch-up starts on the staged agent; an operator provision
+    // rebuilds a stale one first.
+    rebuild_agent: bool,
     live: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     // `owner/name` of the releases hosting the model artifact, for a one-shot
     release_repo: Option<String>,
@@ -94,11 +97,20 @@ pub fn provision_machine(
         bm_core::profile::label(&binding),
         &binding.pack.hash[..12.min(binding.pack.hash.len())]
     ));
-    let binary = match agent_binary_for(pre.os.as_str(), pre.arch.as_str(), layout) {
+    let (binary, binary_fresh) = match if rebuild_agent {
+        agent_binary_for(pre.os.as_str(), pre.arch.as_str(), layout).map(|b| (b, true))
+    } else {
+        agent_binary_on_disk(pre.os.as_str(), pre.arch.as_str(), layout)
+    } {
         Ok(b) => b,
         Err(e) => return stopped(&mut log, addr, e, true),
     };
     log.push(format!("[{addr}] agent binary: {}", binary.display()));
+    if !rebuild_agent && !binary_fresh {
+        log.push(format!(
+            "[{addr}] staged bm-agent is older than its sources — starting on the last one built; p rebuilds and deploys it"
+        ));
+    }
     let tts = match tts_binary_for(pre.os.as_str(), pre.arch.as_str(), layout, &mut log, addr) {
         Ok(b) => b,
         Err(e) => return stopped(&mut log, addr, e, true),
@@ -108,7 +120,7 @@ pub fn provision_machine(
     m.tts_url = Some("http://127.0.0.1:8818".into());
     // The policy decides *what this box is handed* (`provision` plans the
     carry_task_policy(&mut m, layout);
-    let (after, mut flow) = provision(
+    let done = provision(
         &m,
         transport,
         layout,
@@ -121,12 +133,17 @@ pub fn provision_machine(
         live,
         release_repo.as_deref(),
     );
+    let bm_core::provision::Provisioned {
+        probe: after,
+        mut lines,
+        worker_restart_failed,
+    } = done;
     // Already streamed live inside `provision`, collect silently here.
-    log.lines.append(&mut flow);
+    log.lines.append(&mut lines);
     ProvisionOutcome {
-        ready: after.configured(env!("CARGO_PKG_VERSION")),
+        ready: after.configured(env!("CARGO_PKG_VERSION")) && worker_restart_failed.is_none(),
         reachable: true,
-        stop: None,
+        stop: worker_restart_failed,
         lines: log.lines,
     }
 }

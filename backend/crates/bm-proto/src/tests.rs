@@ -405,9 +405,9 @@ fn credentials_travel_only_to_the_stage_that_reads_them() {
 
 #[test]
 fn credential_pairs_name_the_variables_the_backends_read() {
-    // These two strings are the contract with `bm-core/src/digest/llm.rs`
-    // and `python/tts_router.py`: they read the environment by exactly
-    // these names, so a rename here would install nothing.
+    // These two strings are the contract with the digest and TTS code: they
+    // read the environment by exactly these names, so a rename here would
+    // install nothing.
     assert_eq!(
         both_keys().pairs(),
         vec![("GEMINI_API_KEY", "g-key"), ("OPENROUTER_API_KEY", "o-key")]
@@ -452,6 +452,7 @@ fn a_batched_render_offer_survives_the_wire_intact() {
             text: format!("line {i}"),
             temperature: 0.8,
             silence_p: 0.15,
+            expression: Vec::new(),
             take_key: format!("{i:016}"),
             mp3_kbps: 192,
         })

@@ -39,8 +39,13 @@ BITRATE=${BITRATE:-64k}       # mono 48 kHz mp3; smaller pool files with accepta
 # compares *peak* against this, and a 64k mono recording's own room tone sits
 # around -45, so at -50 the trim cannot see the near-silence it exists to cut.
 # Measured on this pool: a 78.8 s war din kept 5.9 s of tail at -50, which on a
-# looped bed plays as a hole in the din every time the clip comes round.
+# looped bed plays as a hole in the din every time the clip comes round. A quiet
+# source is trimmed relative to its own peak instead (TRIM_REL dB below it,
+# never above TRIM_FLOOR and never below TRIM_MIN), or the absolute floor cuts
+# the decay of a soft bell or click at only 12 dB below its peak.
 TRIM_FLOOR=${TRIM_FLOOR:--45dB}
+TRIM_REL=${TRIM_REL:-40}
+TRIM_MIN=${TRIM_MIN:--70}
 # Below this length a clip is peak-normalized rather than loudness-normalized:
 # it is shorter than loudnorm's measurement window, so the integrated number
 # does not describe it. 0.5 s is the recorded-pool's default; generated clips
@@ -117,7 +122,9 @@ peak_normalize() { # peak_normalize <trimmed> <out> <name> <source>
     printf '  SKIP  %-42s trimmed to digital silence (%s)\n' "$3" "$4"
     return 1
   fi
-  gain=$(awk -v t="$TP_TARGET" -v p="$peak" 'BEGIN { printf "%.2f", t - p }')
+  # Leave 0.5 dB under the ceiling: 64k mp3 ringing can lift the decoded true
+  # peak above the sample peak this gain was computed for.
+  gain=$(awk -v t="$TP_TARGET" -v p="$peak" 'BEGIN { printf "%.2f", (t - 0.5) - p }')
   ffmpeg -nostdin -y -hide_banner -loglevel error -i "$1" \
     -af "volume=${gain}dB,aresample=48000" \
     -ac 1 -ar 48000 -c:a libmp3lame -b:a "$BITRATE" \
@@ -147,8 +154,17 @@ for f in "$src"/*.mp3 "$src"/*.wav "$src"/*.m4a "$src"/*.ogg "$src"/*.flac; do
   trimmed="$tmp/$name.wav"
   fade_s=$(awk -v ms="$FADE_MS" 'BEGIN { printf "%.3f", ms / 1000 }')
   fade="afade=t=in:st=0:d=$fade_s"
+  # A quiet clip's tail sits close to the absolute floor; keep at least
+  # TRIM_REL dB of its span below its peak, clamped to [TRIM_MIN, TRIM_FLOOR].
+  src_peak=$(peak_db "$f")
+  if awk -v p="$src_peak" 'BEGIN { exit (p ~ /^-?[0-9.]+$/) ? 0 : 1 }'; then
+    trim_db=$(awk -v abs="${TRIM_FLOOR%dB}" -v p="$src_peak" -v rel="$TRIM_REL" -v low="$TRIM_MIN" 'BEGIN { t = p - rel; if (t > abs) t = abs; if (t < low) t = low; printf "%.1f", t }')
+  else
+    trim_db=$(awk -v abs="${TRIM_FLOOR%dB}" -v low="$TRIM_MIN" 'BEGIN { t = abs; if (t < low) t = low; printf "%.1f", t }')
+  fi
+  trim_floor="${trim_db}dB"
   ffmpeg -nostdin -y -hide_banner -loglevel error -i "$f" -map_metadata -1 \
-    -af "highpass=f=20,silenceremove=start_periods=1:start_threshold=$TRIM_FLOOR:detection=peak,areverse,silenceremove=start_periods=1:start_threshold=$TRIM_FLOOR:detection=peak,areverse,$fade,areverse,$fade,areverse,aresample=48000" \
+    -af "highpass=f=20,silenceremove=start_periods=1:start_threshold=$trim_floor:detection=peak,areverse,silenceremove=start_periods=1:start_threshold=$trim_floor:detection=peak,areverse,$fade,areverse,$fade,areverse,aresample=48000" \
     -ac 1 -ar 48000 -c:a pcm_s16le "$trimmed"
 
   # 2. measure, then 3. apply as a linear gain.
@@ -196,8 +212,8 @@ for f in "$src"/*.mp3 "$src"/*.wav "$src"/*.m4a "$src"/*.ogg "$src"/*.flac; do
   # the rung raises its peak with it, because loudnorm's linear pass is a plain
   # gain and does not limit. `footstep-forest-2`, 50 s of quiet forest floor,
   # came out of the linear pass with its peak on the ceiling. Dynamic mode uses
-  # the filter's own limiter, so the ceiling holds. The +1.5 dB of tolerance is
-  # the mp3 overshoot this pool's `_note` documents.
+  # the filter's own limiter; the true-peak check below still verifies the
+  # decoded mp3 and enforces TP_TARGET on the final encode.
   peak_out=$(peak_db "$out")
   if awk -v g="$got" -v t="$I_TARGET" \
        'BEGIN { d = g - t; if (d < 0) d = -d; exit (d > 1.5) ? 0 : 1 }' \
@@ -206,6 +222,57 @@ for f in "$src"/*.mp3 "$src"/*.wav "$src"/*.m4a "$src"/*.ogg "$src"/*.flac; do
     apply false "$out"
     got=$(lufs "$out")
     mode=dynamic
+  fi
+
+  # A sparse or short clip can still miss the rung after the dynamic pass, or
+  # overshoot the true-peak ceiling once the 64k mp3 rings. Raise it with a
+  # gain and a look-ahead limiter, rebuilding from the trimmed wav on every
+  # pass so only the final encode is lossy. The loop exits when the loudness
+  # is within 0.25 LU AND the decoded true peak is at or under TP_TARGET; when
+  # the decoded peak is over, the limiter ceiling is lowered by the overshoot
+  # and the next pass re-measures.
+  got_tp=$(measure "$out" | awk '{ print $2 }')
+  if awk -v g="$got" -v t="$I_TARGET" -v p="$got_tp" -v tp="$TP_TARGET" \
+       'BEGIN { d = g - t; if (d < 0) d = -d; exit (d > 0.7 || p > tp) ? 0 : 1 }'; then
+    used_limit=0
+    force_lim=0
+    lim_amp=$(awk -v t="$TP_TARGET" 'BEGIN { printf "%.4f", 10 ^ ((t - 2.0) / 20) }')
+    # The trimmed wav is the base; seed the gain from its own measurement,
+    # not from the dynamic output, which may already carry +20 dB of gain.
+    gain=$(awk -v t="$I_TARGET" -v m="$mi" 'BEGIN { printf "%.2f", t - m }')
+    for pass in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+      need_lim=$(awk -v g="$gain" -v p="$mtp" -v t="$TP_TARGET" -v f="$force_lim" \
+        'BEGIN { print (f == 1 || p + g > t) ? 1 : 0 }')
+      if [ "$need_lim" = 1 ]; then
+        fx="volume=${gain}dB,alimiter=limit=${lim_amp}:attack=5:release=50:level=false,aresample=48000"
+        used_limit=1
+      else
+        fx="volume=${gain}dB,aresample=48000"
+      fi
+      ffmpeg -nostdin -y -hide_banner -loglevel error -i "$trimmed" \
+        -af "$fx" -ac 1 -ar 48000 -c:a libmp3lame -b:a "$BITRATE" \
+        -write_xing 0 -id3v2_version 0 -map_metadata -1 "$out"
+      got=$(lufs "$out")
+      if ! awk -v c="$got" 'BEGIN { exit (c == c && c > -99) ? 0 : 1 }'; then
+        break
+      fi
+      got_tp=$(measure "$out" | awk '{ print $2 }')
+      if ! awk -v p="$got_tp" 'BEGIN { exit (p ~ /^-?[0-9.]+$/) ? 0 : 1 }'; then
+        got_tp=-99
+      fi
+      if awk -v g="$got" -v t="$I_TARGET" -v p="$got_tp" -v tp="$TP_TARGET" \
+           'BEGIN { d = g - t; if (d < 0) d = -d; exit (d <= 0.25 && p <= tp) ? 0 : 1 }'; then
+        break
+      fi
+      if awk -v p="$got_tp" -v t="$TP_TARGET" 'BEGIN { exit (p > t) ? 0 : 1 }'; then
+        over=$(awk -v p="$got_tp" -v t="$TP_TARGET" 'BEGIN { printf "%.2f", p - t + 0.2 }')
+        lim_amp=$(awk -v a="$lim_amp" -v o="$over" 'BEGIN { printf "%.4f", a * 10 ^ (-o / 20) }')
+        force_lim=1
+      fi
+      delta=$(awk -v t="$I_TARGET" -v c="$got" 'BEGIN { printf "%.2f", t - c }')
+      gain=$(awk -v a="$gain" -v d="$delta" 'BEGIN { printf "%.2f", a + d }')
+    done
+    if [ "$used_limit" = 1 ]; then mode=limit; else mode=gain; fi
   fi
 
   dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$out")
@@ -217,8 +284,12 @@ for f in "$src"/*.mp3 "$src"/*.wav "$src"/*.m4a "$src"/*.ogg "$src"/*.flac; do
   # scene map's gains comparable at all.
   short=""
   if awk -v g="$got" -v t="$I_TARGET" \
-       'BEGIN { d = g - t; if (d < 0) d = -d; exit (d > 1.5) ? 0 : 1 }'; then
+       'BEGIN { d = g - t; if (d < 0) d = -d; exit (d > 0.7) ? 0 : 1 }'; then
     short="  <-- off target"
+  fi
+  if awk -v p="$got_tp" -v t="$TP_TARGET" \
+       'BEGIN { p = (p ~ /^-?[0-9.]+$/) ? p : -99; exit (p > t + 0.05) ? 0 : 1 }'; then
+    short="$short  <-- over peak"
   fi
   printf '  ok    %-42s %6.1fs  %6.2f LUFS  %-7s (%s)%s\n' \
     "$name" "$dur" "$got" "$mode" "$f" "$short"

@@ -147,6 +147,26 @@ fn a_render_box_gets_its_cast_and_no_media() {
     );
 }
 
+#[test]
+fn a_render_box_gets_a_non_legacy_engines_cast_file() {
+    let l = fixture("render-chatterbox");
+    let book = crate::Layout {
+        engine: "chatterbox".into(),
+        adapter: "fantasy-isekai-en-US".into(),
+        ..l
+    };
+    std::fs::write(
+        book.data().join("cast-fantasy-isekai-en-US-chatterbox.json"),
+        "{}",
+    )
+    .unwrap();
+    let got = paths(&book, &[Stage::Render]);
+    assert!(
+        got.contains(&"data/cast-fantasy-isekai-en-US-chatterbox.json".to_string()),
+        "the chosen engine's cast must travel: {got:?}"
+    );
+}
+
 /// A checkout with **no adapter home at all** — the pre-split shape, where
 #[test]
 fn a_workspace_adapter_ships_its_own_prompts_under_the_same_names() {
@@ -158,7 +178,7 @@ fn a_workspace_adapter_ships_its_own_prompts_under_the_same_names() {
         root: root.root.clone(),
         work: book.clone(),
         adapter: "xianxia-en-US".into(),
-        engine: crate::paths::DEFAULT_ENGINE.into(),
+        engine: "vieneu".into(),
     };
 
     let shipped = Sources::plan(&l, &[Stage::Digest]).unwrap();
@@ -414,6 +434,36 @@ fn a_registry_naming_an_absent_clip_is_reported_rather_than_shipped() {
         .members
         .iter()
         .any(|m| m.to == "assets/music/market-bg-1.mp3"));
+}
+
+#[test]
+fn a_manifest_delta_names_only_changed_and_removed_files() {
+    let l = fixture("delta");
+    let s = Sources::plan(&l, &[Stage::Merge, Stage::Digest]).unwrap();
+    let mut remote = s.manifest().unwrap();
+    std::fs::write(
+        l.work.join("data/cast-default-vieneu.json"),
+        r#"{"A":"B"}"#,
+    )
+    .unwrap();
+    let manifest = s.manifest().unwrap();
+    let delta = s.delta(&manifest, &remote);
+    assert_eq!(
+        delta
+            .changed
+            .iter()
+            .map(|m| m.to.as_str())
+            .collect::<Vec<_>>(),
+        vec!["data/cast-default-vieneu.json"]
+    );
+    assert!(delta.removed.is_empty());
+    assert!(delta.bytes > 0);
+
+    remote
+        .files
+        .insert("assets/music/old.mp3".into(), "aa".into());
+    let delta = s.delta(&manifest, &remote);
+    assert_eq!(delta.removed, vec!["assets/music/old.mp3"]);
 }
 
 /// A base outside `assets/` is a registry line that would have escaped the

@@ -42,7 +42,7 @@ pub(crate) async fn sidecar_serving(base: &str) -> bool {
 pub(crate) async fn ensure_sidecar(layout: &bm_core::Layout) -> anyhow::Result<()> {
     if let Some(missing) = layout.missing_tts_model_file() {
         anyhow::bail!(
-            "{} TTS model is not installed at {} (missing {missing}) — download it or bake it (`python3 tools/bake-models.py`)",
+            "{} TTS model is not installed at {} (missing {missing}) — download it in the app (set :release when empty)",
             layout.engine,
             layout.models_dir().display()
         );
@@ -88,6 +88,20 @@ pub(crate) async fn op_preview_voice(
     let voice = voice.trim();
     if voice.is_empty() {
         return OpResult::fail("preview needs a voice name");
+    }
+    let model = layout.host_model_status();
+    if model.blocked() {
+        let why = if model.state == bm_proto::ModelState::Missing {
+            format!(
+                "{} TTS model is not installed at {} (missing {}) — download it in the app (set :release when empty)",
+                layout.engine,
+                layout.models_dir().display(),
+                model.missing.as_deref().unwrap_or("models/manifest.json")
+            )
+        } else {
+            model.headline()
+        };
+        return OpResult::fail_model(format!("preview {voice}: {why}"), model);
     }
     // Audition is the one path that needs TTS with no render task running:
     if let Err(e) = ensure_sidecar(layout).await {

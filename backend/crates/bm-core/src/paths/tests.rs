@@ -82,6 +82,40 @@ fn title_mode_default_pins_the_crawled_headline() {
 }
 
 #[test]
+fn title_mode_auto_prefers_the_digest_over_the_outline_headline() {
+    let root = fixture_root("title-outline");
+    let l = Layout::new(&root);
+    std::fs::create_dir_all(l.data()).unwrap();
+    std::fs::write(
+        l.outline(),
+        r#"{"version":1,"sections":[{"title":"S","first":1,"last":3}],"chapters":{"3":{"key":"s01-03","section":1,"title":"Outline Title"}}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(l.chapters()).unwrap();
+    std::fs::write(l.chapter_txt(3), "Chapter 3: Crawled Headline\n\nbody\n").unwrap();
+    std::fs::create_dir_all(l.script(3).parent().unwrap()).unwrap();
+    std::fs::write(
+        l.script(3),
+        r#"{"title":"Digest Title","segments":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        l.chapter_title(3),
+        "Digest Title",
+        "auto prefers the digest title over the outline headline"
+    );
+    let mut s = crate::config::Settings::load(&l.settings());
+    s.title_mode = "default".into();
+    std::fs::create_dir_all(l.settings().parent().unwrap()).unwrap();
+    s.save(&l.settings()).unwrap();
+    assert_eq!(
+        l.chapter_title(3),
+        "Outline Title",
+        "default keeps the crawler-side outline title"
+    );
+}
+
+#[test]
 fn a_workspace_rooted_layout_keeps_its_adapter_and_its_settings() {
     // Resolved from the *book*, this layout used to report the adapter as
     let root = fixture_root("ws-rooted");
@@ -116,7 +150,10 @@ fn the_sidecar_prefers_the_provisioned_copy_then_the_workspace_build() {
     // Moved with the fallback itself: the local worker runs from the
     let root = std::env::temp_dir().join(format!("bm-sidecar-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let layout = Layout::new(&root);
+    let layout = Layout {
+        engine: "vieneu".into(),
+        ..Layout::new(&root)
+    };
     assert_eq!(
         layout.sidecar_binary(),
         layout.tts_binary(),
@@ -281,7 +318,10 @@ fn default_keyed_caches_are_re_keyed_for_the_language_that_now_has_a_name() {
 fn a_missing_model_bake_names_the_file_to_fetch() {
     let root = std::env::temp_dir().join(format!("bm-missing-model{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let l = crate::Layout::new(&root);
+    let l = crate::Layout {
+        engine: "vieneu".into(),
+        ..crate::Layout::new(&root)
+    };
     l.ensure().unwrap();
     assert_eq!(l.missing_tts_model_file().as_deref(), Some("models/"));
 
@@ -305,8 +345,15 @@ fn a_missing_model_bake_names_the_file_to_fetch() {
 
 #[test]
 fn engine_files_live_under_a_named_tree_and_the_dictionary_is_declared() {
-    let l = Layout::new("/repo");
-    assert_eq!(l.engine, "vieneu", "no binding means the local engine");
+    let l = Layout {
+        engine: "vieneu".into(),
+        ..Layout::new("/repo")
+    };
+    assert_eq!(
+        Layout::new("/repo").engine,
+        "",
+        "no binding means no engine, never a default"
+    );
     assert_eq!(l.engine_dir(), Path::new("/repo/engines/vieneu"));
     assert!(l.models_dir().ends_with("engines/vieneu/models"));
     assert!(l
@@ -342,7 +389,10 @@ fn engine_files_live_under_a_named_tree_and_the_dictionary_is_declared() {
 #[test]
 fn a_pre_engine_tree_checkout_is_renamed_into_the_engine_tree() {
     let root = fixture_root("engine-migrate");
-    let l = Layout::new(&root);
+    let l = Layout {
+        engine: "vieneu".into(),
+        ..Layout::new(&root)
+    };
     let bm = l.bm_state();
     // The flat tree, as it sat before engines had one — VieNeu's, always.
     std::fs::create_dir_all(root.join("models")).unwrap();
@@ -378,7 +428,10 @@ fn a_pre_engine_tree_checkout_is_renamed_into_the_engine_tree() {
 #[test]
 fn the_engine_tree_migration_never_overwrites_what_is_already_there() {
     let root = fixture_root("engine-migrate-keep");
-    let l = Layout::new(&root);
+    let l = Layout {
+        engine: "vieneu".into(),
+        ..Layout::new(&root)
+    };
     std::fs::write(root.join("bm-tts"), b"the old flat binary").unwrap();
     std::fs::create_dir_all(l.engine_dir()).unwrap();
     std::fs::write(l.tts_binary(), b"the engine's own binary").unwrap();
@@ -414,7 +467,7 @@ fn prompts_come_from_the_workspace_adapter_and_fall_back_to_the_checkout() {
         root: root.clone(),
         work: book.clone(),
         adapter: "xianxia-en-US".into(),
-        engine: DEFAULT_ENGINE.into(),
+        engine: "vieneu".into(),
     };
     assert_eq!(l.prompts_base(), book, "and the bundle is cut from there");
     assert_eq!(l.prompt(), book.join("prompts/analyze.txt"));
@@ -445,7 +498,7 @@ fn the_pack_comes_from_the_workspace_and_falls_back_to_the_checkout() {
         root: root.clone(),
         work: book.clone(),
         adapter: DEFAULT_ADAPTER.into(),
-        engine: DEFAULT_ENGINE.into(),
+        engine: "vieneu".into(),
     };
     assert_eq!(l.assets(), book.join("assets"));
     assert_eq!(l.scene_map(), book.join("assets/scene-map.json"));
@@ -477,7 +530,7 @@ fn voice_material_is_the_workspaces_own_and_not_the_checkouts() {
         root: root.clone(),
         work: book.clone(),
         adapter: DEFAULT_ADAPTER.into(),
-        engine: DEFAULT_ENGINE.into(),
+        engine: "vieneu".into(),
     };
     assert_eq!(l.voices_manifest(), book.join("voices.json"));
     assert_eq!(l.voice_pool(), book.join("voice-pool.json"));
@@ -533,7 +586,7 @@ fn an_adapter_bundle_owns_its_prompts_and_the_crawlers_are_global() {
         root: root.clone(),
         work: book.clone(),
         adapter: "vi-VN".into(),
-        engine: DEFAULT_ENGINE.into(),
+        engine: "vieneu".into(),
     };
     assert_eq!(scoped.prompts_base(), book.join("adapters/vi-VN"));
     assert_eq!(scoped.crawl_scripts(), root.join("crawlers"));
@@ -606,6 +659,10 @@ fn resolve_pins_the_active_workspace_and_new_stays_legacy() {
     // No pointer: this root is its own workspace, exactly `new()` —
     let l = Layout::resolve("/repo").unwrap();
     assert_eq!(l.work, Path::new("/repo"));
+    assert_eq!(
+        l.engine, "",
+        "no settings and no binding name no engine — nothing invents one"
+    );
     // ...through the old `.bm/` state paths.
     assert_eq!(
         l.settings(),
@@ -694,12 +751,25 @@ fn the_active_workspaces_binding_chooses_its_adapter_and_engine() {
     let l = Layout::resolve(&dir).unwrap();
     assert_eq!(l.adapter, "vi-VN", "unnamed stays the pointer's");
     assert_eq!(l.engine, "gemini", "named wins");
+
+    // The workspace's own `settings.engine` is the whole fact: it beats the
+    // binding's engine claim when the two differ.
+    std::fs::write(
+        dir.join("workspaces/book/settings.json"),
+        r#"{"engine":"chatterbox","profile":{"pack":{"name":"xianxia","hash":"p"},"adapter":{"name":"","hash":""},"engine":{"name":"gemini","hash":""}}}"#,
+    )
+    .unwrap();
+    let l = Layout::resolve(&dir).unwrap();
+    assert_eq!(l.engine, "chatterbox", "the workspace's chosen engine wins");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn the_catalogue_is_tracked() {
-    let l = Layout::new("/repo");
+    let l = Layout {
+        engine: "vieneu".into(),
+        ..Layout::new("/repo")
+    };
     // The catalogue is repo content: a fresh clone has to render with no
     assert_eq!(l.roster_default(), Path::new("/repo/voices.default.json"));
     // Everything engine-owned lives under the engine's own tree, which
@@ -785,9 +855,10 @@ fn rebind_moves_the_caches_to_the_adapter_the_offer_is_for() {
     let root = fixture_root("rebind");
     let worker = Layout::resolve(&root).unwrap();
     assert_eq!(worker.adapter, DEFAULT_ADAPTER, "no pointer, no language");
+    assert_eq!(worker.engine, "", "no pointer, no engine");
     let audio = worker.data().join("audio");
     assert_eq!(
-        worker.seg_dir(DEFAULT_ENGINE, 7),
+        worker.seg_dir("vieneu", 7),
         audio.join("segments-default-vieneu-07")
     );
 
@@ -810,7 +881,7 @@ fn rebind_moves_the_caches_to_the_adapter_the_offer_is_for() {
     // An empty name is no opinion — an inductor from before the binding
     let kept = worker.rebind("", "   ");
     assert_eq!(kept.adapter, DEFAULT_ADAPTER);
-    assert_eq!(kept.engine, DEFAULT_ENGINE);
+    assert_eq!(kept.engine, "", "an empty rebind does not invent an engine");
 }
 
 /// Every home in every scope, sorted, with a name found in both resolving
@@ -833,7 +904,7 @@ fn adapter_homes_walks_both_scopes_and_the_workspace_wins() {
         root: root.clone(),
         work: book.clone(),
         adapter: "vi-VN".into(),
-        engine: DEFAULT_ENGINE.into(),
+        engine: "vieneu".into(),
     };
     assert_eq!(
         layout.adapter_homes(),
@@ -1116,4 +1187,40 @@ fn publish_lands_in_the_configured_output_folder() {
         "the default folder is untouched"
     );
     std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn chatterbox_sidecar_is_the_rust_binary_with_the_model_arguments() {
+    let root = std::env::temp_dir().join(format!("bm-chatterbox-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut layout = Layout::new(&root);
+    layout.engine = "chatterbox".into();
+    let bin = layout.tts_binary();
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, "fake").unwrap();
+
+    let (found, args) = layout.sidecar_command(8818, 4);
+    assert_eq!(found, bin);
+    assert!(found.to_string_lossy().ends_with("bm-tts"), "{found:?}");
+    let value_of = |flag: &str| -> Option<String> {
+        args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+    };
+    assert_eq!(
+        value_of("--models"),
+        Some(layout.models_dir().display().to_string())
+    );
+    assert_eq!(
+        value_of("--voices"),
+        Some(layout.tts_voices().display().to_string())
+    );
+    assert_eq!(value_of("--port"), Some("8818".into()));
+    assert_eq!(value_of("--bind"), Some("127.0.0.1".into()));
+    assert_eq!(value_of("--threads"), Some("4".into()));
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.contains(".venv") || a.contains("python")),
+        "the sidecar command must stay pure Rust: {args:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

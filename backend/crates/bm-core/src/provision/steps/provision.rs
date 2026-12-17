@@ -3,6 +3,39 @@ use super::super::REMOTE_DIR;
 use super::*;
 use bm_proto::Machine;
 
+/// Push only the small derived voice store when the weights are already in
+/// sync on the box; otherwise push the full model tree (or fetch its release).
+fn install_models_or_store(
+    ssh: &Ssh,
+    layout: &crate::Layout,
+    release: Option<&crate::artifact::ModelsRelease>,
+    live: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    store_only: bool,
+) -> anyhow::Result<String> {
+    if store_only {
+        ssh.install_voice_store(layout, live)
+    } else {
+        ssh.install_models(layout, release, live)
+    }
+}
+
+/// What one provision run produced.
+pub struct Provisioned {
+    pub probe: Probe,
+    pub lines: Vec<String>,
+    pub worker_restart_failed: Option<String>,
+}
+
+impl Provisioned {
+    fn stopped(probe: Probe, log: LiveLog) -> Self {
+        Self {
+            probe,
+            lines: log.lines,
+            worker_restart_failed: None,
+        }
+    }
+}
+
 /// Full onboarding for one machine: probe, then push only what is missing.
 #[allow(clippy::too_many_arguments)]
 pub fn provision(
@@ -18,7 +51,7 @@ pub fn provision(
     live: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     // `owner/name` of the releases that host the model artifact. `None` reads
     release_repo: Option<&str>,
-) -> (Probe, Vec<String>) {
+) -> Provisioned {
     // Cloned, not moved: the install steps below borrow the original for
     let tag = m.handle();
     let mut log = LiveLog::new(live.clone());
@@ -37,7 +70,7 @@ pub fn provision(
     };
     if !probe.reachable {
         log.push(format!("[{}] unreachable, aborting provision", tag));
-        return (probe, log.lines);
+        return Provisioned::stopped(probe, log);
     }
 
     // Where the weights come from, resolved once: the release named by the
@@ -156,7 +189,7 @@ pub fn provision(
         Err(e) => {
             probe.note = format!("cannot read the sources it would push: {e:#}");
             log.push(format!("[{}] {}", tag, probe.note));
-            return (probe, log.lines);
+            return Provisioned::stopped(probe, log);
         }
     };
     let remote_stamp = probe.stamp.as_ref();
@@ -164,17 +197,26 @@ pub fn provision(
     // **And** the pack. With a release configured the bundle carries no
     let sources_match = !force
         && remote_stamp
-            .map(|s| s.sources_in_sync(&local_stamp) && s.pack_in_sync(&local_stamp))
+            .map(|s| s.sources_in_sync(&local_stamp))
+            .unwrap_or(false);
+    let pack_match = !force
+        && remote_stamp
+            .map(|s| s.pack_in_sync(&local_stamp))
             .unwrap_or(false);
     // The voice store now travels inside `models/`, so `tts_hash` covers it and
     let manifest = crate::pool::load_manifest(&layout.voices_manifest());
     // An *unknown* roster is not a missing one. The probe cannot read the
     // roster when the sidecar is not answering, and reading that as "this box
     // knows none of the declared voices" would answer a down sidecar with a
-    let remote_voice_store_complete =
-        probe.voices.is_empty() || voice_store_covers(&probe.voices, &manifest);
-    let models_match =
-        !models_need_push(remote_stamp, &local_stamp, force) && remote_voice_store_complete;
+    let models_match = models_synced(&probe, &local_stamp, &manifest, force);
+    let store_only = can_push_store_only(
+        &layout.engine,
+        release.is_some(),
+        probe.models_present,
+        remote_stamp,
+        &local_stamp,
+        force,
+    );
 
     // What the box already is, asked once. This gates the install steps at the
     let already = probe.configured(agent_version) && !force;
@@ -182,6 +224,8 @@ pub fn provision(
     let mut models_pushed = false;
     // And the same flag for the binary itself, which is the one that matters
     let mut tts_pushed = false;
+    let mut agent_redeployed = false;
+    let mut worker_restart_failed: Option<String> = None;
     // Read here, beside `already`, so the two cannot disagree about what this
     let installs = may_install(probe.configured(agent_version), force);
 
@@ -196,10 +240,13 @@ pub fn provision(
             .unwrap_or(false)
         {
             match ssh.install_agent(agent_binary, live.as_ref()) {
-                Ok(v) => log.push(format!(
-                    "[{}] agent binary drifted, redeployed (reports version {v})",
-                    tag
-                )),
+                Ok(v) => {
+                    agent_redeployed = true;
+                    log.push(format!(
+                        "[{}] agent binary drifted, redeployed (reports version {v})",
+                        tag
+                    ));
+                }
                 Err(e) => log.push(format!("[{}] agent redeploy failed: {e}", tag)),
             }
         }
@@ -220,7 +267,13 @@ pub fn provision(
             log.push(format!("[{}] sources in sync (cache match)", tag));
         } else {
             // One artifact, pushed whole. The hash in the bundle's name is the
-            match ssh.install_sources(layout, &stages, pack.as_ref(), live.as_ref()) {
+            match ssh.install_sources(
+                layout,
+                &stages,
+                pack.as_ref(),
+                if force { None } else { remote_stamp },
+                live.as_ref(),
+            ) {
                 Ok(lines) => {
                     for l in lines {
                         log.push(format!("[{}] {l}", tag));
@@ -235,36 +288,46 @@ pub fn provision(
             log.push(format!("[{}] models in sync (cache match)", tag));
         } else {
             log.push(format!("[{}] pushing models/voice store", tag));
-            match ssh.install_models(layout, release.as_ref(), live.as_ref()) {
+            match install_models_or_store(&ssh, layout, release.as_ref(), live.as_ref(), store_only)
+            {
                 Ok(v) => {
                     models_pushed = true;
                     log.push(format!("[{}] {v}", tag));
                 }
                 Err(e) => {
                     log.push(format!("[{}] model sync failed: {e}", tag));
-                    return (probe, log.lines);
+                    return Provisioned::stopped(probe, log);
                 }
             }
         }
     } else {
         if let Err(e) = ssh.ensure_root(&layout.engine) {
             log.push(format!("[{}] ensure_root failed: {e}", tag));
-            return (probe, log.lines);
+            return Provisioned::stopped(probe, log);
         }
         log.push(format!("[{}] worker root ready (~/{REMOTE_DIR})", tag));
 
         match ssh.install_agent(agent_binary, live.as_ref()) {
-            Ok(v) => log.push(format!("[{}] agent installed, reports version {v}", tag)),
+            Ok(v) => {
+                agent_redeployed = true;
+                log.push(format!("[{}] agent installed, reports version {v}", tag));
+            }
             Err(e) => {
                 log.push(format!("[{}] agent install failed: {e}", tag));
-                return (probe, log.lines);
+                return Provisioned::stopped(probe, log);
             }
         }
 
         if sources_match {
             log.push(format!("[{}] sources in sync (cache match)", tag));
         } else {
-            match ssh.install_sources(layout, &stages, pack.as_ref(), live.as_ref()) {
+            match ssh.install_sources(
+                layout,
+                &stages,
+                pack.as_ref(),
+                if force { None } else { remote_stamp },
+                live.as_ref(),
+            ) {
                 Ok(lines) => {
                     for l in lines {
                         log.push(format!("[{}] {l}", tag));
@@ -274,7 +337,8 @@ pub fn provision(
             }
         }
 
-        if !probe.tts_bin_present || !probe.tts_runtime_ok() || force {
+        let tts_in_sync = remote_stamp.is_some_and(|s| s.tts_bin_in_sync(&local_stamp));
+        if !probe.tts_bin_present || !probe.tts_runtime_ok() || force || !tts_in_sync {
             log.push(format!(
                 "[{}] installing the TTS sidecar binary + runtime",
                 tag
@@ -283,7 +347,7 @@ pub fn provision(
                 Ok(v) => log.push(format!("[{}] {v}", tag)),
                 Err(e) => {
                     log.push(format!("[{}] {e}", tag));
-                    return (probe, log.lines);
+                    return Provisioned::stopped(probe, log);
                 }
             }
         } else {
@@ -297,16 +361,26 @@ pub fn provision(
         if models_match {
             log.push(format!("[{}] models in sync (cache match)", tag));
         } else {
-            log.push(format!("[{}] pushing models (~668 MB)", tag));
-            match ssh.install_models(layout, release.as_ref(), live.as_ref()) {
+            log.push(format!("[{}] pushing models/voice store", tag));
+            match install_models_or_store(&ssh, layout, release.as_ref(), live.as_ref(), store_only)
+            {
                 Ok(v) => {
                     models_pushed = true;
                     log.push(format!("[{}] {v}", tag));
                 }
                 Err(e) => {
                     log.push(format!("[{}] {e}", tag));
-                    return (probe, log.lines);
+                    return Provisioned::stopped(probe, log);
                 }
+            }
+        }
+    }
+
+    if !pack_match {
+        if let Some(r) = pack.as_ref() {
+            match ssh.install_pack(layout, r, live.as_ref()) {
+                Ok(line) => log.push(format!("[{}] {line}", tag)),
+                Err(e) => log.push(format!("[{}] pack push failed: {e}", tag)),
             }
         }
     }
@@ -424,11 +498,46 @@ pub fn provision(
         Err(e) => log.push(format!("[{}] could not start tts: {e}", tag)),
     }
 
-    // Write provision stamp so subsequent runs can skip
-    let _ = ssh.write_provision_stamp(&local_stamp);
+    // A replaced file does not affect the running process; restart once all
+    // pointers and files are final.
+    if agent_redeployed {
+        if m.expires_at
+            .is_some_and(|until| until <= bm_proto::now_secs())
+        {
+            log.push(format!(
+                "[{}] new agent installed, but this box is past its deadline — worker not restarted",
+                tag
+            ));
+        } else {
+            match ssh.restart_worker_if_running(&m.addr, m.expires_at) {
+                Ok(Some(pid)) => log.push(format!(
+                    "[{}] worker restarted on the new agent (pid {pid})",
+                    tag
+                )),
+                Ok(None) => log.push(format!(
+                    "[{}] new agent installed — no running worker to restart",
+                    tag
+                )),
+                Err(e) => {
+                    let why = format!("worker restart failed: {e}");
+                    worker_restart_failed = Some(why.clone());
+                    log.push(format!(
+                        "[{}] new agent installed, but {why} — run provision again to retry",
+                        tag
+                    ));
+                }
+            }
+        }
+    }
 
     // Re-probe so the caller records the post-provision truth.
     let after = ssh.probe(&layout.engine);
+    // Only a configured box may record its stamp: writing it after a failed
+    // run tells the next provision that these artifacts are already in sync
+    // when they are not.
+    if after.configured(agent_version) && worker_restart_failed.is_none() {
+        let _ = ssh.write_provision_stamp(&local_stamp);
+    }
     log.push(format!("[{}] after provision: {}", tag, after.summary()));
     // Named on its own line, not just inside the summary: a merge offered to
     // a box that cannot mix is a task that fails after the work is done, so
@@ -467,5 +576,9 @@ pub fn provision(
             ));
         }
     }
-    (after, log.lines)
+    Provisioned {
+        probe: after,
+        lines: log.lines,
+        worker_restart_failed,
+    }
 }

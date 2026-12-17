@@ -4,7 +4,10 @@ use super::*;
 #[tokio::test]
 async fn segment_serves_a_rendered_wav_and_its_sentence() {
     let dir = tempfile::tempdir().unwrap();
-    let layout = bm_core::Layout::new(dir.path());
+    let layout = bm_core::Layout {
+        engine: "vieneu".into(),
+        ..bm_core::Layout::new(dir.path())
+    };
     layout.ensure().unwrap();
     // Two speakers; the wav covers segment 1 in Adam's voice.
     std::fs::write(
@@ -65,7 +68,10 @@ async fn segment_serves_a_rendered_wav_and_its_sentence() {
 async fn segment_matches_keys_names_and_folds() {
     // Wavs carry whatever the cast held at render time, often a
     let dir = tempfile::tempdir().unwrap();
-    let layout = bm_core::Layout::new(dir.path());
+    let layout = bm_core::Layout {
+        engine: "vieneu".into(),
+        ..bm_core::Layout::new(dir.path())
+    };
     layout.ensure().unwrap();
     std::fs::write(
         layout.script(3),
@@ -93,7 +99,10 @@ async fn segment_matches_keys_names_and_folds() {
 #[tokio::test]
 async fn segment_miss_names_where_the_renders_are() {
     let dir = tempfile::tempdir().unwrap();
-    let layout = bm_core::Layout::new(dir.path());
+    let layout = bm_core::Layout {
+        engine: "vieneu".into(),
+        ..bm_core::Layout::new(dir.path())
+    };
     layout.ensure().unwrap();
     std::fs::write(
         layout.script(4),
@@ -119,7 +128,10 @@ async fn segment_miss_names_where_the_renders_are() {
 #[tokio::test]
 async fn segment_prefers_the_characters_own_lines() {
     let dir = tempfile::tempdir().unwrap();
-    let layout = bm_core::Layout::new(dir.path());
+    let layout = bm_core::Layout {
+        engine: "vieneu".into(),
+        ..bm_core::Layout::new(dir.path())
+    };
     layout.ensure().unwrap();
     std::fs::write(
         layout.script(2),
@@ -167,6 +179,7 @@ fn a_shipped_take_is_stored_and_a_bad_one_is_skipped() {
             text: "x".into(),
             temperature: 0.7,
             silence_p: 0.1,
+            expression: Vec::new(),
             take_key: "k".into(),
             file: "t-k.wav".into(),
             legacy: None,

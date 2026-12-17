@@ -48,11 +48,7 @@ pub(crate) fn run_preview(app: &App) -> RunPreview {
                     .collect()
             })
             .unwrap_or_default(),
-        engine: s
-            .get("engine")
-            .and_then(|v| v.as_str())
-            .unwrap_or("vieneu")
-            .to_string(),
+        engine: app.engine_name(),
         render_batch: u32_of("render_batch", bm_core::config::DEFAULT_RENDER_BATCH),
         speed: num("speed", 1.25),
         effect_volume: num("effect_volume", 1.0),

@@ -5,7 +5,7 @@ use crate::tui::{
     model::task_rollup,
     style::{pulse, spinner, Conn},
 };
-use bm_proto::TaskState;
+use bm_proto::{ModelState, TaskState};
 use ratatui::{
     layout::Rect,
     style::{Color, Style},
@@ -58,6 +58,25 @@ pub(crate) fn draw_footer(f: &mut ratatui::Frame, app: &App, area: Rect, compact
             format!("   held · {} — :go", d.span),
             app.style_bold(Color::Yellow),
         ));
+    }
+    if let Some(m) = app.model_status() {
+        if !m.state.is_ready() {
+            let (colour, what) = match m.state {
+                ModelState::NeedsLogin => (Color::Red, "needs Hugging Face login".to_string()),
+                ModelState::NeedsGrant => (Color::Yellow, "waiting for grant".to_string()),
+                ModelState::Downloading => (Color::Yellow, "downloading".to_string()),
+                ModelState::Fetching => (Color::Yellow, "fetching".to_string()),
+                ModelState::Verifying => (Color::Yellow, "verifying".to_string()),
+                ModelState::Unreachable => (Color::Red, "source unreachable".to_string()),
+                ModelState::Broken => (Color::Red, "broken — repair".to_string()),
+                ModelState::Outdated => (Color::Red, "outdated — update".to_string()),
+                _ => (Color::Yellow, format!("{} — download", m.state.as_str())),
+            };
+            spans.push(Span::styled(
+                format!("   model: {what}"),
+                app.style_bold(colour),
+            ));
+        }
     }
     match &app.conn {
         Conn::Up => {

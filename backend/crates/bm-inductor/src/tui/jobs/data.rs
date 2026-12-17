@@ -201,7 +201,7 @@ pub(crate) async fn job_segment(
     });
     let voice_job = voice.clone();
     let cache = layout.clone();
-    let engine = bm_core::config::Settings::load(&layout.settings()).engine;
+    let engine = crate::settings_for(&layout).engine;
     let out = tokio::task::spawn_blocking(move || {
         layout.sync_holding();
         let cands = bm_core::assemble::rendered_segments(&layout, &engine, &voice_job);
@@ -211,19 +211,8 @@ pub(crate) async fn job_segment(
             if let Some(pick) = bm_core::assemble::pick_exact(&cands, &character, want) {
                 return serve_local_segment(pick).map(|(s, t, b, n)| (s, t, b, n, false));
             }
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let wav =
-                std::env::temp_dir().join(format!("bm-segment-{}-{stamp}.wav", std::process::id()));
             let made = (|| -> Result<(String, String, String, usize, bool), String> {
-                bm_core::pool::synth_preview(&layout.root, &voice_job, want, &wav)
-                    .map_err(|e| format!("{e:#}"))?;
-                let bytes = std::fs::read(&wav).map_err(|e| format!("reading segment wav: {e}"))?;
-                if bytes.is_empty() {
-                    return Err("no audio rendered".into());
-                }
+                let bytes = super::local_tts::synth(&layout, &voice_job, want)?;
                 Ok((
                     character.clone(),
                     want.to_string(),
@@ -232,7 +221,6 @@ pub(crate) async fn job_segment(
                     true,
                 ))
             })();
-            let _ = std::fs::remove_file(&wav);
             return made;
         }
         if cands.is_empty() {
@@ -299,7 +287,7 @@ fn serve_local_segment(
     ))
 }
 
-/// Synthesize one line with this checkout's venv: the disconnected form of
+/// Synthesize one line with this checkout's pure-Rust sidecar: the disconnected form of
 pub(crate) async fn job_preview_local(
     tx: tokio::sync::mpsc::UnboundedSender<Ev>,
     layout: bm_core::Layout,
@@ -322,21 +310,8 @@ pub(crate) async fn job_preview_local(
             line_text: None,
         })
     };
-    let out = tokio::task::spawn_blocking(move || {
-        let wav = std::env::temp_dir().join(format!(
-            "bm-preview-{}-{}.wav",
-            std::process::id(),
-            bm_proto::now_secs()
-        ));
-        (|| {
-            bm_core::pool::synth_preview(&layout.root, &voice, &text, &wav)
-                .map_err(|e| format!("{e:#}"))?;
-            let bytes = std::fs::read(&wav).map_err(|e| format!("reading preview wav: {e}"))?;
-            let _ = std::fs::remove_file(&wav);
-            Ok::<Vec<u8>, String>(bytes)
-        })()
-    })
-    .await;
+    let out =
+        tokio::task::spawn_blocking(move || super::local_tts::synth(&layout, &voice, &text)).await;
     match out {
         Ok(Ok(bytes)) if !bytes.is_empty() => {
             send(
@@ -400,13 +375,56 @@ pub(crate) async fn job_download_models(
             ));
         }
         let repo = bm_core::config::Settings::load(&layout.settings()).models_release;
-        let landing = bm_core::artifact::download_models(
-            &layout.models_dir(),
-            repo.trim(),
-            &layout.engine,
-            |_, _| {},
-        )
-        .map_err(|e| format!("{e:#}"))?;
+        let source = bm_core::voices::hf_source(&layout.engine);
+        let mut release_error: Option<String> = None;
+        // Chatterbox carries workspace reference clips beside its weights;
+        // land the pinned HF files in place so the refs directory survives.
+        let prefer_hf = bm_core::voices::prefers_hf_source(&layout.engine) && source.is_some();
+        if !repo.trim().is_empty() && !prefer_hf {
+            match bm_core::artifact::download_models(
+                &layout.models_dir(),
+                repo.trim(),
+                &layout.engine,
+                |_, _| {},
+            ) {
+                Ok(landing) => {
+                    let seeded = bm_core::pool::ensure_voice_store(&layout);
+                    if let Some(missing) = layout.missing_tts_model_file() {
+                        return Err(format!(
+                            "model downloaded but still incomplete at {} (missing {missing})",
+                            layout.models_dir().display()
+                        ));
+                    }
+                    let extra = if seeded.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; enrolled {}", seeded.join(", "))
+                    };
+                    return Ok(format!(
+                        "{} TTS model downloaded ({} — {} MiB){extra}",
+                        layout.engine,
+                        landing.tag,
+                        landing.bytes / (1024 * 1024)
+                    ));
+                }
+                Err(e) if source.is_none() => return Err(format!("{e:#}")),
+                Err(e) => release_error = Some(format!("{e:#}")),
+            }
+        }
+        let Some(src) = source else {
+            return Err(release_error
+                .unwrap_or_else(|| "no models release configured — set `:release <bucket URL or owner/name>` first".into()));
+        };
+        let token = bm_core::model::hf_token();
+        if src.gated && token.is_none() {
+            return Err(
+                "Hugging Face login needed — set HF_TOKEN or run `hf auth login` on this host"
+                    .into(),
+            );
+        }
+        let _status = bm_core::model::download_hf_model(&layout, token.as_deref(), |_, _, _| {})
+            .map_err(|e| e.to_string())?;
+        let total: u64 = src.files.iter().map(|f| f.bytes).sum();
         let seeded = bm_core::pool::ensure_voice_store(&layout);
         if let Some(missing) = layout.missing_tts_model_file() {
             return Err(format!(
@@ -419,11 +437,14 @@ pub(crate) async fn job_download_models(
         } else {
             format!("; enrolled {}", seeded.join(", "))
         };
+        let fallback = release_error
+            .map(|e| format!("release download failed ({e}); "))
+            .unwrap_or_default();
         Ok(format!(
-            "{} TTS model downloaded ({} — {} MiB){extra}",
+            "{fallback}{} TTS model downloaded from Hugging Face {} ({} MiB){extra}",
             layout.engine,
-            landing.tag,
-            landing.bytes / (1024 * 1024)
+            src.repo,
+            total / (1024 * 1024)
         ))
     })
     .await;

@@ -197,10 +197,6 @@ impl Layout {
         self.voices_dir().join(crate::voices::packs::PACKS_FILE)
     }
 
-    pub fn python_dir(&self) -> PathBuf {
-        self.root.join("python")
-    }
-
     /// One engine's own tree: `engines/<name>/`.
     pub fn engine_dir(&self) -> PathBuf {
         self.root.join(ENGINES_DIR).join(&self.engine)
@@ -265,7 +261,7 @@ impl Layout {
         self.models_dir().join("voices.json")
     }
 
-    /// The sidecar binary to spawn: the engine's provisioned copy first, then
+    /// The sidecar executable to spawn.
     pub fn sidecar_binary(&self) -> PathBuf {
         [
             self.tts_binary(),
@@ -316,14 +312,10 @@ impl Layout {
         (self.sidecar_binary(), args)
     }
 
-    /// Interpreter for local voice work (enroll now, preview offline): the
+    /// Legacy venv whose data files may hold a preset voice store.
     pub fn venv_python(&self) -> Option<PathBuf> {
-        [
-            self.python_dir().join(".venv/bin/python"),
-            self.root.join(".venv/bin/python"),
-        ]
-        .into_iter()
-        .find(|p| p.is_file())
+        let legacy = self.root.join(".venv/bin/python");
+        legacy.is_file().then_some(legacy)
     }
 }
 

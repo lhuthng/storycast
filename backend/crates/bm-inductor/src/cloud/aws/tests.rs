@@ -79,7 +79,11 @@ fn the_type_lookup_reads_vcpus_and_ram_from_one_call() {
     assert_eq!(plan::parse_type("4\t8192\n"), Some((4, 8192)));
     assert_eq!(plan::parse_type(" 2 2048 "), Some((2, 2048)));
     assert_eq!(plan::parse_type(""), None);
-    assert_eq!(plan::parse_type("4"), None, "a count alone is not an answer");
+    assert_eq!(
+        plan::parse_type("4"),
+        None,
+        "a count alone is not an answer"
+    );
     assert_eq!(plan::parse_type("0 0"), None);
 }
 
