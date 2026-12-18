@@ -160,14 +160,14 @@ async fn generate_openrouter(
         "model": settings.openrouter_model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0,
-        "max_tokens": 16384,
+        "max_tokens": 32768,
         "response_format": {"type": "json_object"},
     });
     let body_plain = json!({
         "model": settings.openrouter_model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0,
-        "max_tokens": 16384,
+        "max_tokens": 32768,
     });
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))

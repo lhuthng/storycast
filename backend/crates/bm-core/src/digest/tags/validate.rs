@@ -118,6 +118,17 @@ fn known_names(bible: &Value, context: &Value) -> Vec<String> {
             }
         }
     }
+    // A new character is a canonical identity of this chapter, even when the
+    // chapter only mentions them and they never enter `roster`.
+    if let Some(chars) = context.get("new_characters").and_then(|c| c.as_array()) {
+        for c in chars {
+            if let Some(n) = c.get("name").and_then(|n| n.as_str()) {
+                if !n.trim().is_empty() {
+                    known.push(n.to_string());
+                }
+            }
+        }
+    }
     known
 }
 

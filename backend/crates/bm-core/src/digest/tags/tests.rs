@@ -361,6 +361,20 @@ fn a_voice_hint_may_say_unknown() {
 }
 
 #[test]
+fn a_mention_may_be_owned_by_a_new_character() {
+    let data = json!({
+        "roster": ["Narrator"],
+        "mentions": {"Acyl Claude": "Acyl Claude"},
+        "new_characters": [{
+            "name": "Acyl Claude",
+            "voice_hint": "adult male, gruff",
+            "tags": ["male"]
+        }]
+    });
+    validate_context(&data, &json!({"characters": []})).unwrap();
+}
+
+#[test]
 fn validate_accepts_a_well_formed_digest() {
     let data = json!({
         "atmosphere": "A market at dawn.",

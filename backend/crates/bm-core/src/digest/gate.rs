@@ -271,23 +271,203 @@ fn validate_nonverbal(
     }
 }
 
-/// Quote delimiters left inside a speech segment mean the split failed. Corner
-/// brackets may be a balanced nested quotation; anything else is a stray mark.
-fn dialogue_delimiters_strayed(text: &str) -> bool {
-    if text.chars().any(|c| matches!(c, '"' | '“' | '”')) {
-        return true;
-    }
-    let mut stack: Vec<char> = Vec::new();
+fn is_quote_delimiter(ch: char) -> bool {
+    matches!(ch, '"' | '“' | '”' | '「' | '」' | '『' | '』')
+}
+
+/// Quote delimiters in `text`, each with the number of words before it.
+fn delimiters(text: &str) -> Vec<(char, usize)> {
+    let mut out = Vec::new();
+    let mut words = 0usize;
+    let mut in_word = false;
     for ch in text.chars() {
-        match ch {
-            '「' => stack.push('」'),
-            '『' => stack.push('』'),
-            '」' | '』' if stack.pop() != Some(ch) => return true,
-            '」' | '』' => {}
-            _ => {}
+        if ch.is_alphanumeric() {
+            if !in_word {
+                words += 1;
+                in_word = true;
+            }
+        } else {
+            in_word = false;
+            if is_quote_delimiter(ch) {
+                out.push((ch, words));
+            }
         }
     }
-    !stack.is_empty()
+    out
+}
+
+/// `text` with only the quote delimiters `source` holds, matched in order to
+/// the ones nearest the same words. Any other delimiter is punctuation the
+/// answer merged in, so it is dropped.
+fn delimiters_as_source(text: &str, source: &str) -> String {
+    let have = delimiters(text);
+    let want = delimiters(source);
+    let (n, m) = (have.len(), want.len());
+    // `(matched, -drift)`: keep as many source delimiters as the answer holds,
+    // then the ones closest to where the source puts them.
+    let mut best = vec![vec![(0usize, 0i64); m + 1]; n + 1];
+    let mut how = vec![vec![0u8; m + 1]; n + 1];
+    for i in 1..=n {
+        for j in 1..=m {
+            let mut score = best[i - 1][j];
+            let mut step = 0u8;
+            if best[i][j - 1] > score {
+                score = best[i][j - 1];
+                step = 1;
+            }
+            if have[i - 1].0 == want[j - 1].0 {
+                let drift = have[i - 1].1.abs_diff(want[j - 1].1) as i64;
+                let (matched, kept) = best[i - 1][j - 1];
+                let candidate = (matched + 1, kept - drift);
+                if candidate > score {
+                    score = candidate;
+                    step = 2;
+                }
+            }
+            best[i][j] = score;
+            how[i][j] = step;
+        }
+    }
+    let mut keep = vec![false; n];
+    let (mut i, mut j) = (n, m);
+    while i > 0 && j > 0 {
+        match how[i][j] {
+            2 => {
+                keep[i - 1] = true;
+                i -= 1;
+                j -= 1;
+            }
+            1 => j -= 1,
+            _ => i -= 1,
+        }
+    }
+    let mut cleaned = String::new();
+    let mut at = 0usize;
+    for ch in text.chars() {
+        if is_quote_delimiter(ch) {
+            if keep[at] {
+                cleaned.push(ch);
+            }
+            at += 1;
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    cleaned
+}
+
+/// Whether the answer's quote delimiters go beyond the source event's.
+fn delimiters_merged(text: &str, source: &str) -> bool {
+    delimiters_as_source(text, source) != text
+}
+
+/// Quote delimiters the answer merged into a speech segment are punctuation,
+/// not content: drop every delimiter the source event does not hold, instead
+/// of spending a repair round on it. A delimiter the source itself writes (a
+/// nested quotation) stays beside the same words.
+pub(crate) fn strip_merged_delimiters(
+    data: &mut Value,
+    prepared: &PreparedChapter,
+    not_speech: &HashSet<String>,
+) -> Vec<String> {
+    let fixes = data
+        .get("fixes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let events: std::collections::HashMap<&str, &PreparedEvent> = prepared
+        .events
+        .iter()
+        .map(|event| (event.id.as_str(), event))
+        .collect();
+    let Some(segments) = data.get_mut("segments").and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    let mut log = Vec::new();
+    for (i, segment) in segments.iter_mut().enumerate() {
+        if crate::util::is_sound_item(segment) {
+            continue;
+        }
+        let Some(id) = segment
+            .get("source_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Some(event) = events.get(id.as_str()).copied() else {
+            continue;
+        };
+        if !matches!(effective_kind(event, not_speech), "dialogue" | "thought") {
+            continue;
+        }
+        let Some(text) = segment
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let source = corrected_source(event, &fixes);
+        let cleaned = delimiters_as_source(&text, &source);
+        if cleaned != text {
+            log.push(format!(
+                "staging: source {id:?} had quote delimiters merged into segment {i}; removed them"
+            ));
+            segment["text"] = json!(cleaned);
+        }
+    }
+    log
+}
+
+/// A source event the answer reworded is still the chapter's event: when one
+/// segment carries it, put the chapter's own words back instead of spending a
+/// repair round on a rewrite the code can undo exactly. A split event is left
+/// to the repair round, because the code cannot choose where the words divide.
+pub(crate) fn restore_changed_sources(data: &mut Value, prepared: &PreparedChapter) -> Vec<String> {
+    let fixes = data
+        .get("fixes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let Some(segments) = data.get_mut("segments").and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    let mut by_id: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (i, segment) in segments.iter().enumerate() {
+        if crate::util::is_sound_item(segment) {
+            continue;
+        }
+        if let Some(id) = segment.get("source_id").and_then(Value::as_str) {
+            by_id.entry(id.to_string()).or_default().push(i);
+        }
+    }
+    let mut log = Vec::new();
+    for event in &prepared.events {
+        let Some(indices) = by_id.get(&event.id) else {
+            continue;
+        };
+        if indices.len() != 1 {
+            continue;
+        }
+        let index = indices[0];
+        let Some(text) = segments[index]
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let expected = corrected_source(event, &fixes);
+        if let Align::Changed(_) = source_alignment(&expected, &[text]) {
+            log.push(format!(
+                "staging: source event {:?} was reworded; restored the chapter's words",
+                event.id
+            ));
+            segments[index]["text"] = json!(expected);
+        }
+    }
+    log
 }
 
 /// Check the source contract independently of the LLM's interpretation.
@@ -381,7 +561,9 @@ pub(crate) fn validate_source_alignment(
             _ => {}
         }
         // A retracted span is narration now, so it is a narration segment and
-        if matches!(kind, "dialogue" | "thought") && dialogue_delimiters_strayed(text) {
+        if matches!(kind, "dialogue" | "thought")
+            && delimiters_merged(text, &corrected_source(event, &fixes))
+        {
             anyhow::bail!("source {id:?}: quote delimiters must not be merged into segment {i}");
         }
         validate_nonverbal(segment, i, id, kind, text, engine)?;

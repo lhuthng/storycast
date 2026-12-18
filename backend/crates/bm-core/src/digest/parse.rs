@@ -1,4 +1,6 @@
 use super::gate::apply_source_spelling;
+use super::gate::restore_changed_sources;
+use super::gate::strip_merged_delimiters;
 use super::gate::validate_source_alignment;
 use super::json::parse_json_repaired;
 use super::json::strip_fences;
@@ -762,6 +764,12 @@ pub(crate) fn parse_staged_script(
         &thoughts,
     )
     .map_err(theirs)?;
+    for line in restore_changed_sources(&mut data, prepared) {
+        eprintln!("{line}");
+    }
+    for line in strip_merged_delimiters(&mut data, prepared, &not_speech) {
+        eprintln!("{line}");
+    }
     resolve_nonverbals(&mut data, &vocab.engine);
     super::split::split_long_segments(&mut data, super::split::MAX_LINE_CHARS);
     lift_thought_stingers(&mut data, vocab.thought_stinger.as_deref());

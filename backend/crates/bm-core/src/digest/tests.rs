@@ -8,8 +8,10 @@ use super::excerpt::excerpt_rule;
 use super::excerpt::previous_excerpts;
 use super::gate::apply_source_spelling;
 use super::gate::corrected_source;
+use super::gate::restore_changed_sources;
 use super::gate::source_alignment;
 use super::gate::source_text_matches;
+use super::gate::strip_merged_delimiters;
 use super::gate::validate_source_alignment;
 use super::gate::Align;
 use super::gate::Spelling;
@@ -2866,6 +2868,93 @@ fn source_gate_rejects_a_split_that_changes_speaker() {
     ], "fixes": []});
     let err = validate_source_alignment_no_retractions(&data, &prepared).unwrap_err();
     assert!(err.to_string().contains("split across speakers"), "{err}");
+}
+
+#[test]
+fn merged_quote_delimiters_are_stripped_instead_of_refused() {
+    let prepared = prepare_chapter("\"Anh nhi, xong chưa?\" Vũ Kiệt hỏi.");
+    let mut data = json!({"segments": [
+        {"source_id": "e0001", "speaker": "Vũ Kiệt", "text": "\"Anh nhi, xong chưa?\""},
+        {"source_id": "e0002", "speaker": "Narrator", "text": "Vũ Kiệt hỏi."}
+    ], "fixes": []});
+    let log = strip_merged_delimiters(&mut data, &prepared, &HashSet::new());
+    assert_eq!(data["segments"][0]["text"], json!("Anh nhi, xong chưa?"));
+    assert!(!log.is_empty(), "the repair is reported");
+    validate_source_alignment_no_retractions(&data, &prepared).unwrap();
+
+    // A balanced nested quotation the chapter itself writes stays; only the
+    // outer pair the answer added is dropped.
+    let nested = prepare_chapter("“She whispered 『Run!』 and left.”");
+    let mut data = json!({"segments": [
+        {"source_id": "e0001", "speaker": "Hiyuki", "text": "“She whispered 『Run!』 and left.”"}
+    ], "fixes": []});
+    strip_merged_delimiters(&mut data, &nested, &HashSet::new());
+    assert_eq!(
+        data["segments"][0]["text"],
+        json!("She whispered 『Run!』 and left.")
+    );
+    validate_source_alignment_no_retractions(&data, &nested).unwrap();
+
+    // The extra opening bracket must not push the source's pair away from its
+    // words: the inner quotation stays, the outer bracket goes.
+    let nested = prepare_chapter("“Anh nói 「Đi thôi」” và hắn đi.");
+    let mut data = json!({"segments": [
+        {"source_id": "e0001", "speaker": "Hiyuki", "text": "「Anh nói 「Đi thôi」"}
+    ], "fixes": []});
+    strip_merged_delimiters(&mut data, &nested, &HashSet::new());
+    assert_eq!(data["segments"][0]["text"], json!("Anh nói 「Đi thôi」"));
+
+    // A straight quote inside the chapter's curly speech is the source's own;
+    // copied as written, the gate accepts it.
+    let owned = prepare_chapter("“He said \"no\" and left.”");
+    assert_eq!(owned.events[0].text, "He said \"no\" and left.");
+    let mut raw = json!({"segments": [
+        {"source_id": "e0001", "speaker": "Hiyuki", "text": "He said \"no\" and left."}
+    ], "fixes": []});
+    strip_merged_delimiters(&mut raw, &owned, &HashSet::new());
+    assert_eq!(raw["segments"][0]["text"], json!("He said \"no\" and left."));
+    validate_source_alignment_no_retractions(&raw, &owned).unwrap();
+}
+
+#[test]
+fn a_reworded_single_segment_event_is_restored_instead_of_refused() {
+    let prepared = prepare_chapter("Hắn bước đi.");
+    let mut data = json!({"segments": [
+        {"source_id": "e0001", "speaker": "Narrator", "text": "Hắn chạy đi."}
+    ], "fixes": []});
+    let log = restore_changed_sources(&mut data, &prepared);
+    assert_eq!(data["segments"][0]["text"], json!("Hắn bước đi."));
+    assert!(!log.is_empty(), "the repair is reported");
+    validate_source_alignment_no_retractions(&data, &prepared).unwrap();
+
+    // A split event stays for the repair round: the code cannot know where the
+    // answer's words were supposed to divide.
+    let mut split = json!({"segments": [
+        {"source_id": "e0001", "speaker": "Narrator", "text": "Hắn chạy"},
+        {"source_id": "e0001", "speaker": "Narrator", "text": "đi."}
+    ], "fixes": []});
+    restore_changed_sources(&mut split, &prepared);
+    assert!(validate_source_alignment_no_retractions(&split, &prepared).is_err());
+}
+
+#[test]
+fn staging_repairs_delimiters_and_a_reworded_event_before_the_gates() {
+    let (_dir, layout, _) = long_layout("self-repair", 1);
+    let prepared = prepare_chapter("Chương 1: Một cảnh\n\n\"Anh nhi, xong chưa?\" Vũ Kiệt hỏi.");
+    let bible = json!({"characters": []});
+    let cast = parse_attribution(&cast_answer(&prepared), &bible, &prepared, false)
+        .expect("the cast is valid");
+    let vocab = vocabulary(&layout, "vieneu").expect("the fixture vocabulary");
+    let raw = json!({"segments": [
+        {"source_id": "e0001", "scene": "courtyard-dusk", "music": "quiet", "text": "\"Anh nhi, xong chưa?\""},
+        {"source_id": "e0002", "text": "Vũ Kiệt đã hỏi."}
+    ], "fixes": []})
+    .to_string();
+    let script = parse_staged_script(&raw, &bible, &cast, &prepared, &vocab)
+        .expect("the repairs let the answer pass the gates");
+    let segments = script["segments"].as_array().unwrap();
+    assert_eq!(segments[0]["text"], json!("Anh nhi, xong chưa?"));
+    assert_eq!(segments[1]["text"], json!("Vũ Kiệt hỏi."));
 }
 
 #[test]
