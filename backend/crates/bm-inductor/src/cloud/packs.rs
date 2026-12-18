@@ -26,46 +26,8 @@ impl Gap {
 pub(crate) fn gaps(layout: &Layout, settings: &Settings) -> Vec<Gap> {
     let mut out = Vec::new();
 
-    // The weights. A foreign bake is worse than none: the box checks the
-    // bundle against this host's own checksums and fails after landing it.
-    let repo = settings.models_release.trim();
-    if repo.is_empty() {
-        out.push(Gap {
-            what: "no models release: every box would pull the weights from this machine".into(),
-            fix: ":release <owner>/<name> names the repo the bake is published under".into(),
-        });
-    } else if is_preset_url(repo) {
-        // The bucket, resolved exactly as provisioning resolves it: the
-        // engine's latest.json, then **this** host's bake. A bucket that has
-        // moved on without the host is a fetch that lands and then fails.
-        match ModelsRelease::for_r2(repo, &layout.engine) {
-            Ok(r) if r.is_bake(&layout.models_dir()) => {}
-            Ok(r) => out.push(Gap {
-                what: format!(
-                    "the bucket publishes {} ({}), not the models under {} — a box would fetch \
-                     it and fail its own checksum",
-                    r.tag,
-                    bm_core::artifact::tag_for(&r.hash),
-                    layout.models_dir().display()
-                ),
-                fix: "re-publish this bake (`tools/preset-publish.sh models <engine> auto \
-                     engines/<engine>/models/models.tar.zst`), then launch again"
-                    .into(),
-            }),
-            Err(e) => out.push(Gap {
-                what: format!("the preset bucket could not be read ({e:#}), so the weights would travel over the push"),
-                fix: "check `models_release` and the network, or pass --from-machine to push deliberately".into(),
-            }),
-        }
-    } else if ModelsRelease::resolve(&layout.models_dir(), repo).is_none() {
-        out.push(Gap {
-            what: format!(
-                "the models under {} are not the bake `{repo}` publishes — a box would fetch \
-                 someone else's and fail its own checksum",
-                layout.models_dir().display()
-            ),
-            fix: "`:release` publishes this bake under that repo, then launch again".into(),
-        });
+    if let Some(gap) = models_gap(layout, settings.models_release.trim()) {
+        out.push(gap);
     }
 
     // The profile pack: clip registries, the scene map, prompts, voices.json.
@@ -133,6 +95,58 @@ pub(crate) fn gaps(layout: &Layout, settings: &Settings) -> Vec<Gap> {
     }
 
     out
+}
+
+/// The models plane's gap. An engine that prefers Hugging Face has none: its
+/// worker fetches the pinned files from Hugging Face, so no bundle needs to be
+/// published and a missing or foreign bucket entry cannot bite it.
+fn models_gap(layout: &Layout, repo: &str) -> Option<Gap> {
+    if bm_core::voices::prefers_hf_source(&layout.engine) {
+        return None;
+    }
+    // The weights. A foreign bake is worse than none: the box checks the
+    // bundle against this host's own checksums and fails after landing it.
+    if repo.is_empty() {
+        return Some(Gap {
+            what: "no models release: every box would pull the weights from this machine".into(),
+            fix: ":release <owner>/<name> names the repo the bake is published under".into(),
+        });
+    }
+    if is_preset_url(repo) {
+        // The bucket, resolved exactly as provisioning resolves it: the
+        // engine's latest.json, then **this** host's bake. A bucket that has
+        // moved on without the host is a fetch that lands and then fails.
+        return match ModelsRelease::for_r2(repo, &layout.engine) {
+            Ok(r) if r.is_bake(&layout.models_dir()) => None,
+            Ok(r) => Some(Gap {
+                what: format!(
+                    "the bucket publishes {} ({}), not the models under {} — a box would fetch \
+                     it and fail its own checksum",
+                    r.tag,
+                    bm_core::artifact::tag_for(&r.hash),
+                    layout.models_dir().display()
+                ),
+                fix: "re-publish this bake (`tools/preset-publish.sh models <engine> auto \
+                     engines/<engine>/models/models.tar.zst`), then launch again"
+                    .into(),
+            }),
+            Err(e) => Some(Gap {
+                what: format!("the preset bucket could not be read ({e:#}), so the weights would travel over the push"),
+                fix: "check `models_release` and the network, or pass --from-machine to push deliberately".into(),
+            }),
+        };
+    }
+    if ModelsRelease::resolve(&layout.models_dir(), repo).is_none() {
+        return Some(Gap {
+            what: format!(
+                "the models under {} are not the bake `{repo}` publishes — a box would fetch \
+                 someone else's and fail its own checksum",
+                layout.models_dir().display()
+            ),
+            fix: "`:release` publishes this bake under that repo, then launch again".into(),
+        });
+    }
+    None
 }
 
 #[cfg(test)]

@@ -34,6 +34,11 @@ if [ -f "$HOME/{dir}/{rel}/models/manifest.json" ]; then
 else
   echo "models=absent"
 fi
+if [ -f "$HOME/{dir}/{rel}/models/voices.json" ]; then
+  echo "store=present"
+else
+  echo "store=absent"
+fi
 if command -v ffmpeg >/dev/null 2>&1; then
   echo "ffmpeg=present"
 else
@@ -92,6 +97,7 @@ echo "probe=done"
                         "tts_bin" => probe.tts_bin_present = v == "present",
                         "tts_lib" => probe.tts_lib_present = v == "present",
                         "models" => probe.models_present = v == "present",
+                        "store" => probe.voice_store_present = v == "present",
                         "ffmpeg" => probe.ffmpeg_present = v == "present",
                         "sox" => probe.sox_present = v == "present",
                         "voices_json" => probe.voices = parse_voice_names(v),

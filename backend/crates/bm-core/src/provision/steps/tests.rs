@@ -193,6 +193,112 @@ fn a_matching_stamp_cannot_hide_missing_weights() {
 }
 
 #[test]
+fn an_hf_engine_is_provisioned_before_its_weights_land() {
+    let ready = Probe {
+        reachable: true,
+        agent_version: Some("0.2.0".into()),
+        tts_bin_present: true,
+        models_present: false,
+        ..Default::default()
+    };
+    assert!(
+        !ready.configured("0.2.0"),
+        "without weights the box is not ready to render yet"
+    );
+    assert!(
+        ready.provision_configured("chatterbox", "0.2.0"),
+        "the worker fetches Hugging Face weights itself"
+    );
+    assert!(
+        !ready.provision_configured("vieneu", "0.2.0"),
+        "other engines still need their weights on the box"
+    );
+    assert!(
+        !ready.provision_configured("chatterbox", "0.3.0"),
+        "a stale agent is not configured"
+    );
+    let mut no_tts = ready.clone();
+    no_tts.tts_bin_present = false;
+    assert!(
+        !no_tts.provision_configured("chatterbox", "0.2.0"),
+        "the sidecar binary is still required"
+    );
+    let mut with_models = ready.clone();
+    with_models.models_present = true;
+    assert!(
+        with_models.provision_configured("vieneu", "0.2.0"),
+        "other engines are ready once their weights are on the box"
+    );
+}
+
+#[test]
+fn hf_voice_store_sync_does_not_wait_for_weights() {
+    let local = ProvisionStamp {
+        tts_hash: "weights-v1".into(),
+        voices_hash: "store-v1".into(),
+        ..Default::default()
+    };
+    let manifest: std::collections::BTreeMap<String, String> = [(
+        "Narrator".to_string(),
+        "refs/narrator.wav".to_string(),
+    )]
+    .into_iter()
+    .collect();
+    let probe = Probe {
+        reachable: true,
+        models_present: false,
+        voice_store_present: true,
+        stamp: Some(local.clone()),
+        ..Default::default()
+    };
+    assert!(
+        voice_store_synced(&probe, &local, &manifest, false),
+        "the store stamp matches even though the worker has not fetched the weights yet"
+    );
+    let mut no_store = probe.clone();
+    no_store.voice_store_present = false;
+    assert!(
+        !voice_store_synced(&no_store, &local, &manifest, false),
+        "a missing voices.json on the box must get the store even when the stamp matches"
+    );
+    let voices_changed = ProvisionStamp {
+        voices_hash: "store-v2".into(),
+        ..local.clone()
+    };
+    assert!(
+        !voice_store_synced(&probe, &voices_changed, &manifest, false),
+        "a new voice must be pushed"
+    );
+    assert!(
+        !voice_store_synced(&probe, &local, &manifest, true),
+        "force re-pushes the store"
+    );
+    let mut stale = probe.clone();
+    stale.voices = vec!["Nobody".into()];
+    assert!(
+        !voice_store_synced(&stale, &local, &manifest, false),
+        "a roster that lacks a declared voice must get the store"
+    );
+    let mut fresh = probe.clone();
+    fresh.stamp = None;
+    assert!(
+        !voice_store_synced(&fresh, &local, &manifest, false),
+        "a fresh box gets the store"
+    );
+}
+
+#[test]
+fn hf_weights_are_the_path_only_when_no_release_bundle_is_used() {
+    assert!(weights_from_hf("chatterbox", false));
+    assert!(
+        !weights_from_hf("chatterbox", true),
+        "a published bundle stays the R2/GitHub path"
+    );
+    assert!(!weights_from_hf("pocket", false));
+    assert!(!weights_from_hf("vieneu", false));
+}
+
+#[test]
 fn hf_engines_only_push_the_store_when_weights_are_already_in_sync() {
     let local = ProvisionStamp {
         tts_hash: "weights-v1".into(),
@@ -209,7 +315,7 @@ fn hf_engines_only_push_the_store_when_weights_are_already_in_sync() {
         ..local.clone()
     };
     assert!(can_push_store_only(
-        "chatterbox",
+        "pocket",
         false,
         true,
         Some(&synced),
@@ -217,7 +323,7 @@ fn hf_engines_only_push_the_store_when_weights_are_already_in_sync() {
         false
     ));
     assert!(can_push_store_only(
-        "chatterbox",
+        "pocket",
         false,
         true,
         Some(&voices_changed),
@@ -225,12 +331,12 @@ fn hf_engines_only_push_the_store_when_weights_are_already_in_sync() {
         false
     ));
     assert!(
-        !can_push_store_only("chatterbox", false, false, Some(&synced), &local, false),
+        !can_push_store_only("pocket", false, false, Some(&synced), &local, false),
         "a box with no weights must get the full tree over the push"
     );
     assert!(
         !can_push_store_only(
-            "chatterbox",
+            "pocket",
             false,
             true,
             Some(&weights_changed),
@@ -240,15 +346,15 @@ fn hf_engines_only_push_the_store_when_weights_are_already_in_sync() {
         "re-baked weights must travel, not just the store"
     );
     assert!(
-        !can_push_store_only("chatterbox", false, true, None, &local, false),
+        !can_push_store_only("pocket", false, true, None, &local, false),
         "no remote stamp means the weights are not known to be in sync"
     );
     assert!(
-        !can_push_store_only("chatterbox", false, true, Some(&synced), &local, true),
+        !can_push_store_only("pocket", false, true, Some(&synced), &local, true),
         "force re-pushes the weights"
     );
     assert!(
-        !can_push_store_only("chatterbox", true, true, Some(&synced), &local, false),
+        !can_push_store_only("pocket", true, true, Some(&synced), &local, false),
         "a release supplies the weights"
     );
     assert!(
@@ -293,6 +399,26 @@ fn a_matching_stamp_cannot_hide_a_missing_voice() {
         &manifest
     ));
     assert!(!voice_store_covers(&["Đức Trí".into()], &manifest));
+}
+
+#[test]
+fn an_empty_voice_store_still_travels_as_a_file() {
+    let dir = std::env::temp_dir().join(format!("bm-empty-store-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let models = dir.join("engines/pocket/models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(models.join("voices.json"), r#"{"presets":{}}"#).unwrap();
+    let layout = crate::Layout {
+        root: dir.clone(),
+        work: dir.clone(),
+        adapter: "default".into(),
+        engine: "pocket".into(),
+    };
+    assert_eq!(
+        super::models::baked_store_files(&layout),
+        vec!["engines/pocket/models/voices.json".to_string()]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

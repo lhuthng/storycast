@@ -277,7 +277,11 @@ the same two resolutions provisioning makes before it decides to push:
    bucket (`https://…`) answers `preset/models/<engine>/latest.json` and its
    `manifest_hash` must be this checkout's bake; an `owner/name` repo must have
    `ModelsRelease::resolve` find this bake's hash. Either way a foreign bundle
-   would land and fail its own checksum;
+   would land and fail its own checksum. An engine that prefers Hugging Face
+   (`prefers_hf_source`, Chatterbox today) skips this check: a matching bundle
+   is still used when present, and otherwise its worker fetches the pinned
+   files from Hugging Face, so no bundle is required and the weights never ride
+   the host uplink;
 2. the profile pack is published: an `owner/name` repo with the pointer's
    `<name>-pack-v<version>`, or a preset bucket whose
    `PackRelease::in_bucket` finds `preset/sounds/<name>/latest.json` (covers

@@ -371,7 +371,14 @@ pub(crate) fn save_app_setting(
             let repo = buf.trim();
             if repo.is_empty() {
                 settings.models_release = String::new();
-                "models release cleared — the weights travel over the push again".to_string()
+                if bm_core::voices::prefers_hf_source(&app.layout.engine) {
+                    format!(
+                        "models release cleared — boxes fetch the {} weights from Hugging Face",
+                        app.layout.engine
+                    )
+                } else {
+                    "models release cleared — the weights travel over the push again".to_string()
+                }
             } else {
                 bm_core::artifact::ModelsRelease::for_repo(
                     repo,

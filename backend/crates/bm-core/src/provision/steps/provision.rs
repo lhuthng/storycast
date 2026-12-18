@@ -4,16 +4,18 @@ use super::*;
 use bm_proto::Machine;
 
 /// Push only the small derived voice store when the weights are already in
-/// sync on the box; otherwise push the full model tree (or fetch its release).
+/// sync on the box or come from Hugging Face; otherwise push the full model
+/// tree (or fetch its release).
 fn install_models_or_store(
     ssh: &Ssh,
     layout: &crate::Layout,
     release: Option<&crate::artifact::ModelsRelease>,
     live: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
     store_only: bool,
+    hf_weights: bool,
 ) -> anyhow::Result<String> {
     if store_only {
-        ssh.install_voice_store(layout, live)
+        ssh.install_voice_store(layout, live, hf_weights)
     } else {
         ssh.install_models(layout, release, live)
     }
@@ -74,17 +76,21 @@ pub fn provision(
     }
 
     // Where the weights come from, resolved once: the release named by the
+    let settings = crate::config::Settings::load(&layout.settings());
+    let hf_engine = crate::voices::prefers_hf_source(&layout.engine);
     let repo = release_repo
         .map(str::to_string)
-        .unwrap_or_else(|| crate::config::Settings::load(&layout.settings()).models_release);
+        .unwrap_or_else(|| settings.models_release.clone());
     // A URL resolves against the R2 preset bucket; `owner/name` keeps the
-    // GitHub path. Either way a miss falls back to pushing the directory.
+    // GitHub path. R2/GitHub stays one path; an engine that prefers Hugging
+    // Face falls back to its pinned files on the box when no bundle matches.
     let release = if crate::artifact::is_preset_url(repo.trim()) {
         match crate::artifact::ModelsRelease::for_r2(repo.trim(), &layout.engine) {
             // Only this host's own bake: every box is verified against the
             // checksum list this host writes, so a bucket that has moved on
             // without the host is a fetch that would land and then fail.
             Ok(r) if r.is_bake(&layout.models_dir()) => Some(r),
+            Ok(_) if hf_engine => None,
             Ok(r) => {
                 log.push(format!(
                     "[{}] the preset bucket publishes {} ({}), not this host's bake — the weights travel over the push",
@@ -94,6 +100,7 @@ pub fn provision(
                 ));
                 None
             }
+            Err(_) if hf_engine => None,
             Err(e) => {
                 log.push(format!(
                     "[{}] preset bucket unreachable ({e:#}), the weights travel over the push",
@@ -105,7 +112,16 @@ pub fn provision(
     } else {
         crate::artifact::ModelsRelease::resolve(&layout.models_dir(), &repo)
     };
-    if repo.trim().is_empty() {
+    let hf_weights = weights_from_hf(&layout.engine, release.is_some());
+    if hf_weights {
+        let source = crate::voices::hf_source(&layout.engine)
+            .map(|s| format!(" ({})", s.repo))
+            .unwrap_or_default();
+        log.push(format!(
+            "[{}] models come from Hugging Face{source} — no release bundle used",
+            tag
+        ));
+    } else if !hf_engine && repo.trim().is_empty() {
         log.push(format!(
             "[{}] no models release configured, the weights travel over the push",
             tag
@@ -113,7 +129,6 @@ pub fn provision(
     }
 
     // And the profile pack, from the same shape of setting and for the same
-    let settings = crate::config::Settings::load(&layout.settings());
     // A released pack is the **checkout's** profile: its tag, its manifest and
     let pack = if layout.owns_assets() {
         None
@@ -208,18 +223,24 @@ pub fn provision(
     // An *unknown* roster is not a missing one. The probe cannot read the
     // roster when the sidecar is not answering, and reading that as "this box
     // knows none of the declared voices" would answer a down sidecar with a
-    let models_match = models_synced(&probe, &local_stamp, &manifest, force);
-    let store_only = can_push_store_only(
-        &layout.engine,
-        release.is_some(),
-        probe.models_present,
-        remote_stamp,
-        &local_stamp,
-        force,
-    );
+    let models_match = if hf_weights {
+        voice_store_synced(&probe, &local_stamp, &manifest, force)
+    } else {
+        models_synced(&probe, &local_stamp, &manifest, force)
+    };
+    let store_only = hf_weights
+        || can_push_store_only(
+            &layout.engine,
+            release.is_some(),
+            probe.models_present,
+            remote_stamp,
+            &local_stamp,
+            force,
+        );
 
     // What the box already is, asked once. This gates the install steps at the
-    let already = probe.configured(agent_version) && !force;
+    let configured = probe.provision_configured(&layout.engine, agent_version);
+    let already = configured && !force;
     // A voice change is a model-store change. Remember that we pushed the
     let mut models_pushed = false;
     // And the same flag for the binary itself, which is the one that matters
@@ -227,7 +248,7 @@ pub fn provision(
     let mut agent_redeployed = false;
     let mut worker_restart_failed: Option<String> = None;
     // Read here, beside `already`, so the two cannot disagree about what this
-    let installs = may_install(probe.configured(agent_version), force);
+    let installs = may_install(configured, force);
 
     if already {
         log.push(format!(
@@ -285,11 +306,28 @@ pub fn provision(
 
         // The voice store lives in `models/voices.json`, not in `voices.json`.
         if models_match {
-            log.push(format!("[{}] models in sync (cache match)", tag));
+            if hf_weights {
+                log.push(format!("[{}] voice store in sync (cache match)", tag));
+            } else {
+                log.push(format!("[{}] models in sync (cache match)", tag));
+            }
         } else {
-            log.push(format!("[{}] pushing models/voice store", tag));
-            match install_models_or_store(&ssh, layout, release.as_ref(), live.as_ref(), store_only)
-            {
+            if hf_weights {
+                log.push(format!(
+                    "[{}] pushing voice store (weights fetched from Hugging Face by the worker)",
+                    tag
+                ));
+            } else {
+                log.push(format!("[{}] pushing models/voice store", tag));
+            }
+            match install_models_or_store(
+                &ssh,
+                layout,
+                release.as_ref(),
+                live.as_ref(),
+                store_only,
+                hf_weights,
+            ) {
                 Ok(v) => {
                     models_pushed = true;
                     log.push(format!("[{}] {v}", tag));
@@ -359,11 +397,28 @@ pub fn provision(
 
         // 668 MB, and the reason `tts_hash` exists: a re-provision with nothing
         if models_match {
-            log.push(format!("[{}] models in sync (cache match)", tag));
+            if hf_weights {
+                log.push(format!("[{}] voice store in sync (cache match)", tag));
+            } else {
+                log.push(format!("[{}] models in sync (cache match)", tag));
+            }
         } else {
-            log.push(format!("[{}] pushing models/voice store", tag));
-            match install_models_or_store(&ssh, layout, release.as_ref(), live.as_ref(), store_only)
-            {
+            if hf_weights {
+                log.push(format!(
+                    "[{}] pushing voice store (weights fetched from Hugging Face by the worker)",
+                    tag
+                ));
+            } else {
+                log.push(format!("[{}] pushing models/voice store", tag));
+            }
+            match install_models_or_store(
+                &ssh,
+                layout,
+                release.as_ref(),
+                live.as_ref(),
+                store_only,
+                hf_weights,
+            ) {
                 Ok(v) => {
                     models_pushed = true;
                     log.push(format!("[{}] {v}", tag));
@@ -489,13 +544,22 @@ pub fn provision(
     }
 
     // Waits for ready, so this line is a fact and not a hope, see `start_tts`.
-    match ssh.start_tts(&layout.engine) {
-        Ok(v) if v.starts_with("TTS-STARTING") => log.push(format!(
-            "[{}] {v}, the worker will wait for it rather than start a second one; re-run the probe if renders are slow to begin",
-            tag
-        )),
-        Ok(v) => log.push(format!("[{}] tts: {v}", tag)),
-        Err(e) => log.push(format!("[{}] could not start tts: {e}", tag)),
+    // An HF engine on a fresh box has no weights yet: the worker fetches them
+    // first, so starting the sidecar here would only wait out its timeout.
+    if hf_weights && !probe.models_present {
+        log.push(format!(
+            "[{}] TTS sidecar deferred: the worker fetches the {} model from Hugging Face first",
+            tag, layout.engine
+        ));
+    } else {
+        match ssh.start_tts(&layout.engine) {
+            Ok(v) if v.starts_with("TTS-STARTING") => log.push(format!(
+                "[{}] {v}, the worker will wait for it rather than start a second one; re-run the probe if renders are slow to begin",
+                tag
+            )),
+            Ok(v) => log.push(format!("[{}] tts: {v}", tag)),
+            Err(e) => log.push(format!("[{}] could not start tts: {e}", tag)),
+        }
     }
 
     // A replaced file does not affect the running process; restart once all
@@ -535,7 +599,7 @@ pub fn provision(
     // Only a configured box may record its stamp: writing it after a failed
     // run tells the next provision that these artifacts are already in sync
     // when they are not.
-    if after.configured(agent_version) && worker_restart_failed.is_none() {
+    if after.provision_configured(&layout.engine, agent_version) && worker_restart_failed.is_none() {
         let _ = ssh.write_provision_stamp(&local_stamp);
     }
     log.push(format!("[{}] after provision: {}", tag, after.summary()));

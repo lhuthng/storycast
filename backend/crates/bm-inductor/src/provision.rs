@@ -141,7 +141,8 @@ pub fn provision_machine(
     // Already streamed live inside `provision`, collect silently here.
     log.lines.append(&mut lines);
     ProvisionOutcome {
-        ready: after.configured(env!("CARGO_PKG_VERSION")) && worker_restart_failed.is_none(),
+        ready: after.provision_configured(&layout.engine, env!("CARGO_PKG_VERSION"))
+            && worker_restart_failed.is_none(),
         reachable: true,
         stop: worker_restart_failed,
         lines: log.lines,

@@ -131,6 +131,9 @@ pub struct Probe {
     /// A baked `~/{REMOTE_DIR}/models/`, the Rust sidecar's weights.
     #[serde(default)]
     pub models_present: bool,
+    /// The derived voice store `models/voices.json` on the box.
+    #[serde(default)]
+    pub voice_store_present: bool,
     /// `ffmpeg` on PATH. The merge stage shells out to it, so a box without it
     #[serde(default)]
     pub ffmpeg_present: bool,
@@ -157,6 +160,18 @@ impl Probe {
     /// The TTS sidecar is installed and has its weights.
     pub fn rust_ready(&self) -> bool {
         self.tts_bin_present && self.models_present && self.tts_runtime_ok()
+    }
+
+    /// Whether the box is provisioned enough for its worker to start. An engine
+    /// that prefers Hugging Face does not need its weights on disk yet: its
+    /// worker fetches the pinned files itself once it runs.
+    pub fn provision_configured(&self, engine: &str, want_version: &str) -> bool {
+        self.configured(want_version)
+            || (crate::voices::prefers_hf_source(engine)
+                && self.reachable
+                && self.agent_version.as_deref() == Some(want_version)
+                && self.tts_bin_present
+                && self.tts_runtime_ok())
     }
 
     /// The loader is satisfied. A binary-without-lib box reads as not-ready,
@@ -248,10 +263,19 @@ fn models_need_push(remote: Option<&ProvisionStamp>, local: &ProvisionStamp, for
     weights_need_push(remote, local, force) || voices_need_push(remote, local)
 }
 
-/// HF engines can keep their weights on the worker, so a voice change only
-/// needs the small derived store. An empty box or changed weights still get
-/// the full tree: pushing only the store would start the sidecar without its
-/// model files and let a stamp hide them on the next run.
+/// Whether this provision run's weights come from Hugging Face on the box
+/// instead of a release bundle or the host push. A published bundle still
+/// wins when one matches this bake; Hugging Face is the other path.
+fn weights_from_hf(engine: &str, release_present: bool) -> bool {
+    !release_present && crate::voices::prefers_hf_source(engine)
+}
+
+/// HF engines that keep their weights on the box can take a voice change as
+/// only the small derived store. HF-preferring engines use the store-only path
+/// every run (see [`weights_from_hf`]) and never push weights. An empty box or
+/// changed weights still get the full tree: pushing only the store would start
+/// the sidecar without its model files and let a stamp hide them on the next
+/// run.
 fn can_push_store_only(
     engine: &str,
     release_present: bool,
@@ -264,6 +288,25 @@ fn can_push_store_only(
         && remote_models_present
         && crate::voices::hf_source(engine).is_some()
         && !weights_need_push(remote, local, force)
+}
+
+/// Whether the remote voice store already matches ours when the weights come
+/// from Hugging Face. The weights may still be absent while the worker fetches
+/// them; only the store is provisioned over the push, so the stamp's voice
+/// hash and the store file on the box are the cache key.
+fn voice_store_synced(
+    probe: &Probe,
+    local: &ProvisionStamp,
+    manifest: &std::collections::BTreeMap<String, String>,
+    force: bool,
+) -> bool {
+    probe.voice_store_present
+        && !force
+        && probe
+            .stamp
+            .as_ref()
+            .is_some_and(|s| s.voices_in_sync(local))
+        && (probe.voices.is_empty() || voice_store_covers(&probe.voices, manifest))
 }
 
 /// Whether the models directory on the box is complete enough to skip the

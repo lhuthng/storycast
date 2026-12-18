@@ -361,29 +361,47 @@ echo stopped"#,
     }
 
     /// Push only the small derived voice store to a box whose weights are
-    /// already in sync; the weight files on the box stay in place.
+    /// already in sync or come from Hugging Face; the weight files on the box
+    /// stay in place, or are fetched by the worker.
     pub fn install_voice_store(
         &self,
         layout: &Layout,
         live: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+        hf_weights: bool,
     ) -> Result<String> {
         let store = baked_store_files(layout);
         if store.is_empty() {
+            if hf_weights {
+                let line = format!(
+                    "[{}] no baked voice store at {} yet — the worker creates an empty one",
+                    self.target,
+                    layout.tts_voices().display()
+                );
+                if let Some(l) = live {
+                    let _ = l.send(line.clone());
+                }
+                return Ok(line);
+            }
             anyhow::bail!(
                 "no baked voice store at {} — add a voice in the app first",
                 layout.tts_voices().display()
             );
         }
         self.rsync_push_files(&layout.root, &store)?;
+        let note = if hf_weights {
+            "weights come from Hugging Face, not the push"
+        } else {
+            "weights already on the box"
+        };
         if let Some(l) = live {
             let _ = l.send(format!(
-                "[{}] voice store only ({} file(s)); weights already on the box",
+                "[{}] voice store only ({} file(s)); {note}",
                 self.target,
                 store.len()
             ));
         }
         Ok(format!(
-            "voice store ({} file(s)) pushed — weights already on the box",
+            "voice store ({} file(s)) pushed — {note}",
             store.len()
         ))
     }
@@ -393,6 +411,14 @@ echo stopped"#,
 /// store file plus every clip it names on a clip-store engine. A bake leaves
 /// the store out on purpose, so this is what a release push has to add.
 pub(crate) fn baked_store_files(layout: &Layout) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    // The store file itself travels even with no presets: the worker would
+    // otherwise create an empty one, and a deleted store must be restored.
+    if layout.tts_voices().is_file() {
+        if let Ok(rel) = layout.tts_voices().strip_prefix(&layout.root) {
+            files.push(rel.to_string_lossy().to_string());
+        }
+    }
     let names: Vec<String> = std::fs::read_to_string(layout.tts_voices())
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -402,7 +428,6 @@ pub(crate) fn baked_store_files(layout: &Layout) -> Vec<String> {
                 .map(|p| p.keys().cloned().collect())
         })
         .unwrap_or_default();
-    let mut files: Vec<String> = Vec::new();
     for name in names {
         for file in baked_voice_files(layout, &name) {
             if !files.contains(&file) {

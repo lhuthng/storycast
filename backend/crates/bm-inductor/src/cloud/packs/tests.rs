@@ -51,6 +51,30 @@ fn an_unpublished_checkout_says_which_plane_is_missing() {
 }
 
 #[test]
+fn an_hf_engine_needs_no_models_release_because_the_box_fetches_from_hugging_face() {
+    let (_d, mut layout) = checkout();
+    layout.engine = "chatterbox".into();
+    let unpublished = gaps(&layout, &settings("", ""));
+    assert!(
+        !unpublished
+            .iter()
+            .any(|g| g.what.contains("models") || g.what.contains("weights")),
+        "{:?}",
+        unpublished.iter().map(Gap::line).collect::<Vec<_>>()
+    );
+    // A bucket that cannot be read is irrelevant: the weights never come from it.
+    let dead = "http://127.0.0.1:9/nowhere";
+    let unreachable = gaps(&layout, &settings(dead, ""));
+    assert!(
+        !unreachable
+            .iter()
+            .any(|g| g.what.contains("bucket") || g.what.contains("weights")),
+        "{:?}",
+        unreachable.iter().map(Gap::line).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn a_models_repo_that_does_not_name_this_bake_is_a_gap() {
     let (_d, layout) = checkout();
     // An empty models tree has no bake hash, so no release can be this one.
