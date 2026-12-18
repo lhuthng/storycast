@@ -2108,6 +2108,9 @@ pub struct OpRequest {
     /// Sending text is how an operator hears a *real* line instead of a sample.
     #[serde(default)]
     pub text: Option<String>,
+    /// Sentence to skip when `Segment` picks any rendered take (`^T`).
+    #[serde(default)]
+    pub skip_text: Option<String>,
     /// Report-only mode for the ops that rewrite state (`retag`): show what
     /// would change and write nothing.
     #[serde(default)]

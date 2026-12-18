@@ -9,7 +9,7 @@ use crate::tui::{
 };
 use bm_proto::{Op, OpRequest};
 
-/// Render and play `voice` speaking the held line — or a fresh line for
+/// Render and play `voice` speaking the held line, or a fresh line for `character`.
 #[allow(clippy::too_many_arguments)] // each is a distinct decision input; bundling them would be a redesign
 pub(crate) fn audition(
     app: &mut App,
@@ -18,7 +18,6 @@ pub(crate) fn audition(
     character: &str,
     voice: &str,
     held: Option<&AuditionLine>,
-    reroll: bool,
 ) -> Option<AuditionLine> {
     if voice.trim().is_empty() {
         app.set_status(
@@ -42,12 +41,7 @@ pub(crate) fn audition(
     }
 
     let seed = bm_proto::now_secs();
-    let fresh = line_for(
-        if reroll { None } else { held },
-        character,
-        app.lines.as_ref(),
-        seed,
-    );
+    let fresh = line_for(held, character, app.lines.as_ref(), seed);
     let l = match fresh {
         Some(l) => l,
         None => {
@@ -129,43 +123,20 @@ pub(crate) fn audition(
     Some(l)
 }
 
-/// The sentence `t` tests: the locked one when this character has one, else
-pub(crate) fn shown_line(
-    app: &App,
-    character: &str,
-    current: Option<&AuditionLine>,
-) -> Option<AuditionLine> {
-    if let Some(l) = app.locked_lines.get(character) {
-        return Some(l.clone());
-    }
-    match current {
-        Some(l) if l.character == character => Some(l.clone()),
-        _ => {
-            let seed = bm_proto::now_secs();
-            line_for(None, character, app.lines.as_ref(), seed)
-        }
-    }
-}
-
-/// Play one already-rendered segment for `voice` speaking exactly `text`: no
+/// Play a rendered segment for `voice`, or synthesize one when none is available.
 pub(crate) fn segment(
     app: &mut App,
     job_tx: &tokio::sync::mpsc::UnboundedSender<Job>,
     http: &reqwest::Client,
     character: &str,
     voice: &str,
-    text: &str,
+    skip: Option<&str>,
 ) {
     if voice.trim().is_empty() {
         app.set_status(
             Level::Warn,
             format!("no voice to audition for “{character}”"),
         );
-        return;
-    }
-    if let Some(model) = app.preview_block() {
-        app.set_status(Level::Warn, format!("audition held — {}", model.headline()));
-        app.offer_missing_model();
         return;
     }
     if let Some(v) = app.audition.clone() {
@@ -175,6 +146,12 @@ pub(crate) fn segment(
         );
         return;
     }
+    let skip = skip.map(str::trim).filter(|s| !s.is_empty());
+    let what = if skip.is_some() {
+        "another segment"
+    } else {
+        "a rendered segment"
+    };
     if !matches!(app.conn, Conn::Up) {
         if app.layout.root.as_os_str().is_empty() {
             app.set_status(
@@ -204,13 +181,14 @@ pub(crate) fn segment(
                 layout: app.layout.clone(),
                 character: character.to_string(),
                 voice: voice.to_string(),
-                text: text.to_string(),
+                text: String::new(),
+                skip: skip.unwrap_or("").to_string(),
             },
         );
         app.set_status(
             Level::Info,
             format!(
-                "testing {voice} on the shown line, locally…{}",
+                "playing {what} for “{character}” ({voice}) locally…{}",
                 app.cache_note()
             ),
         );
@@ -225,7 +203,7 @@ pub(crate) fn segment(
             op: Op::Segment,
             character: Some(character.to_string()),
             voice: Some(voice.to_string()),
-            text: Some(text.to_string()),
+            skip_text: skip.map(str::to_string),
             ..Default::default()
         },
     );
@@ -235,7 +213,10 @@ pub(crate) fn segment(
     }
     app.set_status(
         Level::Info,
-        format!("testing {voice} on the shown line…{}", app.cache_note()),
+        format!(
+            "playing {what} for “{character}” ({voice})…{}",
+            app.cache_note()
+        ),
     );
 }
 
@@ -249,13 +230,13 @@ pub(crate) fn current_voice(app: &App, character: &str) -> Option<String> {
         .cloned()
 }
 
-/// Which `:…` audition word is running: the held line on the current voice
+/// Which `:…` audition word is running: segment or held line.
 pub(crate) enum AuditionKind {
     Current,
     Pointed { reroll: bool },
 }
 
-/// Run a `:current` / `:try` / `:another` word from the command line: the
+/// Run a `:current` / `:try` / `:another` word from the command line.
 pub(crate) fn audition_word(
     app: &mut App,
     job_tx: &tokio::sync::mpsc::UnboundedSender<Job>,
@@ -290,7 +271,7 @@ pub(crate) fn audition_word(
     }
 }
 
-/// `:current` on the picker: the current voice on the shown line, from
+/// `:current` on the picker: any rendered segment on the current voice.
 pub(crate) fn pick_current(
     app: &mut App,
     job_tx: &tokio::sync::mpsc::UnboundedSender<Job>,
@@ -305,17 +286,11 @@ pub(crate) fn pick_current(
                 p.character
             ),
         ),
-        Some(cur) => match shown_line(app, &p.character, p.line.as_ref()) {
-            None => app.set_status(Level::Warn, "no lines in the scripts yet — nothing to test"),
-            Some(l) => {
-                p.line = Some(l.clone());
-                segment(app, job_tx, http, &p.character, &cur, &l.text);
-            }
-        },
+        Some(cur) => segment(app, job_tx, http, &p.character, &cur, None),
     }
 }
 
-/// `:try` / `:another` on the picker: the held line — or another one —
+/// `:try` / `:another` on the picker: pointed voice, or another segment.
 pub(crate) fn pick_pointed(
     app: &mut App,
     job_tx: &tokio::sync::mpsc::UnboundedSender<Job>,
@@ -330,30 +305,32 @@ pub(crate) fn pick_pointed(
     match list.get(pointed).and_then(|r| r.voice()) {
         None => app.set_status(Level::Warn, "nothing to audition"),
         Some(v) => {
-            let (character, voice) = (p.character.clone(), v.name.clone());
-            // `^T` / `:another` re-speaks on the speaker's *own* voice: a fresh
-            // line to judge the incumbent by, not another take from the candidate
-            // the cursor sits on. A speaker nobody has cast yet has no incumbent,
-            // and for them the pointed voice is all there is.
-            let voice = if reroll {
-                current_voice(app, &character).unwrap_or(voice)
+            let (character, pointed_voice) = (p.character.clone(), v.name.clone());
+            if reroll {
+                // `^T` / `:another` listens to another rendered segment on the
+                // speaker's own voice, never a fresh audition line.
+                let voice = current_voice(app, &character).unwrap_or(pointed_voice);
+                let skip = p.line.as_ref().map(|l| l.text.clone());
+                segment(app, job_tx, http, &character, &voice, skip.as_deref());
             } else {
-                voice
-            };
-            p.line = audition(
-                app,
-                job_tx,
-                http,
-                &character,
-                &voice,
-                p.line.as_ref(),
-                reroll,
-            );
+                let held = p.line.as_ref().map(|l| AuditionLine {
+                    character: character.clone(),
+                    text: l.text.clone(),
+                });
+                p.line = audition(
+                    app,
+                    job_tx,
+                    http,
+                    &character,
+                    &pointed_voice,
+                    held.as_ref(),
+                );
+            }
         }
     }
 }
 
-/// `:current` on the cast overview: the speaker's current voice on the
+/// `:current` on the cast overview: any rendered segment on the speaker's voice.
 pub(crate) fn cast_current(
     app: &mut App,
     job_tx: &tokio::sync::mpsc::UnboundedSender<Job>,
@@ -368,17 +345,11 @@ pub(crate) fn cast_current(
             Level::Warn,
             format!("“{}” has no voice assigned yet", row.character),
         ),
-        Some(row) => match shown_line(app, &row.character, v.line.as_ref()) {
-            None => app.set_status(Level::Warn, "no lines in the scripts yet — nothing to test"),
-            Some(l) => {
-                v.line = Some(l.clone());
-                segment(app, job_tx, http, &row.character, &row.voice, &l.text);
-            }
-        },
+        Some(row) => segment(app, job_tx, http, &row.character, &row.voice, None),
     }
 }
 
-/// `:try` / `:another` on the cast overview: the held line — or another
+/// `:try` / `:another` on the cast overview: held line or another segment.
 pub(crate) fn cast_pointed(
     app: &mut App,
     job_tx: &tokio::sync::mpsc::UnboundedSender<Job>,
@@ -396,15 +367,16 @@ pub(crate) fn cast_pointed(
         ),
         Some(row) => {
             let (character, voice) = (row.character.clone(), row.voice.clone());
-            v.line = audition(
-                app,
-                job_tx,
-                http,
-                &character,
-                &voice,
-                v.line.as_ref(),
-                reroll,
-            );
+            if reroll {
+                let skip = v.line.as_ref().map(|l| l.text.clone());
+                segment(app, job_tx, http, &character, &voice, skip.as_deref());
+            } else {
+                let held = v.line.as_ref().map(|l| AuditionLine {
+                    character: character.clone(),
+                    text: l.text.clone(),
+                });
+                v.line = audition(app, job_tx, http, &character, &voice, held.as_ref());
+            }
         }
     }
 }

@@ -377,7 +377,8 @@ pub(crate) async fn run_job(job: Job, tx: tokio::sync::mpsc::UnboundedSender<Ev>
             character,
             voice,
             text,
-        } => job_segment(tx, layout, character, voice, text).await,
+            skip,
+        } => job_segment(tx, layout, character, voice, text, skip).await,
         Job::PreviewLocal {
             layout,
             voice,

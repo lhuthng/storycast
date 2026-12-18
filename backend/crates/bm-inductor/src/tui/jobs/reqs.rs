@@ -135,8 +135,10 @@ pub(crate) enum Job {
         layout: bm_core::Layout,
         character: String,
         voice: String,
-        /// Exact sentence wanted (the shown line). Empty means triage.
+        /// Exact sentence wanted; empty means any rendered segment.
         text: String,
+        /// Sentence to skip when picking any rendered segment.
+        skip: String,
     },
     /// Synthesize one line on this machine: the disconnected form of
     PreviewLocal {
@@ -476,9 +478,10 @@ impl Job {
     pub(crate) fn fallback_done(&self) -> DoneKind {
         let req = match self.bare() {
             Job::Op { req, .. } => req.clone(),
-            Job::Segment { voice, .. } => OpRequest {
+            Job::Segment { voice, skip, .. } => OpRequest {
                 op: Op::Segment,
                 voice: Some(voice.clone()),
+                skip_text: (!skip.is_empty()).then(|| skip.clone()),
                 ..Default::default()
             },
             Job::PreviewLocal { voice, .. } => OpRequest {

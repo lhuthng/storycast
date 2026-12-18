@@ -1,14 +1,17 @@
 use super::*;
 
+
+mod models;
+
 // --- auditioning --------------------------------------------------------
 
 #[tokio::test]
-async fn current_word_tests_the_current_voice_on_the_shown_line() {
+async fn current_word_plays_any_segment_on_the_current_voice() {
     let http = reqwest::Client::new();
     let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
     let mut app = audition_app();
 
-    // `:current`: the current voice on the shown line, from cache only. The
+    // `:current`: any rendered segment on the current voice, not a named line.
     do_command(&mut app, Command::AuditionCurrent, &http, &job_tx);
     let req = last_op(&mut job_rx).expect(":current must dispatch a segment fetch");
     assert_eq!(req.op, Op::Segment);
@@ -18,10 +21,8 @@ async fn current_word_tests_the_current_voice_on_the_shown_line() {
         "the current voice, not the pointed one"
     );
     assert_eq!(req.character.as_deref(), Some("Narrator"));
-    let text = req
-        .text
-        .clone()
-        .expect(":current always names the shown line");
+    assert!(req.text.is_none(), ":current asks for any rendered segment");
+    assert!(req.skip_text.is_none(), "nothing to skip on t");
     assert_eq!(
         app.audition.as_deref(),
         Some("Đức Trí"),
@@ -30,11 +31,7 @@ async fn current_word_tests_the_current_voice_on_the_shown_line() {
     match &app.screen {
         Screen::Pick(p) => {
             assert_eq!(p.filter, "adam", ":current must not touch the filter");
-            assert_eq!(
-                p.line.as_ref().map(|l| l.text.clone()),
-                Some(text.clone()),
-                "the shown line is held before the audio arrives"
-            );
+            assert!(p.line.is_none(), "no line is picked before the answer");
         }
         other => panic!(":current must not assign, got {other:?}"),
     }
@@ -95,7 +92,7 @@ async fn current_word_tests_the_current_voice_on_the_shown_line() {
 }
 
 #[tokio::test]
-async fn another_word_rerolls_a_new_line_on_the_speakers_own_voice() {
+async fn another_word_plays_another_segment_on_the_speakers_own_voice() {
     let http = reqwest::Client::new();
     let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
     let mut app = audition_app();
@@ -108,32 +105,27 @@ async fn another_word_rerolls_a_new_line_on_the_speakers_own_voice() {
         Some("Adam"),
         "the pointed voice"
     );
+    let held = candidate.text.clone().expect("a line is held");
     finish_audition(&mut app, "Adam");
 
-    // `:another` / `^T`: a fresh line on the speaker's **own** voice — the
-    // incumbent reading beside the candidate, not the candidate taking a second
-    // line. Narrator is cast to Đức Trí; Adam is only the voice under the cursor.
+    // `:another` / `^T`: another rendered segment on the speaker's own voice,
+    // skipping the held one. It never asks the sidecar for a fresh audition.
     do_command(&mut app, Command::AuditionAnother, &http, &job_tx);
     let reroll = last_op(&mut job_rx).expect(":another must dispatch");
-    assert_eq!(reroll.op, Op::PreviewVoice);
+    assert_eq!(reroll.op, Op::Segment);
     assert_eq!(
         reroll.voice.as_deref(),
         Some("Đức Trí"),
         "the speaker's own voice, never the pointed candidate"
     );
     assert_eq!(reroll.character.as_deref(), Some("Narrator"));
-    let text = reroll.text.clone().expect("a line is always sent");
-    assert!(!text.is_empty(), "a reroll still names a line");
-    let index = app.lines.as_ref().expect("fixture has lines")["Narrator"].clone();
-    assert!(
-        index.contains(&text),
-        "rerolled from Narrator's lines: {text:?}"
-    );
+    assert!(reroll.text.is_none(), "another segment, not a new line");
+    assert_eq!(reroll.skip_text.as_deref(), Some(held.as_str()));
 }
 
 /// The key itself: `^T` in the picker, where the cursor sits on a candidate.
 #[tokio::test]
-async fn ctrl_t_rerolls_on_the_speakers_own_voice_not_the_pointed_one() {
+async fn ctrl_t_plays_another_segment_on_the_speakers_own_voice_not_the_pointed_one() {
     let http = reqwest::Client::new();
     let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
     // Cursor on Adam (the filter reads "adam"), Narrator cast to Đức Trí.
@@ -146,18 +138,16 @@ async fn ctrl_t_rerolls_on_the_speakers_own_voice_not_the_pointed_one() {
         &job_tx,
     )
     .await;
-    let req = last_op(&mut job_rx).expect("^T dispatches a render");
-    assert_eq!(req.op, Op::PreviewVoice);
+    let req = last_op(&mut job_rx).expect("^T dispatches a segment fetch");
+    assert_eq!(req.op, Op::Segment);
     assert_eq!(
         req.voice.as_deref(),
         Some("Đức Trí"),
         "the original voice, never the one under the cursor"
     );
     assert_eq!(req.character.as_deref(), Some("Narrator"));
-    assert!(
-        req.text.as_deref().is_some_and(|t| !t.is_empty()),
-        "and it picked another line to say it on"
-    );
+    assert!(req.text.is_none(), "it plays a rendered segment, not a new line");
+    assert!(req.skip_text.is_none(), "nothing held yet to skip");
 }
 
 /// The whole point of the short cache: the same `T` again on the same voice
@@ -467,7 +457,7 @@ async fn the_cast_overview_auditions_the_highlighted_speakers_own_voice() {
 }
 
 #[tokio::test]
-async fn current_word_in_the_cast_overview_tests_the_current_voice_on_the_shown_line() {
+async fn current_word_in_the_cast_overview_plays_any_segment_on_the_current_voice() {
     let http = reqwest::Client::new();
     let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
     let mut app = App::new("http://127.0.0.1:8901");
@@ -488,10 +478,8 @@ async fn current_word_in_the_cast_overview_tests_the_current_voice_on_the_shown_
         "the speaker's own voice"
     );
     assert_eq!(req.character.as_deref(), Some("Narrator"));
-    assert!(
-        req.text.as_deref().is_some_and(|t| !t.is_empty()),
-        ":current always names the shown line"
-    );
+    assert!(req.text.is_none(), ":current asks for any rendered segment");
+    assert!(req.skip_text.is_none());
 }
 
 #[tokio::test]
@@ -718,12 +706,12 @@ async fn the_picker_shows_the_incumbent_the_held_line_and_the_keys() {
         "the held line must be shown:\n{text}"
     );
     assert!(
-        text.contains("T candidate"),
+        text.contains("T pointed voice"),
         "the keys must be advertised:\n{text}"
     );
     assert!(
-        text.contains("^T another line"),
-        "the reroll must be advertised:\n{text}"
+        text.contains("^T another segment"),
+        "another segment must be advertised:\n{text}"
     );
 }
 
@@ -749,180 +737,3 @@ async fn the_cast_overview_shows_the_line_it_will_audition() {
     );
 }
 
-#[tokio::test]
-async fn a_missing_model_offers_a_yes_no_download_and_dispatches_it() {
-    let http = reqwest::Client::new();
-    let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
-    let mut app = audition_app();
-    let dir = std::env::temp_dir().join(format!("bmaud-model-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let layout = bm_core::Layout {
-        engine: "vieneu".into(),
-        ..bm_core::Layout::new(&dir)
-    };
-    layout.ensure().unwrap();
-    std::fs::create_dir_all(layout.settings().parent().unwrap()).unwrap();
-    std::fs::write(
-        layout.settings(),
-        serde_json::json!({
-            "engine": "vieneu",
-            "models_release": "https://presets.example.com"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    app.layout = layout;
-
-    let seg_key = op_key(&OpRequest {
-        op: Op::PreviewVoice,
-        ..Default::default()
-    });
-    app.audition = Some("Adam".into());
-    app.inflight.push(seg_key.clone());
-    app.apply(Ev::Done(DoneKind::Op {
-        op: Op::PreviewVoice,
-        key: seg_key,
-        ok: false,
-        voice: Some("Adam".into()),
-        audio_b64: None,
-        line_speaker: None,
-        line_text: None,
-    }));
-
-    assert!(
-        app.audition.is_none(),
-        "the failed render releases the slot"
-    );
-    let confirm = match &app.screen {
-        Screen::Confirm(c) => c.clone(),
-        other => panic!("expected a yes/no download prompt, got {other:?}"),
-    };
-    assert!(matches!(confirm.action, ConfirmAction::DownloadModels));
-    let body = confirm.body.join(" ");
-    assert!(body.contains("not installed"), "{body}");
-    assert!(body.contains("https://presets.example.com"), "{body}");
-    assert!(body.contains("Enter / y"), "{body}");
-    assert!(app.status.text.contains("download it?"), "{:?}", app.status);
-
-    // Yes returns to the picker and dispatches the local download job.
-    handle_key(&mut app, key(KeyCode::Char('y')), &http, &job_tx).await;
-    assert!(
-        matches!(app.screen, Screen::Pick(_)),
-        "accepting must keep the picker so T works after the download: {:?}",
-        app.screen
-    );
-    match job_rx
-        .try_recv()
-        .expect("yes dispatches a download job")
-        .into_bare()
-    {
-        Job::DownloadModels { .. } => {}
-        other => panic!("expected DownloadModels, got {other:?}"),
-    }
-    assert!(app.status.text.contains("downloading"), "{:?}", app.status);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_missing_model_without_a_release_says_how_to_configure_one() {
-    let mut app = audition_app();
-    let dir = std::env::temp_dir().join(format!("bmaud-norelease-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let layout = bm_core::Layout {
-        engine: "vieneu".into(),
-        ..bm_core::Layout::new(&dir)
-    };
-    layout.ensure().unwrap();
-    app.layout = layout;
-    let key = op_key(&OpRequest {
-        op: Op::PreviewVoice,
-        ..Default::default()
-    });
-    app.audition = Some("Adam".into());
-    app.apply(Ev::Done(DoneKind::Op {
-        op: Op::PreviewVoice,
-        key: key.clone(),
-        ok: false,
-        voice: Some("Adam".into()),
-        audio_b64: None,
-        line_speaker: None,
-        line_text: None,
-    }));
-    assert!(
-        matches!(app.screen, Screen::Pick(_)),
-        "without a release there is nothing to download from: {:?}",
-        app.screen
-    );
-    assert!(app.status.text.contains(":release"), "{:?}", app.status);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn tasks_filter_accepts_j_and_k_instead_of_moving() {
-    let http = reqwest::Client::new();
-    let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
-    let mut app = tasks_app();
-    app.screen = Screen::Tasks(TasksView::new());
-    handle_key(&mut app, key(KeyCode::Char('j')), &http, &job_tx).await;
-    match &app.screen {
-        Screen::Tasks(v) => {
-            assert_eq!(v.filter, "j");
-            assert_eq!(v.cursor, 0, "typing resets the cursor, it never moves it");
-        }
-        other => panic!("typing must filter, got {other:?}"),
-    }
-    handle_key(&mut app, key(KeyCode::Char('k')), &http, &job_tx).await;
-    match &app.screen {
-        Screen::Tasks(v) => assert_eq!(v.filter, "jk"),
-        other => panic!("typing must filter, got {other:?}"),
-    }
-    assert!(
-        job_rx.try_recv().is_err(),
-        "a filter keystroke must not dispatch"
-    );
-}
-
-#[tokio::test]
-async fn a_blocked_model_holds_audition_before_dispatch() {
-    let http = reqwest::Client::new();
-    let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
-    let mut app = audition_app();
-    app.model = Some(bm_proto::ModelStatus::new(
-        "pocket",
-        bm_proto::ModelState::NeedsLogin,
-    ));
-    handle_key(&mut app, key(KeyCode::Char('T')), &http, &job_tx).await;
-    assert!(
-        job_rx.try_recv().is_err(),
-        "the preview op must not be dispatched"
-    );
-    assert!(app.audition.is_none());
-    assert!(
-        app.status.text.contains("Hugging Face login"),
-        "say why: {:?}",
-        app.status
-    );
-}
-
-#[tokio::test]
-async fn a_local_missing_model_holds_audition_and_names_release() {
-    let http = reqwest::Client::new();
-    let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
-    let mut app = audition_app();
-    let dir = std::env::temp_dir().join(format!("bmaud-held-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let layout = bm_core::Layout {
-        engine: "vieneu".into(),
-        ..bm_core::Layout::new(&dir)
-    };
-    layout.ensure().unwrap();
-    app.layout = layout;
-    handle_key(&mut app, key(KeyCode::Char('T')), &http, &job_tx).await;
-    assert!(
-        job_rx.try_recv().is_err(),
-        "a missing local model blocks before dispatch"
-    );
-    assert!(app.audition.is_none());
-    assert!(app.status.text.contains(":release"), "{:?}", app.status);
-    let _ = std::fs::remove_dir_all(&dir);
-}

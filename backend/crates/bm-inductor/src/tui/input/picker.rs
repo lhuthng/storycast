@@ -38,7 +38,7 @@ pub(crate) async fn key_picker(
                 p.filter_focus = false;
                 app.set_status(
                     Level::Info,
-                    "audition keys — t current · T candidate · ^T another (own voice)",
+                    "audition keys — t segment · T pointed voice · ^T another segment",
                 );
                 app.screen = Screen::Pick(p);
             }
@@ -133,7 +133,7 @@ pub(crate) async fn key_picker(
                 }
             }
         }
-        // `t`: the current voice on the shown line, from cache only — what
+        // `t`: a rendered segment on the current voice, cached or synthesized.
         KeyCode::Char('t') if p.stage == PickStage::Voice && !p.filter_focus && !ctrl && !alt => {
             pick_current(app, job_tx, http, &mut p);
             app.screen = Screen::Pick(p);
@@ -218,7 +218,7 @@ pub(crate) async fn key_picker(
                 'r' => {
                     app.load_roster(job_tx, http);
                 }
-                // `^T`: another line on the speaker's own voice — the reference,
+                // `^T`: another rendered segment on the speaker's own voice.
                 't' | 'T' if p.stage == PickStage::Voice && !p.filter_focus => {
                     pick_pointed(app, job_tx, http, &mut p, true);
                 }

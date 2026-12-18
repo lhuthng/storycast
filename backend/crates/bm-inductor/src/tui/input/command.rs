@@ -221,9 +221,9 @@ pub(crate) static WORDS: &[Word] = &[
     Word { key: None, names: &["run"], desc: None, cmd: Command::Key(KeyCode::Char('R')) },
     Word { key: None, names: &["newest"], desc: None, cmd: Command::Key(KeyCode::Char('G')) },
     Word { key: None, names: &["help"], desc: None, cmd: Command::Key(KeyCode::Char('?')) },
-    Word { key: None, names: &["current", "cur"], desc: Some("play the held line with the current voice, from cache only"), cmd: Command::AuditionCurrent },
-    Word { key: None, names: &["try", "test"], desc: Some("render the held line with the pointed voice"), cmd: Command::AuditionTry },
-    Word { key: None, names: &["another", "change", "next"], desc: Some("render another line with the speaker's own voice"), cmd: Command::AuditionAnother },
+    Word { key: None, names: &["current", "cur"], desc: Some("play a rendered segment with the current voice"), cmd: Command::AuditionCurrent },
+    Word { key: None, names: &["try", "test"], desc: Some("play the held line with the pointed voice"), cmd: Command::AuditionTry },
+    Word { key: None, names: &["another", "change", "next"], desc: Some("play another rendered segment with the speaker's own voice"), cmd: Command::AuditionAnother },
 ];
 
 /// `:` command line → the command. A single character is a command key

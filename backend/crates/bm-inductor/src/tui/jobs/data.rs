@@ -186,14 +186,14 @@ pub(crate) async fn job_load_sounds(
     let _ = tx.send(Ev::Done(DoneKind::Other));
 }
 
-/// Serve one already-rendered segment without an inductor: the same lookup,
-/// or synthesize the shown line locally for ear proof when its take is missing.
+/// Serve a rendered segment without an inductor, or synthesize one locally.
 pub(crate) async fn job_segment(
     tx: tokio::sync::mpsc::UnboundedSender<Ev>,
     layout: bm_core::Layout,
     character: String,
     voice: String,
     text: String,
+    skip: String,
 ) {
     let key = op_key(&OpRequest {
         op: Op::Segment,
@@ -223,14 +223,23 @@ pub(crate) async fn job_segment(
             })();
             return made;
         }
-        if cands.is_empty() {
-            let mut msg = bm_core::assemble::segment_miss(&layout, &character, &voice_job, false);
-            msg.push_str("; connect (:B) to synthesize instead");
-            return Err(msg);
+        let skip = Some(skip.trim()).filter(|s| !s.is_empty());
+        if let Some(pick) = bm_core::assemble::pick_rendered_excluding(&cands, &character, skip) {
+            return serve_local_segment(pick).map(|(s, t, b, n)| (s, t, b, n, false));
         }
-        let pick = bm_core::assemble::pick_rendered(&cands, &character)
-            .expect("a non-empty pool always picks");
-        serve_local_segment(pick).map(|(s, t, b, n)| (s, t, b, n, false))
+        if let Some(line) = bm_core::assemble::script_line_for(&layout, &character, skip) {
+            let bytes = super::local_tts::synth(&layout, &voice_job, &line)?;
+            return Ok((
+                character.clone(),
+                line,
+                B64.encode(&bytes),
+                bytes.len(),
+                true,
+            ));
+        }
+        let mut msg = bm_core::assemble::segment_miss(&layout, &character, &voice_job, false);
+        msg.push_str("; connect (:B) to synthesize instead");
+        Err(msg)
     })
     .await;
     let note = if cache.audio_is_holding() {

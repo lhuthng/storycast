@@ -509,6 +509,7 @@ async fn an_unrendered_held_line_is_never_replaced_by_another_of_hers() {
         "Narrator".into(),
         "Đức Trí".into(),
         "a line never rendered anywhere".into(),
+        String::new(),
     )
     .await;
     let mut done: Option<DoneKind> = None;
@@ -552,6 +553,7 @@ async fn current_word_while_disconnected_reads_the_local_cache() {
             character,
             voice,
             text,
+            skip,
             ..
         } => {
             assert_eq!(character, "Narrator");
@@ -559,7 +561,8 @@ async fn current_word_while_disconnected_reads_the_local_cache() {
                 voice, "Đức Trí",
                 ":current tests the current voice, never the pointed one"
             );
-            assert!(!text.is_empty(), ":current always names the shown line");
+            assert!(text.is_empty(), ":current asks for any rendered segment");
+            assert!(skip.is_empty(), "nothing to skip on t");
         }
         other => panic!("offline :current must be a Segment job, got {other:?}"),
     }
@@ -573,6 +576,7 @@ async fn current_word_while_disconnected_reads_the_local_cache() {
         "Narrator".into(),
         "Đức Trí".into(),
         "Nar nói.".into(),
+        String::new(),
     )
     .await;
     let mut done: Option<DoneKind> = None;

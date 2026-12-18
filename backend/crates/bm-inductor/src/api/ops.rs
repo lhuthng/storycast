@@ -153,7 +153,17 @@ pub(crate) async fn op(State(st): State<Shared>, Json(req): Json<OpRequest>) -> 
             };
             let character = req.character.clone().unwrap_or_default();
             let voice = req.voice.clone().unwrap_or_default();
-            Json(op_segment(&layout, &engine, &character, &voice, req.text.as_deref()).await)
+            Json(
+                op_segment(
+                    &layout,
+                    &engine,
+                    &character,
+                    &voice,
+                    req.text.as_deref(),
+                    req.skip_text.as_deref(),
+                )
+                .await,
+            )
         }
         bm_proto::Op::Eta => {
             let inner = st.lock().await;

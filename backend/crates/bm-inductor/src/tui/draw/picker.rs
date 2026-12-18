@@ -148,7 +148,7 @@ pub(crate) fn draw_picker(f: &mut ratatui::Frame, app: &mut App, picker: &Picker
             let held = match &picker.line {
                 Some(l) => format!("“{}”", bm_core::util::head_chars(&l.text, 56)),
                 None if app.lines.is_none() => "reading scripts…".to_string(),
-                None => "not picked yet — :try".to_string(),
+                None => "not picked yet — t or :try".to_string(),
             };
             Line::from(vec![
                 Span::styled("current: ", Style::default().fg(Color::DarkGray)),
@@ -341,7 +341,7 @@ pub(crate) fn draw_picker(f: &mut ratatui::Frame, app: &mut App, picker: &Picker
         ],
         PickStage::Voice if !picker.filter_focus => vec![
             Line::from(Span::styled(
-                "t incumbent · T candidate · ^T another line (own voice) — none of these assign",
+                "t segment · T pointed voice · ^T another segment — none of these assign",
                 Style::default().fg(Color::DarkGray),
             )),
             Line::from(Span::styled(

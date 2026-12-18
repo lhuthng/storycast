@@ -263,14 +263,14 @@ pub(crate) fn audio_result(voice: &str, what: &str, bytes: &[u8]) -> OpResult {
     ))
 }
 
-/// Serve one already-rendered segment for a voice, or render the exact line
-/// for ear proof when its take is not cached yet.
+/// Serve a rendered segment for a voice, or synthesize when none fits.
 pub(crate) async fn op_segment(
     layout: &bm_core::Layout,
     engine: &str,
     character: &str,
     voice: &str,
     text: Option<&str>,
+    skip: Option<&str>,
 ) -> OpResult {
     let voice = voice.trim();
     if voice.is_empty() {
@@ -280,33 +280,44 @@ pub(crate) async fn op_segment(
     let _ = tokio::task::spawn_blocking(move || synced.sync_holding()).await;
     let note = cache_note(layout);
     let cands = bm_core::assemble::rendered_segments(layout, engine, voice);
-    // A named line is either served from cache or synthesized as-is: playing a
-    // different sentence would make the A/B compare two lines, not two voices.
+    // An exact line is either served from cache or synthesized as-is.
     if let Some(want) = text.map(str::trim).filter(|t| !t.is_empty()) {
         if let Some(pick) = bm_core::assemble::pick_exact(&cands, character, want) {
             return serve_segment(pick, note);
         }
-        let mut res = op_preview_voice(layout, voice, Some(want)).await;
-        if res.ok {
-            res.line_speaker = (!character.trim().is_empty()).then(|| character.to_string());
-            res.line_text = Some(want.to_string());
-            res.message = format!(
-                "“{}” was not rendered yet — synthesized for ear proof ({}){}",
-                bm_core::util::head_chars(want, 40),
-                res.message,
-                note
-            );
-        }
-        return res;
+        return synth_line(layout, voice, character, want, note).await;
     }
-    if cands.is_empty() {
-        let mut msg = bm_core::assemble::segment_miss(layout, character, voice, false);
-        msg.push_str(note);
-        return OpResult::fail(msg);
+    let skip = skip.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(pick) = bm_core::assemble::pick_rendered_excluding(&cands, character, skip) {
+        return serve_segment(pick, note);
     }
-    let pick =
-        bm_core::assemble::pick_rendered(&cands, character).expect("a non-empty pool always picks");
-    serve_segment(pick, note)
+    if let Some(line) = bm_core::assemble::script_line_for(layout, character, skip) {
+        return synth_line(layout, voice, character, &line, note).await;
+    }
+    let mut msg = bm_core::assemble::segment_miss(layout, character, voice, false);
+    msg.push_str(note);
+    OpResult::fail(msg)
+}
+
+async fn synth_line(
+    layout: &bm_core::Layout,
+    voice: &str,
+    character: &str,
+    line: &str,
+    note: &str,
+) -> OpResult {
+    let mut res = op_preview_voice(layout, voice, Some(line)).await;
+    if res.ok {
+        res.line_speaker = (!character.trim().is_empty()).then(|| character.to_string());
+        res.line_text = Some(line.to_string());
+        res.message = format!(
+            "“{}” was not rendered yet — synthesized for ear proof ({}){}",
+            bm_core::util::head_chars(line, 40),
+            res.message,
+            note
+        );
+    }
+    res
 }
 
 fn cache_note(layout: &bm_core::Layout) -> &'static str {

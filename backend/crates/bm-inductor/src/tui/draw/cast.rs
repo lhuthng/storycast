@@ -281,7 +281,7 @@ pub(crate) fn draw_cast(f: &mut ratatui::Frame, app: &mut App, view: &CastView) 
     } else {
         vec![
             Line::from(Span::styled(
-                "t cached test · T this line · ^T another line — each assigns nothing",
+                "t segment · T this line · ^T another segment — each assigns nothing",
                 Style::default().fg(Color::DarkGray),
             )),
             Line::from(Span::styled(

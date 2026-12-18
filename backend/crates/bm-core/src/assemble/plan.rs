@@ -492,6 +492,49 @@ pub fn pick_exact<'a>(
     Some(hits[0])
 }
 
+/// A script line for `character` suitable for a first render, skipping `skip`.
+pub fn script_line_for(layout: &Layout, character: &str, skip: Option<&str>) -> Option<String> {
+    let character = character.trim();
+    if character.is_empty() {
+        return None;
+    }
+    let skip = skip
+        .map(|s| crate::util::fold(s.trim()))
+        .filter(|s| !s.is_empty());
+    let mut fallback: Option<String> = None;
+    for path in layout.scripts() {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(segments) = doc.get("segments").and_then(|s| s.as_array()) else {
+            continue;
+        };
+        for seg in segments {
+            let speaker = seg.get("speaker").and_then(|v| v.as_str()).unwrap_or("");
+            if speaker.trim() != character {
+                continue;
+            }
+            let line = seg_text(seg).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if skip.as_deref() == Some(crate::util::fold(line).as_str()) {
+                continue;
+            }
+            if (40..=160).contains(&line.chars().count()) {
+                return Some(line.to_string());
+            }
+            if fallback.is_none() {
+                fallback = Some(line.to_string());
+            }
+        }
+    }
+    fallback
+}
+
 /// Miss explanation for a voice with no local renders: lines here with no
 pub fn segment_miss(layout: &Layout, character: &str, voice: &str, exact: bool) -> String {
     if exact {
@@ -685,18 +728,40 @@ pub fn pick_rendered<'a>(
     cands: &'a [RenderedSegment],
     character: &str,
 ) -> Option<&'a RenderedSegment> {
-    if cands.is_empty() {
+    pick_from(cands.iter(), character)
+}
+
+/// Like `pick_rendered`, but never a take whose sentence folds to `skip`.
+pub fn pick_rendered_excluding<'a>(
+    cands: &'a [RenderedSegment],
+    character: &str,
+    skip: Option<&str>,
+) -> Option<&'a RenderedSegment> {
+    let skip = skip
+        .map(|s| crate::util::fold(s.trim()))
+        .filter(|s| !s.is_empty());
+    pick_from(
+        cands
+            .iter()
+            .filter(|c| skip.as_deref() != Some(crate::util::fold(c.text.trim()).as_str())),
+        character,
+    )
+}
+
+fn pick_from<'a>(
+    cands: impl Iterator<Item = &'a RenderedSegment>,
+    character: &str,
+) -> Option<&'a RenderedSegment> {
+    let all: Vec<&RenderedSegment> = cands.collect();
+    if all.is_empty() {
         return None;
     }
-    let own: Vec<&RenderedSegment> = cands
+    let own: Vec<&RenderedSegment> = all
         .iter()
+        .copied()
         .filter(|c| !character.is_empty() && c.speaker == character)
         .collect();
-    let pool: Vec<&RenderedSegment> = if own.is_empty() {
-        cands.iter().collect()
-    } else {
-        own
-    };
+    let pool: Vec<&RenderedSegment> = if own.is_empty() { all } else { own };
     static CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

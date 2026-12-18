@@ -27,7 +27,7 @@ pub(crate) async fn key_cast(
                 v.filter_focus = false;
                 app.set_status(
                     Level::Info,
-                    "audition keys — t current · T line · ^T another",
+                    "audition keys — t segment · T pointed voice · ^T another segment",
                 );
             } else {
                 app.screen = Screen::Normal;
@@ -80,7 +80,7 @@ pub(crate) async fn key_cast(
                 None => app.set_status(Level::Warn, "no speaker under the cursor"),
             }
         }
-        // `t`: the speaker's current voice on the shown line, from cache
+        // `t`: a rendered segment on the speaker's current voice.
         KeyCode::Char('t') if !v.filter_focus && !ctrl && !alt => {
             cast_current(app, job_tx, http, &mut v);
             app.screen = Screen::Cast(v);
@@ -155,7 +155,7 @@ pub(crate) async fn key_cast(
                     "filter focused — every letter types · Esc back to audition keys",
                 );
             } else if (c == 't' || c == 'T') && !v.filter_focus {
-                // `^T`: another line, same voice. Audition focus only.
+                // `^T`: another rendered segment, same voice. Audition focus only.
                 cast_pointed(app, job_tx, http, &mut v, true);
             }
             app.screen = Screen::Cast(v);

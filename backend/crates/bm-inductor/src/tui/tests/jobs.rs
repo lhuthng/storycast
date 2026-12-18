@@ -369,6 +369,7 @@ fn resources_name_what_a_job_actually_touches() {
             character: "Vũ".into(),
             voice: "adam".into(),
             text: "Xin chào.".into(),
+            skip: String::new(),
         }
         .resources(),
         vec![Res::Command]

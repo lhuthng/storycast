@@ -10,9 +10,9 @@ pub use self::cues::{cues_path, write as write_cues, Cue, Cues, CUES_VERSION};
 pub use self::mood::{mood_palette, Delivery, Mood};
 pub use self::plan::{
     character_has_lines, drop_headline, expected_wavs, is_headline, pick_exact, pick_rendered,
-    plan_render, rendered_segments, segment_miss, segments_complete, title_speech,
-    title_speech_for_script, Planned, RenderUnit, RenderedSegment, Run, TitleSpeech,
-    MAX_SEGMENT_BYTES,
+    pick_rendered_excluding, plan_render, rendered_segments, script_line_for, segment_miss,
+    segments_complete, title_speech, title_speech_for_script, Planned, RenderUnit,
+    RenderedSegment, Run, TitleSpeech, MAX_SEGMENT_BYTES,
 };
 pub use self::renderplan::{
     reconcile, reconcile_with, take_file, take_key, PlanUpdate, RenderPlan, Take, TakeQuality,
