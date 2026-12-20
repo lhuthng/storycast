@@ -1,4 +1,5 @@
-use serde_json::Value;
+use bm_kernel::{Book, ChapterId, CrawlResult, Node, NodeId, NodeKind, StepId, Unit, Workspace};
+use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -101,4 +102,167 @@ fn a_workspace_goes_from_new_to_status_to_settings() {
 
     let out = bm(root.path(), &["status", "nothing"]);
     assert!(!out.status.success());
+}
+
+/// A root with the core origin and a workspace named `mybook`.
+fn box_with_core() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let core = root.path().join("origins").join("core");
+    std::fs::create_dir_all(&core).unwrap();
+    std::fs::write(
+        core.join("manifest.lua"),
+        "return { name = \"core\", version = \"1.0.0\", functions = {} }\n",
+    )
+    .unwrap();
+    bm(root.path(), &["ws", "new", "mybook"]);
+    root
+}
+
+/// Puts a chapter in the book the way `crawl.extract` will.
+fn seed(root: &Path, url: &str, title: &str, text: &str) {
+    let mut ws = Workspace::open(root, "mybook").unwrap();
+    let id = ChapterId::from_url(url);
+    let mut book: Book = ws.get(&Unit::Book, None).unwrap().unwrap();
+    let ordinal = book.chapters().len() as u32 + 1;
+    book.tree.push(Node {
+        id: NodeId::Chapter { id },
+        kind: NodeKind::Chapter,
+        ordinal,
+        title: title.to_owned(),
+        url: Some(url.to_owned()),
+        chapter: None,
+        children: Vec::new(),
+    });
+    ws.put(&Unit::Book, &book).unwrap();
+    ws.seed(
+        StepId::CrawlExtract,
+        &Unit::Chapter { id },
+        &CrawlResult {
+            chapter: id,
+            url: url.to_owned(),
+            title: title.to_owned(),
+            text: text.to_owned(),
+            language: "en".to_owned(),
+        },
+    )
+    .unwrap();
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn a_run_cleans_the_book_and_says_so_in_its_exit_code() {
+    let root = box_with_core();
+    let origins = root.path().join("origins");
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bm"));
+        command
+            .args(args)
+            .arg("--origins")
+            .arg(&origins)
+            .arg("--root")
+            .arg(root.path());
+        command.output().unwrap()
+    };
+
+    // An empty book plans nothing and runs nothing.
+    let out = run(&["run", "mybook", "--plan"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let plan = json(&out);
+    assert_eq!(plan["class"], json!("run"));
+    assert_eq!(plan["dry_run"], json!(true));
+    assert_eq!(plan["summary"], json!("0 chapters, 0 jobs: no jobs"));
+    assert_eq!(plan["output"]["jobs"], json!([]));
+    let out = run(&["run", "mybook"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json(&out)["summary"], json!("0 chapters: 0 ran, 0 failed"));
+
+    // Two chapters; the gate refuses the second.
+    seed(root.path(), "https://e.com/1", "One", "One. . .");
+    seed(root.path(), "https://e.com/2", "Two", "Two.");
+    let functions = root
+        .path()
+        .join("workspaces")
+        .join("mybook")
+        .join("functions");
+    std::fs::write(
+        functions.join("gate.lua"),
+        r#"return { point = "crawl.clean.gate", gate = function(ctx, output)
+  if output.title == "Two" then return { action = "exit", code = "bad_title", why = "Two is not a title" } end
+  return { action = "next" }
+end }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        functions.join("manifest.lua"),
+        "return { name = \"mybook\", functions = { \"functions/gate.lua\" } }\n",
+    )
+    .unwrap();
+
+    let out = run(&["run", "mybook", "--plan", "--until", "crawl.clean"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let plan = json(&out);
+    assert_eq!(
+        plan["summary"],
+        json!("2 chapters, 6 jobs: 2 missing, 4 unavailable")
+    );
+    assert_eq!(plan["output"]["jobs"][0]["state"], json!("missing"));
+    assert_eq!(plan["output"]["jobs"].as_array().unwrap().len(), 2);
+
+    let out = run(&["fn", "ls", "mybook"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let listed = json(&out);
+    assert_eq!(
+        listed["output"]["origins"],
+        json!([{ "kind": "core", "name": "core" }, { "kind": "workspace", "name": "mybook" }])
+    );
+    assert_eq!(
+        listed["output"]["functions"],
+        json!([{ "id": "workspace:mybook/gate", "step": "crawl.clean", "hooks": ["gate"], "scope": "chapter" }])
+    );
+    let out = run(&["fn", "chain", "mybook", "crawl.clean.gate"]);
+    assert_eq!(
+        json(&out)["output"]["chain"][0]["id"],
+        json!("workspace:mybook/gate")
+    );
+
+    let out = run(&["run", "mybook"]);
+    assert_eq!(out.status.code(), Some(1), "a failed chapter fails the run");
+    let went = json(&out);
+    assert_eq!(went["summary"], json!("2 chapters: 1 ran, 1 failed"));
+    assert_eq!(went["output"]["failed"][0]["code"], json!("bad_title"));
+
+    let out = run(&["show", "mybook", "1", "SourceText"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json(&out)["output"]["paragraphs"], json!(["One…"]));
+    let out = run(&["show", "mybook", "2", "SourceText"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("no SourceText for chapter 2"));
+
+    // What does not load names what to fix.
+    let out = Command::new(env!("CARGO_BIN_EXE_bm"))
+        .args(["run", "mybook", "--plan"])
+        .arg("--origins")
+        .arg(root.path().join("nowhere"))
+        .arg("--root")
+        .arg(root.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no core manifest at"),
+        "{}",
+        stderr(&out)
+    );
+    let out = run(&["fn", "chain", "mybook", "bogus"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("a point is written stage.step.hook"));
+    let out = run(&["run", "nothing", "--plan"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("no workspace at"));
+    let out = run(&["run", "mybook", "--plan", "--first", "9"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("no chapter"));
 }

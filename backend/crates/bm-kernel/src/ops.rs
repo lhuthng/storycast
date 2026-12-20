@@ -145,9 +145,8 @@ pub fn apply(root: &Path, op: &Op, dry_run: bool) -> Result<OpResult> {
         }
         Op::Read { query, args, .. } => read(&ws, query, args),
         Op::Edit { target, action, .. } => bail!("not built yet: edit {target:?} {action}"),
-        Op::Redo { .. } | Op::Run { .. } | Op::Stop { .. } => {
-            bail!("not built yet: no step can run in this slice")
-        }
+        Op::Redo { .. } | Op::Stop { .. } => bail!("not built yet: redo and stop"),
+        Op::Run { .. } => bail!("a run loads the functions first: apply it through the inductor"),
     }
 }
 
@@ -191,6 +190,26 @@ fn read(ws: &Workspace, query: &str, args: &Value) -> Result<OpResult> {
             ws.get::<Cast>(&Unit::Book, None)?
                 .context("the workspace has no Cast")?,
         )?,
+        "show" => {
+            let chapter = args
+                .get("chapter")
+                .and_then(Value::as_str)
+                .context("show needs args.chapter")?;
+            let contract = args
+                .get("contract")
+                .and_then(Value::as_str)
+                .context("show needs args.contract")?;
+            let record = ws
+                .ledger()
+                .current(
+                    contract,
+                    &Unit::Chapter {
+                        id: ws.chapter(chapter)?,
+                    },
+                )
+                .with_context(|| format!("no {contract} for chapter {chapter}"))?;
+            ws.store().get_json(&record.hash)?
+        }
         other => bail!("unknown read: {other}"),
     };
     Ok(OpResult {

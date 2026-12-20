@@ -27,6 +27,55 @@ macro_rules! contract {
 }
 pub(crate) use contract;
 
+/// Every contract, by name. The check macro is applied to the one that fits.
+macro_rules! named {
+    ($check:ident, $name:expr) => {
+        match $name {
+            "Book" => $check!(crate::book::Book),
+            "RawPage" => $check!(RawPage),
+            "CrawlResult" => $check!(CrawlResult),
+            "SourceText" => $check!(SourceText),
+            "TranslatedText" => $check!(TranslatedText),
+            "ChapterText" => $check!(ChapterText),
+            "Judgment" => $check!(Judgment),
+            "PreparedPart" => $check!(PreparedPart),
+            "Attribution" => $check!(Attribution),
+            "StagedPart" => $check!(StagedPart),
+            "SoundCues" => $check!(SoundCues),
+            "Script" => $check!(Script),
+            "TakeSpec" => $check!(TakeSpec),
+            "Take" => $check!(Take),
+            "SoundTake" => $check!(SoundTake),
+            "ChapterAudio" => $check!(ChapterAudio),
+            "CueSheet" => $check!(CueSheet),
+            "Cast" => $check!(Cast),
+            other => Err(format!("no contract is named {other:?}")),
+        }
+    };
+}
+
+/// Whether a value fits the contract of that name (spec §6).
+pub fn fits(name: &str, json: &Value) -> Result<(), String> {
+    macro_rules! fits {
+        ($ty:ty) => {
+            serde_json::from_value::<$ty>(json.clone())
+                .map(|_: $ty| ())
+                .map_err(|e| format!("not a {}: {e}", stringify!($ty)))
+        };
+    }
+    named!(fits, name)
+}
+
+/// The `[major, minor]` version of the contract of that name.
+pub fn version(name: &str) -> Result<[u8; 2], String> {
+    macro_rules! version {
+        ($ty:ty) => {
+            Ok([<$ty as Contract>::MAJOR, <$ty as Contract>::MINOR])
+        };
+    }
+    named!(version, name)
+}
+
 /// One fetched page; its bytes live in the store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {

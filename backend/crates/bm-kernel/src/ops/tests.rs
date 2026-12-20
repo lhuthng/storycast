@@ -161,13 +161,20 @@ fn what_is_not_built_yet_says_so() {
         from: StepId::DigestBible,
         units: vec![Unit::Book],
     });
-    not_built(Op::Run {
-        workspace: "mybook".to_owned(),
-        first: None,
-        last: None,
-        until: StepId::MergeMix,
-        mode: Mode::Go,
-    });
+    let err = apply(
+        root.path(),
+        &Op::Run {
+            workspace: "mybook".to_owned(),
+            first: None,
+            last: None,
+            until: StepId::MergeMix,
+            mode: Mode::Go,
+        },
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("through the inductor"), "{err}");
     not_built(Op::Stop {
         workspace: "mybook".to_owned(),
     });
@@ -187,6 +194,21 @@ fn what_is_not_built_yet_says_so() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("unknown read"), "{err}");
+    let err = apply(root.path(), &read("show", serde_json::json!({})), false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("show needs args.chapter"), "{err}");
+    let err = apply(
+        root.path(),
+        &read(
+            "show",
+            serde_json::json!({ "chapter": "1", "contract": "SourceText" }),
+        ),
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("no chapter \"1\""), "{err}");
     let err = apply(
         root.path(),
         &Op::Edit {

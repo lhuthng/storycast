@@ -1,0 +1,1 @@
+return { name = "core", version = "1.0.0", functions = {} }

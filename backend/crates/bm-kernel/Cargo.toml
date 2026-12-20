@@ -12,3 +12,4 @@ sha2 = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 tempfile = { workspace = true }
+mlua = { workspace = true }

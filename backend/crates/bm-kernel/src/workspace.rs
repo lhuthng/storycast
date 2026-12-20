@@ -5,8 +5,9 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::book::Book;
 use crate::contracts::Contract;
-use crate::ids::Unit;
+use crate::ids::{ChapterId, Unit};
 use crate::keys::{artifact_key, sha256};
 use crate::ledger::{ArtifactRecord, Ledger, LogKind, Status};
 use crate::ops::{Op, OpClass, Target};
@@ -68,6 +69,10 @@ impl Workspace {
 
     fn make(at: &Path, name: &str) -> Result<Workspace> {
         fs::create_dir_all(at.join("functions"))?;
+        fs::write(
+            at.join("functions").join("manifest.lua"),
+            format!("return {{ name = {name:?} }}\n"),
+        )?;
         let mut settings = Settings::defaults();
         settings.set("book.title", Value::String(name.to_owned()))?;
         let text = serde_json::to_string_pretty(&settings.to_json())?;
@@ -113,6 +118,11 @@ impl Workspace {
             ledger,
             store,
         })
+    }
+
+    /// The workspace's directory.
+    pub fn dir(&self) -> &Path {
+        &self.root
     }
 
     pub fn name(&self) -> &str {
@@ -176,11 +186,72 @@ impl Workspace {
             inputs: Vec::new(),
             attempt: 0,
             status: Status::Accepted,
+            implementation: None,
+            warnings: Vec::new(),
         };
         self.ledger.append(LogKind::Artifact {
             record: record.clone(),
         })?;
         Ok(record)
+    }
+
+    /// Stores an artifact as if `step` had written it, keyed on its content.
+    /// For tests and examples that stand in for a step this build cannot run.
+    pub fn seed<T: Contract>(
+        &mut self,
+        step: StepId,
+        unit: &Unit,
+        value: &T,
+    ) -> Result<ArtifactRecord> {
+        let json = serde_json::to_vec(value)?;
+        let hash = sha256(&json);
+        if let Some(record) = self.ledger.latest(T::NAME, unit, Some(step)) {
+            if record.hash == hash {
+                return Ok(record.clone());
+            }
+        }
+        self.store.put(BlobKind::Text, &json)?;
+        let record = ArtifactRecord {
+            contract: T::NAME.to_owned(),
+            version: [T::MAJOR, T::MINOR],
+            key: artifact_key(T::NAME, T::MAJOR, &[], hash, None),
+            hash,
+            unit: *unit,
+            step: Some(step),
+            inputs: Vec::new(),
+            attempt: 0,
+            status: Status::Accepted,
+            implementation: None,
+            warnings: Vec::new(),
+        };
+        self.ledger.append(LogKind::Artifact {
+            record: record.clone(),
+        })?;
+        Ok(record)
+    }
+
+    /// A chapter of the book by its id, or by its 1-based place in reading order.
+    pub fn chapter(&self, text: &str) -> Result<ChapterId> {
+        let book: Book = self
+            .get(&Unit::Book, None)?
+            .context("the workspace has no Book")?;
+        let by_place = if text.len() == 32 {
+            None
+        } else {
+            text.parse::<usize>().ok().filter(|n| *n >= 1)
+        };
+        let found = match by_place {
+            Some(place) => book.chapters().get(place - 1).copied(),
+            None => text.parse::<ChapterId>().ok(),
+        }
+        .filter(|id| book.chapters().contains(id));
+        found.with_context(|| {
+            format!(
+                "no chapter {text:?} in {}: the book has {}",
+                self.name(),
+                book.chapters().len()
+            )
+        })
     }
 }
 

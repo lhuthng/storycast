@@ -45,7 +45,7 @@ fn creating_a_workspace_writes_its_layout_and_first_events() {
         .iter()
         .map(|event| match &event.kind {
             LogKind::Artifact { record } => record.contract.as_str(),
-            LogKind::Op { .. } => unreachable!(),
+            _ => unreachable!(),
         })
         .collect();
     assert_eq!(names, ["Book", "Cast"]);
@@ -194,4 +194,89 @@ fn put_keys_an_artifact_on_its_content_and_writes_the_same_content_once() {
     assert_ne!(next.hash, record.hash);
     assert_eq!(ws.ledger().events().len(), before + 2);
     assert_eq!(ws.get::<Cast>(&chapter, None).unwrap().unwrap().version, 2);
+}
+
+#[test]
+fn seed_stores_an_artifact_as_a_step_wrote_it() {
+    let root = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(root.path(), "mybook").unwrap();
+    let chapter = ChapterId::from_url("https://e.com/1");
+    let unit = Unit::Chapter { id: chapter };
+    let result = crate::contracts::CrawlResult {
+        chapter,
+        url: "https://e.com/1".to_owned(),
+        title: "One".to_owned(),
+        text: "Text.".to_owned(),
+        language: "en".to_owned(),
+    };
+    let record = ws
+        .seed(crate::steps::StepId::CrawlExtract, &unit, &result)
+        .unwrap();
+    assert_eq!(record.step, Some(crate::steps::StepId::CrawlExtract));
+    assert_eq!(record.attempt, 0);
+    assert_eq!(record.status, Status::Accepted);
+    assert_eq!(
+        record.key,
+        artifact_key("CrawlResult", 1, &[], record.hash, None)
+    );
+    // The same content again writes nothing.
+    let events = ws.ledger().events().len();
+    assert_eq!(
+        ws.seed(crate::steps::StepId::CrawlExtract, &unit, &result)
+            .unwrap(),
+        record
+    );
+    assert_eq!(ws.ledger().events().len(), events);
+    let read: crate::contracts::CrawlResult = ws
+        .get(&unit, Some(crate::steps::StepId::CrawlExtract))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, result);
+}
+
+#[test]
+fn a_chapter_is_found_by_id_or_by_its_place() {
+    let root = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(root.path(), "mybook").unwrap();
+    let mut book: Book = ws.get(&Unit::Book, None).unwrap().unwrap();
+    let ids: Vec<ChapterId> = ["https://e.com/1", "https://e.com/2"]
+        .iter()
+        .map(|url| ChapterId::from_url(url))
+        .collect();
+    book.tree = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| crate::book::Node {
+            id: crate::book::NodeId::Chapter { id: *id },
+            kind: crate::book::NodeKind::Chapter,
+            ordinal: i as u32 + 1,
+            title: format!("Chapter {}", i + 1),
+            url: Some(format!("https://e.com/{}", i + 1)),
+            chapter: None,
+            children: Vec::new(),
+        })
+        .collect();
+    ws.put(&Unit::Book, &book).unwrap();
+    assert_eq!(ws.chapter("2").unwrap(), ids[1]);
+    assert_eq!(ws.chapter(&ids[0].to_string()).unwrap(), ids[0]);
+    assert_eq!(ws.chapter("1").unwrap(), ids[0]);
+    for text in ["3", "0", "x", &"f".repeat(32)] {
+        let err = ws.chapter(text).unwrap_err().to_string();
+        assert!(err.contains("no chapter"), "{text}: {err}");
+    }
+}
+
+#[test]
+fn a_new_workspace_names_itself_in_its_functions_manifest() {
+    let root = tempfile::tempdir().unwrap();
+    Workspace::create(root.path(), "mybook").unwrap();
+    let text = fs::read_to_string(
+        root.path()
+            .join("workspaces")
+            .join("mybook")
+            .join("functions")
+            .join("manifest.lua"),
+    )
+    .unwrap();
+    assert_eq!(text, "return { name = \"mybook\" }\n");
 }

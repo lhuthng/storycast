@@ -8,6 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::failure::{Action, Failure};
 use crate::ids::Unit;
 use crate::keys::{Hash32, Key};
 use crate::ops::{Op, OpClass};
@@ -34,6 +35,12 @@ pub struct ArtifactRecord {
     pub inputs: Vec<Key>,
     pub attempt: u32,
     pub status: Status,
+    /// `impl(step)` the attempt ran with; `None` for what an op wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation: Option<Hash32>,
+    /// What `ctx.warn` said while the attempt ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Value>,
 }
 
 /// One line of the log.
@@ -57,6 +64,27 @@ pub enum LogKind {
     Artifact {
         #[serde(flatten)]
         record: ArtifactRecord,
+    },
+    /// How one gate answered, or why the kernel refused an attempt.
+    Verdict {
+        unit: Unit,
+        step: StepId,
+        attempt: u32,
+        key: Key,
+        action: Action,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+        /// The gate that answered; `None` for the kernel's own refusal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// A step gave up on a unit, and why.
+    Failed {
+        failure: Failure,
+        unit: Unit,
+        key: Key,
     },
 }
 
@@ -155,8 +183,65 @@ impl Ledger {
                     && record.unit == *unit
                     && record.step == step)
                     .then_some(record),
-                LogKind::Op { .. } => None,
+                LogKind::Op { .. } | LogKind::Verdict { .. } | LogKind::Failed { .. } => None,
             })
+    }
+
+    /// The newest accepted artifact of that contract for that unit, whoever
+    /// wrote it.
+    pub fn current(&self, contract: &str, unit: &Unit) -> Option<&ArtifactRecord> {
+        self.events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                LogKind::Artifact { record } => (record.status == Status::Accepted
+                    && record.contract == contract
+                    && record.unit == *unit)
+                    .then_some(record),
+                LogKind::Op { .. } | LogKind::Verdict { .. } | LogKind::Failed { .. } => None,
+            })
+    }
+
+    /// How many attempts were recorded for one key of one step on one unit.
+    pub fn attempts(&self, contract: &str, unit: &Unit, step: StepId, key: &Key) -> u32 {
+        self.events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    LogKind::Artifact { record }
+                        if record.contract == contract
+                            && record.unit == *unit
+                            && record.step == Some(step)
+                            && record.key == *key
+                )
+            })
+            .count() as u32
+    }
+
+    /// The failure that stopped `step` on `unit` for that key, unless an
+    /// accepted artifact came after it.
+    pub fn failed(&self, unit: &Unit, step: StepId, key: &Key) -> Option<&Failure> {
+        for event in self.events.iter().rev() {
+            match &event.kind {
+                LogKind::Failed {
+                    failure,
+                    unit: at,
+                    key: of,
+                } if *at == *unit && failure.blame == step && *of == *key => {
+                    return Some(failure);
+                }
+                LogKind::Artifact { record }
+                    if record.status == Status::Accepted
+                        && record.unit == *unit
+                        && record.step == Some(step) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     fn next_seq(&self) -> u64 {

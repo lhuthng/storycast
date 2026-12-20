@@ -14,6 +14,17 @@ pub enum Stage {
     Merge,
 }
 
+impl Stage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Crawl => "crawl",
+            Stage::Digest => "digest",
+            Stage::Render => "render",
+            Stage::Merge => "merge",
+        }
+    }
+}
+
 /// One node of work, named `stage.step`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -139,7 +150,7 @@ impl From<StepId> for String {
 }
 
 /// Where a function attaches inside a step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Hook {
     Pre,
@@ -147,6 +158,24 @@ pub enum Hook {
     Request,
     Post,
     Gate,
+}
+
+impl Hook {
+    pub fn name(self) -> &'static str {
+        match self {
+            Hook::Pre => "pre",
+            Hook::Prompt => "prompt",
+            Hook::Request => "request",
+            Hook::Post => "post",
+            Hook::Gate => "gate",
+        }
+    }
+}
+
+impl fmt::Display for Hook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 /// What a step's action is.

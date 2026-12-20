@@ -348,6 +348,7 @@ version = "0.2.4"
 dependencies = [
  "anyhow",
  "clap",
+ "mlua",
  "serde",
  "serde_json",
  "sha2",
