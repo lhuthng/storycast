@@ -1,4 +1,6 @@
 use super::*;
+use crate::runner::schedule::{self, State};
+use crate::testkit::{text_of, unit, Rig, RETRY};
 
 fn workspace() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
@@ -156,11 +158,6 @@ fn what_is_not_built_yet_says_so() {
         let err = apply(root.path(), &op, false).unwrap_err().to_string();
         assert!(err.contains("not built yet"), "{err}");
     };
-    not_built(Op::Redo {
-        workspace: "mybook".to_owned(),
-        from: StepId::DigestBible,
-        units: vec![Unit::Book],
-    });
     let err = apply(
         root.path(),
         &Op::Run {
@@ -269,4 +266,179 @@ fn an_op_names_its_workspace_and_prints_as_one_shape() {
 
 fn root_of_nothing() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
+}
+
+#[test]
+fn a_dry_run_of_a_redo_lists_what_would_be_stale_and_writes_nothing() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://e.com/1", "One", "One.");
+    assert_eq!(rig.go().ran, 1);
+    let before = rig.events().len();
+    let result = apply(
+        rig.root.path(),
+        &Op::Redo {
+            workspace: "mybook".to_owned(),
+            from: StepId::CrawlClean,
+            units: vec![unit(id)],
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(result.class, OpClass::Redo);
+    assert!(result.dry_run);
+    assert_eq!(result.stale, [format!("chapter {id} at crawl.clean")]);
+    assert!(
+        result.summary.starts_with("would forget 1 record"),
+        "{}",
+        result.summary
+    );
+    assert_eq!(rig.events().len(), before);
+}
+
+#[test]
+fn a_redo_forgets_and_the_next_plan_finds_the_step_missing() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://e.com/1", "One", "One.");
+    assert_eq!(rig.go().ran, 1);
+    let before = rig.events().len();
+    let result = apply(
+        rig.root.path(),
+        &Op::Redo {
+            workspace: "mybook".to_owned(),
+            from: StepId::CrawlClean,
+            units: vec![unit(id)],
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(result.summary, "forgot 1 record");
+    assert_eq!(rig.events().len(), before + 1);
+    let events = rig.events();
+    assert!(matches!(
+        &events[before].kind,
+        LogKind::Op {
+            class: OpClass::Redo,
+            ..
+        }
+    ));
+    let plan = rig.plan();
+    let job = plan
+        .jobs
+        .iter()
+        .find(|job| job.unit == unit(id) && job.step == StepId::CrawlClean)
+        .unwrap();
+    assert_eq!(job.state, State::Missing);
+    let err = apply(
+        rig.root.path(),
+        &read(
+            "show",
+            serde_json::json!({ "chapter": id.to_string(), "contract": "SourceText" }),
+        ),
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("no SourceText for chapter"), "{err}");
+    let (ws, pool) = rig.open();
+    let plan = schedule::plan(&ws, &pool, None, None, StepId::MergeMix).unwrap();
+    let job = plan
+        .jobs
+        .iter()
+        .find(|job| job.unit == unit(id) && job.step == StepId::CrawlClean)
+        .unwrap();
+    assert_eq!(job.state, State::Missing);
+}
+
+#[test]
+fn a_second_redo_of_the_same_thing_does_nothing() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://e.com/1", "One", "One.");
+    assert_eq!(rig.go().ran, 1);
+    let op = Op::Redo {
+        workspace: "mybook".to_owned(),
+        from: StepId::CrawlClean,
+        units: vec![unit(id)],
+    };
+    let first = apply(rig.root.path(), &op, false).unwrap();
+    assert_eq!(first.summary, "forgot 1 record");
+    let count = rig.events().len();
+    let again = apply(rig.root.path(), &op, false).unwrap();
+    assert!(again.stale.is_empty());
+    assert_eq!(again.summary, "nothing to redo from crawl.clean");
+    assert_eq!(rig.events().len(), count);
+}
+
+#[test]
+fn a_redo_leaves_another_chapter_alone() {
+    let rig = Rig::new();
+    let one = rig.chapter("https://e.com/1", "One", "One.");
+    let two = rig.chapter("https://e.com/2", "Two", "Two.");
+    assert_eq!(rig.go().ran, 2);
+    let _ = apply(
+        rig.root.path(),
+        &Op::Redo {
+            workspace: "mybook".to_owned(),
+            from: StepId::CrawlClean,
+            units: vec![unit(one)],
+        },
+        false,
+    )
+    .unwrap();
+    assert!(text_of(&rig, one).is_none());
+    assert!(text_of(&rig, two).is_some());
+}
+
+#[test]
+fn a_failed_step_is_asks_again_from_the_first_ask() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://e.com/1", "One", "One.");
+    rig.opt_in("retrier", RETRY);
+    rig.setting(
+        "bindings",
+        serde_json::json!({ "crawl.clean.gate": { "add": [{ "use": "workspace:mybook/retrier" }] } }),
+    );
+    let report = rig.go();
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].1.code, "budget_spent");
+    let plan = rig.plan();
+    let job = plan
+        .jobs
+        .iter()
+        .find(|job| job.unit == unit(id) && job.step == StepId::CrawlClean)
+        .unwrap();
+    assert_eq!(job.state, State::Failed);
+    let key = job.key.unwrap();
+    let _ = apply(
+        rig.root.path(),
+        &Op::Redo {
+            workspace: "mybook".to_owned(),
+            from: StepId::CrawlClean,
+            units: vec![unit(id)],
+        },
+        false,
+    )
+    .unwrap();
+    let plan = rig.plan();
+    let job = plan
+        .jobs
+        .iter()
+        .find(|job| job.unit == unit(id) && job.step == StepId::CrawlClean)
+        .unwrap();
+    assert_eq!(job.state, State::Missing);
+    let report = rig.go();
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].1.code, "budget_spent");
+    let ws = opened(rig.root.path());
+    assert_eq!(
+        ws.ledger()
+            .attempts("SourceText", &unit(id), StepId::CrawlClean, &key),
+        1
+    );
+    let plan = rig.plan();
+    let job = plan
+        .jobs
+        .iter()
+        .find(|job| job.unit == unit(id) && job.step == StepId::CrawlClean)
+        .unwrap();
+    assert_eq!(job.key, Some(key));
 }

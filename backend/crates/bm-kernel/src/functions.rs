@@ -448,6 +448,15 @@ impl Pool {
         &self.origins
     }
 
+    /// The folder the origins live under. Core is always the first origin,
+    /// at its root.
+    pub fn origins_root(&self) -> &Path {
+        self.origins[0]
+            .dir
+            .parent()
+            .expect("an origin's folder has a parent")
+    }
+
     /// `impl(step)` (spec §9): the step's version and every function attached
     /// to it, by code and by parameters.
     pub fn implementation(&self, step: StepId, version: u32) -> Hash32 {
@@ -504,7 +513,7 @@ fn manifest(origin: &Origin, vm: &Vm) -> Result<Option<Vec<String>>> {
 
 /// Every `.lua` file under an origin's `functions/`, as paths from the
 /// origin with `/`, sorted.
-fn lua_files(dir: &Path) -> Result<Vec<String>> {
+pub(crate) fn lua_files(dir: &Path) -> Result<Vec<String>> {
     fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> std::io::Result<()> {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,

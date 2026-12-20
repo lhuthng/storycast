@@ -1,0 +1,309 @@
+//! The worker: it joins an inductor, is offered a job, syncs what the job
+//! needs, runs it and hands the result back (spec §13).
+
+use anyhow::Result;
+use std::io::Write;
+use std::net::TcpStream;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::cache::Cache;
+use crate::job::{self, Packet};
+use crate::protocol::{self, Message, INTERFACE};
+use crate::runner::Outcome;
+use crate::wire::{self, Entry, Frame};
+
+/// How a worker's connection ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    /// The inductor would not have it.
+    Refused(String),
+    /// The inductor said goodbye.
+    Bye(String),
+    /// The connection closed or broke; the text says how.
+    Lost(String),
+}
+
+/// One worker: where it joins, who it is, and where it keeps blobs.
+#[derive(Debug)]
+pub struct Worker {
+    at: String,
+    name: String,
+    secret: String,
+    cache: Cache,
+    runtimes: Vec<String>,
+    /// How often it says it is alive while a job runs.
+    heartbeat: Duration,
+    /// The cache cap in bytes when a job's settings name none; `None` is no cap.
+    cache_cap: Option<u64>,
+}
+
+enum Flow {
+    Continue,
+    End(Ended),
+}
+
+impl Worker {
+    /// A worker named `name` that joins `at` (host and port) with `secret`.
+    /// Every worker runs the kernel's op steps; `runtimes` names what else it can run.
+    pub fn new(at: &str, name: &str, secret: &str, cache: Cache, runtimes: Vec<String>) -> Worker {
+        Worker {
+            at: at.to_owned(),
+            name: name.to_owned(),
+            secret: secret.to_owned(),
+            cache,
+            runtimes,
+            heartbeat: Duration::from_secs(10),
+            cache_cap: None,
+        }
+    }
+
+    /// Says it is alive every `every`, unless the inductor asks for less often.
+    pub fn heartbeat(mut self, every: Duration) -> Worker {
+        self.heartbeat = every;
+        self
+    }
+
+    /// Evicts the cache to `bytes` after each job when the job's settings name no size.
+    pub fn cache_cap(mut self, bytes: Option<u64>) -> Worker {
+        self.cache_cap = bytes;
+        self
+    }
+
+    /// Joins and serves until the connection ends. What happens is written to `log`.
+    pub fn serve(&self, log: &mut impl Write) -> Result<Ended> {
+        let stream = match TcpStream::connect(&self.at) {
+            Ok(stream) => stream,
+            Err(e) => return Ok(Ended::Lost(e.to_string())),
+        };
+        if let Err(e) = stream.set_nodelay(true) {
+            return Ok(Ended::Lost(e.to_string()));
+        }
+        let mut reader = stream;
+        let mut writer = match reader.try_clone() {
+            Ok(writer) => writer,
+            Err(e) => return Ok(Ended::Lost(e.to_string())),
+        };
+        let hello = Message::Hello {
+            name: self.name.clone(),
+            secret: self.secret.clone(),
+            interface: INTERFACE,
+            runtimes: self.runtimes.clone(),
+        };
+        if let Err(e) = protocol::send(&mut writer, &hello) {
+            return Ok(Ended::Lost(e.to_string()));
+        }
+        let mut heartbeat = self.heartbeat;
+        match protocol::receive(&mut reader) {
+            Ok(Message::Welcome { heartbeat_ms, .. }) => {
+                heartbeat = heartbeat.min(Duration::from_millis(heartbeat_ms));
+            }
+            Ok(Message::Refused { why }) => return Ok(Ended::Refused(why)),
+            Ok(other) => return Ok(Ended::Lost(format!("expected a welcome, got {other:?}"))),
+            Err(e) => return Ok(Ended::Lost(e.to_string())),
+        }
+        writeln!(log, "joined as {} at {}", self.name, self.at)?;
+        log.flush()?;
+        loop {
+            let frame = match wire::read_frame(&mut reader) {
+                Ok(frame) => frame,
+                Err(e) => return Ok(Ended::Lost(e.to_string())),
+            };
+            let message = match frame {
+                Frame::Message(value) => match serde_json::from_value::<Message>(value) {
+                    Ok(message) => message,
+                    Err(e) => return Ok(Ended::Lost(e.to_string())),
+                },
+                other => {
+                    return Ok(Ended::Lost(format!("expected an offer, got {other:?}")));
+                }
+            };
+            match message {
+                Message::Offer {
+                    job,
+                    workspace,
+                    unit,
+                    step,
+                    key,
+                    events,
+                } => {
+                    let flow = (|| -> Result<Flow> {
+                        let entries = match wire::read_frame(&mut reader)? {
+                            Frame::Need(entries) => entries,
+                            frame => {
+                                return Ok(Flow::End(Ended::Lost(format!(
+                                    "expected a need, got {frame:?}"
+                                ))))
+                            }
+                        };
+                        let packet = Packet {
+                            workspace,
+                            unit,
+                            step,
+                            key,
+                            events,
+                            entries,
+                        };
+                        let mut wanted = Vec::new();
+                        for entry in &packet.entries {
+                            if !self.cache.holds(entry.kind, &entry.hash)? {
+                                wanted.push(entry.id.clone());
+                            }
+                        }
+                        let mut synced = 0u64;
+                        if wanted.is_empty() {
+                            protocol::send(&mut writer, &Message::Accepted)?;
+                        } else {
+                            wire::write_want(&mut writer, &wanted)?;
+                            loop {
+                                match wire::read_frame(&mut reader)? {
+                                    Frame::End => break,
+                                    Frame::Blob(entry) => {
+                                        let mut bytes = wire::blob_bytes(&mut reader, &entry);
+                                        self.cache.take(
+                                            entry.kind,
+                                            &entry.hash,
+                                            entry.size,
+                                            &mut bytes,
+                                        )?;
+                                        synced += entry.size;
+                                    }
+                                    frame => {
+                                        return Ok(Flow::End(Ended::Lost(format!(
+                                            "expected a blob or an end, got {frame:?}"
+                                        ))))
+                                    }
+                                }
+                            }
+                        }
+                        if synced > 0 {
+                            writeln!(log, "job {job}: synced {synced} bytes")?;
+                        } else {
+                            writeln!(log, "job {job}: nothing to sync")?;
+                        }
+                        log.flush()?;
+                        let (beat_error, joined) = thread::scope(|scope| {
+                            let handle = scope.spawn(|| job::execute(&packet, &self.cache));
+                            let mut next = Instant::now() + heartbeat;
+                            let mut beat_error = None;
+                            loop {
+                                if handle.is_finished() {
+                                    break;
+                                }
+                                let now = Instant::now();
+                                if now >= next {
+                                    if let Err(e) = protocol::send(
+                                        &mut writer,
+                                        &Message::Beat { job: Some(job) },
+                                    ) {
+                                        beat_error = Some(e);
+                                        break;
+                                    }
+                                    next = now + heartbeat;
+                                } else {
+                                    thread::sleep((next - now).min(Duration::from_millis(20)));
+                                }
+                            }
+                            (beat_error, handle.join())
+                        });
+                        if let Some(e) = beat_error {
+                            return Err(e.into());
+                        }
+                        let (done, carried) = match joined {
+                            Ok(Ok(found)) => found,
+                            Ok(Err(why)) => {
+                                let why = format!("{why:#}");
+                                protocol::send(
+                                    &mut writer,
+                                    &Message::Error {
+                                        job,
+                                        why: why.clone(),
+                                    },
+                                )?;
+                                writeln!(log, "job {job} broke: {why}")?;
+                                log.flush()?;
+                                return Ok(Flow::Continue);
+                            }
+                            Err(_) => {
+                                let why = "the job panicked".to_owned();
+                                protocol::send(
+                                    &mut writer,
+                                    &Message::Error {
+                                        job,
+                                        why: why.clone(),
+                                    },
+                                )?;
+                                writeln!(log, "job {job} broke: {why}")?;
+                                log.flush()?;
+                                return Ok(Flow::Continue);
+                            }
+                        };
+                        let cap = self.cache_cap_for(&packet);
+                        self.cache.evict_under(cap, &[])?;
+                        let blobs: Vec<Entry> =
+                            carried.iter().map(|(entry, _)| entry.clone()).collect();
+                        protocol::send(
+                            &mut writer,
+                            &Message::Done {
+                                job,
+                                done: done.clone(),
+                                blobs,
+                            },
+                        )?;
+                        for (entry, bytes) in &carried {
+                            wire::write_blob(&mut writer, entry)?;
+                            writer.write_all(bytes)?;
+                        }
+                        wire::write_end(&mut writer)?;
+                        writeln!(
+                            log,
+                            "job {job} {} on {}: {}",
+                            packet.step,
+                            packet.unit,
+                            how(&done.outcome)
+                        )?;
+                        log.flush()?;
+                        Ok(Flow::Continue)
+                    })();
+                    match flow {
+                        Ok(Flow::Continue) => {}
+                        Ok(Flow::End(ended)) => return Ok(ended),
+                        Err(e) => return Ok(Ended::Lost(e.to_string())),
+                    }
+                }
+                Message::Bye { why } => return Ok(Ended::Bye(why)),
+                other => return Ok(Ended::Lost(format!("expected an offer, got {other:?}"))),
+            }
+        }
+    }
+
+    fn cache_cap_for(&self, packet: &Packet) -> u64 {
+        let configured = packet
+            .entries
+            .iter()
+            .find(|entry| entry.id == "settings")
+            .and_then(|entry| self.cache.store().get(entry.kind, &entry.hash).ok())
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|settings| {
+                settings
+                    .get("storage")
+                    .and_then(|storage| storage.get("worker_cache_gb"))
+                    .cloned()
+            });
+        match configured.and_then(|value| value.as_f64()) {
+            Some(gb) => (gb * 1024.0 * 1024.0 * 1024.0) as u64,
+            None => self.cache_cap.unwrap_or(u64::MAX),
+        }
+    }
+}
+
+fn how(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Next => "next".to_owned(),
+        Outcome::Fail(failure) => format!("failed {}", failure.code),
+        Outcome::Jump { to, .. } => format!("jump to {to}"),
+    }
+}
+
+#[cfg(test)]
+mod tests;

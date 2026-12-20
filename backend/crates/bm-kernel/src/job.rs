@@ -1,0 +1,426 @@
+//! One job anywhere: what a worker needs to run a step on a unit, and how
+//! its result reaches the ledger (spec §9, §13).
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::cache::Cache;
+use crate::contracts::version;
+use crate::decl::decl;
+use crate::failure::{Failure, FailureKind};
+use crate::functions::{lua_files, Pool};
+use crate::ids::Unit;
+use crate::keys::{artifact_key, sha256, Key};
+use crate::ledger::{ArtifactRecord, LogEvent, LogKind, Status};
+use crate::ops::{Op, OpClass};
+use crate::runner::{schedule, Outcome, Runner};
+use crate::steps::StepId;
+use crate::store::{BlobKind, Store};
+use crate::wire::Entry;
+use crate::workspace::Workspace;
+
+/// What a job needs beside the code it runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Packet {
+    pub workspace: String,
+    pub unit: Unit,
+    pub step: StepId,
+    /// The key the step writes under.
+    pub key: Key,
+    /// The ledger lines the job starts from.
+    pub events: Vec<LogKind>,
+    /// Every blob: the function files, the settings, the input, the book and the cast.
+    pub entries: Vec<Entry>,
+}
+
+/// How a job ended and what it wrote.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Done {
+    pub outcome: Outcome,
+    /// The ledger lines the job appended, in order.
+    pub events: Vec<LogKind>,
+    /// What `ctx.log` said.
+    pub logs: Vec<String>,
+}
+
+/// A blob's header and its bytes.
+pub type Carried = (Entry, Vec<u8>);
+
+/// Where the blobs of a packet are read from.
+pub trait Source {
+    fn blob(&self, entry: &Entry) -> Result<Vec<u8>>;
+}
+
+/// The inductor's own blobs: the files from its disk, the rest from the store.
+/// It borrows nothing, so it can be handed to another thread.
+#[derive(Debug, Clone)]
+pub struct AtHand {
+    home: PathBuf,
+    origins_root: PathBuf,
+    store: Store,
+}
+
+impl AtHand {
+    /// Keeps the workspace's folder, the origins folder, and a store opened
+    /// at the workspace's `store`.
+    pub fn new(ws: &Workspace, origins_root: &Path) -> AtHand {
+        AtHand {
+            home: ws.dir().to_path_buf(),
+            origins_root: origins_root.to_path_buf(),
+            store: Store::open(&ws.dir().join("store")),
+        }
+    }
+}
+
+impl Source for Cache {
+    fn blob(&self, entry: &Entry) -> Result<Vec<u8>> {
+        self.store().get(entry.kind, &entry.hash)
+    }
+}
+
+impl Source for AtHand {
+    fn blob(&self, entry: &Entry) -> Result<Vec<u8>> {
+        let root = self
+            .origins_root
+            .parent()
+            .context("the origins folder has a parent")?;
+        match place(&entry.id, root, &self.home)? {
+            Some(path) => fs::read(&path).with_context(|| format!("reading {}", path.display())),
+            None => self.store.get(entry.kind, &entry.hash),
+        }
+    }
+}
+
+/// What `step` needs to run on `unit`: the blobs, the key and the ledger
+/// lines it starts from.
+pub fn packet(
+    ws: &Workspace,
+    pool: &Pool,
+    origins_root: &Path,
+    unit: &Unit,
+    step: StepId,
+) -> Result<Packet> {
+    let row = decl(step);
+    let (Some(writes), Some(_)) = (row.writes, row.op) else {
+        bail!("{step} cannot run in this build");
+    };
+    let [read] = row.reads else {
+        bail!("{step} reads several contracts, and this loop runs a step that reads one");
+    };
+    let read = *read;
+    let record = ws
+        .ledger()
+        .current(read, unit)
+        .with_context(|| format!("no {read} for {unit}"))?;
+    let input_key = record.key;
+    let key = artifact_key(
+        writes,
+        version(writes).map_err(anyhow::Error::msg)?[0],
+        &[input_key],
+        pool.implementation(step, row.version),
+        None,
+    );
+    let mut entries = Vec::new();
+    for origin in pool.origins() {
+        let mut files = Vec::new();
+        if origin.manifest.is_file() {
+            files.push(origin.manifest.clone());
+        }
+        for file in lua_files(&origin.dir)? {
+            files.push(origin.dir.join(file));
+        }
+        for path in files {
+            let (prefix, base) = if origin.dir.as_path() == ws.dir() {
+                ("workspace", ws.dir())
+            } else {
+                ("origins", origins_root)
+            };
+            let Some(under) = path.strip_prefix(base).ok() else {
+                bail!(
+                    "{} is under neither {} nor the workspace",
+                    path.display(),
+                    origins_root.display()
+                );
+            };
+            let id = format!("{prefix}/{}", under.to_string_lossy());
+            let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            push_entry(
+                &mut entries,
+                Entry {
+                    kind: BlobKind::Bundle,
+                    id,
+                    hash: sha256(&bytes),
+                    size: bytes.len() as u64,
+                },
+            );
+        }
+    }
+    let settings_path = ws.dir().join("settings.json");
+    let settings =
+        fs::read(&settings_path).with_context(|| format!("reading {}", settings_path.display()))?;
+    push_entry(
+        &mut entries,
+        Entry {
+            kind: BlobKind::Text,
+            id: "settings".to_owned(),
+            hash: sha256(&settings),
+            size: settings.len() as u64,
+        },
+    );
+    add_blob(&mut entries, ws, read, record)?;
+    for contract in ["Book", "Cast"] {
+        if let Some(found) = ws.ledger().current(contract, &Unit::Book) {
+            add_blob(&mut entries, ws, contract, found)?;
+        }
+    }
+    let events = ws
+        .ledger()
+        .events()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            LogKind::Artifact { record } if record.unit == *unit || record.unit == Unit::Book => {
+                Some(event.kind.clone())
+            }
+            LogKind::Verdict { unit: at, .. } | LogKind::Failed { unit: at, .. } if at == unit => {
+                Some(event.kind.clone())
+            }
+            LogKind::Op {
+                class: OpClass::Redo,
+                op: Op::Redo { units, .. },
+                ..
+            } if units.contains(unit) => Some(event.kind.clone()),
+            _ => None,
+        })
+        .collect();
+    Ok(Packet {
+        workspace: ws.name().to_owned(),
+        unit: *unit,
+        step,
+        key,
+        events,
+        entries,
+    })
+}
+
+/// Runs a packet against a workspace built for the job and dropped after it.
+pub fn execute<S: Source>(packet: &Packet, source: &S) -> Result<(Done, Vec<Carried>)> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let home = root.join("workspaces").join(&packet.workspace);
+    fs::create_dir_all(&home)?;
+    let store = Store::open(&home.join("store"));
+    for entry in &packet.entries {
+        let bytes = source.blob(entry)?;
+        let got = sha256(&bytes);
+        if got != entry.hash {
+            bail!(
+                "the blob {} is {got}, not the {} the packet names",
+                entry.id,
+                entry.hash
+            );
+        }
+        match place(&entry.id, root, &home)? {
+            Some(path) => {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("creating {}", parent.display()))?;
+                }
+                fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+            }
+            None => {
+                store.put(entry.kind, &bytes)?;
+            }
+        }
+    }
+    let mut ledger = String::new();
+    for (at, kind) in packet.events.iter().enumerate() {
+        let event = LogEvent {
+            seq: at as u64 + 1,
+            time: 0,
+            kind: kind.clone(),
+        };
+        ledger.push_str(&serde_json::to_string(&event)?);
+        ledger.push('\n');
+    }
+    fs::write(home.join("ledger.jsonl"), ledger)?;
+    let (mut ws, pool) =
+        schedule::open(temp.path(), &temp.path().join("origins"), &packet.workspace)?;
+    let (outcome, logs) = {
+        let mut runner = Runner::new(&mut ws, &pool)?;
+        let outcome = runner.run(packet.step, &packet.unit)?;
+        (outcome, runner.logs_out())
+    };
+    let events: Vec<LogKind> = ws.ledger().events()[packet.events.len()..]
+        .iter()
+        .map(|event| event.kind.clone())
+        .collect();
+    let mut carried: Vec<Carried> = Vec::new();
+    for kind in &events {
+        let LogKind::Artifact { record } = kind else {
+            continue;
+        };
+        if carried.iter().any(|(entry, _)| entry.hash == record.hash) {
+            continue;
+        }
+        let bytes = ws.store().get(BlobKind::Text, &record.hash)?;
+        let entry = Entry {
+            kind: BlobKind::Text,
+            id: record.hash.to_string(),
+            hash: record.hash,
+            size: bytes.len() as u64,
+        };
+        carried.push((entry, bytes));
+    }
+    let done = Done {
+        outcome,
+        events,
+        logs,
+    };
+    Ok((done, carried))
+}
+
+/// Puts a job's result into the workspace: the blobs, then the ledger lines.
+/// `false` when it came too late and nothing was written: the first accepted
+/// attempt is the artifact (spec §9, §13).
+pub fn publish(
+    ws: &mut Workspace,
+    packet: &Packet,
+    done: &Done,
+    blobs: &[Carried],
+) -> Result<bool> {
+    let writes = decl(packet.step)
+        .writes
+        .context("a job's step writes a contract")?;
+    let accepted: Vec<&ArtifactRecord> = done
+        .events
+        .iter()
+        .filter_map(|kind| match kind {
+            LogKind::Artifact { record }
+                if record.status == Status::Accepted
+                    && record.unit == packet.unit
+                    && record.step == Some(packet.step) =>
+            {
+                Some(record)
+            }
+            _ => None,
+        })
+        .collect();
+    if accepted.iter().any(|record| record.key != packet.key) {
+        bail!("the job published an artifact under another key");
+    }
+    let same = accepted.iter().any(|record| record.key == packet.key);
+    if same
+        && ws
+            .ledger()
+            .latest(writes, &packet.unit, Some(packet.step))
+            .is_some_and(|record| record.key == packet.key)
+    {
+        return Ok(false);
+    }
+    for (entry, bytes) in blobs {
+        let got = sha256(bytes);
+        if got != entry.hash {
+            bail!("a blob arrived as {got}, not {}", entry.hash);
+        }
+        ws.store().put(entry.kind, bytes)?;
+    }
+    for kind in &done.events {
+        ws.ledger_mut().append(kind.clone())?;
+    }
+    Ok(true)
+}
+
+/// The result of a job that failed as a whole, before any attempt: the
+/// failure is recorded, and the job's outcome is that failure.
+pub fn failed(packet: &Packet, failure: Failure) -> Done {
+    Done {
+        outcome: Outcome::Fail(failure.clone()),
+        events: vec![LogKind::Failed {
+            failure,
+            unit: packet.unit,
+            key: packet.key,
+        }],
+        logs: Vec::new(),
+    }
+}
+
+/// The result of a job that broke before it could run: a config failure,
+/// which stops the run.
+pub fn broke(packet: &Packet, why: impl fmt::Display) -> Done {
+    let failure = Failure::new(
+        FailureKind::Config,
+        "job_broke",
+        why.to_string(),
+        packet.step,
+        0,
+    );
+    failed(packet, failure)
+}
+
+fn place(id: &str, root: &Path, home: &Path) -> Result<Option<PathBuf>> {
+    let bad = || anyhow::anyhow!("{id:?} is not a place a job's file may go");
+    if id.starts_with('/')
+        || Path::new(id)
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(bad());
+    }
+    if id == "settings" {
+        return Ok(Some(home.join("settings.json")));
+    }
+    if let Some(rest) = id.strip_prefix("origins/") {
+        if rest.starts_with('/') {
+            return Err(bad());
+        }
+        return Ok(Some(root.join("origins").join(rest)));
+    }
+    if let Some(rest) = id.strip_prefix("workspace/") {
+        if rest.starts_with('/') {
+            return Err(bad());
+        }
+        return Ok(Some(home.join(rest)));
+    }
+    Ok(None)
+}
+
+// Two files may hold the same bytes: each has its own id, so the id is what
+// tells them apart.
+fn push_entry(entries: &mut Vec<Entry>, entry: Entry) {
+    if entries
+        .iter()
+        .any(|seen| seen.kind == entry.kind && seen.id == entry.id)
+    {
+        return;
+    }
+    entries.push(entry);
+}
+
+fn add_blob(
+    entries: &mut Vec<Entry>,
+    ws: &Workspace,
+    contract: &str,
+    record: &ArtifactRecord,
+) -> Result<()> {
+    let hash = record.hash;
+    let path = ws.store().path(BlobKind::Text, &hash);
+    let size = fs::metadata(&path)
+        .map_err(|_| anyhow::anyhow!("the blob {hash} of {contract} is missing"))?
+        .len();
+    push_entry(
+        entries,
+        Entry {
+            kind: BlobKind::Text,
+            id: hash.to_string(),
+            hash,
+            size,
+        },
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

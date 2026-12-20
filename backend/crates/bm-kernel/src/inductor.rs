@@ -17,6 +17,8 @@ use crate::steps::{hooks, StepId};
 pub struct Inductor {
     root: PathBuf,
     origins: PathBuf,
+    listen: Option<crate::fleet::Listen>,
+    timing: crate::fleet::Timing,
 }
 
 impl Inductor {
@@ -24,7 +26,21 @@ impl Inductor {
         Inductor {
             root: root.to_path_buf(),
             origins: origins.to_path_buf(),
+            listen: None,
+            timing: crate::fleet::Timing::default(),
         }
+    }
+
+    /// Makes a run listen for workers.
+    pub fn listen(mut self, listen: crate::fleet::Listen) -> Inductor {
+        self.listen = Some(listen);
+        self
+    }
+
+    /// The times a run keeps with its workers.
+    pub fn timing(mut self, timing: crate::fleet::Timing) -> Inductor {
+        self.timing = timing;
+        self
     }
 
     /// Applies one op. Reads, edits and redos are the ops' own; a run, and the
@@ -82,10 +98,19 @@ impl Inductor {
                 output: schedule::output(&plan, None),
             });
         }
-        let report = schedule::go(&mut ws, &pool, &plan)?;
+        let report = crate::fleet::go(&mut ws, &pool, &plan, self.listen.as_ref(), &self.timing)?;
         // What the run left, not what it found.
         let after = schedule::plan(&ws, &pool, first, last, until)?;
         let output = schedule::output(&after, Some(&report));
+        if report.stopped_by.is_some() {
+            ws.ledger_mut().append(LogKind::Op {
+                class: OpClass::Run,
+                op: Op::Stop {
+                    workspace: name.to_owned(),
+                },
+                result: json!({ "stopped": true }),
+            })?;
+        }
         ws.ledger_mut().append(LogKind::Op {
             class: OpClass::Run,
             op: op.clone(),

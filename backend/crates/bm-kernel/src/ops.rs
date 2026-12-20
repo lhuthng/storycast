@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::book::Book;
 use crate::contracts::{Cast, Contract};
 use crate::ids::{ChapterId, Unit};
-use crate::ledger::LogKind;
+use crate::ledger::{at_or_after, LogKind};
 use crate::steps::StepId;
 use crate::workspace::Workspace;
 
@@ -143,11 +143,79 @@ pub fn apply(root: &Path, op: &Op, dry_run: bool) -> Result<OpResult> {
                 output: json!({ "path": path, "changed": changed }),
             })
         }
+        Op::Redo { from, units, .. } => redo(&mut ws, op, *from, units, dry_run),
         Op::Read { query, args, .. } => read(&ws, query, args),
         Op::Edit { target, action, .. } => bail!("not built yet: edit {target:?} {action}"),
-        Op::Redo { .. } | Op::Stop { .. } => bail!("not built yet: redo and stop"),
+        Op::Stop { .. } => bail!("not built yet: stop"),
         Op::Run { .. } => bail!("a run loads the functions first: apply it through the inductor"),
     }
+}
+
+/// Forgets what `from` wrote for `units`, and everything after it. A dry run
+/// says what would become stale and writes nothing; a redo with nothing to
+/// forget writes nothing either (spec §15).
+fn redo(
+    ws: &mut Workspace,
+    op: &Op,
+    from: StepId,
+    units: &[Unit],
+    dry_run: bool,
+) -> Result<OpResult> {
+    let mut stale: Vec<String> = Vec::new();
+    for (at, event) in ws.ledger().events().iter().enumerate() {
+        let (unit, step) = match &event.kind {
+            LogKind::Artifact { record } => (record.unit, record.step),
+            // A step can fail before it writes any artifact (a broken hook,
+            // a config error); the redo must still clear that failure.
+            LogKind::Failed { failure, unit, .. } => (*unit, Some(failure.blame)),
+            _ => continue,
+        };
+        let Some(step) = step else {
+            continue;
+        };
+        if !units.contains(&unit) || !at_or_after(step, from) || ws.ledger().redone(at, &unit, step)
+        {
+            continue;
+        }
+        let line = format!("{unit} at {step}");
+        if !stale.contains(&line) {
+            stale.push(line);
+        }
+    }
+    if stale.is_empty() {
+        return Ok(OpResult {
+            class: OpClass::Redo,
+            dry_run,
+            summary: format!("nothing to redo from {from}"),
+            stale: Vec::new(),
+            output: json!({ "stale": Vec::<String>::new() }),
+        });
+    }
+    let n = if stale.len() == 1 {
+        "1 record".to_owned()
+    } else {
+        format!("{} records", stale.len())
+    };
+    let summary = if dry_run {
+        format!("would forget {n}")
+    } else {
+        format!("forgot {n}")
+    };
+    let output = json!({ "stale": stale.clone() });
+    if !dry_run {
+        ws.ledger_mut().append(LogKind::Op {
+            class: OpClass::Redo,
+            op: op.clone(),
+            result: json!({ "stale": stale.clone() }),
+        })?;
+    }
+    Ok(OpResult {
+        class: OpClass::Redo,
+        dry_run,
+        summary,
+        stale,
+        output,
+    })
 }
 
 fn read(ws: &Workspace, query: &str, args: &Value) -> Result<OpResult> {

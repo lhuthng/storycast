@@ -1,0 +1,435 @@
+//! The inductor's side of workers: the listener, the lease, and a run that
+//! hands jobs to the workers that can run them (spec §13, §14).
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::boxes::Boxes;
+use crate::failure::{Failure, FailureKind};
+use crate::functions::Pool;
+use crate::ids::Unit;
+use crate::job::{self, Carried, Done, Source};
+use crate::keys::Key;
+use crate::ledger::{JobEvent, LogKind};
+use crate::protocol::{self, Message, INTERFACE};
+use crate::runner::schedule::{self, Plan, Report, State};
+use crate::runner::Outcome;
+use crate::steps::{kind, Kind, StepId};
+use crate::wire::{self, Frame};
+use crate::workspace::Workspace;
+
+/// How a run listens for workers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listen {
+    /// Where workers connect, as `host:port`.
+    pub address: String,
+    /// The join secret.
+    pub secret: String,
+    /// How long to wait for a worker before a job runs here.
+    pub wait: Duration,
+}
+
+/// The times a run keeps with its workers, and how many times it offers one job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Timing {
+    /// A lease expires when the worker's last word is this old.
+    pub expiry: Duration,
+    /// Wall-clock caps by step kind.
+    pub op_cap: Duration,
+    pub model_cap: Duration,
+    pub driver_cap: Duration,
+    /// How long a job that was lost waits before it is offered again.
+    pub backoff: Duration,
+    /// Offers of one job, the first included, before it fails.
+    pub tries: u32,
+}
+
+impl Default for Timing {
+    fn default() -> Timing {
+        Timing {
+            expiry: Duration::from_secs(60),
+            op_cap: Duration::from_secs(30 * 60),
+            model_cap: Duration::from_secs(10 * 60),
+            driver_cap: Duration::from_secs(2 * 60),
+            backoff: Duration::from_secs(2),
+            tries: 2,
+        }
+    }
+}
+
+/// What the reader of a connection hands the run.
+enum Incoming {
+    Connection {
+        id: usize,
+        stream: TcpStream,
+    },
+    Hello {
+        id: usize,
+        hello: Message,
+    },
+    Answer {
+        id: usize,
+        want: Vec<String>,
+    },
+    Beat {
+        id: usize,
+    },
+    Result {
+        id: usize,
+        result: std::result::Result<(Done, Vec<Carried>), String>,
+    },
+    Gone {
+        id: usize,
+        why: String,
+    },
+    Stop {
+        id: usize,
+        workspace: String,
+        reply: Sender<()>,
+    },
+}
+
+/// A worker that joined. The run is the only writer to `stream`.
+struct Remote {
+    id: usize,
+    name: String,
+    runtimes: Vec<String>,
+    stream: TcpStream,
+    /// When it last said anything.
+    beat: Instant,
+    /// It lost a lease by falling silent: offered nothing until it beats.
+    quiet: bool,
+    /// The jobs it ran to a published result.
+    taken: usize,
+}
+
+/// The one job in flight on a worker.
+struct Lease {
+    /// Where the job is in the plan.
+    at: usize,
+    /// The worker's connection id.
+    remote: usize,
+    job: u64,
+    packet: job::Packet,
+    /// Set once the worker has every blob.
+    started: Option<Instant>,
+}
+
+#[derive(Default, Clone)]
+struct Track {
+    tries: u32,
+    /// Nothing is done for the job before this.
+    not_before: Option<Instant>,
+    /// The worker that lost it, which another is preferred to.
+    avoid: Option<usize>,
+    done: bool,
+}
+
+struct Chapter {
+    /// Where the next job of the chapter is in the plan; `None` past its end.
+    next: Option<usize>,
+    open: bool,
+}
+
+struct Run {
+    report: Report,
+    chapters: Vec<Chapter>,
+    track: Vec<Track>,
+    /// A stop op asked for the run to end.
+    stop: bool,
+    /// The run still waits for a worker before it runs a job here.
+    patient: bool,
+    /// Since when a job has been ready with no worker to take it.
+    idle_since: Option<Instant>,
+    timing: Timing,
+}
+
+struct Fleet {
+    tx: Sender<Incoming>,
+    rx: mpsc::Receiver<Incoming>,
+    /// The accept loop's stop flag and thread.
+    listening: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)>,
+    /// Connections that said hello.
+    remotes: Vec<Remote>,
+    /// Connections that did not say hello yet, or came to stop a run.
+    streams: BTreeMap<usize, TcpStream>,
+    lease: Option<Lease>,
+    boxes: Boxes,
+    /// The join secret checked at hello.
+    secret: String,
+    /// The inductor's own blobs, for the pushes.
+    source: job::AtHand,
+    /// The last job number handed out.
+    job: u64,
+    /// `inductor.json`, while the run wrote it.
+    inductor_file: Option<PathBuf>,
+}
+
+mod lease;
+mod link;
+
+/// Runs what is missing or stale: on the workers that can, and here while
+/// none is connected (spec §5, §13).
+pub fn go(
+    ws: &mut Workspace,
+    pool: &Pool,
+    plan: &Plan,
+    listen: Option<&Listen>,
+    timing: &Timing,
+) -> Result<Report> {
+    let mut plan = plan.clone();
+    let source = job::AtHand::new(ws, pool.origins_root());
+    let mut fleet = Fleet::open(ws, listen, source)?;
+    let wait = listen.map_or(Duration::ZERO, |l| l.wait);
+    // Which chapter each job belongs to.
+    let owners: Vec<usize> = plan
+        .jobs
+        .iter()
+        .map(|job| {
+            plan.chapters
+                .iter()
+                .position(|id| Unit::Chapter { id: *id } == job.unit)
+                .context("every job is a chapter's")
+        })
+        .collect::<Result<_>>()?;
+    let mut run = Run {
+        report: Report::default(),
+        chapters: (0..plan.chapters.len())
+            .map(|owner| Chapter {
+                next: owners.iter().position(|at| *at == owner),
+                open: true,
+            })
+            .collect(),
+        track: vec![Track::default(); plan.jobs.len()],
+        stop: false,
+        patient: listen.is_some(),
+        idle_since: None,
+        timing: timing.clone(),
+    };
+    let tick = timing.expiry / 4;
+    loop {
+        loop {
+            let Ok(incoming) = fleet.rx.try_recv() else {
+                break;
+            };
+            fleet.hear(ws, pool, &mut run, &mut plan, &owners, incoming)?;
+        }
+        if let Some(failure) = fleet.expired(&run) {
+            fleet.lost(ws, pool, &mut run, &mut plan, &owners, failure)?;
+        }
+        if run.stop || run.report.stopped.is_some() {
+            for chapter in &mut run.chapters {
+                chapter.open = false;
+            }
+            run.idle_since = None;
+        }
+        if fleet.lease.is_none() && !run.stop && run.report.stopped.is_none() {
+            let now = Instant::now();
+            if let Some(at) = ready(&mut run, &plan, &owners, now) {
+                let waiting = {
+                    let idle = run.idle_since.get_or_insert(now);
+                    run.patient && now.duration_since(*idle) < wait
+                };
+                match fleet.pick(&run, &plan, at) {
+                    Some(id) => fleet.offer(ws, pool, &mut run, &plan, at, id)?,
+                    None if waiting => {}
+                    None => {
+                        run.idle_since = None;
+                        run.patient = false;
+                        let (unit, step) = (plan.jobs[at].unit, plan.jobs[at].step);
+                        let (outcome, logs) = schedule::run_here(ws, pool, &unit, step)?;
+                        land(ws, pool, &mut run, &mut plan, &owners, at, outcome, logs)?;
+                        continue;
+                    }
+                }
+            } else {
+                run.idle_since = None;
+            }
+        }
+        if fleet.lease.is_none() && !busy(&run, &plan, &owners, Instant::now(), wait) {
+            break;
+        }
+        if let Ok(incoming) = fleet.rx.recv_timeout(tick) {
+            fleet.hear(ws, pool, &mut run, &mut plan, &owners, incoming)?;
+        }
+    }
+    fleet.close();
+    if run.stop {
+        run.report.stopped_by = Some("stop".to_owned());
+    }
+    Ok(run.report)
+}
+
+/// Tells the run that listens under `root` to stop scheduling `workspace`.
+/// Answers the workspace it stopped.
+pub fn stop(root: &Path, workspace: &str) -> Result<String> {
+    let path = root.join("inductor.json");
+    let text = fs::read_to_string(&path)
+        .with_context(|| format!("no inductor is listening under {}", root.display()))?;
+    let info: Value = serde_json::from_str(&text)?;
+    let address = info
+        .get("address")
+        .and_then(Value::as_str)
+        .context("inductor.json names an address")?;
+    let address = match address.strip_prefix("0.0.0.0:") {
+        Some(rest) => format!("127.0.0.1:{rest}"),
+        None => address.to_owned(),
+    };
+    let mut stream = TcpStream::connect(&address)
+        .with_context(|| format!("connecting to the inductor at {address}"))?;
+    protocol::send(
+        &mut stream,
+        &Message::Stop {
+            workspace: workspace.to_owned(),
+        },
+    )?;
+    match protocol::receive(&mut stream)? {
+        Message::Stopped { workspace } => Ok(workspace),
+        message => bail!("the inductor answered {message:?} where a stop was expected"),
+    }
+}
+
+/// Whether a worker with these runtimes can run the step. Every worker runs
+/// the kernel's op steps; a model step needs a runtime a later slice names.
+pub fn can_run(_runtimes: &[String], step: StepId) -> bool {
+    matches!(kind(step), Kind::Op)
+}
+
+fn what(done: &Done) -> Option<(Unit, StepId, Key)> {
+    for kind in &done.events {
+        match kind {
+            LogKind::Artifact { record } => {
+                if let Some(step) = record.step {
+                    return Some((record.unit, step, record.key));
+                }
+            }
+            LogKind::Failed { failure, unit, key } => return Some((*unit, failure.blame, *key)),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The next job to run: the first one of the first open chapter that is
+/// missing or stale, is not done, and is not waiting to be offered again.
+fn ready(run: &mut Run, plan: &Plan, owners: &[usize], now: Instant) -> Option<usize> {
+    for owner in 0..run.chapters.len() {
+        if !run.chapters[owner].open {
+            continue;
+        }
+        let Some(mut at) = run.chapters[owner].next else {
+            continue;
+        };
+        let mut found = None;
+        let mut waiting = false;
+        while at < plan.jobs.len() && owners[at] == owner {
+            let job = &plan.jobs[at];
+            let track = &run.track[at];
+            if !track.done && matches!(job.state, State::Missing | State::Stale) {
+                if track.not_before.is_some_and(|then| then > now) {
+                    waiting = true;
+                    break;
+                }
+                found = Some(at);
+                break;
+            }
+            at += 1;
+        }
+        if let Some(at) = found {
+            run.chapters[owner].next = Some(at);
+            return Some(at);
+        }
+        if waiting {
+            run.chapters[owner].next = Some(at);
+            continue;
+        }
+        run.chapters[owner].next = None;
+        run.chapters[owner].open = false;
+    }
+    None
+}
+
+/// Whether the run still has something to wait for.
+fn busy(run: &Run, plan: &Plan, owners: &[usize], now: Instant, wait: Duration) -> bool {
+    let pending = |at: usize| {
+        run.chapters[owners[at]].open
+            && !run.track[at].done
+            && matches!(plan.jobs[at].state, State::Missing | State::Stale)
+    };
+    for at in 0..plan.jobs.len() {
+        if pending(at) && run.track[at].not_before.is_some_and(|then| then > now) {
+            return true;
+        }
+    }
+    if run.patient
+        && run
+            .idle_since
+            .is_some_and(|since| now.duration_since(since) < wait)
+    {
+        for at in 0..plan.jobs.len() {
+            if pending(at) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Takes note of how one job ended, the way the run did before workers (spec §5).
+#[allow(clippy::too_many_arguments)]
+fn land(
+    ws: &mut Workspace,
+    pool: &Pool,
+    run: &mut Run,
+    plan: &mut Plan,
+    owners: &[usize],
+    at: usize,
+    outcome: Outcome,
+    logs: Vec<String>,
+) -> Result<()> {
+    run.track[at].done = true;
+    run.report.logs.extend(logs);
+    let unit = plan.jobs[at].unit;
+    let step = plan.jobs[at].step;
+    let owner = owners[at];
+    match outcome {
+        Outcome::Next => {
+            run.report.ran += 1;
+            run.chapters[owner].next = Some(at + 1);
+            for (j, at_owner) in owners.iter().enumerate().skip(at + 1) {
+                if *at_owner == owner {
+                    let job = &plan.jobs[j];
+                    let (unit, ordinal, step) = (job.unit, job.ordinal, job.step);
+                    plan.jobs[j] = schedule::job(ws, pool, &unit, ordinal, step)?;
+                }
+            }
+        }
+        Outcome::Fail(failure) if failure.stops_the_run() => {
+            run.report.stopped = Some((unit, failure));
+            for chapter in &mut run.chapters {
+                chapter.open = false;
+            }
+        }
+        Outcome::Fail(failure) => {
+            run.report.failed.push((unit, failure));
+            run.chapters[owner].open = false;
+        }
+        Outcome::Jump { to, .. } => {
+            bail!("{step} on {unit} jumps to {to}, and no step in this build can follow a jump")
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

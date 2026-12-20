@@ -1,0 +1,351 @@
+//! The listener, the reader thread of a connection, and the join.
+
+use super::*;
+
+impl Fleet {
+    pub(super) fn open(
+        ws: &Workspace,
+        listen: Option<&Listen>,
+        source: job::AtHand,
+    ) -> Result<Fleet> {
+        let (tx, rx) = mpsc::channel();
+        let root = ws.root()?;
+        let boxes = Boxes::open(root);
+        let mut fleet = Fleet {
+            tx,
+            rx,
+            listening: None,
+            remotes: Vec::new(),
+            streams: BTreeMap::new(),
+            lease: None,
+            boxes,
+            secret: listen.map_or_else(String::new, |listen| listen.secret.clone()),
+            source,
+            job: 0,
+            inductor_file: None,
+        };
+        if let Some(listen) = listen {
+            let listener = TcpListener::bind(&listen.address)
+                .with_context(|| format!("listening on {}", listen.address))?;
+            listener.set_nonblocking(true)?;
+            let path = root.join("inductor.json");
+            let bound = listener.local_addr()?.to_string();
+            fs::write(
+                &path,
+                serde_json::to_string_pretty(&json!({
+                    "address": bound,
+                    "pid": std::process::id(),
+                }))?,
+            )?;
+            fleet.inductor_file = Some(path);
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&stop);
+            let tx = fleet.tx.clone();
+            let handle = thread::spawn(move || {
+                let mut id = 1usize;
+                while !flag.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nodelay(true);
+                            // On BSD/macOS an accepted socket inherits O_NONBLOCK.
+                            let _ = stream.set_nonblocking(false);
+                            if tx.send(Incoming::Connection { id, stream }).is_err() {
+                                return;
+                            }
+                            id += 1;
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(50)),
+                    }
+                }
+            });
+            fleet.listening = Some((stop, handle));
+        }
+        Ok(fleet)
+    }
+
+    pub(super) fn hear(
+        &mut self,
+        ws: &mut Workspace,
+        pool: &Pool,
+        run: &mut Run,
+        plan: &mut Plan,
+        owners: &[usize],
+        incoming: Incoming,
+    ) -> Result<()> {
+        match incoming {
+            Incoming::Connection { id, stream } => {
+                let from = stream.try_clone()?;
+                self.streams.insert(id, stream);
+                let tx = self.tx.clone();
+                thread::spawn(move || read_side(id, from, tx));
+                Ok(())
+            }
+            Incoming::Hello { id, hello } => self.hello(run, id, hello),
+            Incoming::Answer { id, want } => self.answer(ws, pool, run, plan, owners, id, want),
+            Incoming::Beat { id } => {
+                if let Some(remote) = self.remotes.iter_mut().find(|remote| remote.id == id) {
+                    remote.beat = Instant::now();
+                    remote.quiet = false;
+                }
+                Ok(())
+            }
+            Incoming::Result { id, result } => self.result(ws, pool, run, plan, owners, id, result),
+            Incoming::Gone { id, why } => self.gone(ws, pool, run, plan, owners, id, why),
+            Incoming::Stop {
+                id,
+                workspace,
+                reply,
+            } => {
+                if workspace == ws.name() {
+                    run.stop = true;
+                    let _ = reply.send(());
+                }
+                if let Some(mut stream) = self.streams.remove(&id) {
+                    let _ = protocol::send(&mut stream, &Message::Stopped { workspace });
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn hello(&mut self, run: &mut Run, id: usize, hello: Message) -> Result<()> {
+        let Message::Hello {
+            name,
+            secret,
+            interface,
+            runtimes,
+        } = hello
+        else {
+            return Ok(());
+        };
+        let Some(mut stream) = self.streams.remove(&id) else {
+            return Ok(());
+        };
+        let who = if name.is_empty() {
+            "?".to_owned()
+        } else {
+            name.clone()
+        };
+        let why = if interface != INTERFACE {
+            Some(format!(
+                "interface {INTERFACE} is wanted, this worker has {interface}"
+            ))
+        } else if !protocol::secret_matches(&secret, &self.secret) {
+            Some("wrong join secret".to_owned())
+        } else if self.remotes.iter().any(|remote| remote.name == name) {
+            Some(format!("a worker named {name} is already connected"))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            let _ = protocol::send(&mut stream, &Message::Refused { why: why.clone() });
+            let _ = stream.shutdown(Shutdown::Both);
+            self.boxes.note(&who, "refused", json!({ "why": why }))?;
+            return Ok(());
+        }
+        self.remotes.push(Remote {
+            id,
+            name: name.clone(),
+            runtimes: runtimes.clone(),
+            stream,
+            beat: Instant::now(),
+            quiet: false,
+            taken: 0,
+        });
+        if let Some(remote) = self.remotes.iter_mut().find(|remote| remote.id == id) {
+            let heartbeat_ms = (run.timing.expiry.as_millis() / 6) as u64;
+            let _ = protocol::send(
+                &mut remote.stream,
+                &Message::Welcome {
+                    interface: INTERFACE,
+                    heartbeat_ms,
+                },
+            );
+        }
+        self.boxes.note(
+            &name,
+            "hello",
+            json!({ "runtimes": runtimes, "interface": interface }),
+        )?;
+        run.patient = true;
+        run.idle_since = None;
+        Ok(())
+    }
+}
+
+fn read_side(id: usize, from: TcpStream, tx: Sender<Incoming>) {
+    let mut reader = from;
+    let message = match protocol::receive(&mut reader) {
+        Ok(message) => message,
+        Err(e) => {
+            let _ = tx.send(Incoming::Gone {
+                id,
+                why: e.to_string(),
+            });
+            return;
+        }
+    };
+    match message {
+        Message::Hello { .. } => {
+            if tx.send(Incoming::Hello { id, hello: message }).is_err() {
+                return;
+            }
+        }
+        Message::Stop { workspace } => {
+            let (reply, _answer) = mpsc::channel();
+            if tx
+                .send(Incoming::Stop {
+                    id,
+                    workspace,
+                    reply,
+                })
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                match wire::read_frame(&mut reader) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = tx.send(Incoming::Gone {
+                            id,
+                            why: e.to_string(),
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+        other => {
+            let _ = tx.send(Incoming::Gone {
+                id,
+                why: format!("expected hello or stop, got {other:?}"),
+            });
+            return;
+        }
+    }
+    loop {
+        let frame = match wire::read_frame(&mut reader) {
+            Ok(frame) => frame,
+            Err(e) => {
+                let _ = tx.send(Incoming::Gone {
+                    id,
+                    why: e.to_string(),
+                });
+                return;
+            }
+        };
+        match frame {
+            Frame::Want(want) => {
+                if tx.send(Incoming::Answer { id, want }).is_err() {
+                    return;
+                }
+            }
+            Frame::Message(ref value) => {
+                let message: Message = match serde_json::from_value(value.clone()) {
+                    Ok(message) => message,
+                    Err(e) => {
+                        let _ = tx.send(Incoming::Gone {
+                            id,
+                            why: e.to_string(),
+                        });
+                        return;
+                    }
+                };
+                match message {
+                    Message::Accepted => {
+                        if tx
+                            .send(Incoming::Answer {
+                                id,
+                                want: Vec::new(),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Message::Beat { .. } => {
+                        if tx.send(Incoming::Beat { id }).is_err() {
+                            return;
+                        }
+                    }
+                    Message::Done { done, .. } => {
+                        let mut carried = Vec::new();
+                        let mut failed = None;
+                        loop {
+                            match wire::read_frame(&mut reader) {
+                                Ok(Frame::End) => break,
+                                Ok(Frame::Blob(entry)) => {
+                                    let mut bytes = Vec::new();
+                                    let read = {
+                                        let mut blob = wire::blob_bytes(&mut reader, &entry);
+                                        blob.read_to_end(&mut bytes)
+                                    };
+                                    if let Err(e) = read {
+                                        failed = Some(e.to_string());
+                                        break;
+                                    }
+                                    carried.push((entry, bytes));
+                                }
+                                Ok(frame) => {
+                                    failed = Some(format!("unexpected frame {frame:?}"));
+                                    break;
+                                }
+                                Err(e) => {
+                                    failed = Some(e.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(why) = failed {
+                            let _ = tx.send(Incoming::Gone { id, why });
+                            return;
+                        }
+                        if tx
+                            .send(Incoming::Result {
+                                id,
+                                result: Ok((done, carried)),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Message::Error { why, .. } => {
+                        if tx
+                            .send(Incoming::Result {
+                                id,
+                                result: Err(why),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Message::Bye { why } => {
+                        let _ = tx.send(Incoming::Gone {
+                            id,
+                            why: format!("it said bye: {why}"),
+                        });
+                        return;
+                    }
+                    _ => {
+                        let _ = tx.send(Incoming::Gone {
+                            id,
+                            why: format!("unexpected frame {frame:?}"),
+                        });
+                        return;
+                    }
+                }
+            }
+            other => {
+                let _ = tx.send(Incoming::Gone {
+                    id,
+                    why: format!("unexpected frame {other:?}"),
+                });
+                return;
+            }
+        }
+    }
+}

@@ -125,6 +125,14 @@ impl Workspace {
         &self.root
     }
 
+    /// The directory that holds every workspace.
+    pub fn root(&self) -> Result<&Path> {
+        self.root
+            .parent()
+            .and_then(Path::parent)
+            .context("a workspace sits under a root, in `workspaces`")
+    }
+
     pub fn name(&self) -> &str {
         self.root
             .file_name()

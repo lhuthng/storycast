@@ -1,10 +1,13 @@
 //! `bm`: the command line of the remade pipeline.
 
-use anyhow::Result;
-use bm_kernel::{Inductor, Op, OpClass, OpResult, Target, Workspace};
+use anyhow::{bail, Context, Result};
+use bm_kernel::{
+    Cache, Ended, Inductor, Listen, LogKind, Op, OpClass, OpResult, Target, Unit, Worker, Workspace,
+};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// The storycast pipeline: one command runs it, the rest looks or steps in.
 #[derive(Parser)]
@@ -49,6 +52,55 @@ enum Command {
         /// Show what would run, and run nothing.
         #[arg(long)]
         plan: bool,
+        /// Listen for workers on this address, `host:port`, for the length of the run.
+        #[arg(long)]
+        listen: Option<String>,
+        /// With `--listen`, how long to wait for a worker before a job runs here.
+        #[arg(long, default_value_t = 30)]
+        wait: u64,
+        /// With `--listen`, the join secret; by default the one in `<root>/join-secret`.
+        #[arg(long)]
+        secret: Option<String>,
+    },
+    /// Stop a run that listens under `--root`.
+    Stop { name: String },
+    /// Redo one chapter from the step that failed on it, or from `--from`.
+    Retry {
+        name: String,
+        /// The chapter, by its id or by its place in the book.
+        chapter: String,
+        #[arg(long)]
+        from: Option<bm_kernel::StepId>,
+        /// Show what would become stale, and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run steps for an inductor: join it, take jobs, hand results back.
+    Worker {
+        /// The inductor, as `host:port`.
+        #[arg(long)]
+        at: String,
+        /// What the inductor calls this worker.
+        #[arg(long, default_value = "worker")]
+        name: String,
+        /// The join secret; by default the one in the file `--secret-file` names.
+        #[arg(long)]
+        secret: Option<String>,
+        /// A file that holds the join secret.
+        #[arg(long)]
+        secret_file: Option<PathBuf>,
+        /// Where this worker keeps blobs; by default `<root>/cache`.
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        /// A runtime this worker has, besides the kernel's own steps.
+        #[arg(long)]
+        runtime: Vec<String>,
+        /// Leave when the inductor says goodbye, instead of waiting to join again.
+        #[arg(long)]
+        once: bool,
+        /// How long to wait before joining again after the connection is lost.
+        #[arg(long, default_value_t = 5)]
+        retry_secs: u64,
     },
     /// Show an artifact of a chapter, by the chapter's id or its place in the book.
     Show {
@@ -98,121 +150,236 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let root = cli.root;
     let origins = cli.origins;
-    let inductor = Inductor::new(&root, &origins);
-    let result = match cli.command {
-        Command::Ws {
-            command: Ws::New { name },
-        } => {
-            Workspace::create(&root, &name)?;
-            println!("{name}");
-            return Ok(());
-        }
-        Command::Ws { command: Ws::Ls } => {
-            for name in Workspace::list(&root)? {
+    let mut inductor = Inductor::new(&root, &origins);
+    let result =
+        match cli.command {
+            Command::Ws {
+                command: Ws::New { name },
+            } => {
+                Workspace::create(&root, &name)?;
                 println!("{name}");
+                return Ok(());
             }
-            return Ok(());
-        }
-        Command::Status { name } => inductor.apply(
-            &Op::Read {
-                workspace: name,
-                query: "status".to_owned(),
-                args: json!({}),
-            },
-            false,
-        )?,
-        Command::Settings {
-            command: Settings::Get { name, path },
-        } => inductor.apply(
-            &Op::Read {
-                workspace: name,
-                query: "settings".to_owned(),
-                args: match path {
-                    Some(path) => json!({ "path": path }),
-                    None => json!({}),
-                },
-            },
-            false,
-        )?,
-        Command::Settings {
-            command:
-                Settings::Set {
-                    name,
-                    path,
-                    value,
-                    dry_run,
-                },
-        } => inductor.apply(
-            &Op::Edit {
-                workspace: name,
-                target: Target::Settings,
-                action: "set".to_owned(),
-                payload: json!({ "path": path, "value": parse_value(&value) }),
-            },
-            dry_run,
-        )?,
-        Command::Show {
-            name,
-            chapter,
-            contract,
-        } => inductor.apply(
-            &Op::Read {
-                workspace: name,
-                query: "show".to_owned(),
-                args: json!({ "chapter": chapter, "contract": contract }),
-            },
-            false,
-        )?,
-        Command::Fn {
-            command: Fn::Ls { name },
-        } => inductor.apply(
-            &Op::Read {
-                workspace: name,
-                query: "functions".to_owned(),
-                args: json!({}),
-            },
-            false,
-        )?,
-        Command::Fn {
-            command: Fn::Chain { name, point },
-        } => inductor.apply(
-            &Op::Read {
-                workspace: name,
-                query: "chain".to_owned(),
-                args: json!({ "point": point }),
-            },
-            false,
-        )?,
-        Command::Run {
-            name,
-            first,
-            last,
-            until,
-            plan,
-        } => {
-            let book = Workspace::open(&root, &name)?;
-            let chapter = |text: Option<String>| -> Result<_> {
-                match text {
-                    Some(text) => book.chapter(&text).map(Some),
-                    None => Ok(None),
+            Command::Ws { command: Ws::Ls } => {
+                for name in Workspace::list(&root)? {
+                    println!("{name}");
                 }
-            };
-            inductor.apply(
-                &Op::Run {
+                return Ok(());
+            }
+            Command::Status { name } => inductor.apply(
+                &Op::Read {
                     workspace: name,
-                    first: chapter(first)?,
-                    last: chapter(last)?,
-                    until,
-                    mode: if plan {
-                        bm_kernel::Mode::Plan
-                    } else {
-                        bm_kernel::Mode::Go
+                    query: "status".to_owned(),
+                    args: json!({}),
+                },
+                false,
+            )?,
+            Command::Settings {
+                command: Settings::Get { name, path },
+            } => inductor.apply(
+                &Op::Read {
+                    workspace: name,
+                    query: "settings".to_owned(),
+                    args: match path {
+                        Some(path) => json!({ "path": path }),
+                        None => json!({}),
                     },
                 },
                 false,
-            )?
-        }
-    };
+            )?,
+            Command::Settings {
+                command:
+                    Settings::Set {
+                        name,
+                        path,
+                        value,
+                        dry_run,
+                    },
+            } => inductor.apply(
+                &Op::Edit {
+                    workspace: name,
+                    target: Target::Settings,
+                    action: "set".to_owned(),
+                    payload: json!({ "path": path, "value": parse_value(&value) }),
+                },
+                dry_run,
+            )?,
+            Command::Show {
+                name,
+                chapter,
+                contract,
+            } => inductor.apply(
+                &Op::Read {
+                    workspace: name,
+                    query: "show".to_owned(),
+                    args: json!({ "chapter": chapter, "contract": contract }),
+                },
+                false,
+            )?,
+            Command::Fn {
+                command: Fn::Ls { name },
+            } => inductor.apply(
+                &Op::Read {
+                    workspace: name,
+                    query: "functions".to_owned(),
+                    args: json!({}),
+                },
+                false,
+            )?,
+            Command::Fn {
+                command: Fn::Chain { name, point },
+            } => inductor.apply(
+                &Op::Read {
+                    workspace: name,
+                    query: "chain".to_owned(),
+                    args: json!({ "point": point }),
+                },
+                false,
+            )?,
+            Command::Run {
+                name,
+                first,
+                last,
+                until,
+                plan,
+                listen,
+                wait,
+                secret,
+            } => {
+                if let Some(address) = listen {
+                    let secret = match secret {
+                        Some(secret) => secret,
+                        None => {
+                            let path = root.join("join-secret");
+                            if !path.exists() {
+                                std::fs::create_dir_all(&root)?;
+                                std::fs::write(&path, format!("{}\n", bm_kernel::new_secret()))?;
+                            }
+                            std::fs::read_to_string(&path)
+                                .with_context(|| format!("reading {}", path.display()))?
+                                .trim()
+                                .to_owned()
+                        }
+                    };
+                    inductor = inductor.listen(Listen {
+                        address,
+                        secret,
+                        wait: Duration::from_secs(wait),
+                    });
+                }
+                let book = Workspace::open(&root, &name)?;
+                let chapter = |text: Option<String>| -> Result<_> {
+                    match text {
+                        Some(text) => book.chapter(&text).map(Some),
+                        None => Ok(None),
+                    }
+                };
+                inductor.apply(
+                    &Op::Run {
+                        workspace: name,
+                        first: chapter(first)?,
+                        last: chapter(last)?,
+                        until,
+                        mode: if plan {
+                            bm_kernel::Mode::Plan
+                        } else {
+                            bm_kernel::Mode::Go
+                        },
+                    },
+                    false,
+                )?
+            }
+            Command::Stop { name } => {
+                let stopped = bm_kernel::stop(&root, &name)?;
+                println!("stopped {stopped}");
+                return Ok(());
+            }
+            Command::Retry {
+                name,
+                chapter,
+                from,
+                dry_run,
+            } => {
+                let ws = Workspace::open(&root, &name)?;
+                let id = ws.chapter(&chapter)?;
+                let unit = Unit::Chapter { id };
+                let from =
+                    match from {
+                        Some(from) => from,
+                        None => {
+                            let newest = ws.ledger().events().iter().rev().find_map(|event| {
+                                match &event.kind {
+                                    LogKind::Failed {
+                                        failure, unit: at, ..
+                                    } if *at == unit => Some(failure.blame),
+                                    _ => None,
+                                }
+                            });
+                            match newest {
+                                Some(step) => step,
+                                None => bail!("chapter {chapter} has nothing to retry"),
+                            }
+                        }
+                    };
+                inductor.apply(
+                    &Op::Redo {
+                        workspace: name,
+                        from,
+                        units: vec![unit],
+                    },
+                    dry_run,
+                )?
+            }
+            Command::Worker {
+                at,
+                name,
+                secret,
+                secret_file,
+                cache,
+                runtime,
+                once,
+                retry_secs,
+            } => {
+                let secret = match secret {
+                    Some(secret) => secret,
+                    None => match secret_file {
+                        Some(path) => std::fs::read_to_string(&path)
+                            .with_context(|| format!("reading {}", path.display()))?
+                            .trim()
+                            .to_owned(),
+                        None => bail!("a worker needs --secret or --secret-file"),
+                    },
+                };
+                let cache_dir = cache.unwrap_or_else(|| root.join("cache"));
+                std::fs::create_dir_all(&cache_dir)?;
+                let cache = Cache::open(&cache_dir, u64::MAX);
+                let worker = Worker::new(&at, &name, &secret, cache, runtime);
+                loop {
+                    match worker.serve(&mut std::io::stdout().lock())? {
+                        Ended::Refused(why) => {
+                            eprintln!("refused: {why}");
+                            std::process::exit(1);
+                        }
+                        Ended::Bye(why) if once => {
+                            eprintln!("bye: {why}");
+                            return Ok(());
+                        }
+                        Ended::Bye(why) => {
+                            eprintln!("bye: {why}; waiting to join again in {retry_secs}s");
+                            std::thread::sleep(std::time::Duration::from_secs(retry_secs));
+                        }
+                        Ended::Lost(why) if once => {
+                            eprintln!("lost the inductor: {why}");
+                            std::process::exit(1);
+                        }
+                        Ended::Lost(why) => {
+                            eprintln!("lost the inductor: {why}; joining again in {retry_secs}s");
+                            std::thread::sleep(std::time::Duration::from_secs(retry_secs));
+                        }
+                    }
+                }
+            }
+        };
     println!("{}", serde_json::to_string_pretty(&result)?);
     if went_wrong(&result) {
         std::process::exit(1);

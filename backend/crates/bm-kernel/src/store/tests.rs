@@ -67,6 +67,20 @@ fn a_missing_blob_is_an_error() {
 }
 
 #[test]
+fn replace_writes_over_what_is_there() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path());
+    let blob = store.put(BlobKind::Text, b"same").unwrap();
+    fs::write(store.path(BlobKind::Text, &blob.hash), b"zzz").unwrap();
+    assert_eq!(store.replace(BlobKind::Text, b"same").unwrap(), blob);
+    assert_eq!(
+        fs::read(store.path(BlobKind::Text, &blob.hash)).unwrap(),
+        b"same"
+    );
+    assert_eq!(count_files(root.path()), 1);
+}
+
+#[test]
 fn the_json_helpers_use_the_text_kind() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path());

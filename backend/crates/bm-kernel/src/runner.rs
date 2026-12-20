@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use anyhow::{bail, Context, Result};
 use mlua::Function as LuaFunction;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::contracts::{fits, version, CrawlResult};
@@ -25,7 +26,7 @@ use crate::steps::{jumps, Hook, Scope, StepId};
 use crate::workspace::Workspace;
 
 /// How a step ended on a unit.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Outcome {
     Next,
     Jump { to: StepId, scope: Scope },
@@ -85,6 +86,11 @@ impl<'a> Runner<'a> {
             book,
             logs: Vec::new(),
         })
+    }
+
+    /// Takes what `ctx.log` said so far: the run's log.
+    pub(crate) fn logs_out(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.logs)
     }
 
     /// Runs `step` on `unit`: `pre`, the action, `post`, the gate, the store.

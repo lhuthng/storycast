@@ -1,7 +1,8 @@
 use super::*;
+use crate::failure::{Action, Failure, FailureKind};
 use crate::ids::ChapterId;
 use crate::keys::{artifact_key, sha256};
-use crate::ops::Target;
+use crate::ops::{Op, OpClass, Target};
 
 fn record(
     contract: &str,
@@ -310,4 +311,126 @@ fn attempts_and_failures_are_kept_per_key() {
     };
     assert_eq!(record.contract, "Book");
     assert_eq!(record.warnings, Vec::<serde_json::Value>::new());
+}
+
+#[test]
+fn a_job_event_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.jsonl");
+    let mut ledger = Ledger::open(&path).unwrap();
+    let chapter = Unit::Chapter {
+        id: ChapterId::from_url("https://e.com/1"),
+    };
+    let step = StepId::CrawlClean;
+    let key = artifact_key("SourceText", 1, &[], sha256(b"impl"), None);
+    ledger
+        .append(LogKind::Job {
+            unit: chapter,
+            step,
+            key,
+            worker: "lan".to_owned(),
+            state: JobEvent::Expired,
+            why: Some("quiet".to_owned()),
+        })
+        .unwrap();
+    let events = ledger.events().to_vec();
+    let text = fs::read_to_string(&path).unwrap();
+    let line = text.lines().next().unwrap();
+    assert!(line.contains("\"event\":\"job\""), "{line}");
+    assert!(line.contains("\"state\":\"expired\""), "{line}");
+    drop(ledger);
+    let reopened = Ledger::open(&path).unwrap();
+    assert_eq!(reopened.events(), events.as_slice());
+}
+
+fn redo(from: StepId, units: Vec<Unit>) -> LogKind {
+    LogKind::Op {
+        class: OpClass::Redo,
+        op: Op::Redo {
+            workspace: "w".to_owned(),
+            from,
+            units,
+        },
+        result: serde_json::json!({}),
+    }
+}
+
+#[test]
+fn a_redo_forgets_what_came_before_it_for_its_units_from_its_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = Ledger::open(&dir.path().join("ledger.jsonl")).unwrap();
+    let x = Unit::Chapter {
+        id: ChapterId::from_url("https://e.com/1"),
+    };
+    let y = Unit::Chapter {
+        id: ChapterId::from_url("https://e.com/2"),
+    };
+    let step = StepId::CrawlClean;
+    let key = artifact_key("SourceText", 1, &[], sha256(b"impl"), Some(1));
+    ledger
+        .append(record("SourceText", x, Some(step), 1, Status::Accepted))
+        .unwrap();
+    ledger
+        .append(LogKind::Verdict {
+            unit: x,
+            step,
+            attempt: 1,
+            key,
+            action: Action::Next,
+            code: None,
+            why: None,
+            by: None,
+        })
+        .unwrap();
+    ledger
+        .append(LogKind::Failed {
+            failure: Failure::new(FailureKind::Permanent, "x", "y", step, 1),
+            unit: x,
+            key,
+        })
+        .unwrap();
+    ledger
+        .append(record("SourceText", y, Some(step), 1, Status::Accepted))
+        .unwrap();
+    ledger
+        .append(record("Book", Unit::Book, None, 0, Status::Accepted))
+        .unwrap();
+    ledger.append(redo(step, vec![x])).unwrap();
+    assert!(ledger.latest("SourceText", &x, Some(step)).is_none());
+    assert!(ledger.current("SourceText", &x).is_none());
+    assert_eq!(ledger.attempts("SourceText", &x, step, &key), 0);
+    assert!(ledger.failed(&x, step, &key).is_none());
+    assert!(ledger.current("SourceText", &y).is_some());
+    assert!(ledger.latest("SourceText", &y, Some(step)).is_some());
+    assert!(ledger.latest("Book", &Unit::Book, None).is_some());
+}
+
+#[test]
+fn what_came_after_the_redo_still_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = Ledger::open(&dir.path().join("ledger.jsonl")).unwrap();
+    let x = Unit::Chapter {
+        id: ChapterId::from_url("https://e.com/1"),
+    };
+    let step = StepId::CrawlClean;
+    ledger
+        .append(record("SourceText", x, Some(step), 1, Status::Accepted))
+        .unwrap();
+    ledger.append(redo(step, vec![x])).unwrap();
+    ledger
+        .append(record("SourceText", x, Some(step), 2, Status::Accepted))
+        .unwrap();
+    assert_eq!(ledger.current("SourceText", &x).unwrap().attempt, 2);
+    ledger
+        .append(redo(StepId::DigestTranslate, vec![x]))
+        .unwrap();
+    assert_eq!(ledger.current("SourceText", &x).unwrap().attempt, 2);
+}
+
+#[test]
+fn a_step_off_the_path_is_not_after() {
+    assert!(at_or_after(StepId::CrawlClean, StepId::CrawlClean));
+    assert!(at_or_after(StepId::MergeMix, StepId::CrawlClean));
+    assert!(!at_or_after(StepId::CrawlFetch, StepId::CrawlClean));
+    assert!(!at_or_after(StepId::RenderCast, StepId::CrawlClean));
 }

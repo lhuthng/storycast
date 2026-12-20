@@ -1,17 +1,19 @@
-//! Which jobs a run has, and running them in-process: the plan and the go (spec §5, §15).
+//! Which jobs a run has, and running them here from packets: the plan and the go (spec §5, §13, §15).
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::{asks, Outcome, Runner};
+use super::{asks, Outcome};
 use crate::book::Book;
 use crate::contracts::version;
 use crate::decl::decl;
 use crate::failure::Failure;
 use crate::functions::{MapScope, Pool};
 use crate::ids::{ChapterId, Unit};
+use crate::job;
 use crate::keys::{artifact_key, Key};
 use crate::origins;
 use crate::steps::{hooks, next, StepId};
@@ -76,7 +78,7 @@ pub struct Job {
 }
 
 /// Every job of one run.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     /// The chapters of the range, in reading order.
     pub chapters: Vec<ChapterId>,
@@ -94,6 +96,10 @@ pub struct Report {
     pub stopped: Option<(Unit, Failure)>,
     /// What `ctx.log` said.
     pub logs: Vec<String>,
+    /// How many jobs each worker ran.
+    pub workers: BTreeMap<String, usize>,
+    /// What asked for the run to stop: `"stop"` for a stop op.
+    pub stopped_by: Option<String>,
 }
 
 /// Opens a workspace and loads its functions: what a run needs before it
@@ -146,39 +152,28 @@ pub fn plan(
 /// Runs what is missing or stale, chapter by chapter in reading order. A
 /// failed chapter stops there and the next one goes on; a config failure
 /// stops the run (spec §5).
-pub fn go(ws: &mut Workspace, pool: &Pool, plan: &Plan) -> Result<Report> {
-    let mut runner = Runner::new(ws, pool)?;
-    let mut report = Report::default();
-    for id in &plan.chapters {
-        let unit = Unit::Chapter { id: *id };
-        let todo = plan
-            .jobs
-            .iter()
-            .filter(|job| job.unit == unit && matches!(job.state, State::Missing | State::Stale))
-            .map(|job| job.step)
-            .collect::<Vec<_>>();
-        for step in todo {
-            match runner.run(step, &unit)? {
-                Outcome::Next => report.ran += 1,
-                Outcome::Fail(failure) if failure.stops_the_run() => {
-                    report.stopped = Some((unit, failure));
-                    break;
-                }
-                Outcome::Fail(failure) => {
-                    report.failed.push((unit, failure));
-                    break;
-                }
-                Outcome::Jump { to, .. } => bail!(
-                    "{step} on {unit} jumps to {to}, and no step in this build can follow a jump"
-                ),
-            }
+#[cfg(test)]
+pub(crate) fn go(ws: &mut Workspace, pool: &Pool, plan: &Plan) -> Result<Report> {
+    crate::fleet::go(ws, pool, plan, None, &crate::fleet::Timing::default())
+}
+
+/// Runs one job here, from a packet, the way a worker would (spec §13).
+pub(crate) fn run_here(
+    ws: &mut Workspace,
+    pool: &Pool,
+    unit: &Unit,
+    step: StepId,
+) -> Result<(Outcome, Vec<String>)> {
+    let packet = job::packet(ws, pool, pool.origins_root(), unit, step)?;
+    let (done, blobs) = {
+        let source = job::AtHand::new(ws, pool.origins_root());
+        match job::execute(&packet, &source) {
+            Ok(found) => found,
+            Err(e) => (job::broke(&packet, format!("{e:#}")), Vec::new()),
         }
-        if report.stopped.is_some() {
-            break;
-        }
-    }
-    report.logs = std::mem::take(&mut runner.logs);
-    Ok(report)
+    };
+    job::publish(ws, &packet, &done, &blobs)?;
+    Ok((done.outcome, done.logs))
 }
 
 /// A plan, and what a run did with it, as the op's output. The steps this
@@ -202,6 +197,8 @@ pub fn output(plan: &Plan, report: Option<&Report>) -> Value {
     if let Some(report) = report {
         let object = out.as_object_mut().expect("built as an object");
         object.insert("ran".to_owned(), json!(report.ran));
+        object.insert("workers".to_owned(), json!(report.workers));
+        object.insert("stopped_by".to_owned(), json!(report.stopped_by));
         object.insert(
             "failed".to_owned(),
             json!(report
@@ -259,6 +256,13 @@ pub fn summary(plan: &Plan, report: Option<&Report>) -> String {
             plan.jobs.len()
         );
     };
+    if report.stopped.is_none() && report.stopped_by.is_some() {
+        return format!(
+            "stopped by a stop op after {} ran, {} failed",
+            report.ran,
+            report.failed.len()
+        );
+    }
     match &report.stopped {
         Some((unit, failure)) => format!("stopped at {} in {unit}: {failure}", failure.blame),
         None => format!(
@@ -311,7 +315,13 @@ fn steps(until: StepId) -> Result<Vec<StepId>> {
 }
 
 /// Where one step stands on one chapter.
-fn job(ws: &Workspace, pool: &Pool, unit: &Unit, ordinal: u32, step: StepId) -> Result<Job> {
+pub(crate) fn job(
+    ws: &Workspace,
+    pool: &Pool,
+    unit: &Unit,
+    ordinal: u32,
+    step: StepId,
+) -> Result<Job> {
     let row = decl(step);
     let mut job = Job {
         unit: *unit,

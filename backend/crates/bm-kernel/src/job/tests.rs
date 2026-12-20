@@ -1,0 +1,422 @@
+use super::*;
+use crate::book::{Book, Node, NodeId, NodeKind};
+use crate::contracts::SourceText;
+use crate::ids::ChapterId;
+use crate::runner::Runner;
+use crate::testkit::{kinds, unit, Rig, POST, PRE};
+
+#[test]
+fn a_packet_holds_the_files_the_settings_the_inputs_and_the_lines_the_job_starts_from() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://x/1", "One", "Hello.");
+    rig.function("note", PRE);
+    let (ws, pool) = rig.open();
+    let root = rig.root.path();
+    let packet = packet(
+        &ws,
+        &pool,
+        &root.join("origins"),
+        &unit(id),
+        StepId::CrawlClean,
+    )
+    .unwrap();
+
+    let plan = schedule::plan(&ws, &pool, None, None, StepId::CrawlClean).unwrap();
+    let job = plan
+        .jobs
+        .iter()
+        .find(|job| job.unit == unit(id) && job.step == StepId::CrawlClean)
+        .unwrap();
+    assert_eq!(packet.key, job.key.unwrap());
+
+    let bundles: Vec<&Entry> = packet
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == BlobKind::Bundle)
+        .collect();
+    let workspace = root.join("workspaces").join("mybook");
+    let expected = [
+        (
+            "origins/core/manifest.lua",
+            root.join("origins").join("core").join("manifest.lua"),
+        ),
+        (
+            "workspace/functions/manifest.lua",
+            workspace.join("functions").join("manifest.lua"),
+        ),
+        (
+            "workspace/functions/note.lua",
+            workspace.join("functions").join("note.lua"),
+        ),
+    ];
+    assert_eq!(bundles.len(), expected.len());
+    for (entry, (wanted_id, path)) in bundles.iter().zip(expected) {
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(entry.id, wanted_id);
+        assert_eq!(entry.hash, sha256(&bytes));
+        assert_eq!(entry.size, bytes.len() as u64);
+    }
+
+    let settings = std::fs::read(workspace.join("settings.json")).unwrap();
+    let settings_entry = packet
+        .entries
+        .iter()
+        .find(|entry| entry.id == "settings")
+        .unwrap();
+    assert_eq!(settings_entry.kind, BlobKind::Text);
+    assert_eq!(settings_entry.hash, sha256(&settings));
+
+    let crawl = ws.ledger().current("CrawlResult", &unit(id)).unwrap().hash;
+    let book = ws.ledger().current("Book", &Unit::Book).unwrap().hash;
+    let cast = ws.ledger().current("Cast", &Unit::Book).unwrap().hash;
+    let stored: Vec<&Entry> = packet
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == BlobKind::Text && entry.id != "settings")
+        .collect();
+    assert_eq!(stored.len(), 3);
+    for (entry, hash) in stored.iter().zip([crawl, book, cast]) {
+        assert_eq!(entry.id, hash.to_string());
+        assert_eq!(entry.hash, hash);
+        assert_eq!(
+            entry.size,
+            std::fs::metadata(ws.store().path(BlobKind::Text, &hash))
+                .unwrap()
+                .len()
+        );
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for entry in &packet.entries {
+        assert!(
+            seen.insert((entry.kind, entry.hash)),
+            "duplicate {}",
+            entry.id
+        );
+    }
+
+    let expected_events: Vec<LogKind> = ws
+        .ledger()
+        .events()
+        .iter()
+        .map(|event| event.kind.clone())
+        .filter(|kind| !matches!(kind, LogKind::Op { .. }))
+        .collect();
+    assert_eq!(packet.events, expected_events);
+    assert!(packet.events.iter().any(
+        |kind| matches!(kind, LogKind::Artifact { record } if record.contract == "CrawlResult")
+    ));
+}
+
+#[test]
+fn a_job_run_from_a_packet_writes_what_a_job_run_in_place_writes() {
+    let first = Rig::new();
+    let id = first.chapter("https://x/1", "One", "Hello.");
+    first.function("post", POST);
+    let (mut ws, pool) = first.open();
+    let mut runner = Runner::new(&mut ws, &pool).unwrap();
+    let outcome = runner.run(StepId::CrawlClean, &unit(id)).unwrap();
+    let logs = runner.logs_out();
+    drop(runner);
+
+    let second = Rig::new();
+    let same = second.chapter("https://x/1", "One", "Hello.");
+    second.function("post", POST);
+    let (mut other, other_pool) = second.open();
+    let packet = packet(
+        &other,
+        &other_pool,
+        other_pool.origins_root(),
+        &unit(same),
+        StepId::CrawlClean,
+    )
+    .unwrap();
+    let (done, blobs) = {
+        let source = AtHand::new(&other, other_pool.origins_root());
+        execute(&packet, &source).unwrap()
+    };
+    assert!(publish(&mut other, &packet, &done, &blobs).unwrap());
+
+    assert_eq!(done.outcome, outcome);
+    assert_eq!(kinds(other.ledger().events()), kinds(ws.ledger().events()));
+    assert_eq!(done.logs, logs);
+    let first_text: SourceText = ws
+        .get(&unit(id), Some(StepId::CrawlClean))
+        .unwrap()
+        .unwrap();
+    let second_text: SourceText = other
+        .get(&unit(same), Some(StepId::CrawlClean))
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_text, second_text);
+}
+
+#[test]
+fn a_worker_cache_is_a_source() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://x/1", "One", "Hello.");
+    rig.function("note", PRE);
+    let (ws, pool) = rig.open();
+    let packet = packet(
+        &ws,
+        &pool,
+        pool.origins_root(),
+        &unit(id),
+        StepId::CrawlClean,
+    )
+    .unwrap();
+    let hand = AtHand::new(&ws, pool.origins_root());
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path(), 1_000_000);
+    for entry in &packet.entries {
+        let bytes = hand.blob(entry).unwrap();
+        cache.put(entry.kind, &bytes).unwrap();
+    }
+    for entry in &packet.entries {
+        assert_eq!(
+            Source::blob(&cache, entry).unwrap(),
+            hand.blob(entry).unwrap()
+        );
+    }
+}
+
+#[test]
+fn publish_appends_the_lines_once_and_stores_the_blobs() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://x/1", "One", "Hello.");
+    rig.function("post", POST);
+    let (mut ws, pool) = rig.open();
+    let packet = packet(
+        &ws,
+        &pool,
+        pool.origins_root(),
+        &unit(id),
+        StepId::CrawlClean,
+    )
+    .unwrap();
+    let (done, blobs) = {
+        let source = AtHand::new(&ws, pool.origins_root());
+        execute(&packet, &source).unwrap()
+    };
+    assert!(publish(&mut ws, &packet, &done, &blobs).unwrap());
+    let events = ws.ledger().events();
+    let tail = &events[events.len() - done.events.len()..];
+    let tail_kinds: Vec<LogKind> = tail.iter().map(|event| event.kind.clone()).collect();
+    assert_eq!(tail_kinds, done.events);
+    for (entry, bytes) in &blobs {
+        assert_eq!(ws.store().get(entry.kind, &entry.hash).unwrap(), *bytes);
+    }
+    let count = events.len();
+    assert!(!publish(&mut ws, &packet, &done, &blobs).unwrap());
+    assert_eq!(ws.ledger().events().len(), count);
+}
+
+#[test]
+fn publish_refuses_the_result_of_a_superseded_job() {
+    let first = Rig::new();
+    let id = first.chapter("https://x/1", "One", "Hello.");
+    first.function("post", POST);
+    let (ws, pool) = first.open();
+    let packet = packet(
+        &ws,
+        &pool,
+        pool.origins_root(),
+        &unit(id),
+        StepId::CrawlClean,
+    )
+    .unwrap();
+    let (done, blobs) = {
+        let source = AtHand::new(&ws, pool.origins_root());
+        execute(&packet, &source).unwrap()
+    };
+
+    let second = Rig::new();
+    let same = second.chapter("https://x/1", "One", "Hello.");
+    second.function("post", POST);
+    let (mut other, other_pool) = second.open();
+    {
+        let mut runner = Runner::new(&mut other, &other_pool).unwrap();
+        runner.run(StepId::CrawlClean, &unit(same)).unwrap();
+    }
+    let before = other.ledger().events().to_vec();
+    assert!(!publish(&mut other, &packet, &done, &blobs).unwrap());
+    assert_eq!(other.ledger().events(), before.as_slice());
+}
+
+#[test]
+fn publish_refuses_an_artifact_under_another_key() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://x/1", "One", "Hello.");
+    rig.function("post", POST);
+    let (mut ws, pool) = rig.open();
+    let packet = packet(
+        &ws,
+        &pool,
+        pool.origins_root(),
+        &unit(id),
+        StepId::CrawlClean,
+    )
+    .unwrap();
+    let (mut done, blobs) = {
+        let source = AtHand::new(&ws, pool.origins_root());
+        execute(&packet, &source).unwrap()
+    };
+    let other: Key = "11".repeat(32).parse().unwrap();
+    for kind in &mut done.events {
+        if let LogKind::Artifact { record } = kind {
+            if record.status == Status::Accepted
+                && record.unit == packet.unit
+                && record.step == Some(packet.step)
+            {
+                record.key = other;
+            }
+        }
+    }
+    let err = publish(&mut ws, &packet, &done, &blobs)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("under another key"), "{err}");
+}
+
+#[test]
+fn publish_refuses_a_blob_that_is_not_what_it_says() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://x/1", "One", "Hello.");
+    rig.function("post", POST);
+    let (mut ws, pool) = rig.open();
+    let packet = packet(
+        &ws,
+        &pool,
+        pool.origins_root(),
+        &unit(id),
+        StepId::CrawlClean,
+    )
+    .unwrap();
+    let (done, blobs) = {
+        let source = AtHand::new(&ws, pool.origins_root());
+        execute(&packet, &source).unwrap()
+    };
+    let mut bad = blobs.clone();
+    bad[0].1 = b"zzz".to_vec();
+    let err = publish(&mut ws, &packet, &done, &bad)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("a blob arrived as"), "{err}");
+}
+
+#[test]
+fn a_job_that_cannot_be_built_says_what_is_missing() {
+    let rig = Rig::new();
+    let (mut ws, pool) = rig.open();
+    let id = ChapterId::from_url("https://x/1");
+    let mut book: Book = ws.get(&Unit::Book, None).unwrap().unwrap();
+    book.tree.push(Node {
+        id: NodeId::Chapter { id },
+        kind: NodeKind::Chapter,
+        ordinal: 1,
+        title: "One".to_owned(),
+        url: Some("https://x/1".to_owned()),
+        chapter: None,
+        children: Vec::new(),
+    });
+    ws.put(&Unit::Book, &book).unwrap();
+    let err = packet(
+        &ws,
+        &pool,
+        pool.origins_root(),
+        &unit(id),
+        StepId::CrawlClean,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("no CrawlResult for chapter"), "{err}");
+}
+
+#[test]
+fn a_file_entry_cannot_escape_its_place() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://x/1", "One", "Hello.");
+    rig.function("note", PRE);
+    let (ws, pool) = rig.open();
+    let mut packet = packet(
+        &ws,
+        &pool,
+        pool.origins_root(),
+        &unit(id),
+        StepId::CrawlClean,
+    )
+    .unwrap();
+    let bytes = b"escape".to_vec();
+    packet.entries.push(Entry {
+        kind: BlobKind::Bundle,
+        id: "origins/../../outside.lua".to_owned(),
+        hash: sha256(&bytes),
+        size: bytes.len() as u64,
+    });
+    let source = AtHand::new(&ws, pool.origins_root());
+    let err = execute(&packet, &source).unwrap_err().to_string();
+    assert!(err.contains("is not a place a job's file may go"), "{err}");
+}
+
+#[test]
+fn a_job_that_broke_is_a_config_failure_named_job_broke() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://x/1", "One", "Hello.");
+    let (mut ws, pool) = rig.open();
+    let packet = packet(
+        &ws,
+        &pool,
+        pool.origins_root(),
+        &unit(id),
+        StepId::CrawlClean,
+    )
+    .unwrap();
+    let done = broke(&packet, "disk full");
+    let Outcome::Fail(failure) = &done.outcome else {
+        panic!("{:?}", done.outcome);
+    };
+    assert_eq!(failure.kind, FailureKind::Config);
+    assert_eq!(failure.code, "job_broke");
+    assert_eq!(failure.why, "disk full");
+    assert_eq!(failure.blame, StepId::CrawlClean);
+    assert_eq!(failure.attempt, 0);
+    assert_eq!(done.events.len(), 1);
+    assert!(matches!(&done.events[0], LogKind::Failed { .. }));
+    assert!(done.logs.is_empty());
+    assert!(publish(&mut ws, &packet, &done, &[]).unwrap());
+    let last = ws.ledger().events().last().unwrap();
+    assert_eq!(last.kind, done.events[0]);
+}
+
+#[test]
+fn two_files_with_the_same_bytes_are_both_in_the_packet() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://x/1", "One", "Hello.");
+    let library = "return {}\n";
+    let core = rig
+        .root
+        .path()
+        .join("origins")
+        .join("core")
+        .join("functions");
+    fs::create_dir_all(&core).unwrap();
+    fs::write(core.join("lib.lua"), library).unwrap();
+    rig.opt_in("lib", library);
+    let (ws, pool) = rig.open();
+    let packet = packet(
+        &ws,
+        &pool,
+        &rig.root.path().join("origins"),
+        &unit(id),
+        StepId::CrawlClean,
+    )
+    .unwrap();
+    let ids: Vec<&str> = packet
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == BlobKind::Bundle)
+        .map(|entry| entry.id.as_str())
+        .collect();
+    assert!(ids.contains(&"origins/core/functions/lib.lua"), "{ids:?}");
+    assert!(ids.contains(&"workspace/functions/lib.lua"), "{ids:?}");
+}

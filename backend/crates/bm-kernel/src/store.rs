@@ -39,7 +39,7 @@ pub struct BlobRef {
 }
 
 /// Blobs under one root directory, at `<kind>/<first two hex digits>/<hash>`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
 }
@@ -53,6 +53,10 @@ impl Store {
         }
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Writes a blob and returns where it is. Writing the same bytes again is
     /// a no-op that returns the same reference.
     pub fn put(&self, kind: BlobKind, bytes: &[u8]) -> Result<BlobRef> {
@@ -61,10 +65,24 @@ impl Store {
             hash: sha256(bytes),
             size: bytes.len() as u64,
         };
-        let path = self.path(kind, &blob.hash);
-        if path.exists() {
+        if self.path(kind, &blob.hash).exists() {
             return Ok(blob);
         }
+        self.write(&blob, bytes)
+    }
+
+    /// Writes a blob over whatever is at its path.
+    pub fn replace(&self, kind: BlobKind, bytes: &[u8]) -> Result<BlobRef> {
+        let blob = BlobRef {
+            kind,
+            hash: sha256(bytes),
+            size: bytes.len() as u64,
+        };
+        self.write(&blob, bytes)
+    }
+
+    fn write(&self, blob: &BlobRef, bytes: &[u8]) -> Result<BlobRef> {
+        let path = self.path(blob.kind, &blob.hash);
         let parent = path.parent().context("a blob path has a parent")?;
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         let mut file =
@@ -72,7 +90,11 @@ impl Store {
         file.write_all(bytes)?;
         file.persist(&path)
             .map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e.error))?;
-        Ok(blob)
+        Ok(BlobRef {
+            kind: blob.kind,
+            hash: blob.hash,
+            size: blob.size,
+        })
     }
 
     pub fn has(&self, kind: BlobKind, hash: &Hash32) -> bool {

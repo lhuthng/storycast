@@ -14,6 +14,29 @@ use crate::keys::{Hash32, Key};
 use crate::ops::{Op, OpClass};
 use crate::steps::StepId;
 
+/// What happened between a worker and a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobEvent {
+    Offered,
+    Started,
+    Done,
+    Expired,
+    Refused,
+}
+
+impl JobEvent {
+    pub fn name(self) -> &'static str {
+        match self {
+            JobEvent::Offered => "offered",
+            JobEvent::Started => "started",
+            JobEvent::Done => "done",
+            JobEvent::Expired => "expired",
+            JobEvent::Refused => "refused",
+        }
+    }
+}
+
 /// Whether an attempt became the artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,6 +108,16 @@ pub enum LogKind {
         failure: Failure,
         unit: Unit,
         key: Key,
+    },
+    /// A worker and a job: offered, started, done, expired or refused.
+    Job {
+        unit: Unit,
+        step: StepId,
+        key: Key,
+        worker: String,
+        state: JobEvent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
     },
 }
 
@@ -167,6 +200,22 @@ impl Ledger {
         Ok(event)
     }
 
+    /// Whether a redo after the event at `at` forgot, for `unit`, what
+    /// `step` wrote: an artifact, an attempt or a failure.
+    pub fn redone(&self, at: usize, unit: &Unit, step: StepId) -> bool {
+        self.events
+            .iter()
+            .skip(at + 1)
+            .any(|event| match &event.kind {
+                LogKind::Op {
+                    class: OpClass::Redo,
+                    op: Op::Redo { from, units, .. },
+                    ..
+                } => units.contains(unit) && at_or_after(step, *from),
+                _ => false,
+            })
+    }
+
     /// The newest accepted artifact of that contract for that unit and step.
     pub fn latest(
         &self,
@@ -174,47 +223,56 @@ impl Ledger {
         unit: &Unit,
         step: Option<StepId>,
     ) -> Option<&ArtifactRecord> {
-        self.events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                LogKind::Artifact { record } => (record.status == Status::Accepted
-                    && record.contract == contract
-                    && record.unit == *unit
-                    && record.step == step)
-                    .then_some(record),
-                LogKind::Op { .. } | LogKind::Verdict { .. } | LogKind::Failed { .. } => None,
-            })
+        for (at, event) in self.events.iter().enumerate().rev() {
+            let LogKind::Artifact { record } = &event.kind else {
+                continue;
+            };
+            if record.status == Status::Accepted
+                && record.contract == contract
+                && record.unit == *unit
+                && record.step == step
+                && !record.step.is_some_and(|step| self.redone(at, unit, step))
+            {
+                return Some(record);
+            }
+        }
+        None
     }
 
     /// The newest accepted artifact of that contract for that unit, whoever
     /// wrote it.
     pub fn current(&self, contract: &str, unit: &Unit) -> Option<&ArtifactRecord> {
-        self.events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                LogKind::Artifact { record } => (record.status == Status::Accepted
-                    && record.contract == contract
-                    && record.unit == *unit)
-                    .then_some(record),
-                LogKind::Op { .. } | LogKind::Verdict { .. } | LogKind::Failed { .. } => None,
-            })
+        for (at, event) in self.events.iter().enumerate().rev() {
+            let LogKind::Artifact { record } = &event.kind else {
+                continue;
+            };
+            if record.status == Status::Accepted
+                && record.contract == contract
+                && record.unit == *unit
+                && !record.step.is_some_and(|step| self.redone(at, unit, step))
+            {
+                return Some(record);
+            }
+        }
+        None
     }
 
     /// How many attempts were recorded for one key of one step on one unit.
     pub fn attempts(&self, contract: &str, unit: &Unit, step: StepId, key: &Key) -> u32 {
         self.events
             .iter()
-            .filter(|event| {
-                matches!(
-                    &event.kind,
-                    LogKind::Artifact { record }
-                        if record.contract == contract
-                            && record.unit == *unit
-                            && record.step == Some(step)
-                            && record.key == *key
-                )
+            .enumerate()
+            .filter(|(at, event)| match &event.kind {
+                LogKind::Artifact { record } => {
+                    record.contract == contract
+                        && record.unit == *unit
+                        && record.step == Some(step)
+                        && record.key == *key
+                        && !record
+                            .step
+                            .is_some_and(|at_step| self.redone(*at, unit, at_step))
+                }
+                _ => false,
             })
             .count() as u32
     }
@@ -222,19 +280,24 @@ impl Ledger {
     /// The failure that stopped `step` on `unit` for that key, unless an
     /// accepted artifact came after it.
     pub fn failed(&self, unit: &Unit, step: StepId, key: &Key) -> Option<&Failure> {
-        for event in self.events.iter().rev() {
+        for (at, event) in self.events.iter().enumerate().rev() {
             match &event.kind {
                 LogKind::Failed {
                     failure,
-                    unit: at,
+                    unit: at_unit,
                     key: of,
-                } if *at == *unit && failure.blame == step && *of == *key => {
+                } if *at_unit == *unit
+                    && failure.blame == step
+                    && *of == *key
+                    && !self.redone(at, unit, step) =>
+                {
                     return Some(failure);
                 }
                 LogKind::Artifact { record }
                     if record.status == Status::Accepted
                         && record.unit == *unit
-                        && record.step == Some(step) =>
+                        && record.step == Some(step)
+                        && !self.redone(at, unit, step) =>
                 {
                     return None;
                 }
@@ -247,6 +310,18 @@ impl Ledger {
     fn next_seq(&self) -> u64 {
         self.events.last().map_or(1, |event| event.seq + 1)
     }
+}
+
+/// Whether `step` is `from` or comes after it on the path.
+pub(crate) fn at_or_after(step: StepId, from: StepId) -> bool {
+    let mut at = Some(from);
+    while let Some(current) = at {
+        if current == step {
+            return true;
+        }
+        at = crate::steps::next(current);
+    }
+    false
 }
 
 fn now_secs() -> u64 {
