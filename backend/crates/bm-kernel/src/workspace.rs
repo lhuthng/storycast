@@ -172,6 +172,15 @@ impl Workspace {
         }
     }
 
+    /// The book's tree as the workspace holds it, even while a redo waits to
+    /// read it again.
+    pub(crate) fn tree(&self) -> Result<Book> {
+        match self.ledger.held("Book", &Unit::Book) {
+            Some(record) => self.store.get_json(&record.hash),
+            None => Ok(Book::empty(self.name())),
+        }
+    }
+
     /// Stores an artifact the inductor wrote itself: an op, not a step. It is
     /// keyed on its content, and writing the same content again is a no-op.
     pub fn put<T: Contract>(&mut self, unit: &Unit, value: &T) -> Result<ArtifactRecord> {
@@ -240,9 +249,7 @@ impl Workspace {
 
     /// A chapter of the book by its id, or by its 1-based place in reading order.
     pub fn chapter(&self, text: &str) -> Result<ChapterId> {
-        let book: Book = self
-            .get(&Unit::Book, None)?
-            .context("the workspace has no Book")?;
+        let book = self.tree()?;
         let by_place = if text.len() == 32 {
             None
         } else {

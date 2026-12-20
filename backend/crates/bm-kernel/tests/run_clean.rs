@@ -337,7 +337,7 @@ fn what_does_not_load_names_the_file_or_the_setting_to_fix() {
     let err = rig
         .run_op(&Op::Run {
             workspace: "mybook".to_owned(),
-            first: Some(ChapterId::from_url("https://e.com/9")),
+            first: Some("https://e.com/9".to_owned()),
             last: None,
             until: StepId::MergeMix,
             mode: Mode::Plan,

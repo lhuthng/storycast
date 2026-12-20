@@ -53,6 +53,18 @@ fn in_this_build_only_crawl_clean_runs() {
 }
 
 #[test]
+fn the_crawl_steps_say_what_they_read_beside_artifacts() {
+    assert_eq!(decl(StepId::CrawlDiscover).live, Live::Crawl);
+    assert_eq!(decl(StepId::CrawlFetch).live, Live::CrawlAndChapter);
+    assert_eq!(decl(StepId::CrawlExtract).live, Live::Nothing);
+    for step in StepId::ALL {
+        if !matches!(step, StepId::CrawlDiscover | StepId::CrawlFetch) {
+            assert_eq!(decl(step).live, Live::Nothing, "{step}");
+        }
+    }
+}
+
+#[test]
 fn a_contract_that_is_not_named_is_an_error() {
     assert_eq!(
         fits("SourceText", &serde_json::json!({})).unwrap_err(),

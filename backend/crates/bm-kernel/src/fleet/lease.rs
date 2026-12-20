@@ -135,10 +135,7 @@ impl Fleet {
                             "step": lease.packet.step,
                         }),
                     )?;
-                    *run.report.workers.entry(name.clone()).or_insert(0) += 1;
-                    if let Some(remote) = self.remotes.iter_mut().find(|r| r.id == id) {
-                        remote.taken += 1;
-                    }
+                    let next = matches!(done.outcome, Outcome::Next);
                     land(
                         ws,
                         pool,
@@ -148,7 +145,14 @@ impl Fleet {
                         lease.at,
                         done.outcome,
                         done.logs,
+                        lease.packet.key,
                     )?;
+                    if next {
+                        *run.report.workers.entry(name.clone()).or_insert(0) += 1;
+                        if let Some(remote) = self.remotes.iter_mut().find(|r| r.id == id) {
+                            remote.taken += 1;
+                        }
+                    }
                 } else {
                     ws.ledger_mut().append(LogKind::Job {
                         unit: lease.packet.unit,
@@ -407,7 +411,7 @@ impl Fleet {
             let outcome = done.outcome.clone();
             let logs = done.logs.clone();
             job::publish(ws, &lease.packet, &done, &[])?;
-            land(ws, pool, run, plan, owners, lease.at, outcome, logs)?;
+            settled(ws, pool, run, plan, owners, lease.at, outcome, logs)?;
         } else {
             run.track[lease.at].not_before = Some(Instant::now() + run.timing.backoff);
         }

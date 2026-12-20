@@ -8,14 +8,14 @@ use std::path::Path;
 
 use super::{asks, Outcome};
 use crate::book::Book;
-use crate::contracts::version;
 use crate::decl::decl;
 use crate::failure::Failure;
 use crate::functions::{MapScope, Pool};
 use crate::ids::{ChapterId, Unit};
 use crate::job;
-use crate::keys::{artifact_key, Key};
+use crate::keys::Key;
 use crate::origins;
+use crate::runner::{lay, Laying};
 use crate::steps::{hooks, next, StepId};
 use crate::workspace::Workspace;
 
@@ -80,9 +80,16 @@ pub struct Job {
 /// Every job of one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
-    /// The chapters of the range, in reading order.
+    /// The range as it was named, and where the run stops, so the chapters
+    /// can be laid again once the tree was read.
+    pub first: Option<String>,
+    pub last: Option<String>,
+    pub until: StepId,
+    /// The chapters of the range, in reading order; empty until the tree is read.
     pub chapters: Vec<ChapterId>,
     pub jobs: Vec<Job>,
+    /// The book's own job, `crawl.discover`: `None` when this build cannot run it.
+    pub outline: Option<Job>,
 }
 
 /// What a go run did.
@@ -123,19 +130,52 @@ pub fn open(root: &Path, origins: &Path, name: &str) -> Result<(Workspace, Pool)
     Ok((ws, pool))
 }
 
-/// The jobs of a run: every step from `crawl.fetch` to `until`, for every
-/// chapter of the range, in reading order.
+/// The jobs of a run: `crawl.discover` on the book when the tree is missing
+/// or stale, then every step from `crawl.fetch` to `until` for every chapter
+/// of the range, in reading order (spec §5).
 pub fn plan(
     ws: &Workspace,
     pool: &Pool,
-    first: Option<ChapterId>,
-    last: Option<ChapterId>,
+    first: Option<&str>,
+    last: Option<&str>,
     until: StepId,
 ) -> Result<Plan> {
-    let book: Book = ws
-        .get(&Unit::Book, None)?
-        .context("the workspace has no Book")?;
-    let chapters = range(&book.chapters(), first, last)?;
+    let outline = outline(ws, pool);
+    let unread = outline
+        .as_ref()
+        .is_some_and(|job| job.state != State::Current);
+    // The tree is about to change, so naming chapters now would name the old ones.
+    let (chapters, jobs) = if unread {
+        (Vec::new(), Vec::new())
+    } else {
+        chapters(ws, pool, first, last, until)?
+    };
+    Ok(Plan {
+        first: first.map(str::to_owned),
+        last: last.map(str::to_owned),
+        until,
+        chapters,
+        jobs,
+        outline,
+    })
+}
+
+/// `crawl.discover` on the book; `None` when this build cannot run it.
+fn outline(ws: &Workspace, pool: &Pool) -> Option<Job> {
+    let job = job(ws, pool, &Unit::Book, 0, StepId::CrawlDiscover).ok()?;
+    (job.state != State::Unavailable).then_some(job)
+}
+
+/// The chapters of the range and their jobs, as the tree stands now.
+pub(crate) fn chapters(
+    ws: &Workspace,
+    pool: &Pool,
+    first: Option<&str>,
+    last: Option<&str>,
+    until: StepId,
+) -> Result<(Vec<ChapterId>, Vec<Job>)> {
+    let book: Book = ws.tree()?;
+    let chapters = range(ws, &book, first, last)?;
     let steps = steps(until)?;
     let jobs = chapters
         .iter()
@@ -146,7 +186,7 @@ pub fn plan(
                 .map(move |step| job(ws, pool, &Unit::Chapter { id: *id }, at as u32 + 1, *step))
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(Plan { chapters, jobs })
+    Ok((chapters, jobs))
 }
 
 /// Runs what is missing or stale, chapter by chapter in reading order. A
@@ -163,8 +203,9 @@ pub(crate) fn run_here(
     pool: &Pool,
     unit: &Unit,
     step: StepId,
-) -> Result<(Outcome, Vec<String>)> {
+) -> Result<(Outcome, Vec<String>, Key)> {
     let packet = job::packet(ws, pool, pool.origins_root(), unit, step)?;
+    let key = packet.key;
     let (done, blobs) = {
         let source = job::AtHand::new(ws, pool.origins_root());
         match job::execute(&packet, &source) {
@@ -173,7 +214,7 @@ pub(crate) fn run_here(
         }
     };
     job::publish(ws, &packet, &done, &blobs)?;
-    Ok((done.outcome, done.logs))
+    Ok((done.outcome, done.logs, key))
 }
 
 /// A plan, and what a run did with it, as the op's output. The steps this
@@ -194,6 +235,11 @@ pub fn output(plan: &Plan, report: Option<&Report>) -> Value {
         "jobs": plan.jobs.iter().filter(|job| job.state != State::Unavailable).map(job_output).collect::<Vec<_>>(),
         "counts": counts,
     });
+    if let Some(outline) = &plan.outline {
+        out.as_object_mut()
+            .expect("built as an object")
+            .insert("outline".to_owned(), job_output(outline));
+    }
     if let Some(report) = report {
         let object = out.as_object_mut().expect("built as an object");
         object.insert("ran".to_owned(), json!(report.ran));
@@ -236,75 +282,118 @@ pub fn output(plan: &Plan, report: Option<&Report>) -> Value {
 /// One line on what a run holds, or on what it did.
 pub fn summary(plan: &Plan, report: Option<&Report>) -> String {
     let chapters = plan.chapters.len();
-    let Some(report) = report else {
-        let counts = STATES
-            .iter()
-            .filter_map(|state| {
-                let n = plan.jobs.iter().filter(|job| job.state == *state).count();
-                (n > 0).then(|| format!("{n} {}", state.name()))
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let counts = if counts.is_empty() {
-            "no jobs".to_owned()
-        } else {
-            counts
-        };
-        return format!(
-            "{chapters} chapter{}, {} jobs: {counts}",
-            if chapters == 1 { "" } else { "s" },
-            plan.jobs.len()
-        );
-    };
-    if report.stopped.is_none() && report.stopped_by.is_some() {
-        return format!(
-            "stopped by a stop op after {} ran, {} failed",
-            report.ran,
-            report.failed.len()
-        );
-    }
-    match &report.stopped {
-        Some((unit, failure)) => format!("stopped at {} in {unit}: {failure}", failure.blame),
-        None => format!(
-            "{chapters} chapter{}: {} ran, {} failed",
-            if chapters == 1 { "" } else { "s" },
-            report.ran,
-            report.failed.len()
-        ),
+    match report {
+        None => {
+            if let Some(job) = plan
+                .outline
+                .as_ref()
+                .filter(|job| job.state != State::Current)
+            {
+                return format!(
+                    "crawl.discover on the book is {}; its chapters are unknown until it runs",
+                    job.state.name()
+                );
+            }
+            let counts = STATES
+                .iter()
+                .filter_map(|state| {
+                    let n = plan.jobs.iter().filter(|job| job.state == *state).count();
+                    (n > 0).then(|| format!("{n} {}", state.name()))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let counts = if counts.is_empty() {
+                "no jobs".to_owned()
+            } else {
+                counts
+            };
+            format!(
+                "{chapters} chapter{}, {} jobs: {counts}",
+                if chapters == 1 { "" } else { "s" },
+                plan.jobs.len()
+            )
+        }
+        // The book's own job stopped the run before a chapter was planned.
+        Some(report)
+            if report
+                .stopped
+                .as_ref()
+                .is_some_and(|(unit, _)| *unit == Unit::Book) =>
+        {
+            let (_, failure) = report.stopped.as_ref().expect("checked above");
+            format!("stopped at {} in the book: {failure}", failure.blame)
+        }
+        Some(report) => {
+            if let Some((_, failure)) = report.failed.iter().find(|(unit, _)| *unit == Unit::Book) {
+                return format!("crawl.discover on the book failed: {failure}");
+            }
+            if report.stopped.is_none() && report.stopped_by.is_some() {
+                return format!(
+                    "stopped by a stop op after {} ran, {} failed",
+                    report.ran,
+                    report.failed.len()
+                );
+            }
+            match &report.stopped {
+                Some((unit, failure)) => {
+                    format!("stopped at {} in {unit}: {failure}", failure.blame)
+                }
+                None => format!(
+                    "{chapters} chapter{}: {} ran, {} failed",
+                    if chapters == 1 { "" } else { "s" },
+                    report.ran,
+                    report.failed.len()
+                ),
+            }
+        }
     }
 }
 
-/// The chapters of the range, in reading order; the whole book when none is named.
+/// The chapters of the range, in reading order; the whole book when none is
+/// named. A chapter is named by its id or by its 1-based place.
 fn range(
-    chapters: &[ChapterId],
-    first: Option<ChapterId>,
-    last: Option<ChapterId>,
+    ws: &Workspace,
+    book: &Book,
+    first: Option<&str>,
+    last: Option<&str>,
 ) -> Result<Vec<ChapterId>> {
-    if chapters.is_empty() {
+    let all = book.chapters();
+    if all.is_empty() {
+        // A named chapter is still checked against the empty book.
+        if let Some(text) = first.or(last) {
+            ws.chapter(text)
+                .with_context(|| format!("chapter {text} is not in the book"))?;
+        }
         return Ok(Vec::new());
     }
-    let place = |id: ChapterId| {
-        chapters
-            .iter()
+    let place = |text: &str| {
+        let id = ws
+            .chapter(text)
+            .with_context(|| format!("chapter {text} is not in the book"))?;
+        all.iter()
             .position(|chapter| *chapter == id)
-            .with_context(|| format!("chapter {id} is not in the book"))
+            .with_context(|| format!("chapter {text} is not in the book"))
     };
     let from = match first {
-        Some(id) => place(id)?,
+        Some(text) => place(text)?,
         None => 0,
     };
     let to = match last {
-        Some(id) => place(id)?,
-        None => chapters.len() - 1,
+        Some(text) => place(text)?,
+        None => all.len() - 1,
     };
     if from > to {
         bail!("the first chapter of a range comes before the last");
     }
-    Ok(chapters[from..=to].to_vec())
+    Ok(all[from..=to].to_vec())
 }
 
-/// The steps a run goes through, from `crawl.fetch` to `until`.
+/// The steps a run goes through: none when it stops at the tree, else from
+/// `crawl.fetch` to `until`.
 fn steps(until: StepId) -> Result<Vec<StepId>> {
+    if until == StepId::CrawlDiscover {
+        return Ok(Vec::new());
+    }
     let mut steps = vec![StepId::CrawlFetch];
     while steps.last() != Some(&until) {
         let after = next(*steps.last().expect("a first step is in"))
@@ -333,26 +422,15 @@ pub(crate) fn job(
         asks: asks(ws.settings(), step),
         failure: None,
     };
-    let (Some(writes), Some(_)) = (row.writes, row.op) else {
-        return Ok(job);
-    };
-    let mut inputs = Vec::new();
-    for read in row.reads {
-        match ws.ledger().current(read, unit) {
-            Some(record) => inputs.push(record.key),
-            None => {
-                job.state = State::Waiting;
-                return Ok(job);
-            }
+    let key = match lay(ws, pool, unit, step)? {
+        Laying::Ready(laid) => laid.key,
+        Laying::Unavailable => return Ok(job),
+        Laying::Waiting => {
+            job.state = State::Waiting;
+            return Ok(job);
         }
-    }
-    let key = artifact_key(
-        writes,
-        version(writes).map_err(anyhow::Error::msg)?[0],
-        &inputs,
-        pool.implementation(step, row.version),
-        None,
-    );
+    };
+    let writes = row.writes.expect("a step that lays writes a contract");
     let latest = ws.ledger().latest(writes, unit, Some(step));
     job.key = Some(key);
     job.attempts = ws.ledger().attempts(writes, unit, step, &key);

@@ -1,6 +1,7 @@
 //! The book: its chapter tree and the reading order that comes from it.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::contracts::{contract, Contract};
 use crate::ids::ChapterId;
@@ -41,6 +42,7 @@ pub struct Node {
     pub title: String,
     pub url: Option<String>,
     pub chapter: Option<ChapterKind>,
+    #[serde(default)]
     pub children: Vec<Node>,
 }
 
@@ -87,6 +89,66 @@ impl Book {
             })
         }
         walk(&self.tree, id)
+    }
+
+    /// The tree as a re-crawl leaves it (spec §10): the chapters the book
+    /// has keep their place, and each takes what the site says of it now; a
+    /// chapter the site no longer lists stays; the new ones join the end, in
+    /// the site's order. Your structure stands.
+    pub fn reconcile(previous: Option<&Book>, found: Book) -> Book {
+        let Some(previous) = previous else {
+            return found;
+        };
+        let mut theirs = BTreeMap::new();
+        let mut listed = Vec::new();
+        gather(&found.tree, &mut theirs, &mut listed);
+        let mut tree = previous.tree.clone();
+        for node in &mut tree {
+            renew(node, &theirs);
+        }
+        let had = previous.chapters();
+        for node in listed {
+            if let NodeId::Chapter { id } = node.id {
+                if !had.contains(&id) {
+                    tree.push(node);
+                }
+            }
+        }
+        Book {
+            title: found.title,
+            source: found.source,
+            tree,
+        }
+    }
+}
+
+/// The site's word on every chapter it lists, and its chapter nodes in reading order.
+fn gather<'a>(
+    nodes: &'a [Node],
+    theirs: &mut BTreeMap<ChapterId, &'a Node>,
+    listed: &mut Vec<Node>,
+) {
+    for node in nodes {
+        if let NodeId::Chapter { id } = node.id {
+            theirs.insert(id, node);
+            listed.push(node.clone());
+        }
+        gather(&node.children, theirs, listed);
+    }
+}
+
+/// A chapter node takes what the site says of it now; its children are walked the same.
+fn renew(node: &mut Node, theirs: &BTreeMap<ChapterId, &Node>) {
+    if let NodeId::Chapter { id } = node.id {
+        if let Some(new) = theirs.get(&id) {
+            node.ordinal = new.ordinal;
+            node.title = new.title.clone();
+            node.url = new.url.clone();
+            node.chapter = new.chapter;
+        }
+    }
+    for child in &mut node.children {
+        renew(child, theirs);
     }
 }
 

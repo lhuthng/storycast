@@ -75,6 +75,13 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Read the book's chapter tree again, for a serial that went on. A chapter that is new gets work; the rest keeps what it has.
+    Recrawl {
+        name: String,
+        /// Forget only the tree, and read it again on the next run.
+        #[arg(long)]
+        outline: bool,
+    },
     /// Run steps for an inductor: join it, take jobs, hand results back.
     Worker {
         /// The inductor, as `host:port`.
@@ -267,18 +274,11 @@ fn main() -> Result<()> {
                         wait: Duration::from_secs(wait),
                     });
                 }
-                let book = Workspace::open(&root, &name)?;
-                let chapter = |text: Option<String>| -> Result<_> {
-                    match text {
-                        Some(text) => book.chapter(&text).map(Some),
-                        None => Ok(None),
-                    }
-                };
                 inductor.apply(
                     &Op::Run {
                         workspace: name,
-                        first: chapter(first)?,
-                        last: chapter(last)?,
+                        first,
+                        last,
                         until,
                         mode: if plan {
                             bm_kernel::Mode::Plan
@@ -328,6 +328,19 @@ fn main() -> Result<()> {
                         units: vec![unit],
                     },
                     dry_run,
+                )?
+            }
+            Command::Recrawl { name, outline } => {
+                if !outline {
+                    bail!("not built yet: recrawl without --outline");
+                }
+                inductor.apply(
+                    &Op::Redo {
+                        workspace: name,
+                        from: bm_kernel::StepId::CrawlDiscover,
+                        units: vec![Unit::Book],
+                    },
+                    false,
                 )?
             }
             Command::Worker {

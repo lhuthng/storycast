@@ -348,7 +348,10 @@ version = "0.2.4"
 dependencies = [
  "anyhow",
  "clap",
+ "encoding_rs",
  "mlua",
+ "reqwest",
+ "scraper",
  "serde",
  "serde_json",
  "sha2",

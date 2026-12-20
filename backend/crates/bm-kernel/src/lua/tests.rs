@@ -318,6 +318,44 @@ fn a_context_carries_the_call_and_takes_what_the_functions_say() {
 }
 
 #[test]
+fn a_host_call_stops_the_clock_and_the_rest_of_the_call_keeps_its_time() {
+    let quick = Limits {
+        time: Duration::from_millis(50),
+        ..Limits::default()
+    };
+    let slow = "host() for i = 1, 400000 do end return 'done'";
+    let said = |back: Option<mlua::Value>| matches!(back, Some(LuaValue::String(s)) if matches!(s.to_str(), Ok(text) if text == "done"));
+
+    let vm = Vm::new(quick.clone()).unwrap();
+    let clock = vm.clock();
+    let host = vm
+        .lua()
+        .create_function(move |_: &mlua::Lua, (): ()| {
+            let _stopped = clock.stop();
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(())
+        })
+        .unwrap();
+    vm.global("host", LuaValue::Function(host)).unwrap();
+    let chunk = vm.load("slow", slow).unwrap();
+    assert!(said(vm.call(&chunk, vec![]).unwrap()));
+
+    // The same call without the stop runs past its time.
+    let vm = Vm::new(quick).unwrap();
+    let host = vm
+        .lua()
+        .create_function(move |_: &mlua::Lua, (): ()| {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(())
+        })
+        .unwrap();
+    vm.global("host", LuaValue::Function(host)).unwrap();
+    let chunk = vm.load("slow", slow).unwrap();
+    let err = vm.call(&chunk, vec![]).unwrap_err().to_string();
+    assert!(err.contains("past its time limit"), "{err}");
+}
+
+#[test]
 fn require_reaches_the_functions_own_folder_only() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("helpers.lua"), "return { one = 1 }").unwrap();

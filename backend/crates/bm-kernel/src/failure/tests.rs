@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn transport_rate_and_timeout_come_back_and_nothing_else_does() {
+    let back = [
+        FailureKind::Transport,
+        FailureKind::Rate,
+        FailureKind::Timeout,
+    ];
+    for kind in back {
+        assert!(
+            Failure::new(kind, "x", "why", StepId::CrawlFetch, 1).comes_back(),
+            "{kind}"
+        );
+    }
+    let stays = [
+        FailureKind::Context,
+        FailureKind::Content,
+        FailureKind::Contract,
+        FailureKind::Capability,
+        FailureKind::Resource,
+        FailureKind::Config,
+        FailureKind::Permanent,
+    ];
+    for kind in stays {
+        assert!(
+            !Failure::new(kind, "x", "why", StepId::CrawlFetch, 1).comes_back(),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
 fn every_verdict_reads_and_keeps_what_it_was_given() {
     let next = Verdict::parse(&serde_json::json!({ "action": "next" })).unwrap();
     assert_eq!(

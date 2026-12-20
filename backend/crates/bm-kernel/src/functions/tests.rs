@@ -18,6 +18,10 @@ const HOOK_MODULE: &str = r#"return { point = "crawl.clean.post", post = functio
 const FIRST: &str =
     r#"return { point = "crawl.clean", pre = function(ctx, input) return input end }"#;
 
+const PROGRAM: &str =
+    r#"return { point = "crawl.fetch", program = function(ctx, input) return { pages = {} } end }"#;
+const PROGRAM_OTHER: &str = r#"return { point = "crawl.fetch", program = function(ctx, input) return { pages = { 1 } } end }"#;
+
 /// An origins tree in a temporary folder.
 struct Tree {
     root: tempfile::TempDir,
@@ -700,6 +704,132 @@ return { point = "crawl.clean", pre = function(ctx, input) return { text = join(
     assert!(
         matches!(err, Fault::Ran(ref m) if m.contains("require(\"lib/nope\")")),
         "{err}"
+    );
+}
+
+#[test]
+fn a_script_step_takes_its_program_from_the_function_at_that_step() {
+    let tree = Tree::new();
+    let origins = [tree.origin(
+        OriginKind::Crawler,
+        "tiny",
+        &[("functions/fetch.lua", PROGRAM)],
+    )];
+    let pool = Pool::load(&origins, &json!({})).unwrap();
+    let program = pool.program(StepId::CrawlFetch).unwrap();
+    assert_eq!(program.id, "crawler:tiny/fetch");
+    assert!(program.parts.program.is_some());
+    assert!(pool.chain(StepId::CrawlFetch, Hook::Post).is_empty());
+    assert!(pool.program(StepId::CrawlExtract).is_none());
+    let first = pool.implementation(StepId::CrawlFetch, 1);
+    let other = tree.origin(
+        OriginKind::Crawler,
+        "tiny",
+        &[("functions/fetch.lua", PROGRAM_OTHER)],
+    );
+    let other = Pool::load(&[other], &json!({})).unwrap();
+    assert_ne!(first, other.implementation(StepId::CrawlFetch, 1));
+}
+
+#[test]
+fn the_last_origin_s_program_wins_and_two_in_one_origin_are_an_error() {
+    let tree = Tree::new();
+    let crawler = tree.origin(
+        OriginKind::Crawler,
+        "tiny",
+        &[("functions/fetch.lua", PROGRAM)],
+    );
+    let workspace = tree.origin(
+        OriginKind::Workspace,
+        "mybook",
+        &[("functions/mine.lua", PROGRAM_OTHER)],
+    );
+    let pool = Pool::load(&[crawler, workspace], &json!({})).unwrap();
+    assert_eq!(
+        pool.program(StepId::CrawlFetch).unwrap().id,
+        "workspace:mybook/mine"
+    );
+    let crawler = tree.origin(
+        OriginKind::Crawler,
+        "tiny",
+        &[
+            ("functions/a.lua", PROGRAM),
+            ("functions/b.lua", PROGRAM_OTHER),
+        ],
+    );
+    let err = Pool::load(&[crawler], &json!({})).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "two programs for crawl.fetch: crawler:tiny/a and crawler:tiny/b"
+    );
+}
+
+#[test]
+fn a_program_beside_a_hook_or_outside_a_script_step_is_an_error() {
+    for (source, why) in [
+        (
+            r#"return { point = "crawl.fetch.post", post = function() end, program = function() end }"#,
+            "functions/fetch.lua: only a module whose point names a script step holds a program",
+        ),
+        (
+            r#"return { point = "crawl.clean", program = function() end }"#,
+            "functions/fetch.lua: only a module whose point names a script step holds a program",
+        ),
+        (
+            r#"return { point = "crawl.fetch", program = "no" }"#,
+            "functions/fetch.lua: the program part is a function",
+        ),
+    ] {
+        let tree = Tree::new();
+        let origins = [tree.origin(
+            OriginKind::Crawler,
+            "tiny",
+            &[("functions/fetch.lua", source)],
+        )];
+        let err = Pool::load(&origins, &json!({})).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains(why), "{source}: {err}");
+    }
+}
+
+#[test]
+fn reaching_for_a_host_call_without_declaring_it_fails_at_load() {
+    let tree = Tree::new();
+    let needs = r#"return { point = "crawl.fetch", program = function(ctx) return ctx.http.get("https://e.com/") end }"#;
+    let origins = [tree.origin(
+        OriginKind::Crawler,
+        "tiny",
+        &[("functions/fetch.lua", needs)],
+    )];
+    let err = Pool::load(&origins, &json!({})).unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        "functions/fetch.lua: it reaches for ctx.http; declare it with `http = true`"
+    );
+    let allowed = r#"return { point = "crawl.fetch", http = true, program = function(ctx) return ctx.http.get("https://e.com/") end }"#;
+    let origins = [tree.origin(
+        OriginKind::Crawler,
+        "tiny",
+        &[("functions/fetch.lua", allowed)],
+    )];
+    let pool = Pool::load(&origins, &json!({})).unwrap();
+    let function = pool.function("crawler:tiny/fetch").unwrap();
+    assert!(function.http);
+    assert!(!function.store);
+    let commented = r#"-- ctx.http
+return { point = "crawl.fetch", program = function(ctx) return {} end }"#;
+    let origins = [tree.origin(
+        OriginKind::Crawler,
+        "tiny",
+        &[("functions/fetch.lua", commented)],
+    )];
+    assert!(Pool::load(&origins, &json!({})).is_ok());
+    let bad = r#"return { point = "crawl.fetch", http = "yes", program = function() end }"#;
+    let origins = [tree.origin(OriginKind::Crawler, "tiny", &[("functions/fetch.lua", bad)])];
+    let err = Pool::load(&origins, &json!({})).unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        "functions/fetch.lua: `http` is true or false"
     );
 }
 

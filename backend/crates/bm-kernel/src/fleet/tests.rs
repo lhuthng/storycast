@@ -1,7 +1,11 @@
 use super::*;
+use crate::book::Book;
 use crate::cache::Cache;
-use crate::testkit::{text_of, unit, Rig, BROKEN, SLOW};
+use crate::contracts::SourceText;
+use crate::ids::ChapterId;
+use crate::testkit::{prose, text_of, unit, Answer, Rig, Server, BROKEN, PAGE, SLOW, TEXT, TOC};
 use crate::worker::Worker;
+use serde_json::json;
 use std::net::TcpListener;
 
 fn fast() -> Timing {
@@ -447,4 +451,289 @@ fn a_stop_offers_nothing_more_and_leaves_the_job_in_flight_to_land() {
         })
         .count();
     assert_eq!(offered, 1);
+}
+
+#[test]
+fn a_run_reads_the_tree_first_then_crawls_the_chapters() {
+    let server = Server::start(|base| {
+        let toc = format!(
+            r#"<html><h1>Sách nhỏ</h1><ol><li><a href="{base}/b/1"><span>Một</span></a></li><li><a href="{base}/b/2"><span>Hai</span></a></li></ol>"#
+        );
+        vec![
+            Answer::page("/b", &toc),
+            Answer::page("/b/1", &prose("<p>Dòng một.</p>")),
+            Answer::page("/b/2", &prose("<p>Dòng hai.</p>")),
+        ]
+    });
+    let rig = Rig::new();
+    rig.crawler(&[
+        ("functions/toc.lua", TOC),
+        ("functions/fetch.lua", PAGE),
+        ("functions/text.lua", TEXT),
+    ]);
+    rig.crawl_to(&format!("{}/b", server.base));
+    let report = rig.go();
+    assert_eq!((report.ran, report.failed.len()), (7, 0));
+    assert_eq!(server.hits(), 3);
+    let (ws, pool) = rig.open();
+    let book: Book = ws
+        .get(&Unit::Book, Some(StepId::CrawlDiscover))
+        .unwrap()
+        .unwrap();
+    assert_eq!(book.title, "Sách nhỏ");
+    let first = ChapterId::from_url(&format!("{}/b/1", server.base));
+    let second = ChapterId::from_url(&format!("{}/b/2", server.base));
+    assert_eq!(book.chapters(), [first, second]);
+    let text: SourceText = ws
+        .get(&unit(first), Some(StepId::CrawlClean))
+        .unwrap()
+        .unwrap();
+    assert_eq!(text.paragraphs, ["Dòng một."]);
+    let plan = schedule::plan(&ws, &pool, None, None, StepId::CrawlClean).unwrap();
+    assert!(plan
+        .outline
+        .as_ref()
+        .is_some_and(|job| job.state == State::Current));
+    assert!(plan.jobs.iter().all(|job| job.state == State::Current));
+}
+
+#[test]
+fn a_job_that_meets_the_network_comes_back_after_the_backoff() {
+    let server = Server::start(|_| {
+        vec![Answer {
+            path: "/b/1",
+            status: 503,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }]
+    });
+    let rig = Rig::new();
+    let id = rig.chapter(&format!("{}/b/1", server.base), "One", "One.");
+    rig.crawler(&[("functions/fetch.lua", PAGE)]);
+    rig.crawl_to(&format!("{}/b", server.base));
+    let (mut ws, pool) = rig.open();
+    let plan = schedule::plan(&ws, &pool, None, None, StepId::CrawlFetch).unwrap();
+    let timing = Timing {
+        backoff: Duration::from_millis(600),
+        ..Timing::default()
+    };
+    let report = go(&mut ws, &pool, &plan, None, &timing).unwrap();
+    assert_eq!(report.ran, 0);
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, unit(id));
+    assert_eq!(report.failed[0].1.code, "server_error");
+    assert_eq!(server.hits(), 2);
+    let failed = rig
+        .events()
+        .into_iter()
+        .filter(|event| matches!(event.kind, LogKind::Failed { .. }))
+        .count();
+    assert_eq!(failed, 1);
+}
+
+#[test]
+fn a_crawl_setting_lowers_the_request_budget() {
+    // The tests' fetch program, asking three times.
+    const THREE: &str = r#"
+return {
+  point = "crawl.fetch",
+  http = true,
+  program = function(ctx)
+    local first = ctx.http.get(ctx.input.chapter.url)
+    ctx.http.get(ctx.input.chapter.url)
+    ctx.http.get(ctx.input.chapter.url)
+    return { pages = { { url = first.url, status = first.status, headers = first.headers, body = first.body } } }
+  end,
+}
+"#;
+    let server = Server::start(|_| {
+        vec![Answer::page(
+            "/b/1",
+            "<html><body><p>One.</p></body></html>",
+        )]
+    });
+    let rig = Rig::new();
+    rig.crawler(&[("functions/fetch.lua", THREE)]);
+    rig.crawl_to(&format!("{}/b", server.base));
+    rig.setting("crawl.params.requests", json!(2));
+    let id = rig.chapter(&format!("{}/b/1", server.base), "One", "One.");
+    let (mut ws, pool) = rig.open();
+    let plan = schedule::plan(&ws, &pool, None, None, StepId::CrawlFetch).unwrap();
+    let report = go(&mut ws, &pool, &plan, None, &Timing::default()).unwrap();
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, unit(id));
+    assert_eq!(report.failed[0].1.code, "fetch_budget_spent");
+    assert_eq!(server.hits(), 2);
+}
+
+/// One row of a storya chapter list: the number and the name in the first
+/// two spans, and what the site adds after them.
+fn storya_row(base: &str, number: &str, name: &str, slug: &str) -> String {
+    format!(
+        r#"<li id="ch-{number}"><a href="{base}/vi/stories/biet-vien/{slug}"><span>{number}</span><span>{name}</span><span title="12 lượt đọc"><svg></svg><span>12</span><span class="sr-only">12 lượt đọc</span></span><time datetime="2026-01-01T00:00:00Z">01/01/2026</time></a><button type="button">Tóm tắt</button></li>"#
+    )
+}
+
+/// A storya book page: its title, its rows, and the next page's link when it has one.
+fn storya_book(base: &str, rows: &str, next: Option<&str>) -> String {
+    let next = next.map_or(String::new(), |href| {
+        format!(r#"<a rel="next" href="{href}">Sau<!-- --> →</a>"#)
+    });
+    format!(
+        r##"<html><head><meta charset="utf-8"></head><body>
+<header><a href="#">Storya</a></header><main><h1>Biệt viện trên đồi</h1>
+<ol>{rows}</ol>
+<nav aria-label="Trang"><a href="{base}/vi/stories/biet-vien#chapters">1</a>{next}</nav>
+</main></body></html>"##
+    )
+}
+
+/// A storya chapter page. A bar above the article repeats the book's title
+/// and the chapter's name, so what reads the page has to stay inside the article.
+fn storya_chapter(number: &str, name: &str, prose: &str) -> String {
+    format!(
+        r##"<html><head><meta charset="utf-8"></head><body>
+<header><p>Biệt viện trên đồi</p><p>{name}</p></header>
+<article><header><p>Chương<!-- --> <!-- -->{number}</p><h1>{name}</h1><p>01/01/2026 · Đọc chương này khoảng 3 phút</p><p><span>12 lượt đọc chương</span></p></header>
+<div class="reader-content">{prose}</div>
+<nav aria-label="Điều hướng chương"><a rel="next" href="#">Chương sau</a></nav>
+</article></body></html>"##
+    )
+}
+
+#[test]
+fn the_shipped_storya_crawler_reads_a_storya_shaped_book() {
+    let server = Server::start(|base| {
+        let book = format!("{base}/vi/stories/biet-vien");
+        let lines = |text: &str| format!(r#"<p class="whitespace-pre-line">{text}</p>"#);
+        // Newest first on each page, as the site lists them.
+        let first = format!(
+            "{}{}",
+            storya_row(base, "3", "Buổi tối", "buoi-toi"),
+            storya_row(base, "2", "Buổi chiều", "buoi-chieu")
+        );
+        vec![
+            Answer::page(
+                "/vi/stories/biet-vien",
+                &storya_book(base, &first, Some(&format!("{book}?cpage=2#chapters"))),
+            ),
+            Answer::page(
+                "/vi/stories/biet-vien?cpage=2",
+                &storya_book(base, &storya_row(base, "1", "Buổi sáng", "buoi-sang"), None),
+            ),
+            // One chapter in many paragraphs, one in a single paragraph with a line per line of source.
+            Answer::page(
+                "/vi/stories/biet-vien/buoi-sang",
+                &storya_chapter(
+                    "1",
+                    "Buổi sáng",
+                    &format!("{}{}", lines("Sương chưa tan."), lines("Gà gáy một tiếng.")),
+                ),
+            ),
+            Answer::page(
+                "/vi/stories/biet-vien/buoi-chieu",
+                &storya_chapter(
+                    "2",
+                    "Buổi chiều",
+                    &lines("Dòng một của buổi chiều.\nDòng hai.\n\nDòng ba."),
+                ),
+            ),
+            Answer::page(
+                "/vi/stories/biet-vien/buoi-toi",
+                &storya_chapter(
+                    "3",
+                    "Buổi tối",
+                    &lines("Đèn lên ở hiên.\nVệt khói còn một chút."),
+                ),
+            ),
+        ]
+    });
+    let site = format!("{}/vi/stories/biet-vien", server.base);
+    let rig = Rig::new();
+    rig.storya(&site);
+    let report = rig.go();
+    assert_eq!((report.ran, report.failed.len()), (10, 0));
+    assert_eq!(server.hits(), 5);
+    let (ws, pool) = rig.open();
+    let book: Book = ws
+        .get(&Unit::Book, Some(StepId::CrawlDiscover))
+        .unwrap()
+        .unwrap();
+    assert_eq!(book.title, "Biệt viện trên đồi");
+    assert_eq!(book.source, site);
+    // In reading order, whichever page listed them and in what order.
+    let id = |slug: &str| ChapterId::from_url(&format!("{site}/{slug}"));
+    assert_eq!(
+        book.chapters(),
+        [id("buoi-sang"), id("buoi-chieu"), id("buoi-toi")]
+    );
+    let titles: Vec<_> = book.tree.iter().map(|node| node.title.as_str()).collect();
+    assert_eq!(titles, ["Buổi sáng", "Buổi chiều", "Buổi tối"]);
+    let text: SourceText = ws
+        .get(&unit(id("buoi-chieu")), Some(StepId::CrawlClean))
+        .unwrap()
+        .unwrap();
+    assert_eq!(text.title, "Chương 2: Buổi chiều");
+    assert_eq!(text.language, "vi");
+    assert_eq!(
+        text.paragraphs,
+        ["Dòng một của buổi chiều.", "Dòng hai.", "Dòng ba."]
+    );
+    let text: SourceText = ws
+        .get(&unit(id("buoi-sang")), Some(StepId::CrawlClean))
+        .unwrap()
+        .unwrap();
+    assert_eq!(text.paragraphs, ["Sương chưa tan.", "Gà gáy một tiếng."]);
+    let plan = schedule::plan(&ws, &pool, None, None, StepId::CrawlClean).unwrap();
+    assert!(plan
+        .outline
+        .as_ref()
+        .is_some_and(|job| job.state == State::Current));
+    assert!(plan.jobs.iter().all(|job| job.state == State::Current));
+}
+
+#[test]
+fn a_storya_chapter_whose_page_is_missing_fails_and_the_rest_go_on() {
+    let server = Server::start(|base| {
+        let rows = format!(
+            "{}{}",
+            storya_row(base, "2", "Buổi chiều", "buoi-chieu"),
+            storya_row(base, "1", "Buổi sáng", "buoi-sang")
+        );
+        vec![
+            Answer::page("/vi/stories/biet-vien", &storya_book(base, &rows, None)),
+            Answer::page(
+                "/vi/stories/biet-vien/buoi-sang",
+                &storya_chapter(
+                    "1",
+                    "Buổi sáng",
+                    r#"<p class="whitespace-pre-line">Sương chưa tan.</p>"#,
+                ),
+            ),
+            Answer {
+                path: "/vi/stories/biet-vien/buoi-chieu",
+                status: 404,
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+        ]
+    });
+    let rig = Rig::new();
+    rig.storya(&format!("{}/vi/stories/biet-vien", server.base));
+    let report = rig.go();
+    // The tree, then the first chapter's three steps; the second chapter's fetch is the failure.
+    assert_eq!((report.ran, report.failed.len()), (4, 1));
+    let failure = &report.failed[0].1;
+    assert_eq!(failure.kind, FailureKind::Permanent);
+    assert_eq!(failure.code, "http_404");
+    assert!(
+        failure.why.ends_with("/vi/stories/biet-vien/buoi-chieu"),
+        "{}",
+        failure.why
+    );
+    let missing = ChapterId::from_url(&format!("{}/vi/stories/biet-vien/buoi-chieu", server.base));
+    assert_eq!(report.failed[0].0, unit(missing));
+    let (ws, _) = rig.open();
+    let none: Option<SourceText> = ws.get(&unit(missing), Some(StepId::CrawlClean)).unwrap();
+    assert!(none.is_none());
 }

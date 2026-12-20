@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::book::Book;
 use crate::contracts::{Cast, Contract};
-use crate::ids::{ChapterId, Unit};
+use crate::ids::Unit;
 use crate::ledger::{at_or_after, LogKind};
 use crate::steps::StepId;
 use crate::workspace::Workspace;
@@ -59,10 +59,10 @@ pub enum Op {
     },
     Run {
         workspace: String,
-        /// The first chapter of the range; `None` is the book's first.
-        first: Option<ChapterId>,
-        /// The last chapter of the range; `None` is the book's last.
-        last: Option<ChapterId>,
+        /// The first chapter of the range: its id, or its 1-based place in the book.
+        first: Option<String>,
+        /// The last chapter of the range, named the same way.
+        last: Option<String>,
         until: StepId,
         mode: Mode,
     },
@@ -221,9 +221,7 @@ fn redo(
 fn read(ws: &Workspace, query: &str, args: &Value) -> Result<OpResult> {
     let output = match query {
         "status" => {
-            let book: Book = ws
-                .get(&Unit::Book, None)?
-                .context("the workspace has no Book")?;
+            let book: Book = ws.tree()?;
             let mut artifacts = Vec::new();
             for contract in [Book::NAME, Cast::NAME] {
                 if let Some(record) = ws.ledger().latest(contract, &Unit::Book, None) {
@@ -250,10 +248,7 @@ fn read(ws: &Workspace, query: &str, args: &Value) -> Result<OpResult> {
                 .with_context(|| format!("no setting at {path}"))?,
             None => ws.settings().to_json(),
         },
-        "book" => serde_json::to_value(
-            ws.get::<Book>(&Unit::Book, None)?
-                .context("the workspace has no Book")?,
-        )?,
+        "book" => serde_json::to_value(ws.tree()?)?,
         "cast" => serde_json::to_value(
             ws.get::<Cast>(&Unit::Book, None)?
                 .context("the workspace has no Cast")?,

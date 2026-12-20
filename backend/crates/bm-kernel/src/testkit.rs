@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::book::{Book, Node, NodeId, NodeKind};
 use crate::contracts::{CrawlResult, SourceText};
@@ -85,6 +85,157 @@ return {
 }
 "#;
 
+pub(crate) const TOC: &str = r#"
+return {
+  point = "crawl.discover",
+  http = true,
+  program = function(ctx)
+    local page = ctx.http.get(ctx.input.crawl.site)
+    local title = html.select(page.text, "h1")[1].text
+    local tree = {}
+    for _, row in ipairs(html.select(page.text, "ol li a[href]")) do
+      local url = row.attrs.href
+      tree[#tree + 1] = { id = { node = "chapter", id = chapter_id(url) }, kind = "chapter",
+                          ordinal = #tree + 1, title = row.text, url = url }
+    end
+    return { title = title, source = ctx.input.crawl.site, tree = tree }
+  end,
+}
+"#;
+
+pub(crate) const PAGE: &str = r#"
+return {
+  point = "crawl.fetch",
+  http = true,
+  program = function(ctx)
+    local page = ctx.http.get(ctx.input.chapter.url)
+    return { pages = { { url = page.url, status = page.status, headers = page.headers, body = page.body } } }
+  end,
+}
+"#;
+
+pub(crate) const TEXT: &str = r#"
+return {
+  point = "crawl.extract",
+  store = true,
+  program = function(ctx)
+    local parts = {}
+    for _, page in ipairs(ctx.input.pages) do
+      parts[#parts + 1] = html.select(ctx.store.get(page.body.hash), ".prose")[1].text
+    end
+    return { chapter = ctx.step.id, url = ctx.input.pages[1].url, title = "Tiny",
+             text = table.concat(parts, "\n"), language = "vi" }
+  end,
+}
+"#;
+
+/// One page of a chapter, as the tests' site serves it.
+pub(crate) fn prose(body: &str) -> String {
+    format!("<html><h1>Tiny</h1><div class=\"prose\">{body}</div></html>")
+}
+
+/// One answer the local server gives to a path.
+pub(crate) struct Answer {
+    pub(crate) path: &'static str,
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(&'static str, String)>,
+    pub(crate) body: Vec<u8>,
+}
+
+impl Answer {
+    /// A page of 200.
+    pub(crate) fn page(path: &'static str, body: &str) -> Answer {
+        Answer {
+            path,
+            status: 200,
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// A redirect to `location`.
+    pub(crate) fn to(path: &'static str, status: u16, location: &str) -> Answer {
+        Answer {
+            path,
+            status,
+            headers: vec![("location", location.to_owned())],
+            body: Vec::new(),
+        }
+    }
+}
+
+/// A local HTTP server on 127.0.0.1 that answers the paths it is given and
+/// 404 for any other. It counts the requests it saw.
+pub(crate) struct Server {
+    pub(crate) base: String,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Server {
+    /// Starts the server and gives `pages` its address, so a page can link to another.
+    pub(crate) fn start(pages: impl FnOnce(&str) -> Vec<Answer>) -> Server {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let answers = pages(&base);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        // The thread lives as long as the tests do.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut text = Vec::new();
+                let mut byte = [0u8];
+                while matches!(stream.read(&mut byte), Ok(1)) {
+                    text.push(byte[0]);
+                    if text.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                let path = String::from_utf8_lossy(&text)
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_owned();
+                let answer = answers.iter().find(|answer| answer.path == path);
+                let status = answer.map_or(404, |answer| answer.status);
+                let mut out = format!("HTTP/1.1 {status} {}\r\n", reason(status));
+                if let Some(answer) = answer {
+                    for (name, value) in &answer.headers {
+                        out.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                }
+                let body = answer.map_or(Vec::new(), |answer| answer.body.clone());
+                out.push_str(&format!(
+                    "content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                ));
+                let _ = stream.write_all(out.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        Server { base, hits }
+    }
+
+    pub(crate) fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        301 => "Moved Permanently",
+        302 => "Found",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        _ => "Answer",
+    }
+}
+
 /// A root with the core origin and a workspace named `mybook`.
 pub(crate) struct Rig {
     pub(crate) root: tempfile::TempDir,
@@ -92,6 +243,7 @@ pub(crate) struct Rig {
 
 impl Rig {
     pub(crate) fn new() -> Rig {
+        crate::host::hurry();
         let root = tempfile::tempdir().unwrap();
         let core = root.path().join("origins").join("core");
         std::fs::create_dir_all(&core).unwrap();
@@ -182,6 +334,59 @@ impl Rig {
         ws.set_settings(settings).unwrap();
     }
 
+    /// Ships a crawler named `tiny` whose manifest lists `files`, and lets
+    /// it reach the local server.
+    pub(crate) fn crawler(&self, files: &[(&str, &str)]) {
+        let dir = self
+            .root
+            .path()
+            .join("origins")
+            .join("crawlers")
+            .join("tiny");
+        std::fs::create_dir_all(dir.join("functions")).unwrap();
+        let listed: Vec<String> = files.iter().map(|(path, _)| format!("{path:?}")).collect();
+        std::fs::write(
+            dir.join("manifest.lua"),
+            format!(
+                "return {{ name = \"tiny\", version = \"1.0.0\", allow_private = true, functions = {{{}}} }}\n",
+                listed.join(", ")
+            ),
+        )
+        .unwrap();
+        for (path, source) in files {
+            std::fs::write(dir.join(path), source).unwrap();
+        }
+    }
+
+    /// Names the crawler and the site, so the crawl steps can run.
+    pub(crate) fn crawl_to(&self, site: &str) {
+        self.setting(
+            "crawl",
+            json!({ "crawler": "tiny", "site": site, "params": {} }),
+        );
+    }
+
+    /// Puts the repository's `crawlers/storya` under the rig's origins, as
+    /// the tests' crawler is, and lets it reach the local server.
+    pub(crate) fn storya(&self, site: &str) {
+        let dir = self
+            .root
+            .path()
+            .join("origins")
+            .join("crawlers")
+            .join("storya");
+        copy(&shipped("crawlers/storya"), &dir);
+        let manifest = dir.join("manifest.lua");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        let patched = text.replacen("return {", "return { allow_private = true,", 1);
+        assert!(patched.contains("allow_private = true"), "{text}");
+        std::fs::write(&manifest, patched).unwrap();
+        self.setting(
+            "crawl",
+            json!({ "crawler": "storya", "site": site, "params": {} }),
+        );
+    }
+
     pub(crate) fn open(&self) -> (Workspace, Pool) {
         schedule::open(
             self.root.path(),
@@ -236,4 +441,35 @@ pub(crate) fn kinds(events: &[LogEvent]) -> Vec<String> {
             LogKind::Job { worker, state, .. } => format!("job:{}:{worker}", state.name()),
         })
         .collect()
+}
+
+/// A folder of the repository's `origins/`, found by walking up from the
+/// crate: the crate sits at `backend/crates/bm-kernel` or in `tmp/`.
+pub(crate) fn shipped(folder: &str) -> std::path::PathBuf {
+    use std::path::{Path, PathBuf};
+    fn find(dir: &Path, folder: &str, left: usize) -> PathBuf {
+        let found = dir.join("origins").join(folder);
+        if found.join("manifest.lua").is_file() {
+            return found;
+        }
+        assert!(
+            left > 0,
+            "no origins/{folder}/manifest.lua above this crate"
+        );
+        find(dir.parent().unwrap(), folder, left - 1)
+    }
+    find(Path::new(env!("CARGO_MANIFEST_DIR")), folder, 6)
+}
+
+fn copy(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let from = entry.unwrap().path();
+        let to = to.join(from.file_name().unwrap());
+        if from.is_dir() {
+            copy(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
 }

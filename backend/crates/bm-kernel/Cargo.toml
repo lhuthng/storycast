@@ -13,3 +13,6 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 tempfile = { workspace = true }
 mlua = { workspace = true }
+reqwest = { workspace = true }
+scraper = { workspace = true }
+encoding_rs = { workspace = true }

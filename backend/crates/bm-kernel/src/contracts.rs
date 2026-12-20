@@ -54,16 +54,39 @@ macro_rules! named {
     };
 }
 
+/// The value as the contract of that name holds it: what fits, and nothing
+/// the contract has no field for (spec §6).
+pub fn shaped(name: &str, json: &Value) -> Result<Value, String> {
+    macro_rules! shaped {
+        ($ty:ty) => {{
+            let typed: $ty = serde_json::from_value(json.clone())
+                .map_err(|e| format!("not a {}: {e}", stringify!($ty)))?;
+            serde_json::to_value(typed).map_err(|e| e.to_string())
+        }};
+    }
+    named!(shaped, name)
+}
+
 /// Whether a value fits the contract of that name (spec §6).
 pub fn fits(name: &str, json: &Value) -> Result<(), String> {
-    macro_rules! fits {
-        ($ty:ty) => {
-            serde_json::from_value::<$ty>(json.clone())
-                .map(|_: $ty| ())
-                .map_err(|e| format!("not a {}: {e}", stringify!($ty)))
-        };
+    shaped(name, json).map(|_| ())
+}
+
+/// Every blob reference inside a stored value: an object with a blob's
+/// `kind`, `hash` and `size`, as the contracts refer to bytes in the store.
+pub(crate) fn blob_refs(value: &Value, out: &mut Vec<BlobRef>) {
+    if let Value::Array(items) = value {
+        items.iter().for_each(|item| blob_refs(item, out));
     }
-    named!(fits, name)
+    if let Some(fields) = value.as_object() {
+        if let Ok(blob) = serde_json::from_value::<BlobRef>(value.clone()) {
+            out.push(blob);
+            return;
+        }
+        for field in fields.values() {
+            blob_refs(field, out);
+        }
+    }
 }
 
 /// The `[major, minor]` version of the contract of that name.

@@ -1,6 +1,7 @@
 //! Loading functions and lining them up: the pool, the bindings and the chain
 //! at each point (spec §3, §7).
 
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path};
@@ -14,8 +15,8 @@ use serde_json::{Map, Value};
 use crate::keys::{impl_hash, sha256, Hash32};
 use crate::lua::{Fault, Limits, Vm};
 use crate::origins::{Origin, OriginKind};
-use crate::steps::{hooks, Hook, StepId};
-use crate::tokens;
+use crate::steps::{hooks, kind, Hook, Kind, StepId};
+use crate::tokens::{self, Lexeme};
 
 const HOOKS: [Hook; 5] = [
     Hook::Pre,
@@ -103,6 +104,8 @@ pub enum Prompt {
 /// part per hook; one that names a hook holds that part only.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parts {
+    /// The step's action, on a script step (spec §5).
+    pub program: Option<mlua::Function>,
     pub pre: Option<mlua::Function>,
     pub prompt: Option<Prompt>,
     pub request: Option<mlua::Function>,
@@ -122,7 +125,7 @@ impl Parts {
     }
 
     fn is_empty(&self) -> bool {
-        HOOKS.iter().all(|hook| !self.has(*hook))
+        HOOKS.iter().all(|hook| !self.has(*hook)) && self.program.is_none()
     }
 }
 
@@ -138,6 +141,9 @@ pub struct Function {
     pub params: Value,
     pub provides: Value,
     pub needs: Value,
+    /// The host calls it declared.
+    pub http: bool,
+    pub store: bool,
     /// The hash of its code, comments and whitespace left out.
     pub code: Hash32,
     pub parts: Parts,
@@ -157,6 +163,10 @@ pub struct Pool {
     vms: Vec<Vm>,
     functions: Vec<Rc<Function>>,
     chains: BTreeMap<Point, Vec<Slot>>,
+    /// The program of each script step that has one: the last origin's.
+    programs: BTreeMap<StepId, Rc<Function>>,
+    /// A crawler manifest said `allow_private = true`.
+    allow_private: bool,
 }
 
 impl fmt::Debug for Pool {
@@ -175,24 +185,31 @@ impl Pool {
             vms: Vec::new(),
             functions: Vec::new(),
             chains: BTreeMap::new(),
+            programs: BTreeMap::new(),
+            allow_private: false,
         };
         for (rank, origin) in origins.iter().enumerate() {
             let files = origin.dir.join("functions");
             let vm = Vm::new(Limits::default())?;
+            crate::host::globals(&vm)?;
             vm.confine_require(&files)?;
             pool.vms.push(vm);
-            let mut loaded = manifest(origin, &pool.vms[rank])?.unwrap_or_default();
-            for file in &loaded {
+            let mut loaded = manifest(origin, &pool.vms[rank])?.unwrap_or(Manifest {
+                files: Vec::new(),
+                allow_private: false,
+            });
+            pool.allow_private |= origin.kind == OriginKind::Crawler && loaded.allow_private;
+            for file in &loaded.files {
                 let function = pool.load_function(rank, file)?;
-                pool.attach(function, rank);
+                pool.attach(function, rank)?;
             }
             // What the origin ships unlisted is opt-in, reached by id (spec §3).
             for file in lua_files(&origin.dir)? {
-                if loaded.contains(&file) {
+                if loaded.files.contains(&file) {
                     continue;
                 }
                 if let Some(function) = pool.opt_in(rank, &file)? {
-                    loaded.push(file);
+                    loaded.files.push(file);
                     pool.functions.push(function);
                 }
             }
@@ -202,7 +219,26 @@ impl Pool {
     }
 
     /// Puts a function on the chain of each of its hooks.
-    fn attach(&mut self, function: Rc<Function>, rank: usize) {
+    fn attach(&mut self, function: Rc<Function>, rank: usize) -> Result<()> {
+        if function.parts.program.is_some() {
+            match self.programs.entry(function.step) {
+                Entry::Vacant(slot) => {
+                    slot.insert(function.clone());
+                }
+                Entry::Occupied(mut slot) => {
+                    let first = slot.get();
+                    if first.origin == rank {
+                        bail!(
+                            "two programs for {}: {} and {}",
+                            function.step,
+                            first.id,
+                            function.id
+                        );
+                    }
+                    slot.insert(function.clone());
+                }
+            }
+        }
         for hook in HOOKS {
             if function.parts.has(hook) {
                 let point = Point {
@@ -216,6 +252,7 @@ impl Pool {
             }
         }
         self.functions.push(function);
+        Ok(())
     }
 
     /// Reads a function file and runs it. The source comes back with the
@@ -288,6 +325,7 @@ impl Pool {
                 })?,
         };
         let mut parts = Parts {
+            program: None,
             pre: None,
             prompt: None,
             request: None,
@@ -332,6 +370,29 @@ impl Pool {
                 }
             }
         }
+        if let Some(value) = get(module, "program")? {
+            if kind(step) != Kind::Script || only.is_some() {
+                bail!("{file}: only a module whose point names a script step holds a program");
+            }
+            let LuaValue::Function(f) = value else {
+                bail!("{file}: the program part is a function");
+            };
+            parts.program = Some(f);
+        }
+        let flag = |name: &str| -> Result<bool> {
+            match get(module, name)? {
+                None => Ok(false),
+                Some(LuaValue::Boolean(set)) => Ok(set),
+                Some(_) => bail!("{file}: `{name}` is true or false"),
+            }
+        };
+        let http = flag("http")?;
+        let store = flag("store")?;
+        for (set, name) in [(http, "http"), (store, "store")] {
+            if !set && reaches(source, name).map_err(|e| anyhow!("{file}: {e}"))? {
+                bail!("{file}: it reaches for ctx.{name}; declare it with `{name} = true`");
+            }
+        }
         if parts.is_empty() {
             bail!("{file}: the module holds no part; one of pre, prompt, request, post or gate");
         }
@@ -362,6 +423,8 @@ impl Pool {
             params,
             provides: field("provides")?,
             needs: field("needs")?,
+            http,
+            store,
             code: tokens::hash(source).map_err(|e| anyhow!("{file}: {e}"))?,
             parts,
         }))
@@ -448,6 +511,16 @@ impl Pool {
         &self.origins
     }
 
+    /// The program of a script step: the one the last origin ships.
+    pub fn program(&self, step: StepId) -> Option<&Rc<Function>> {
+        self.programs.get(&step)
+    }
+
+    /// Whether a crawler manifest allows private addresses.
+    pub fn allow_private(&self) -> bool {
+        self.allow_private
+    }
+
     /// The folder the origins live under. Core is always the first origin,
     /// at its root.
     pub fn origins_root(&self) -> &Path {
@@ -461,6 +534,12 @@ impl Pool {
     /// to it, by code and by parameters.
     pub fn implementation(&self, step: StepId, version: u32) -> Hash32 {
         let mut parts = Vec::new();
+        if let Some(function) = self.program(step) {
+            parts.push(function.code);
+            parts.push(sha256(
+                &serde_json::to_vec(&function.params).unwrap_or_default(),
+            ));
+        }
         for hook in HOOKS {
             for function in self.chain(step, hook) {
                 parts.push(function.code);
@@ -473,9 +552,15 @@ impl Pool {
     }
 }
 
+/// What an origin's manifest says that the pool keeps.
+struct Manifest {
+    files: Vec<String>,
+    allow_private: bool,
+}
+
 /// The files an origin's manifest attaches. A workspace without a manifest
 /// attaches none of its own.
-fn manifest(origin: &Origin, vm: &Vm) -> Result<Option<Vec<String>>> {
+fn manifest(origin: &Origin, vm: &Vm) -> Result<Option<Manifest>> {
     let at = origin.manifest.display().to_string();
     if origin.kind == OriginKind::Workspace && !origin.manifest.is_file() {
         return Ok(None);
@@ -508,7 +593,15 @@ fn manifest(origin: &Origin, vm: &Vm) -> Result<Option<Vec<String>>> {
         }
         Some(_) => bail!("{at}: `functions` is a list of file names"),
     };
-    Ok(Some(files))
+    let allow_private = match get(&table, "allow_private")? {
+        None => false,
+        Some(LuaValue::Boolean(set)) => set,
+        Some(_) => bail!("{at}: `allow_private` is true or false"),
+    };
+    Ok(Some(Manifest {
+        files,
+        allow_private,
+    }))
 }
 
 /// Every `.lua` file under an origin's `functions/`, as paths from the
@@ -537,6 +630,15 @@ pub(crate) fn lua_files(dir: &Path) -> Result<Vec<String>> {
     walk(&dir.join("functions"), "functions/", &mut out)
         .with_context(|| format!("listing {}", dir.display()))?;
     Ok(out)
+}
+
+/// Whether the source names `ctx.<field>` outside comments and strings.
+fn reaches(source: &str, field: &str) -> Result<bool, String> {
+    let tokens = tokens::tokens(source)?;
+    let word = |at: usize, text: &str| matches!(&tokens[at], Lexeme::Word(found) if found == text);
+    let dot = |at: usize| matches!(&tokens[at], Lexeme::Symbol(found) if found == ".");
+    Ok((0..tokens.len().saturating_sub(2))
+        .any(|at| word(at, "ctx") && dot(at + 1) && word(at + 2, field)))
 }
 
 /// A module field; `None` when it is absent or `nil`.

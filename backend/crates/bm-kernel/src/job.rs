@@ -7,16 +7,16 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::book::Book;
 use crate::cache::Cache;
-use crate::contracts::version;
 use crate::decl::decl;
 use crate::failure::{Failure, FailureKind};
 use crate::functions::{lua_files, Pool};
 use crate::ids::Unit;
-use crate::keys::{artifact_key, sha256, Key};
+use crate::keys::{sha256, Key};
 use crate::ledger::{ArtifactRecord, LogEvent, LogKind, Status};
 use crate::ops::{Op, OpClass};
-use crate::runner::{schedule, Outcome, Runner};
+use crate::runner::{lay, schedule, Laying, Outcome, Runner};
 use crate::steps::StepId;
 use crate::store::{BlobKind, Store};
 use crate::wire::Entry;
@@ -103,26 +103,21 @@ pub fn packet(
     unit: &Unit,
     step: StepId,
 ) -> Result<Packet> {
-    let row = decl(step);
-    let (Some(writes), Some(_)) = (row.writes, row.op) else {
-        bail!("{step} cannot run in this build");
+    let laid = match lay(ws, pool, unit, step)? {
+        Laying::Ready(laid) => laid,
+        Laying::Waiting => {
+            let missing = decl(step)
+                .reads
+                .iter()
+                .find(|read| ws.ledger().current(read, unit).is_none());
+            match missing {
+                Some(read) => bail!("no {read} for {unit}"),
+                None => bail!("{step} waits for what it reads on {unit}"),
+            }
+        }
+        Laying::Unavailable => bail!("{step} cannot run in this build on {unit}"),
     };
-    let [read] = row.reads else {
-        bail!("{step} reads several contracts, and this loop runs a step that reads one");
-    };
-    let read = *read;
-    let record = ws
-        .ledger()
-        .current(read, unit)
-        .with_context(|| format!("no {read} for {unit}"))?;
-    let input_key = record.key;
-    let key = artifact_key(
-        writes,
-        version(writes).map_err(anyhow::Error::msg)?[0],
-        &[input_key],
-        pool.implementation(step, row.version),
-        None,
-    );
+    let key = laid.key;
     let mut entries = Vec::new();
     for origin in pool.origins() {
         let mut files = Vec::new();
@@ -170,9 +165,13 @@ pub fn packet(
             size: settings.len() as u64,
         },
     );
-    add_blob(&mut entries, ws, read, record)?;
+    for read in decl(step).reads {
+        if let Some(record) = ws.ledger().current(read, unit) {
+            add_blob(&mut entries, ws, read, record)?;
+        }
+    }
     for contract in ["Book", "Cast"] {
-        if let Some(found) = ws.ledger().current(contract, &Unit::Book) {
+        if let Some(found) = ws.ledger().held(contract, &Unit::Book) {
             add_blob(&mut entries, ws, contract, found)?;
         }
     }
@@ -274,6 +273,33 @@ pub fn execute<S: Source>(packet: &Packet, source: &S) -> Result<(Done, Vec<Carr
         };
         carried.push((entry, bytes));
     }
+    // What those artifacts refer to goes with them.
+    for (entry, bytes) in carried.clone() {
+        if entry.kind != BlobKind::Text {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let mut inside = Vec::new();
+        crate::contracts::blob_refs(&value, &mut inside);
+        for blob in inside {
+            if carried.iter().any(|(seen, _)| seen.hash == blob.hash) {
+                continue;
+            }
+            let bytes = ws.store().get(blob.kind, &blob.hash)?;
+            let size = bytes.len() as u64;
+            carried.push((
+                Entry {
+                    kind: blob.kind,
+                    id: blob.hash.to_string(),
+                    hash: blob.hash,
+                    size,
+                },
+                bytes,
+            ));
+        }
+    }
     let done = Done {
         outcome,
         events,
@@ -327,7 +353,29 @@ pub fn publish(
         }
         ws.store().put(entry.kind, bytes)?;
     }
+    // The inductor is the one writer of the Book: it lays the tree it was
+    // handed over the one the book has (spec §9, §10).
+    let mut events: Vec<LogKind> = Vec::with_capacity(done.events.len());
     for kind in &done.events {
+        let LogKind::Artifact { record } = kind else {
+            events.push(kind.clone());
+            continue;
+        };
+        if record.status == Status::Accepted
+            && record.contract == "Book"
+            && record.unit == Unit::Book
+            && record.step.is_some()
+        {
+            let found: Book = ws.store().get_json(&record.hash)?;
+            let merged = Book::reconcile(Some(&ws.tree()?), found);
+            let mut record = record.clone();
+            record.hash = ws.store().put_json(&merged)?;
+            events.push(LogKind::Artifact { record });
+            continue;
+        }
+        events.push(kind.clone());
+    }
+    for kind in &events {
         ws.ledger_mut().append(kind.clone())?;
     }
     Ok(true)
@@ -419,6 +467,30 @@ fn add_blob(
             size,
         },
     );
+    // A job carries what its input refers to: the pages inside a RawPage.
+    let value: serde_json::Value = ws.store().get_json(&hash)?;
+    let mut inside = Vec::new();
+    crate::contracts::blob_refs(&value, &mut inside);
+    for blob in inside {
+        let path = ws.store().path(blob.kind, &blob.hash);
+        let size = fs::metadata(&path)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "the blob {} that {contract} refers to is missing",
+                    blob.hash
+                )
+            })?
+            .len();
+        push_entry(
+            entries,
+            Entry {
+                kind: blob.kind,
+                id: blob.hash.to_string(),
+                hash: blob.hash,
+                size,
+            },
+        );
+    }
     Ok(())
 }
 

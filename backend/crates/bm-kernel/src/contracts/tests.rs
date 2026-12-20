@@ -332,6 +332,43 @@ fn the_text_contracts_round_trip() {
 }
 
 #[test]
+fn shaped_keeps_what_the_contract_holds_and_drops_the_rest() {
+    let page = serde_json::json!({
+        "pages": [{
+            "url": "https://e.com/1",
+            "status": 200,
+            "headers": [],
+            "body": { "kind": "text", "hash": "00".repeat(32), "size": 3 },
+            "text": "left over"
+        }]
+    });
+    let kept = shaped("RawPage", &page).unwrap();
+    assert_eq!(kept["pages"][0].as_object().unwrap().len(), 4);
+    assert!(kept["pages"][0].get("text").is_none());
+    assert_eq!(
+        shaped("SourceText", &page).unwrap_err(),
+        "not a SourceText: missing field `chapter`"
+    );
+}
+
+#[test]
+fn blob_refs_finds_every_reference_in_a_value() {
+    let value = serde_json::json!({
+        "pages": [
+            { "body": { "kind": "text", "hash": "11".repeat(32), "size": 4 } },
+            { "body": { "kind": "text", "hash": "22".repeat(32), "size": 5 }, "status": 200 }
+        ],
+        "take": { "kind": "audio", "hash": "33".repeat(32), "size": 6 },
+        "not one": { "kind": "text", "size": 7 }
+    });
+    let mut found = Vec::new();
+    blob_refs(&value, &mut found);
+    let hashes: Vec<String> = found.iter().map(|blob| blob.hash.to_string()).collect();
+    assert_eq!(hashes, ["11".repeat(32), "22".repeat(32), "33".repeat(32)]);
+    assert_eq!(found[2].kind, BlobKind::Audio);
+}
+
+#[test]
 fn every_contract_is_named_after_its_type_at_version_one_zero() {
     for (name, expected) in [
         (RawPage::NAME, "RawPage"),

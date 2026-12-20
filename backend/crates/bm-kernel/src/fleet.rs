@@ -177,6 +177,7 @@ struct Fleet {
 
 mod lease;
 mod link;
+mod outline;
 
 /// Runs what is missing or stale: on the workers that can, and here while
 /// none is connected (spec §5, §13).
@@ -188,6 +189,37 @@ pub fn go(
     timing: &Timing,
 ) -> Result<Report> {
     let mut plan = plan.clone();
+    let mut report = Report::default();
+    // The tree is read first, here: it is what names the chapters (spec §10).
+    if plan
+        .outline
+        .as_ref()
+        .is_some_and(|job| job.state != State::Current)
+    {
+        match outline::read(ws, pool, timing)? {
+            outline::Read::Done(logs) => {
+                report.ran += 1;
+                report.logs.extend(logs);
+            }
+            outline::Read::Failed(unit, failure) if failure.stops_the_run() => {
+                report.stopped = Some((unit, failure));
+                return Ok(report);
+            }
+            outline::Read::Failed(unit, failure) => {
+                report.failed.push((unit, failure));
+                return Ok(report);
+            }
+        }
+        let (chapters, jobs) = schedule::chapters(
+            ws,
+            pool,
+            plan.first.as_deref(),
+            plan.last.as_deref(),
+            plan.until,
+        )?;
+        plan.chapters = chapters;
+        plan.jobs = jobs;
+    }
     let source = job::AtHand::new(ws, pool.origins_root());
     let mut fleet = Fleet::open(ws, listen, source)?;
     let wait = listen.map_or(Duration::ZERO, |l| l.wait);
@@ -203,7 +235,7 @@ pub fn go(
         })
         .collect::<Result<_>>()?;
     let mut run = Run {
-        report: Report::default(),
+        report,
         chapters: (0..plan.chapters.len())
             .map(|owner| Chapter {
                 next: owners.iter().position(|at| *at == owner),
@@ -247,8 +279,11 @@ pub fn go(
                         run.idle_since = None;
                         run.patient = false;
                         let (unit, step) = (plan.jobs[at].unit, plan.jobs[at].step);
-                        let (outcome, logs) = schedule::run_here(ws, pool, &unit, step)?;
-                        land(ws, pool, &mut run, &mut plan, &owners, at, outcome, logs)?;
+                        run.track[at].tries += 1;
+                        let (outcome, logs, key) = schedule::run_here(ws, pool, &unit, step)?;
+                        land(
+                            ws, pool, &mut run, &mut plan, &owners, at, outcome, logs, key,
+                        )?;
                         continue;
                     }
                 }
@@ -259,7 +294,7 @@ pub fn go(
         if fleet.lease.is_none() && !busy(&run, &plan, &owners, Instant::now(), wait) {
             break;
         }
-        if let Ok(incoming) = fleet.rx.recv_timeout(tick) {
+        if let Ok(incoming) = fleet.rx.recv_timeout(next_wake(&run, tick)) {
             fleet.hear(ws, pool, &mut run, &mut plan, &owners, incoming)?;
         }
     }
@@ -268,6 +303,19 @@ pub fn go(
         run.report.stopped_by = Some("stop".to_owned());
     }
     Ok(run.report)
+}
+
+/// How long the run may sleep: until its next tick, or until a job that
+/// comes back is due, whichever is sooner.
+fn next_wake(run: &Run, tick: Duration) -> Duration {
+    run.track
+        .iter()
+        .filter_map(|track| track.not_before)
+        .map(|then| then.saturating_duration_since(Instant::now()))
+        .filter(|left| !left.is_zero())
+        .min()
+        .unwrap_or(tick)
+        .min(tick)
 }
 
 /// Tells the run that listens under `root` to stop scheduling `workspace`.
@@ -302,7 +350,7 @@ pub fn stop(root: &Path, workspace: &str) -> Result<String> {
 /// Whether a worker with these runtimes can run the step. Every worker runs
 /// the kernel's op steps; a model step needs a runtime a later slice names.
 pub fn can_run(_runtimes: &[String], step: StepId) -> bool {
-    matches!(kind(step), Kind::Op)
+    matches!(kind(step), Kind::Op | Kind::Script)
 }
 
 fn what(done: &Done) -> Option<(Unit, StepId, Key)> {
@@ -385,9 +433,59 @@ fn busy(run: &Run, plan: &Plan, owners: &[usize], now: Instant, wait: Duration) 
     false
 }
 
-/// Takes note of how one job ended, the way the run did before workers (spec §5).
+/// Takes note of how one job ended (spec §5, §8).
 #[allow(clippy::too_many_arguments)]
 fn land(
+    ws: &mut Workspace,
+    pool: &Pool,
+    run: &mut Run,
+    plan: &mut Plan,
+    owners: &[usize],
+    at: usize,
+    outcome: Outcome,
+    logs: Vec<String>,
+    key: Key,
+) -> Result<()> {
+    if let Outcome::Fail(failure) = &outcome {
+        if failure.comes_back() {
+            return again(ws, run, plan, owners, at, failure.clone(), key);
+        }
+    }
+    settled(ws, pool, run, plan, owners, at, outcome, logs)
+}
+
+/// A job that ended in a failure which comes back is offered again after the
+/// backoff; it is recorded, and given up, when its tries are spent (spec §8).
+fn again(
+    ws: &mut Workspace,
+    run: &mut Run,
+    plan: &Plan,
+    owners: &[usize],
+    at: usize,
+    failure: Failure,
+    key: Key,
+) -> Result<()> {
+    if run.track[at].tries < run.timing.tries {
+        let wait = failure.retry_after.map_or(run.timing.backoff, |secs| {
+            Duration::from_secs(secs).max(run.timing.backoff)
+        });
+        run.track[at].not_before = Some(Instant::now() + wait);
+        return Ok(());
+    }
+    let unit = plan.jobs[at].unit;
+    ws.ledger_mut().append(LogKind::Failed {
+        failure: failure.clone(),
+        unit,
+        key,
+    })?;
+    run.report.failed.push((unit, failure));
+    run.chapters[owners[at]].open = false;
+    Ok(())
+}
+
+/// The old body of `land`: one job has settled for good.
+#[allow(clippy::too_many_arguments)]
+fn settled(
     ws: &mut Workspace,
     pool: &Pool,
     run: &mut Run,

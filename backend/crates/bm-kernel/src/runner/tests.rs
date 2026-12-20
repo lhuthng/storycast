@@ -1,9 +1,13 @@
 use super::schedule::{self, Plan, Report, State};
 use super::*;
 use crate::book::{Book, Node, NodeId, NodeKind};
+use crate::contracts::{CrawlResult, RawPage};
 use crate::ids::ChapterId;
+use crate::keys::artifact_key;
+use crate::store::BlobKind;
 use crate::testkit::{
-    kinds, text_of, unit, Rig, BROKEN, EXIT_ON_TWO, GATE, NOT_AN_INPUT, POST, PRE, RETRY,
+    kinds, prose, text_of, unit, Answer, Rig, Server, BROKEN, EXIT_ON_TWO, GATE, NOT_AN_INPUT,
+    PAGE, POST, PRE, RETRY, TEXT, TOC,
 };
 
 #[test]
@@ -485,26 +489,47 @@ fn a_range_and_an_until_bound_the_plan() {
     rig.chapter("https://e.com/2", "Two", "Two.");
     let three = rig.chapter("https://e.com/3", "Three", "Three.");
     let (ws, pool) = rig.open();
-    let plan = schedule::plan(&ws, &pool, Some(three), None, StepId::CrawlClean).unwrap();
+    let plan = schedule::plan(&ws, &pool, Some("3"), None, StepId::CrawlClean).unwrap();
     assert_eq!(plan.chapters, [three]);
     assert_eq!(plan.jobs.len(), 3);
-    let plan = schedule::plan(&ws, &pool, None, Some(one), StepId::CrawlFetch).unwrap();
+    let plan =
+        schedule::plan(&ws, &pool, None, Some(&one.to_string()), StepId::CrawlFetch).unwrap();
     assert_eq!(plan.chapters, [one]);
     assert_eq!(plan.jobs.len(), 1);
+    // Only the tree: no chapter's job, and no tree to read without a crawler.
+    let plan = schedule::plan(&ws, &pool, None, None, StepId::CrawlDiscover).unwrap();
+    assert_eq!(plan.chapters.len(), 3);
+    assert!(plan.jobs.is_empty());
+    assert!(plan.outline.is_none());
     let err = |first, last, until| {
         schedule::plan(&ws, &pool, first, last, until)
             .unwrap_err()
             .to_string()
     };
-    assert!(err(
-        Some(ChapterId::from_url("https://e.com/9")),
-        None,
-        StepId::MergeMix
-    )
-    .contains("is not in the book"));
-    assert!(err(None, None, StepId::CrawlDiscover)
-        .contains("crawl.discover is not on a chapter's path"));
-    assert!(err(Some(three), Some(one), StepId::MergeMix).contains("comes before the last"));
+    assert!(err(Some("https://e.com/9"), None, StepId::MergeMix).contains("is not in the book"));
+    assert!(err(Some("3"), Some("1"), StepId::MergeMix).contains("comes before the last"));
+}
+
+#[test]
+fn a_workspace_with_a_crawler_plans_the_book_first() {
+    let rig = Rig::new();
+    rig.crawler(&[("functions/toc.lua", TOC)]);
+    rig.crawl_to("https://e.com/b");
+    let plan = rig.plan();
+    let outline = plan.outline.as_ref().unwrap();
+    assert_eq!(
+        (outline.unit, outline.step),
+        (Unit::Book, StepId::CrawlDiscover)
+    );
+    assert_eq!(outline.state, State::Missing);
+    assert!(plan.chapters.is_empty() && plan.jobs.is_empty());
+    assert_eq!(
+        schedule::summary(&plan, None),
+        "crawl.discover on the book is missing; its chapters are unknown until it runs"
+    );
+    assert_eq!(schedule::output(&plan, None)["outline"]["state"], "missing");
+    let plain = Rig::new().plan();
+    assert!(plain.outline.is_none());
 }
 
 #[test]
@@ -544,4 +569,201 @@ fn a_chapter_with_nothing_crawled_waits_and_an_empty_book_plans_nothing() {
         schedule::summary(&plan, Some(&Report::default())),
         "0 chapters: 0 ran, 0 failed"
     );
+}
+
+#[test]
+fn a_script_step_runs_its_program_end_to_end() {
+    let server = Server::start(|_| {
+        vec![Answer::page(
+            "/b/1",
+            &prose("<p>Dòng một.</p><p>Dòng hai.</p>"),
+        )]
+    });
+    let rig = Rig::new();
+    let url = format!("{}/b/1", server.base);
+    let site = format!("{}/b", server.base);
+    let id = rig.chapter(&url, "One", "One.");
+    rig.crawler(&[
+        ("functions/fetch.lua", PAGE),
+        ("functions/extract.lua", TEXT),
+    ]);
+    rig.crawl_to(&site);
+    let (mut ws, pool) = rig.open();
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::CrawlFetch, &unit(id))
+        .unwrap();
+    assert_eq!(outcome, Outcome::Next);
+    let record = ws.ledger().current("RawPage", &unit(id)).unwrap();
+    let raw: RawPage = ws.store().get_json(&record.hash).unwrap();
+    assert_eq!(raw.pages.len(), 1);
+    assert_eq!(raw.pages[0].status, 200);
+    assert_eq!(raw.pages[0].url, url);
+    let body = ws
+        .store()
+        .get(BlobKind::Text, &raw.pages[0].body.hash)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        prose("<p>Dòng một.</p><p>Dòng hai.</p>")
+    );
+    let json: serde_json::Value = ws.store().get_json(&record.hash).unwrap();
+    assert!(json["pages"][0].get("text").is_none());
+
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::CrawlExtract, &unit(id))
+        .unwrap();
+    assert_eq!(outcome, Outcome::Next);
+    let result: CrawlResult = ws
+        .get(&unit(id), Some(StepId::CrawlExtract))
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.chapter, id);
+    assert_eq!(result.text, "Dòng một.\nDòng hai.");
+    assert_eq!(result.language, "vi");
+
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::CrawlClean, &unit(id))
+        .unwrap();
+    assert_eq!(outcome, Outcome::Next);
+    let text = text_of(&rig, id).unwrap();
+    assert_eq!(text.paragraphs, ["Dòng một.", "Dòng hai."]);
+}
+
+#[test]
+fn a_page_the_site_does_not_hold_is_stored_with_its_status() {
+    let server = Server::start(|_| vec![]);
+    let rig = Rig::new();
+    let url = format!("{}/b/1", server.base);
+    let site = format!("{}/b", server.base);
+    let id = rig.chapter(&url, "One", "One.");
+    rig.crawler(&[("functions/fetch.lua", PAGE)]);
+    rig.crawl_to(&site);
+    let (mut ws, pool) = rig.open();
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::CrawlFetch, &unit(id))
+        .unwrap();
+    assert_eq!(outcome, Outcome::Next);
+    let record = ws.ledger().current("RawPage", &unit(id)).unwrap();
+    let raw: RawPage = ws.store().get_json(&record.hash).unwrap();
+    assert_eq!(raw.pages[0].status, 404);
+}
+
+#[test]
+fn a_program_that_meets_a_network_failure_comes_back_without_a_record() {
+    let server = Server::start(|_| {
+        vec![Answer {
+            path: "/b/1",
+            status: 503,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }]
+    });
+    let rig = Rig::new();
+    let url = format!("{}/b/1", server.base);
+    let site = format!("{}/b", server.base);
+    let id = rig.chapter(&url, "One", "One.");
+    rig.crawler(&[("functions/fetch.lua", PAGE)]);
+    rig.crawl_to(&site);
+    let (mut ws, pool) = rig.open();
+    let key = schedule::job(&ws, &pool, &unit(id), 1, StepId::CrawlFetch)
+        .unwrap()
+        .key
+        .unwrap();
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::CrawlFetch, &unit(id))
+        .unwrap();
+    let Outcome::Fail(failure) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(failure.comes_back());
+    assert_eq!(failure.code, "server_error");
+    assert_eq!(failure.blame, StepId::CrawlFetch);
+    assert!(!ws
+        .ledger()
+        .events()
+        .iter()
+        .any(|event| matches!(&event.kind, LogKind::Failed { .. })));
+    assert!(ws
+        .ledger()
+        .failed(&unit(id), StepId::CrawlFetch, &key)
+        .is_none());
+    assert!(ws.ledger().current("RawPage", &unit(id)).is_none());
+}
+
+#[test]
+fn a_program_that_reaches_without_declaring_is_told_what_to_declare() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://e.com/1", "One", "One.");
+    let fetch = r#"return { point = "crawl.fetch", program = function(ctx) local c = ctx return { pages = { c.http.get(ctx.input.chapter.url) } } end }"#;
+    rig.crawler(&[("functions/fetch.lua", fetch)]);
+    rig.crawl_to("https://e.com/b");
+    let (mut ws, pool) = rig.open();
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::CrawlFetch, &unit(id))
+        .unwrap();
+    let Outcome::Fail(failure) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(failure.stops_the_run());
+    assert_eq!(failure.code, "lua.crawl.fetch.program");
+    assert!(
+        failure.why.contains("needs `http = true` in the module"),
+        "{}",
+        failure.why
+    );
+}
+
+#[test]
+fn the_book_unit_is_told_it_is_a_book() {
+    let rig = Rig::new();
+    rig.crawler(&[(
+        "functions/toc.lua",
+        r#"return { point = "crawl.discover", program = function(ctx) return { title = ctx.step.scope, source = ctx.input.crawl.site, tree = {} } end }"#,
+    )]);
+    rig.crawl_to("https://e.com/b");
+    let (mut ws, pool) = rig.open();
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::CrawlDiscover, &Unit::Book)
+        .unwrap();
+    assert_eq!(outcome, Outcome::Next);
+    let book: Book = ws
+        .get(&Unit::Book, Some(StepId::CrawlDiscover))
+        .unwrap()
+        .unwrap();
+    assert_eq!(book.title, "book");
+    assert_eq!(book.source, "https://e.com/b");
+    let count = |ws: &Workspace| {
+        ws.ledger()
+            .events()
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    LogKind::Artifact { record } if record.step == Some(StepId::CrawlDiscover)
+                )
+            })
+            .count()
+    };
+    assert_eq!(count(&ws), 1);
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::CrawlDiscover, &Unit::Book)
+        .unwrap();
+    assert_eq!(outcome, Outcome::Next);
+    assert_eq!(count(&ws), 1);
+    rig.setting("crawl.site", json!("https://e.com/c"));
+    let (mut ws, pool) = rig.open();
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::CrawlDiscover, &Unit::Book)
+        .unwrap();
+    assert_eq!(outcome, Outcome::Next);
+    assert_eq!(count(&ws), 2);
 }

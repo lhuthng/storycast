@@ -257,6 +257,24 @@ impl Ledger {
         None
     }
 
+    /// The newest accepted artifact of that contract for that unit, redone
+    /// or not: what the workspace still holds.
+    pub fn held(&self, contract: &str, unit: &Unit) -> Option<&ArtifactRecord> {
+        self.events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                LogKind::Artifact { record }
+                    if record.status == Status::Accepted
+                        && record.contract == contract
+                        && record.unit == *unit =>
+                {
+                    Some(record)
+                }
+                _ => None,
+            })
+    }
+
     /// How many attempts were recorded for one key of one step on one unit.
     pub fn attempts(&self, contract: &str, unit: &Unit, step: StepId, key: &Key) -> u32 {
         self.events

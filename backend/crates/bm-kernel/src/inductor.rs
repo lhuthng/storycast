@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use crate::functions::{Point, Pool};
-use crate::ids::ChapterId;
 use crate::ledger::LogKind;
 use crate::ops::{self, Mode, Op, OpClass, OpResult};
 use crate::runner::schedule;
@@ -53,7 +52,14 @@ impl Inductor {
                 last,
                 until,
                 mode,
-            } => self.run(op, workspace, *first, *last, *until, *mode),
+            } => self.run(
+                op,
+                workspace,
+                first.as_deref(),
+                last.as_deref(),
+                *until,
+                *mode,
+            ),
             Op::Read {
                 query, workspace, ..
             } if query == "functions" => {
@@ -82,8 +88,8 @@ impl Inductor {
         &self,
         op: &Op,
         name: &str,
-        first: Option<ChapterId>,
-        last: Option<ChapterId>,
+        first: Option<&str>,
+        last: Option<&str>,
         until: StepId,
         mode: Mode,
     ) -> Result<OpResult> {

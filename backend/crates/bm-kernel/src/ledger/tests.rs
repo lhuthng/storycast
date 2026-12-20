@@ -428,6 +428,36 @@ fn what_came_after_the_redo_still_counts() {
 }
 
 #[test]
+fn held_sees_what_a_redo_forgot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = Ledger::open(&dir.path().join("ledger.jsonl")).unwrap();
+    let chapter = Unit::Chapter {
+        id: ChapterId::from_url("https://e.com/1"),
+    };
+    let step = StepId::CrawlClean;
+    ledger
+        .append(record(
+            "SourceText",
+            chapter,
+            Some(step),
+            1,
+            Status::Accepted,
+        ))
+        .unwrap();
+    ledger.append(redo(step, vec![chapter])).unwrap();
+    let key = artifact_key("SourceText", 1, &[], sha256(b"impl"), Some(1));
+    assert!(ledger.latest("SourceText", &chapter, Some(step)).is_none());
+    assert!(ledger.current("SourceText", &chapter).is_none());
+    assert!(ledger.failed(&chapter, step, &key).is_none());
+    let held = ledger.held("SourceText", &chapter).unwrap();
+    assert_eq!(held.contract, "SourceText");
+    assert_eq!(held.step, Some(step));
+    assert_eq!(held.status, Status::Accepted);
+    assert_eq!(held.attempt, 1);
+    assert!(ledger.held("Nothing", &chapter).is_none());
+}
+
+#[test]
 fn a_step_off_the_path_is_not_after() {
     assert!(at_or_after(StepId::CrawlClean, StepId::CrawlClean));
     assert!(at_or_after(StepId::MergeMix, StepId::CrawlClean));

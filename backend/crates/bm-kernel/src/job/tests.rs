@@ -1,9 +1,10 @@
 use super::*;
 use crate::book::{Book, Node, NodeId, NodeKind};
-use crate::contracts::SourceText;
+use crate::contracts::{RawPage, SourceText};
 use crate::ids::ChapterId;
+use crate::ledger::ArtifactRecord;
 use crate::runner::Runner;
-use crate::testkit::{kinds, unit, Rig, POST, PRE};
+use crate::testkit::{kinds, prose, unit, Answer, Rig, Server, PAGE, POST, PRE, TEXT};
 
 #[test]
 fn a_packet_holds_the_files_the_settings_the_inputs_and_the_lines_the_job_starts_from() {
@@ -419,4 +420,156 @@ fn two_files_with_the_same_bytes_are_both_in_the_packet() {
         .collect();
     assert!(ids.contains(&"origins/core/functions/lib.lua"), "{ids:?}");
     assert!(ids.contains(&"workspace/functions/lib.lua"), "{ids:?}");
+}
+
+#[test]
+fn a_packet_carries_the_blobs_its_input_refers_to() {
+    let server = Server::start(|_| {
+        vec![Answer::page(
+            "/b/1",
+            &prose("<p>Dòng một.</p><p>Dòng hai.</p>"),
+        )]
+    });
+    let rig = Rig::new();
+    let url = format!("{}/b/1", server.base);
+    let site = format!("{}/b", server.base);
+    let id = rig.chapter(&url, "One", "One.");
+    rig.crawler(&[
+        ("functions/fetch.lua", PAGE),
+        ("functions/extract.lua", TEXT),
+    ]);
+    rig.crawl_to(&site);
+    let (mut ws, pool) = rig.open();
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::CrawlFetch, &unit(id))
+        .unwrap();
+    assert_eq!(outcome, Outcome::Next);
+    let raw: RawPage = ws
+        .get(&unit(id), Some(StepId::CrawlFetch))
+        .unwrap()
+        .unwrap();
+    let body = raw.pages[0].body;
+    let packet = packet(
+        &ws,
+        &pool,
+        pool.origins_root(),
+        &unit(id),
+        StepId::CrawlExtract,
+    )
+    .unwrap();
+    let entry = packet
+        .entries
+        .iter()
+        .find(|entry| entry.id == body.hash.to_string())
+        .unwrap();
+    assert_eq!(entry.kind, BlobKind::Text);
+    assert_eq!(entry.size, body.size);
+    assert_eq!(entry.hash, body.hash);
+}
+
+#[test]
+fn a_job_carries_the_blobs_its_artifact_refers_to() {
+    let server = Server::start(|_| vec![Answer::page("/b/1", &prose("<p>One.</p>"))]);
+    let rig = Rig::new();
+    let url = format!("{}/b/1", server.base);
+    let site = format!("{}/b", server.base);
+    let id = rig.chapter(&url, "One", "One.");
+    rig.crawler(&[("functions/fetch.lua", PAGE)]);
+    rig.crawl_to(&site);
+    let (mut ws, pool) = rig.open();
+    let packet = packet(
+        &ws,
+        &pool,
+        pool.origins_root(),
+        &unit(id),
+        StepId::CrawlFetch,
+    )
+    .unwrap();
+    let (done, blobs) = {
+        let source = AtHand::new(&ws, pool.origins_root());
+        execute(&packet, &source).unwrap()
+    };
+    let raw_hash = done
+        .events
+        .iter()
+        .find_map(|kind| match kind {
+            LogKind::Artifact { record } if record.status == Status::Accepted => Some(record.hash),
+            _ => None,
+        })
+        .unwrap();
+    let raw_bytes = blobs
+        .iter()
+        .find(|(entry, _)| entry.hash == raw_hash)
+        .map(|(_, bytes)| bytes.clone())
+        .unwrap();
+    let raw: RawPage = serde_json::from_slice(&raw_bytes).unwrap();
+    let body = raw.pages[0].body;
+    assert!(blobs
+        .iter()
+        .any(|(entry, _)| entry.hash == body.hash && entry.kind == BlobKind::Text));
+    assert!(publish(&mut ws, &packet, &done, &blobs).unwrap());
+    assert!(ws.store().has(BlobKind::Text, &body.hash));
+    let job = schedule::job(&ws, &pool, &unit(id), 1, StepId::CrawlFetch).unwrap();
+    assert_eq!(job.state, schedule::State::Current);
+}
+
+#[test]
+fn publishing_the_tree_lays_it_over_the_one_the_book_has() {
+    let rig = Rig::new();
+    let one = rig.chapter("https://e.com/1", "Old name", "One.");
+    let (mut ws, _) = rig.open();
+    let key = Key::from(sha256(b"a tree"));
+    let packet = Packet {
+        workspace: "mybook".to_owned(),
+        unit: Unit::Book,
+        step: StepId::CrawlDiscover,
+        key,
+        events: Vec::new(),
+        entries: Vec::new(),
+    };
+    let two = ChapterId::from_url("https://e.com/2");
+    let chapter = |id, ordinal, title: &str| Node {
+        id: NodeId::Chapter { id },
+        kind: NodeKind::Chapter,
+        ordinal,
+        title: title.to_owned(),
+        url: Some(format!("https://e.com/{ordinal}")),
+        chapter: None,
+        children: Vec::new(),
+    };
+    let found = Book {
+        title: "New".to_owned(),
+        source: "https://e.com/".to_owned(),
+        tree: vec![chapter(two, 1, "Two"), chapter(one, 2, "New name")],
+    };
+    let hash = ws.store().put_json(&found).unwrap();
+    let done = Done {
+        outcome: Outcome::Next,
+        events: vec![LogKind::Artifact {
+            record: ArtifactRecord {
+                contract: "Book".to_owned(),
+                version: [1, 0],
+                key,
+                hash,
+                unit: Unit::Book,
+                step: Some(StepId::CrawlDiscover),
+                inputs: Vec::new(),
+                attempt: 1,
+                status: Status::Accepted,
+                implementation: None,
+                warnings: Vec::new(),
+            },
+        }],
+        logs: Vec::new(),
+    };
+    assert!(publish(&mut ws, &packet, &done, &[]).unwrap());
+    let book: Book = ws
+        .get(&Unit::Book, Some(StepId::CrawlDiscover))
+        .unwrap()
+        .unwrap();
+    assert_eq!(book.title, "New");
+    assert_eq!(book.chapters(), [one, two]);
+    let titles: Vec<&str> = book.tree.iter().map(|node| node.title.as_str()).collect();
+    assert_eq!(titles, ["New name", "Two"]);
 }

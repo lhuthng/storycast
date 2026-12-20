@@ -63,6 +63,7 @@ fn first_line(e: &mlua::Error) -> String {
 }
 
 /// What one call may use (spec §7): time, memory and bytes out.
+#[derive(Debug, Clone)]
 pub struct Limits {
     pub time: Duration,
     pub memory: usize,
@@ -308,6 +309,9 @@ impl Vm {
         step.set("step", c.step)?;
         step.set("scope", c.scope)?;
         step.set("unit", c.unit)?;
+        if let Some(id) = c.unit.strip_prefix("chapter ") {
+            step.set("id", id)?;
+        }
         if let Some(part) = c.part {
             step.set("part", part)?;
         }
@@ -404,6 +408,68 @@ impl Vm {
             })?,
         )?;
         Ok(())
+    }
+
+    /// An empty table on this VM, for the host calls a function declared.
+    pub fn table(&self) -> Result<Table, Fault> {
+        Ok(self.lua.create_table()?)
+    }
+
+    /// The VM's Lua, for the host calls, which are built with its own
+    /// `create_function`, as `context` builds `ctx.log`.
+    pub(crate) fn lua(&self) -> &Lua {
+        &self.lua
+    }
+
+    /// Puts a value in the sandbox's globals, where every function reaches it.
+    pub fn global(&self, name: &str, value: LuaValue) -> Result<(), Fault> {
+        Ok(self.lua.globals().set(name, value)?)
+    }
+
+    /// The metatable that marks a table the kernel made as an object, so an
+    /// empty one comes back as `{}` and not `[]`.
+    pub(crate) fn object_mark(&self) -> Table {
+        self.map_of.clone()
+    }
+
+    /// The clock of the call running now. A host call stops it while it
+    /// works, because the call keeps its own timeouts (spec §7).
+    pub fn clock(&self) -> Clock {
+        Clock(self.deadline.clone())
+    }
+}
+
+/// The clock of the call running now.
+#[derive(Clone)]
+pub struct Clock(Rc<Cell<Option<Instant>>>);
+
+impl Clock {
+    /// Stops the clock until the handle is dropped; the time that was left
+    /// is then left again.
+    pub fn stop(&self) -> Stopped {
+        let left = self
+            .0
+            .get()
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        self.0.set(None);
+        Stopped {
+            clock: self.clone(),
+            left,
+        }
+    }
+}
+
+/// A stopped clock. Dropping it starts the clock again.
+pub struct Stopped {
+    clock: Clock,
+    left: Option<Duration>,
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        self.clock
+            .0
+            .set(self.left.map(|left| Instant::now() + left));
     }
 }
 

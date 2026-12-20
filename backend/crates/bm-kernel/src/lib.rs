@@ -10,6 +10,7 @@ mod failure;
 mod fleet;
 mod functions;
 mod hex;
+mod host;
 mod ids;
 mod inductor;
 mod job;

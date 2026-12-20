@@ -80,6 +80,16 @@ impl Failure {
     pub fn stops_the_run(&self) -> bool {
         self.kind == FailureKind::Config
     }
+
+    /// Whether the job comes back to be tried again (the network, the site's
+    /// rate limit, a timeout), and so is recorded only once its tries are
+    /// spent (spec §8).
+    pub fn comes_back(&self) -> bool {
+        matches!(
+            self.kind,
+            FailureKind::Transport | FailureKind::Rate | FailureKind::Timeout
+        )
+    }
 }
 
 impl std::error::Error for Failure {}
