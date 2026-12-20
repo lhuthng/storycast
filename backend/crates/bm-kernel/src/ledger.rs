@@ -1,0 +1,174 @@
+//! The record: an append-only log of events, and what is current derived from it (spec §14).
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::ids::Unit;
+use crate::keys::{Hash32, Key};
+use crate::ops::{Op, OpClass};
+use crate::steps::StepId;
+
+/// Whether an attempt became the artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Accepted,
+    Rejected,
+}
+
+/// One stored artifact: what it is, what it was made from and what made it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArtifactRecord {
+    pub contract: String,
+    pub version: [u8; 2],
+    pub key: Key,
+    pub hash: Hash32,
+    pub unit: Unit,
+    /// `None` for a book artifact written by an op.
+    pub step: Option<StepId>,
+    pub inputs: Vec<Key>,
+    pub attempt: u32,
+    pub status: Status,
+}
+
+/// One line of the log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogEvent {
+    pub seq: u64,
+    /// Unix seconds.
+    pub time: u64,
+    pub kind: LogKind,
+}
+
+/// What happened.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum LogKind {
+    Op {
+        class: OpClass,
+        op: Op,
+        result: Value,
+    },
+    Artifact {
+        #[serde(flatten)]
+        record: ArtifactRecord,
+    },
+}
+
+/// The append-only log of one workspace, at `ledger.jsonl`.
+#[derive(Debug)]
+pub struct Ledger {
+    path: PathBuf,
+    events: Vec<LogEvent>,
+}
+
+impl Ledger {
+    /// Reads the log at `path`; an empty log when the file does not exist.
+    pub fn open(path: &Path) -> Result<Ledger> {
+        let mut ledger = Ledger {
+            path: path.to_path_buf(),
+            events: Vec::new(),
+        };
+        let Ok(text) = fs::read_to_string(path) else {
+            return Ok(ledger);
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        // Where the last complete line ends.
+        let complete = text.rfind('\n').map_or(0, |at| at + 1);
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let event: LogEvent = match serde_json::from_str(line) {
+                Ok(event) => event,
+                // A crash can cut the line being written. Only that line may be
+                // dropped, and it is dropped from the file too: the next event
+                // must not land behind the fragment on the same line.
+                Err(_) if i + 1 == lines.len() && !text.ends_with('\n') => {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(path)
+                        .with_context(|| format!("opening the log {}", path.display()))?
+                        .set_len(complete as u64)
+                        .with_context(|| format!("cutting the log {}", path.display()))?;
+                    break;
+                }
+                Err(e) => bail!("{}:{}: {e}", path.display(), i + 1),
+            };
+            if event.seq != ledger.next_seq() {
+                bail!(
+                    "{}:{}: event {} follows {}",
+                    path.display(),
+                    i + 1,
+                    event.seq,
+                    ledger.next_seq()
+                );
+            }
+            ledger.events.push(event);
+        }
+        Ok(ledger)
+    }
+
+    pub fn events(&self) -> &[LogEvent] {
+        &self.events
+    }
+
+    /// Writes one event to the end of the log and returns it.
+    pub fn append(&mut self, kind: LogKind) -> Result<LogEvent> {
+        let event = LogEvent {
+            seq: self.next_seq(),
+            time: now_secs(),
+            kind,
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .with_context(|| format!("opening the log {}", self.path.display()))?;
+        // One write for the line and its newline, so a crash leaves a cut line
+        // and never a whole one the next event would be glued to.
+        let mut line = serde_json::to_string(&event)?;
+        line.push('\n');
+        file.write_all(line.as_bytes())?;
+        self.events.push(event.clone());
+        Ok(event)
+    }
+
+    /// The newest accepted artifact of that contract for that unit and step.
+    pub fn latest(
+        &self,
+        contract: &str,
+        unit: &Unit,
+        step: Option<StepId>,
+    ) -> Option<&ArtifactRecord> {
+        self.events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                LogKind::Artifact { record } => (record.status == Status::Accepted
+                    && record.contract == contract
+                    && record.unit == *unit
+                    && record.step == step)
+                    .then_some(record),
+                LogKind::Op { .. } => None,
+            })
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.events.last().map_or(1, |event| event.seq + 1)
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests;

@@ -6,6 +6,7 @@ members = [
     "crates/bm-agent",
     "crates/bm-inductor",
     "crates/bm-tts",
+    "crates/bm-kernel",
 ]
 
 # Vendored third-party source, patched (see vendor/sea-g2p/VENDORED.md). It

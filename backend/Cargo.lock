@@ -343,6 +343,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bm-kernel"
+version = "0.2.4"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "bm-proto"
 version = "0.2.4"
 dependencies = [
