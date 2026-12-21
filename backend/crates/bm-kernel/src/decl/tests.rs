@@ -60,7 +60,10 @@ fn the_rows_follow_the_table_of_the_spec() {
     for step in StepId::ALL {
         assert_eq!(decl(step).take_job, step == StepId::RenderSpeak, "{step}");
     }
+    assert_eq!(reads(StepId::MergeMix), ["Script", "Take", "SoundTake"]);
     assert_eq!(decl(StepId::MergeMix).writes, Some("ChapterAudio"));
+    assert_eq!(decl(StepId::MergeMix).op, Some(KernelOp::MergeMix));
+    assert_eq!(decl(StepId::RenderSound).version, 2);
     assert_eq!(decl(StepId::DigestBible).writes, Some("BibleChange"));
     assert!(decl(StepId::DigestBible).all_parts);
     assert!(decl(StepId::DigestSound).all_parts);
@@ -88,6 +91,7 @@ fn in_this_build_only_crawl_clean_runs() {
             StepId::RenderCast => Some(KernelOp::RenderCast),
             StepId::RenderLines => Some(KernelOp::RenderLines),
             StepId::RenderSound => Some(KernelOp::RenderSound),
+            StepId::MergeMix => Some(KernelOp::MergeMix),
             _ => None,
         };
         assert_eq!(decl(step).op, expected, "{step}");

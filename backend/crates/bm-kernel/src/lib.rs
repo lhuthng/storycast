@@ -22,6 +22,7 @@ mod keys;
 mod ledger;
 mod lines;
 mod lua;
+mod mix;
 mod ops;
 mod origins;
 mod parts;

@@ -12,6 +12,7 @@ mod jump;
 mod lay;
 #[cfg(test)]
 mod lines;
+mod merge;
 pub(crate) use lay::{lay, Act, Laid, Laying};
 mod model;
 mod part;
@@ -182,6 +183,13 @@ impl<'a> Runner<'a> {
             };
             let count = sound::cue_count(&laid.input)?;
             crate::sounds::takes_current(self.ws, chapter, count, &laid.key)
+        } else if step == StepId::MergeMix {
+            ["ChapterAudio", "CueSheet"].iter().all(|contract| {
+                self.ws
+                    .ledger()
+                    .latest(contract, unit, Some(step))
+                    .is_some_and(|record| record.key == laid.key)
+            })
         } else if decl(step).writes_parts {
             let Unit::Chapter { id: chapter } = *unit else {
                 bail!("{step} runs on a chapter")
@@ -311,6 +319,9 @@ impl<'a> Runner<'a> {
             }
             Act::Op(KernelOp::RenderLines) => {
                 return crate::lines::render_step(self, frame, &mapped, &said);
+            }
+            Act::Op(KernelOp::MergeMix) => {
+                return merge::render_step(self, frame, &mapped, &said);
             }
             Act::Driver => {
                 return crate::speak::step(self, frame, &mapped, &said);
@@ -699,6 +710,7 @@ impl<'a> Runner<'a> {
             }
             KernelOp::RenderLines => bail!("render.lines runs take by take"),
             KernelOp::RenderSound => bail!("render.sound runs cue by cue"),
+            KernelOp::MergeMix => bail!("merge.mix runs from the chapter's takes"),
             KernelOp::Assemble => {
                 let Unit::Chapter { id } = *unit else {
                     bail!("assemble runs on a chapter")
@@ -771,10 +783,26 @@ impl<'a> Runner<'a> {
         value: &Value,
         warnings: Vec<Value>,
     ) -> Result<()> {
+        self.keep_named_at_key(frame, frame.writes, unit, key, status, value, warnings)
+    }
+
+    /// Stores one attempt of `contract` on `unit` under `key`, for a step
+    /// that keeps more than one contract.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn keep_named_at_key(
+        &mut self,
+        frame: &Frame<'_>,
+        contract: &str,
+        unit: Unit,
+        key: Key,
+        status: Status,
+        value: &Value,
+        warnings: Vec<Value>,
+    ) -> Result<()> {
         let hash = self.ws.store().put_json(value)?;
         let record = ArtifactRecord {
-            contract: frame.writes.to_owned(),
-            version: version(frame.writes).map_err(anyhow::Error::msg)?,
+            contract: contract.to_owned(),
+            version: version(contract).map_err(anyhow::Error::msg)?,
             key,
             hash,
             unit,
@@ -824,6 +852,21 @@ impl<'a> Runner<'a> {
         why: &str,
         value: &Value,
     ) -> Result<()> {
+        self.refuse_named_at_key(frame, frame.writes, unit, key, code, why, value)
+    }
+
+    /// Refuses an attempt of `contract` on `unit` under `key`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refuse_named_at_key(
+        &mut self,
+        frame: &Frame<'_>,
+        contract: &str,
+        unit: Unit,
+        key: Key,
+        code: &str,
+        why: &str,
+        value: &Value,
+    ) -> Result<()> {
         self.ws.ledger_mut().append(LogKind::Verdict {
             unit,
             step: frame.step,
@@ -834,7 +877,15 @@ impl<'a> Runner<'a> {
             why: Some(why.to_owned()),
             by: None,
         })?;
-        self.keep_at_key(frame, unit, key, Status::Rejected, value, Vec::new())
+        self.keep_named_at_key(
+            frame,
+            contract,
+            unit,
+            key,
+            Status::Rejected,
+            value,
+            Vec::new(),
+        )
     }
 
     fn settle(&mut self, unit: &Unit, key: Key, outcome: Outcome) -> Result<Outcome> {

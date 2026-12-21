@@ -170,14 +170,14 @@ fn a_run_plans_then_goes_then_finds_everything_current() {
     assert!(plan.dry_run);
     assert_eq!(
         plan.summary,
-        "2 chapters, 32 jobs: 2 missing, 6 waiting, 24 unavailable"
+        "2 chapters, 32 jobs: 2 missing, 8 waiting, 22 unavailable"
     );
     assert_eq!(
         plan.output["counts"],
-        json!({ "current": 0, "stale": 0, "missing": 2, "waiting": 6, "failed": 0, "unavailable": 24 })
+        json!({ "current": 0, "stale": 0, "missing": 2, "waiting": 8, "failed": 0, "unavailable": 22 })
     );
     assert_eq!(plan.output["chapters"][0]["id"], one.to_string());
-    assert_eq!(plan.output["jobs"].as_array().unwrap().len(), 8);
+    assert_eq!(plan.output["jobs"].as_array().unwrap().len(), 10);
     assert_eq!(rig.events().len(), before, "a plan writes nothing");
 
     let went = rig.run(Mode::Go).unwrap();
@@ -213,7 +213,7 @@ fn a_run_plans_then_goes_then_finds_everything_current() {
     let again = rig.run(Mode::Plan).unwrap();
     assert_eq!(
         again.summary,
-        "2 chapters, 32 jobs: 2 current, 6 waiting, 24 unavailable"
+        "2 chapters, 32 jobs: 2 current, 8 waiting, 22 unavailable"
     );
     assert_eq!(rig.events().len(), before + 3);
     let again = rig.run(Mode::Go).unwrap();
@@ -241,7 +241,7 @@ fn a_bound_function_rekeys_its_chapter_and_shows_in_the_chain() {
     assert_eq!(set.output["changed"], json!(true));
     assert_eq!(
         rig.run(Mode::Plan).unwrap().summary,
-        "1 chapter, 16 jobs: 1 stale, 3 waiting, 12 unavailable"
+        "1 chapter, 16 jobs: 1 stale, 4 waiting, 11 unavailable"
     );
     let listed = rig
         .run_op(&Op::Read {
@@ -273,7 +273,7 @@ fn a_bound_function_rekeys_its_chapter_and_shows_in_the_chain() {
     );
     assert_eq!(
         rig.run(Mode::Plan).unwrap().summary,
-        "1 chapter, 16 jobs: 1 current, 3 waiting, 12 unavailable"
+        "1 chapter, 16 jobs: 1 current, 4 waiting, 11 unavailable"
     );
 }
 
@@ -292,7 +292,7 @@ fn a_failed_chapter_and_a_stopped_run_say_so_in_the_result() {
     assert_eq!(went.output["stopped"], Value::Null);
     assert_eq!(
         rig.run(Mode::Plan).unwrap().summary,
-        "2 chapters, 32 jobs: 1 current, 6 waiting, 1 failed, 24 unavailable"
+        "2 chapters, 32 jobs: 1 current, 8 waiting, 1 failed, 22 unavailable"
     );
 
     let rig = Rig::new();

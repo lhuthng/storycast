@@ -167,6 +167,9 @@ fn audio_contracts_carry_a_blob_reference() {
     let sound = SoundTake {
         take: take.clone(),
         asset: sha256(b"asset"),
+        level: 0.5,
+        hold: Some(2.0),
+        looped: false,
     };
     let sound_take = SoundTake {
         take: Take {
@@ -177,6 +180,9 @@ fn audio_contracts_carry_a_blob_reference() {
             ..take.clone()
         },
         asset: sha256(b"asset"),
+        level: 1.0,
+        hold: None,
+        looped: true,
     };
     let chapter_audio = ChapterAudio {
         chapter: chapter(),
@@ -208,6 +214,19 @@ fn audio_contracts_carry_a_blob_reference() {
         json["asset"],
         serde_json::json!(sha256(b"asset").to_string())
     );
+    assert_eq!(json["level"], serde_json::json!(0.5));
+    assert_eq!(json["hold"], serde_json::json!(2.0));
+    assert_eq!(json["looped"], serde_json::json!(false));
+    // A SoundTake written before these fields deserializes with the defaults.
+    let mut old = json.clone();
+    let object = old.as_object_mut().unwrap();
+    object.remove("level");
+    object.remove("hold");
+    object.remove("looped");
+    let back: SoundTake = serde_json::from_value(old).unwrap();
+    assert_eq!(back.level, 1.0);
+    assert_eq!(back.hold, None);
+    assert!(back.looped);
     let json = serde_json::to_value(&sheet).unwrap();
     assert_eq!(
         json["cues"][0]["cue"]["anchor"],

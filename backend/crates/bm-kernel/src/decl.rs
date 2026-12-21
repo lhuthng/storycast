@@ -12,6 +12,7 @@ pub enum KernelOp {
     RenderCast,
     RenderLines,
     RenderSound,
+    MergeMix,
 }
 
 /// What a step reads that no step wrote (spec §4): the `crawl` section of
@@ -303,16 +304,16 @@ static RENDER_SOUND: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
-    version: 1,
+    version: 2,
 };
 
 static MERGE_MIX: Decl = Decl {
     step: StepId::MergeMix,
-    reads: &["Take"],
+    reads: &["Script", "Take", "SoundTake"],
     one_of: &[],
     live: Live::Nothing,
     writes: Some("ChapterAudio"),
-    op: None,
+    op: Some(KernelOp::MergeMix),
     parts: false,
     all_parts: false,
     writes_parts: false,

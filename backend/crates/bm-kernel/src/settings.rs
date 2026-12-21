@@ -45,7 +45,27 @@ impl Settings {
                 "cost_cap_per_book": null
             },
             "storage": { "take_tier": "wav", "worker_cache_gb": null },
-            "mix": { "levels": {}, "pauses": {}, "loudness": -16 },
+            "mix": {
+                "levels": { "speech": 1.0, "bed": 0.5, "hit": 1.0, "music": 0.06 },
+                "pauses": {
+                    "line_gap_s": 0.3,
+                    "before": { "bed": 1.5, "hit": 0.0, "music": 0.0 },
+                    "max_beats_per_chapter": 1
+                },
+                "speed": 1.25,
+                "loudness": -16,
+                "peak_db": -1.5,
+                "fades": {
+                    "voice_s": 0.1,
+                    "bed_in_s": 0.3, "bed_out_s": 0.3, "bed_end_s": 3.0,
+                    "music_in_s": 3.0, "music_out_s": 3.0, "music_xfade_s": 2.0,
+                    "hit_s": 0.3, "hit_stop_s": 3.0, "hit_tail_s": 1.0,
+                    "loop_xfade_s": 0.25, "oneshot_out_s": 0.4
+                },
+                "duck": { "threshold": 0.02, "ratio": 6.0, "attack_ms": 20, "release_ms": 400, "head_key": 0.0 },
+                "music": { "pause_gain": 1.42, "ramp_s": 0.6 },
+                "tail_gain": 0.1
+            },
             "range": { "first": null, "last": null },
             "bindings": {}
         }))

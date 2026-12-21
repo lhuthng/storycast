@@ -230,13 +230,19 @@ pub(super) fn render_step(
         };
         let id = entry.id.clone();
         let file = file.clone();
+        let level = cue.level.or(entry.level).unwrap_or(1.0);
+        let hold = cue.hold.or(entry.hold);
         recent.push(id);
         let take = match r
             .pool
             .sounds()
             .prepare(r.ws.store(), chapter, position, &file)
         {
-            Ok(take) => take,
+            Ok(mut take) => {
+                take.level = level;
+                take.hold = hold;
+                take
+            }
             Err(why) => {
                 let failure = failed(frame, "missing_asset", why);
                 return r.stopped(frame, said, failure);

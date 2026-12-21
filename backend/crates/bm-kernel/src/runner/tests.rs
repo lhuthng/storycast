@@ -367,16 +367,16 @@ fn a_plan_lists_every_step_of_every_chapter_and_where_it_stands() {
     );
     assert_eq!(of(&plan, one, StepId::RenderSound).state, State::Waiting);
     assert_eq!(of(&plan, two, StepId::RenderSound).state, State::Waiting);
-    assert_eq!(of(&plan, two, StepId::MergeMix).state, State::Unavailable);
+    assert_eq!(of(&plan, two, StepId::MergeMix).state, State::Waiting);
     assert_eq!(of(&plan, two, StepId::CrawlClean).ordinal, 2);
     assert_eq!(
         schedule::summary(&plan, None),
-        "2 chapters, 32 jobs: 2 missing, 6 waiting, 24 unavailable"
+        "2 chapters, 32 jobs: 2 missing, 8 waiting, 22 unavailable"
     );
     let out = schedule::output(&plan, None);
     assert_eq!(out["chapters"][1]["ordinal"], 2);
     let listed = out["jobs"].as_array().unwrap();
-    assert_eq!(listed.len(), 8);
+    assert_eq!(listed.len(), 10);
     let ready: Vec<_> = listed
         .iter()
         .filter(|job| job["step"] == "crawl.clean")
@@ -391,6 +391,7 @@ fn a_plan_lists_every_step_of_every_chapter_and_where_it_stands() {
             job["step"] == "digest.prepare"
                 || job["step"] == "digest.assemble"
                 || job["step"] == "render.sound"
+                || job["step"] == "merge.mix"
         })
         .all(|job| job["state"] == "waiting" && job.get("key").is_none()));
 

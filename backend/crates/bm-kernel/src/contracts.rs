@@ -367,6 +367,23 @@ pub struct Take {
 pub struct SoundTake {
     pub take: Take,
     pub asset: Hash32,
+    /// The resolved gain over the cue kind's level: cue, then pool entry, then 1.0.
+    #[serde(default = "one")]
+    pub level: f64,
+    /// The resolved hold in seconds: cue, then pool entry, else none.
+    #[serde(default)]
+    pub hold: Option<f64>,
+    /// Whether the chosen clip loops to fill its window.
+    #[serde(default = "yes")]
+    pub looped: bool,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A chapter, mixed.

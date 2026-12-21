@@ -262,6 +262,9 @@ impl SoundPools {
                 duration: file.duration,
             },
             asset: file.hash,
+            level: 1.0,
+            hold: None,
+            looped: file.looped,
         })
     }
 }

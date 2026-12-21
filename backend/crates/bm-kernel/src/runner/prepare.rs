@@ -148,7 +148,8 @@ pub(super) fn step(
             KernelOp::Assemble
             | KernelOp::RenderCast
             | KernelOp::RenderLines
-            | KernelOp::RenderSound => {
+            | KernelOp::RenderSound
+            | KernelOp::MergeMix => {
                 bail!("{} runs {}, not prepare", frame.step, frame.step)
             }
         };

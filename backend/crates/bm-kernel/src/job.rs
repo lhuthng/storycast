@@ -218,12 +218,28 @@ pub fn packet(
                 add_blob(&mut entries, ws, "TakeSpec", record)?;
             }
         }
+        if step == StepId::MergeMix {
+            let Unit::Chapter { id: chapter } = *unit else {
+                bail!("merge.mix runs on a chapter")
+            };
+            let collected = crate::mix::collect(ws, chapter)
+                .map_err(anyhow::Error::msg)?
+                .context("merge.mix has no script or takes to carry")?;
+            for record in &collected.records {
+                add_blob(&mut entries, ws, &record.contract, record)?;
+            }
+        }
     }
     for contract in ["Book", "Bible", "Cast"] {
         if let Some(found) = ws.ledger().held(contract, &Unit::Book) {
             add_blob(&mut entries, ws, contract, found)?;
         }
     }
+    let merge_chapter = if step == StepId::MergeMix {
+        unit.chapter()
+    } else {
+        None
+    };
     let events: Vec<LogKind> = ws
         .ledger()
         .events()
@@ -237,7 +253,11 @@ pub fn packet(
                     || take_unit_of(unit, step, &record.unit)
                     || (step == StepId::RenderCast
                         && record.contract == "Script"
-                        && record.unit.chapter().is_some()) =>
+                        && record.unit.chapter().is_some())
+                    || (step == StepId::MergeMix
+                        && merge_chapter.is_some()
+                        && record.unit.chapter() == merge_chapter
+                        && matches!(record.contract.as_str(), "Take" | "SoundTake")) =>
             {
                 Some(event.kind.clone())
             }
@@ -257,7 +277,15 @@ pub fn packet(
                 class: OpClass::Redo,
                 op: Op::Redo { units, .. },
                 ..
-            } if units.contains(unit) => Some(event.kind.clone()),
+            } if units.contains(unit)
+                || (step == StepId::MergeMix
+                    && merge_chapter.is_some()
+                    && units.iter().any(|at| {
+                        at.chapter() == merge_chapter && matches!(at, Unit::Take { .. })
+                    })) =>
+            {
+                Some(event.kind.clone())
+            }
             _ => None,
         })
         .collect();
@@ -401,6 +429,7 @@ pub fn publish(
     let sound_step = packet.step == StepId::RenderSound;
     let lines_step = packet.step == StepId::RenderLines;
     let speak_step = packet.step == StepId::RenderSpeak;
+    let merge_step = packet.step == StepId::MergeMix;
     let chapter = packet.unit.chapter();
     let mut accepted: Vec<&ArtifactRecord> = Vec::new();
     for kind in &done.events {
@@ -442,12 +471,36 @@ pub fn publish(
                 continue;
             }
             accepted.push(record);
+        } else if merge_step {
+            if record.unit != packet.unit {
+                continue;
+            }
+            if record.contract != "ChapterAudio" && record.contract != "CueSheet" {
+                bail!(
+                    "merge.mix published a {} instead of ChapterAudio and CueSheet",
+                    record.contract
+                );
+            }
+            accepted.push(record);
         } else if record.unit == packet.unit {
             accepted.push(record);
         }
     }
     if !lines_step && accepted.iter().any(|record| record.key != packet.key) {
         bail!("the job published an artifact under another key");
+    }
+    if merge_step {
+        let audio = accepted
+            .iter()
+            .filter(|record| record.contract == "ChapterAudio")
+            .count();
+        let sheet = accepted
+            .iter()
+            .filter(|record| record.contract == "CueSheet")
+            .count();
+        if !accepted.is_empty() && (audio != 1 || sheet != 1) {
+            bail!("merge.mix published {audio} ChapterAudio and {sheet} CueSheet, not one of each");
+        }
     }
     let same = accepted.iter().any(|record| record.key == packet.key);
     let late = if sound_step {
@@ -465,6 +518,12 @@ pub fn publish(
                     .latest(writes, &record.unit, Some(packet.step))
                     .is_some_and(|current| current.key == record.key)
             })
+    } else if merge_step {
+        same && ["ChapterAudio", "CueSheet"].iter().all(|contract| {
+            ws.ledger()
+                .latest(contract, &packet.unit, Some(packet.step))
+                .is_some_and(|record| record.key == packet.key)
+        })
     } else {
         same && ws
             .ledger()
@@ -480,6 +539,15 @@ pub fn publish(
             bail!("a blob arrived as {got}, not {}", entry.hash);
         }
         ws.store().put(entry.kind, bytes)?;
+    }
+    if merge_step && !accepted.is_empty() {
+        let record = accepted
+            .iter()
+            .find(|record| record.contract == "ChapterAudio")
+            .expect("one accepted ChapterAudio was checked above");
+        let audio: crate::contracts::ChapterAudio = ws.store().get_json(&record.hash)?;
+        let bytes = ws.store().get(BlobKind::Audio, &audio.audio.hash)?;
+        crate::mix::write_output(ws, audio.chapter, &bytes)?;
     }
     // The inductor is the one writer of the Book: it lays the tree it was
     // handed over the one the book has (spec §9, §10).

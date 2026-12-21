@@ -31,6 +31,7 @@ pub(crate) fn check(
         StepId::RenderCast => check_cast(ws, unit, value, pool, input),
         StepId::RenderLines => check_take_spec(ws, unit, value, pool, input),
         StepId::RenderSpeak => check_take(ws, unit, value, pool, input),
+        StepId::MergeMix => crate::mix::check_audio(ws, unit, value, input),
         _ => Ok(()),
     }
 }

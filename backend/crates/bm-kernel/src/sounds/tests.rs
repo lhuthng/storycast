@@ -293,6 +293,9 @@ fn a_pool_entry_is_checked_and_read() {
     assert_eq!(take.take.format, "wav");
     assert_eq!(take.take.duration, 2.5);
     assert_eq!(take.asset, hash);
+    assert_eq!(take.level, 1.0);
+    assert_eq!(take.hold, None);
+    assert!(take.looped);
     assert_eq!(take.take.audio.kind, BlobKind::Audio);
     assert_eq!(store.get(BlobKind::Audio, &hash).unwrap(), b"clip");
     assert_eq!(

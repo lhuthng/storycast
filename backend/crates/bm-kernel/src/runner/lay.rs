@@ -164,7 +164,7 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
             artifacts.insert((*read).to_owned(), values.clone());
             fields.insert((*read).to_owned(), values);
         }
-    } else {
+    } else if step != StepId::MergeMix {
         if !row.one_of.is_empty() {
             let found = row.one_of.iter().find_map(|name| {
                 ws.ledger()
@@ -364,6 +364,36 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
             );
             fields.insert("chapter".to_owned(), node);
         }
+    }
+    if step == StepId::MergeMix {
+        let Unit::Chapter { id: chapter } = *unit else {
+            bail!("{step} runs on a chapter")
+        };
+        let Some(collected) = crate::mix::collect(ws, chapter).map_err(anyhow::Error::msg)? else {
+            return Ok(Laying::Waiting);
+        };
+        for record in &collected.records {
+            keys.push(record.key);
+        }
+        let raw_mix = ws
+            .settings()
+            .get("mix")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        keys.push(Key::from(sha256(&serde_json::to_vec(&raw_mix)?)));
+        let rel = crate::mix::output_rel_path(ws, chapter).map_err(anyhow::Error::msg)?;
+        keys.push(Key::from(sha256(rel.as_bytes())));
+        let mix = crate::mix::MixSettings::from_settings(ws.settings()).to_json();
+        let takes = Value::Array(collected.takes.clone());
+        let sound_takes = Value::Array(collected.sound_takes.clone());
+        fields.insert("Script".to_owned(), collected.script.clone());
+        fields.insert("Takes".to_owned(), takes.clone());
+        fields.insert("SoundTakes".to_owned(), sound_takes.clone());
+        fields.insert("mix".to_owned(), mix);
+        fields.insert("output".to_owned(), json!(rel));
+        artifacts.insert("Script".to_owned(), collected.script);
+        artifacts.insert("Takes".to_owned(), takes);
+        artifacts.insert("SoundTakes".to_owned(), sound_takes);
     }
     if step == StepId::DigestTranslate {
         let target = ws

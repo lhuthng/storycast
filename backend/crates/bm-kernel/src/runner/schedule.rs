@@ -643,6 +643,24 @@ pub(crate) fn job(
         }
         return Ok(job);
     }
+    if step == StepId::MergeMix {
+        let audio = ws.ledger().latest("ChapterAudio", unit, Some(step));
+        let sheet = ws.ledger().latest("CueSheet", unit, Some(step));
+        job.attempts = ws.ledger().attempts("ChapterAudio", unit, step, &key);
+        if audio.is_some_and(|record| record.key == key)
+            && sheet.is_some_and(|record| record.key == key)
+        {
+            job.state = State::Current;
+        } else if let Some(failure) = ws.ledger().failed(unit, step, &key) {
+            job.state = State::Failed;
+            job.failure = Some(failure.to_string());
+        } else if audio.is_some() || sheet.is_some() {
+            job.state = State::Stale;
+        } else {
+            job.state = State::Missing;
+        }
+        return Ok(job);
+    }
     if row.writes_parts {
         let Unit::Chapter { id: chapter } = *unit else {
             bail!("{step} runs on a chapter")

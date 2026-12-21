@@ -665,3 +665,49 @@ fn the_whole_digest_to_sound_takes_runs_from_staged_parts() {
     assert_eq!(server.hits(), hits);
     assert_eq!(ws.ledger().events().len(), events);
 }
+
+#[test]
+fn render_sound_resolves_cue_then_pool_level_hold_and_loop_onto_the_take() {
+    let rig = Rig::new();
+    let chapter = rig.chapter("https://e.com/1", "One", "One.");
+    let a = sha256(b"a-audio");
+    let b = sha256(b"b-audio");
+    let lua = format!(
+        "return {{\n  {{ id = \"pooled\", mode = \"bed\", tags = {{ \"x\" }}, level = 0.25, hold = 4, files = {{ {{ hash = \"{a}\", duration = 2, looped = false }} }} }},\n  {{ id = \"plain\", mode = \"hit\", tags = {{ \"y\" }}, files = {{ {{ hash = \"{b}\", duration = 0.5 }} }} }},\n}}\n"
+    );
+    let a_file = format!("assets/files/{a}");
+    let b_file = format!("assets/files/{b}");
+    rig.pack(
+        "sound",
+        &[
+            ("assets/sounds.lua", lua.as_str()),
+            (a_file.as_str(), "a-audio"),
+            (b_file.as_str(), "b-audio"),
+        ],
+    );
+    rig.setting("casting.voice_packs", json!(["sound"]));
+    let mut c1 = cue(Anchor::Start, CueKind::Bed, &["x"], &[]);
+    c1.level = Some(0.5);
+    let mut c2 = cue(Anchor::Start, CueKind::Hit, &["y"], &[]);
+    c2.hold = Some(3.0);
+    seed_cues(&rig, chapter, vec![c1, c2]);
+    let (mut ws, pool) = rig.open();
+    assert_eq!(
+        Runner::new(&mut ws, &pool)
+            .unwrap()
+            .run(StepId::RenderSound, &unit(chapter))
+            .unwrap(),
+        Outcome::Next
+    );
+    // The cue's level wins over the entry's; the entry's hold stands when
+    // the cue gives none; looped comes from the chosen file.
+    let (one, _) = take_of(&ws, chapter, 1);
+    assert_eq!(one.level, 0.5);
+    assert_eq!(one.hold, Some(4.0));
+    assert!(!one.looped);
+    // No cue or entry level is 1.0; the cue's hold wins; the file loops.
+    let (two, _) = take_of(&ws, chapter, 2);
+    assert_eq!(two.level, 1.0);
+    assert_eq!(two.hold, Some(3.0));
+    assert!(two.looped);
+}
