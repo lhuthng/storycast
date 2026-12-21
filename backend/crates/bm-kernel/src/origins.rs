@@ -76,7 +76,7 @@ pub fn select(
             "casting.voice_packs",
             "manifest.lua",
         ),
-        (OriginKind::Model, "engines", "models.engine", "model.lua"),
+        (OriginKind::Model, "engines", "models.llm", "model.lua"),
     ] {
         for named in names(settings, setting)? {
             origins.push(Origin {

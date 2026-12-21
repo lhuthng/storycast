@@ -1,4 +1,8 @@
 use super::*;
+use crate::bible::{
+    Bible, BibleChange, Entity, EntityChange, EntityKind, Glossary, GlossaryChange, Hint,
+    HintChange, Name, NameChange, NameKind, PartMentions, Progress, ProgressChange,
+};
 use crate::keys::sha256;
 use crate::store::BlobKind;
 
@@ -332,6 +336,97 @@ fn the_text_contracts_round_trip() {
 }
 
 #[test]
+fn a_bible_and_a_bible_change_round_trip() {
+    let bible = Bible {
+        version: 2,
+        entities: vec![Entity {
+            id: EntityId(1),
+            kind: EntityKind::Character,
+            names: vec![Name {
+                text: "Mai Lan".to_owned(),
+                kind: NameKind::Real,
+                primary: true,
+                since: chapter(),
+                until: None,
+                by: EditBy::Model,
+            }],
+            state: vec![crate::bible::State {
+                field: "alive".to_owned(),
+                value: "yes".to_owned(),
+                since: chapter(),
+                by: EditBy::Model,
+            }],
+            hints: vec![Hint {
+                field: "voice".to_owned(),
+                values: vec!["female".to_owned()],
+                avoid: Vec::new(),
+                confirmed: false,
+                since: chapter(),
+                by: EditBy::Model,
+            }],
+        }],
+        glossary: vec![Glossary {
+            term: "TV".to_owned(),
+            say_as: "truyền hình".to_owned(),
+            note: "television".to_owned(),
+            since: chapter(),
+            by: EditBy::Model,
+        }],
+        progress: vec![Progress {
+            chapter: chapter(),
+            summary: "She arrives.".to_owned(),
+            present: vec![EntityId(1)],
+            place: None,
+        }],
+        relations: Vec::new(),
+    };
+    let change = BibleChange {
+        chapter: chapter(),
+        entities: vec![EntityChange {
+            id: EntityId(1),
+            kind: EntityKind::Character,
+            names: vec![NameChange {
+                text: "Mai Lan".to_owned(),
+                kind: NameKind::Real,
+            }],
+            state: vec![crate::bible::StateChange {
+                field: "alive".to_owned(),
+                value: "yes".to_owned(),
+            }],
+            hints: vec![HintChange {
+                field: "voice".to_owned(),
+                values: vec!["female".to_owned()],
+                avoid: Vec::new(),
+            }],
+            by: EditBy::Model,
+        }],
+        glossary: vec![GlossaryChange {
+            term: "TV".to_owned(),
+            say_as: "truyền hình".to_owned(),
+            note: "television".to_owned(),
+            by: EditBy::Model,
+        }],
+        progress: Some(ProgressChange {
+            summary: "She arrives.".to_owned(),
+            present: vec![EntityId(1)],
+            place: None,
+        }),
+        mentions: vec![PartMentions {
+            part: part(1),
+            entities: vec![EntityId(1)],
+        }],
+    };
+    round_trip(bible.clone());
+    round_trip(change.clone());
+    let shaped_bible = shaped("Bible", &serde_json::to_value(&bible).unwrap()).unwrap();
+    assert_eq!(shaped_bible, serde_json::to_value(&bible).unwrap());
+    assert_eq!(version("Bible").unwrap(), [1, 0]);
+    assert_eq!(version("BibleChange").unwrap(), [1, 0]);
+    let shaped_change = shaped("BibleChange", &serde_json::to_value(&change).unwrap()).unwrap();
+    assert_eq!(shaped_change, serde_json::to_value(&change).unwrap());
+}
+
+#[test]
 fn shaped_keeps_what_the_contract_holds_and_drops_the_rest() {
     let page = serde_json::json!({
         "pages": [{
@@ -371,6 +466,8 @@ fn blob_refs_finds_every_reference_in_a_value() {
 #[test]
 fn every_contract_is_named_after_its_type_at_version_one_zero() {
     for (name, expected) in [
+        (Bible::NAME, "Bible"),
+        (crate::BibleChange::NAME, "BibleChange"),
         (RawPage::NAME, "RawPage"),
         (CrawlResult::NAME, "CrawlResult"),
         (SourceText::NAME, "SourceText"),

@@ -237,7 +237,7 @@ fn a_result_from_a_worker_that_holds_no_lease_is_refused() {
         taken: 0,
     });
     drop(client);
-    let owners = vec![0usize; plan.jobs.len()];
+    let mut owners = vec![0usize; plan.jobs.len()];
     let mut run = Run {
         report: Report::default(),
         chapters: vec![Chapter {
@@ -275,7 +275,7 @@ fn a_result_from_a_worker_that_holds_no_lease_is_refused() {
             &pool,
             &mut run,
             &mut plan,
-            &owners,
+            &mut owners,
             Incoming::Result {
                 id: 1,
                 result: Ok((done, Vec::new())),

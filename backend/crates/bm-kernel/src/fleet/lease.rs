@@ -10,7 +10,7 @@ impl Fleet {
         pool: &Pool,
         run: &mut Run,
         plan: &mut Plan,
-        owners: &[usize],
+        owners: &mut Vec<usize>,
         id: usize,
         want: Vec<String>,
     ) -> Result<()> {
@@ -84,7 +84,7 @@ impl Fleet {
         pool: &Pool,
         run: &mut Run,
         plan: &mut Plan,
-        owners: &[usize],
+        owners: &mut Vec<usize>,
         id: usize,
         result: std::result::Result<(Done, Vec<Carried>), String>,
     ) -> Result<()> {
@@ -195,7 +195,7 @@ impl Fleet {
         pool: &Pool,
         run: &mut Run,
         plan: &mut Plan,
-        owners: &[usize],
+        owners: &mut Vec<usize>,
         id: usize,
         why: String,
     ) -> Result<()> {
@@ -373,7 +373,7 @@ impl Fleet {
         pool: &Pool,
         run: &mut Run,
         plan: &mut Plan,
-        owners: &[usize],
+        owners: &mut Vec<usize>,
         failure: Failure,
     ) -> Result<()> {
         let Some(lease) = self.lease.take() else {

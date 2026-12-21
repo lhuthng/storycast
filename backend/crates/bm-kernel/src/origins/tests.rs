@@ -61,7 +61,7 @@ fn the_settings_choose_the_origins_in_chain_order() {
         )
         .unwrap();
     settings
-        .set("models.engine", serde_json::json!("vieneu"))
+        .set("models.llm", serde_json::json!("vieneu"))
         .unwrap();
     let origins = select(root.path(), ws.path(), "mybook", &settings).unwrap();
     let listed: Vec<(OriginKind, &str)> =
@@ -131,12 +131,12 @@ fn a_named_origin_that_is_not_there_is_an_error_and_the_workspace_may_be_empty()
         .to_string();
     assert!(err.contains("no core manifest at"), "{err}");
     let mut bad = Settings::defaults();
-    bad.set("models.engine", serde_json::json!(7)).unwrap();
+    bad.set("models.llm", serde_json::json!(7)).unwrap();
     let err = select(root.path(), ws.path(), "mybook", &bad)
         .unwrap_err()
         .to_string();
     assert_eq!(
         err,
-        "the setting models.engine holds a name, or a list of names"
+        "the setting models.llm holds a name, or a list of names"
     );
 }

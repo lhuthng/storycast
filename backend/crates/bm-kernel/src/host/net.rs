@@ -354,7 +354,7 @@ fn charset(value: &str) -> Option<&str> {
 }
 
 /// Whether an address is one only a machine's own network has.
-fn is_private(ip: &IpAddr) -> bool {
+pub(crate) fn is_private(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.is_private()

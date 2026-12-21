@@ -69,14 +69,15 @@ fn a_packet_holds_the_files_the_settings_the_inputs_and_the_lines_the_job_starts
 
     let crawl = ws.ledger().current("CrawlResult", &unit(id)).unwrap().hash;
     let book = ws.ledger().current("Book", &Unit::Book).unwrap().hash;
+    let bible = ws.ledger().current("Bible", &Unit::Book).unwrap().hash;
     let cast = ws.ledger().current("Cast", &Unit::Book).unwrap().hash;
     let stored: Vec<&Entry> = packet
         .entries
         .iter()
         .filter(|entry| entry.kind == BlobKind::Text && entry.id != "settings")
         .collect();
-    assert_eq!(stored.len(), 3);
-    for (entry, hash) in stored.iter().zip([crawl, book, cast]) {
+    assert_eq!(stored.len(), 4);
+    for (entry, hash) in stored.iter().zip([crawl, book, bible, cast]) {
         assert_eq!(entry.id, hash.to_string());
         assert_eq!(entry.hash, hash);
         assert_eq!(

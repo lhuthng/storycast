@@ -28,7 +28,7 @@ fn creating_a_workspace_writes_its_layout_and_first_events() {
         Some(&serde_json::json!("mybook"))
     );
     let events = ws.ledger().events();
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 4);
     assert!(matches!(
         &events[0].kind,
         LogKind::Op {
@@ -48,7 +48,7 @@ fn creating_a_workspace_writes_its_layout_and_first_events() {
             _ => unreachable!(),
         })
         .collect();
-    assert_eq!(names, ["Book", "Cast"]);
+    assert_eq!(names, ["Book", "Bible", "Cast"]);
     assert!(events.windows(2).all(|w| w[1].seq == w[0].seq + 1));
     let book: Book = ws.get(&Unit::Book, None).unwrap().unwrap();
     assert_eq!(book.title, "mybook");
@@ -127,7 +127,7 @@ fn opening_reads_back_what_was_written() {
         })
         .unwrap();
     let before = ws.ledger().events().len();
-    assert_eq!(before, 4);
+    assert_eq!(before, 5);
     let text = fs::read_to_string(
         root.path()
             .join("workspaces")

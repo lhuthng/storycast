@@ -86,12 +86,14 @@ pub struct Context<'a> {
     pub step: &'a str,
     pub scope: &'a str,
     pub unit: &'a str,
-    pub part: Option<&'a str>,
+    pub part: Option<u32>,
     pub attempt: u32,
     pub params: &'a Value,
     pub input: &'a Value,
     pub artifacts: &'a Value,
+    pub model: &'a Value,
     pub book: &'a Value,
+    pub vocab: &'a Value,
     pub settings: &'a Value,
     pub feedback: &'a [String],
     /// The first eight bytes of the artifact key.
@@ -321,7 +323,9 @@ impl Vm {
         ctx.set("params", self.to_lua(c.params)?)?;
         ctx.set("input", self.to_lua(c.input)?)?;
         ctx.set("artifacts", self.to_lua(c.artifacts)?)?;
+        ctx.set("model", self.to_lua(c.model)?)?;
         ctx.set("book", self.to_lua(c.book)?)?;
+        ctx.set("vocab", self.to_lua(c.vocab)?)?;
         ctx.set("settings", self.to_lua(c.settings)?)?;
         ctx.set("feedback", self.to_lua(&json!(c.feedback))?)?;
         let logs = said.clone();

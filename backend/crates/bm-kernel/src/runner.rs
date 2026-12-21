@@ -1,29 +1,38 @@
 //! The loop that runs one step on one unit: `pre`, the action, `post`, the
 //! gate and the store (spec §5, §8, §9).
 
+mod assemble;
+#[cfg(test)]
+mod attribution;
+mod bible;
 mod clean;
 mod lay;
 pub(crate) use lay::{lay, Act, Laid, Laying};
+mod model;
+mod part;
+mod prepare;
 pub(crate) mod schedule;
+#[cfg(test)]
+mod staging;
 #[cfg(test)]
 mod tests;
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use mlua::{Function as LuaFunction, Value as LuaValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::contracts::{fits, shaped, version, CrawlResult};
-use crate::decl::KernelOp;
+use crate::decl::{decl, KernelOp};
 use crate::failure::{Action, Failure, FailureKind, Verdict};
 use crate::functions::{Function, MapScope, Pool};
 use crate::host;
-use crate::ids::Unit;
+use crate::ids::{PartId, Unit};
 use crate::keys::{Hash32, Key};
-use crate::ledger::{ArtifactRecord, LogKind, Status};
+use crate::ledger::{at_or_after, ArtifactRecord, LogKind, Status};
 use crate::lua::{Context as Call, Fault, Said};
 use crate::steps::{jumps, Hook, Scope, StepId};
 use crate::workspace::Workspace;
@@ -32,7 +41,11 @@ use crate::workspace::Workspace;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Outcome {
     Next,
-    Jump { to: StepId, scope: Scope },
+    Jump {
+        to: StepId,
+        scope: Scope,
+        feedback: String,
+    },
     Fail(Failure),
 }
 
@@ -41,6 +54,8 @@ struct Frame<'a> {
     step: StepId,
     unit: &'a Unit,
     attempt: u32,
+    /// The part of the step's text this call is for, from 1.
+    part: Option<u32>,
     feedback: &'a [String],
     /// `ctx.input`.
     input: &'a Value,
@@ -68,8 +83,8 @@ type SaidBy = Rc<RefCell<Said>>;
 pub struct Runner<'a> {
     ws: &'a mut Workspace,
     pool: &'a Pool,
-    /// What `ctx.book` shows: the book and the cast.
-    book: Value,
+    /// What `ctx.model` shows: the provider's manifest, or `{}` without one.
+    model: Value,
     /// What `ctx.log` said, for the run's log.
     logs: Vec<String>,
     net: std::rc::Rc<std::cell::RefCell<crate::host::Net>>,
@@ -78,10 +93,6 @@ pub struct Runner<'a> {
 impl<'a> Runner<'a> {
     /// Opens what the functions may see beside their input.
     pub fn new(ws: &'a mut Workspace, pool: &'a Pool) -> Result<Runner<'a>> {
-        let book = json!({
-            "Book": serde_json::to_value(ws.tree()?)?,
-            "Cast": stored(ws, "Cast")?,
-        });
         let net = crate::host::Net::new(
             ws.store().clone(),
             pool.allow_private(),
@@ -98,10 +109,14 @@ impl<'a> Runner<'a> {
             None => net,
         };
         let net = Rc::new(RefCell::new(net));
+        let model = match pool.provider() {
+            Some(provider) => serde_json::to_value(provider)?,
+            None => json!({}),
+        };
         Ok(Runner {
             ws,
             pool,
-            book,
+            model,
             logs: Vec::new(),
             net,
         })
@@ -119,27 +134,56 @@ impl<'a> Runner<'a> {
             Laying::Ready(laid) => laid,
             Laying::Waiting => bail!("{step} on {unit} waits for what it reads"),
             Laying::Unavailable => bail!("{step} cannot run in this build"),
+            Laying::Skipped(why) => bail!("{step} does not apply on {unit}: {why}"),
         };
         // Publish once: the first accepted attempt is the artifact (spec §9).
-        let published = self
-            .ws
-            .ledger()
-            .latest(laid.writes, unit, Some(step))
-            .is_some_and(|record| record.key == laid.key);
+        let published = if decl(step).writes_parts {
+            let Unit::Chapter { id: chapter } = *unit else {
+                bail!("{step} runs on a chapter")
+            };
+            let count = laid.part_count.unwrap_or(0);
+            count == 0
+                || (1..=count).all(|index| {
+                    self.ws
+                        .ledger()
+                        .latest(
+                            laid.writes,
+                            &Unit::Part {
+                                id: PartId {
+                                    chapter,
+                                    index: index as u16,
+                                },
+                            },
+                            Some(step),
+                        )
+                        .is_some_and(|record| record.key == laid.key)
+                })
+        } else {
+            self.ws
+                .ledger()
+                .latest(laid.writes, unit, Some(step))
+                .is_some_and(|record| record.key == laid.key)
+        };
         if published {
             return Ok(Outcome::Next);
         }
         let budget = asks(self.ws.settings(), step);
-        let spent = self
+        let artifacts = self
             .ws
             .ledger()
             .attempts(laid.writes, unit, step, &laid.key);
-        let mut feedback = Vec::new();
+        let spent = if decl(step).part_job {
+            artifacts.max(self.ws.ledger().retries(unit, step, &laid.key))
+        } else {
+            artifacts
+        };
+        let mut feedback = laid.feedback.clone();
         for attempt in spent + 1..=budget {
             let frame = Frame {
                 step,
                 unit,
                 attempt,
+                part: None,
                 feedback: &feedback,
                 input: &laid.input,
                 artifacts: &laid.artifacts,
@@ -184,7 +228,12 @@ impl<'a> Runner<'a> {
             }
         }
         let raw = match act {
-            Act::Op(op) => self.act(*op, &mapped)?,
+            Act::Op(op) => {
+                if decl(frame.step).parts {
+                    return prepare::step(self, frame, &mapped, *op, &said);
+                }
+                self.act(*op, frame.unit, &mapped)?
+            }
             Act::Program(function) => {
                 match self.call(frame, None, function, vec![mapped.clone()], &said) {
                     Ok(Some(raw)) => raw,
@@ -199,6 +248,16 @@ impl<'a> Runner<'a> {
                     }
                     Err(failure) => return self.stopped(frame, &said, failure),
                 }
+            }
+            Act::Model => {
+                let row = decl(frame.step);
+                return if row.all_parts {
+                    bible::step(self, frame, &mapped, &said)
+                } else if row.part_job {
+                    part::step(self, frame, &mapped, &said)
+                } else {
+                    model::step(self, frame, &mapped, &said)
+                };
             }
         };
         let output = match self.maps(frame, Hook::Post, raw, &said) {
@@ -216,13 +275,20 @@ impl<'a> Runner<'a> {
             Action::Next => match shaped(frame.writes, &output) {
                 // The store holds the contract's shape, nothing the contract has no field for.
                 Ok(value) => {
+                    if let Err(why) = crate::invariants::check(
+                        self.ws, frame.step, frame.unit, &value, self.pool, &mapped,
+                    ) {
+                        let code = format!("contract.{}", frame.writes);
+                        self.refuse(frame, &code, &why, &value)?;
+                        return Ok(Tried::Again(Some(why)));
+                    }
                     self.keep(frame, Status::Accepted, &value, warnings)?;
                     Ok(Tried::Done(Outcome::Next))
                 }
                 Err(why) => {
                     let code = format!("contract.{}", frame.writes);
                     self.refuse(frame, &code, &why, &output)?;
-                    Ok(Tried::Again(None))
+                    Ok(Tried::Again(Some(why)))
                 }
             },
             Action::Retry => {
@@ -236,10 +302,8 @@ impl<'a> Runner<'a> {
                     .find(|jump| Some(jump.to) == verdict.to)
                     .expect("a jump the gate checked");
                 self.keep(frame, Status::Rejected, &output, warnings)?;
-                Ok(Tried::Done(Outcome::Jump {
-                    to: jump.to,
-                    scope: jump.scope,
-                }))
+                let outcome = self.resolve_jump(frame, jump.to, verdict.feedback)?;
+                Ok(Tried::Done(outcome))
             }
             Action::Exit => {
                 self.keep(frame, Status::Rejected, &output, warnings)?;
@@ -392,17 +456,22 @@ impl<'a> Runner<'a> {
         let vm = self.pool.vm(function);
         let settings = self.ws.settings().to_json();
         let unit = frame.unit.to_string();
+        let book = self
+            .book_for(frame)
+            .map_err(|e| broke(frame, name(hook), Some(function), e))?;
         let ctx = Call {
             stage: frame.step.stage().name(),
             step: frame.step.name(),
             scope: scope_of(frame.unit),
             unit: &unit,
-            part: None,
+            part: frame.part,
             attempt: frame.attempt,
             params: &function.params,
             input: frame.input,
             artifacts: frame.artifacts,
-            book: &self.book,
+            model: &self.model,
+            book: &book,
+            vocab: self.pool.vocab(),
             settings: &settings,
             feedback: frame.feedback,
             seed: seed(frame.key),
@@ -437,12 +506,54 @@ impl<'a> Runner<'a> {
             .map_err(broke_)
     }
 
+    /// What `ctx.book` shows for one call: the tree, the bible snapshot and
+    /// the cast. `digest.bible` sees the bible as of the chapter before;
+    /// other chapter and part steps see it as of their chapter; the book sees
+    /// the full bible.
+    fn book_for(&self, frame: &Frame<'_>) -> Result<Value> {
+        let book: crate::book::Book = self.ws.tree()?;
+        let bible = crate::bible::current(self.ws)?;
+        let snapshot = match *frame.unit {
+            Unit::Book => bible,
+            Unit::Chapter { id } => {
+                if frame.step == StepId::DigestBible {
+                    let chapters = book.chapters();
+                    let previous = chapters
+                        .iter()
+                        .position(|chapter| *chapter == id)
+                        .and_then(|at| at.checked_sub(1))
+                        .map(|at| chapters[at]);
+                    match previous {
+                        Some(previous) => bible.as_of(&book, Some(previous)),
+                        None => crate::bible::Bible::empty(),
+                    }
+                } else {
+                    bible.as_of(&book, Some(id))
+                }
+            }
+            Unit::Part { id } => bible.as_of(&book, Some(id.chapter)),
+            Unit::Take { .. } => bible,
+        };
+        Ok(json!({
+            "Book": book,
+            "Bible": snapshot,
+            "Cast": stored(self.ws, "Cast")?,
+        }))
+    }
+
     /// The kernel op: what a step does where no function has to.
-    fn act(&self, op: KernelOp, input: &Value) -> Result<Value> {
+    fn act(&self, op: KernelOp, unit: &Unit, input: &Value) -> Result<Value> {
         match op {
             KernelOp::Clean => {
                 let input: CrawlResult = serde_json::from_value(input.clone())?;
                 Ok(serde_json::to_value(clean::clean(&input))?)
+            }
+            KernelOp::Prepare => bail!("prepare runs part by part"),
+            KernelOp::Assemble => {
+                let Unit::Chapter { id } = *unit else {
+                    bail!("assemble runs on a chapter")
+                };
+                assemble::assemble(id, input).map_err(anyhow::Error::msg)
             }
         }
     }
@@ -505,6 +616,100 @@ impl<'a> Runner<'a> {
         Ok(outcome)
     }
 
+    /// Records a jump: the target's live artifacts are rejected, the jump is
+    /// appended, and the stored Bible is rebuilt; a spent jump fails.
+    fn resolve_jump(
+        &mut self,
+        frame: &Frame<'_>,
+        to: StepId,
+        feedback: Option<String>,
+    ) -> Result<Outcome> {
+        let jump = jumps(frame.step)
+            .iter()
+            .find(|jump| jump.to == to)
+            .copied()
+            .expect("a jump the gate checked");
+        let target = match jump.scope {
+            Scope::Part => *frame.unit,
+            Scope::Chapter => Unit::Chapter {
+                id: frame
+                    .unit
+                    .chapter()
+                    .context("a chapter jump starts on a chapter or part")?,
+            },
+        };
+        let feedback = feedback.unwrap_or_default();
+        if self.ws.ledger().jumps_from(frame.step, jump.to, &target) >= jump.times {
+            return Ok(Outcome::Fail(Failure::new(
+                FailureKind::Permanent,
+                "jump_spent",
+                format!("{} on {} already jumped to {}", frame.step, target, jump.to),
+                frame.step,
+                frame.attempt,
+            )));
+        }
+        self.reject_target(&target, jump.to)?;
+        self.ws.ledger_mut().append(LogKind::Jump {
+            unit: target,
+            from: frame.step,
+            to: jump.to,
+            feedback: feedback.clone(),
+        })?;
+        crate::bible::rebuild(self.ws)?;
+        Ok(Outcome::Jump {
+            to: jump.to,
+            scope: jump.scope,
+            feedback,
+        })
+    }
+
+    /// Rejects the live artifacts the jump's target covers from its step on.
+    fn reject_target(&mut self, target: &Unit, to: StepId) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        let mut rejected = Vec::new();
+        for (at, event) in self.ws.ledger().events().iter().enumerate().rev() {
+            let LogKind::Artifact { record } = &event.kind else {
+                continue;
+            };
+            if record.status != Status::Accepted {
+                continue;
+            }
+            let Some(step) = record.step else {
+                continue;
+            };
+            let step_reached = match target {
+                Unit::Chapter { .. } => at_or_after(step, to),
+                _ => step == to,
+            };
+            if !step_reached || !jump_covers(target, &record.unit) {
+                continue;
+            }
+            if self.ws.ledger().redone(at, &record.unit, step) {
+                continue;
+            }
+            let live = self
+                .ws
+                .ledger()
+                .current(&record.contract, &record.unit)
+                .is_some_and(|current| {
+                    current.key == record.key
+                        && current.hash == record.hash
+                        && current.step == record.step
+                        && current.attempt == record.attempt
+                });
+            if !live || !seen.insert((record.contract.clone(), record.unit)) {
+                continue;
+            }
+            let mut copy = record.clone();
+            copy.status = Status::Rejected;
+            rejected.push(copy);
+        }
+        for record in rejected {
+            self.ws.ledger_mut().append(LogKind::Artifact { record })?;
+        }
+        Ok(())
+    }
+
     /// The last verdict of the step on the unit, as `code: why`.
     fn complaint(&self, unit: &Unit, step: StepId) -> Option<String> {
         self.ws
@@ -556,7 +761,10 @@ fn part(function: &Function, hook: Option<Hook>) -> &LuaFunction {
         Some(Hook::Request) => function.parts.request.as_ref(),
         Some(Hook::Post) => function.parts.post.as_ref(),
         Some(Hook::Gate) => function.parts.gate.as_ref(),
-        Some(Hook::Prompt) => None,
+        Some(Hook::Prompt) => match &function.parts.prompt {
+            Some(crate::functions::Prompt::Built(f)) => Some(f),
+            _ => None,
+        },
         None => function.parts.program.as_ref(),
     }
     .unwrap_or_else(|| unreachable!("{} has no {} part", function.id, name(hook)))
@@ -598,9 +806,30 @@ fn asks(settings: &crate::settings::Settings, step: StepId) -> u32 {
         .map_or(1, |asks| asks.min(u32::MAX as u64) as u32)
 }
 
+/// Adds a pending feedback list to the end of a user message.
+pub(super) fn feedback_tail(message: &mut String, feedback: &[String]) {
+    if feedback.is_empty() {
+        return;
+    }
+    message.push_str("\n\nFeedback:");
+    for line in feedback {
+        message.push('\n');
+        message.push_str(line);
+    }
+}
+
 /// `ctx.rand` is seeded from the artifact key.
 fn seed(key: Key) -> u64 {
     u64::from_le_bytes(key.as_bytes()[..8].try_into().expect("eight bytes"))
+}
+
+fn jump_covers(target: &Unit, unit: &Unit) -> bool {
+    match target {
+        Unit::Chapter { id } => {
+            unit == target || matches!(unit, Unit::Part { id: part } if part.chapter == *id)
+        }
+        _ => unit == target,
+    }
 }
 
 /// The newest artifact of a contract, as JSON; `null` when there is none.

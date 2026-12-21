@@ -11,21 +11,23 @@ use crate::book::Book;
 use crate::decl::decl;
 use crate::failure::Failure;
 use crate::functions::{MapScope, Pool};
-use crate::ids::{ChapterId, Unit};
+use crate::ids::{ChapterId, PartId, Unit};
 use crate::job;
 use crate::keys::Key;
 use crate::origins;
+use crate::parts;
 use crate::runner::{lay, Laying};
 use crate::steps::{hooks, next, StepId};
 use crate::workspace::Workspace;
 
-const STATES: [State; 6] = [
+const STATES: [State; 7] = [
     State::Current,
     State::Stale,
     State::Missing,
     State::Waiting,
     State::Failed,
     State::Unavailable,
+    State::Skipped,
 ];
 
 /// Where a job stands.
@@ -44,6 +46,8 @@ pub enum State {
     Failed,
     /// The step cannot run in this build.
     Unavailable,
+    /// The step does not apply on this unit.
+    Skipped,
 }
 
 impl State {
@@ -55,6 +59,7 @@ impl State {
             State::Waiting => "waiting",
             State::Failed => "failed",
             State::Unavailable => "unavailable",
+            State::Skipped => "skipped",
         }
     }
 }
@@ -176,17 +181,58 @@ pub(crate) fn chapters(
 ) -> Result<(Vec<ChapterId>, Vec<Job>)> {
     let book: Book = ws.tree()?;
     let chapters = range(ws, &book, first, last)?;
-    let steps = steps(until)?;
-    let jobs = chapters
-        .iter()
-        .enumerate()
-        .flat_map(|(at, id)| {
-            steps
-                .iter()
-                .map(move |step| job(ws, pool, &Unit::Chapter { id: *id }, at as u32 + 1, *step))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut jobs = Vec::new();
+    for (at, id) in chapters.iter().enumerate() {
+        jobs.extend(chapter_jobs(ws, pool, *id, at as u32 + 1, until)?);
+    }
     Ok((chapters, jobs))
+}
+
+/// One chapter's jobs in chain order; a part job is listed per part once
+/// its chapter has prepared parts, else as one waiting placeholder.
+pub(crate) fn chapter_jobs(
+    ws: &Workspace,
+    pool: &Pool,
+    chapter: ChapterId,
+    ordinal: u32,
+    until: StepId,
+) -> Result<Vec<Job>> {
+    let mut jobs = Vec::new();
+    for step in steps(until)? {
+        if decl(step).part_job {
+            let current = parts::current_parts(ws, pool, chapter);
+            match current.all().filter(|ids| !ids.is_empty()) {
+                Some(ids) => {
+                    for id in ids {
+                        jobs.push(job(ws, pool, &Unit::Part { id: *id }, ordinal, step)?);
+                    }
+                }
+                None => jobs.push(Job {
+                    unit: Unit::Chapter { id: chapter },
+                    ordinal,
+                    step,
+                    state: if pool.provider().is_some() {
+                        State::Waiting
+                    } else {
+                        State::Unavailable
+                    },
+                    key: None,
+                    attempts: 0,
+                    asks: asks(ws.settings(), step),
+                    failure: None,
+                }),
+            }
+        } else {
+            jobs.push(job(
+                ws,
+                pool,
+                &Unit::Chapter { id: chapter },
+                ordinal,
+                step,
+            )?);
+        }
+    }
+    Ok(jobs)
 }
 
 /// Runs what is missing or stale, chapter by chapter in reading order. A
@@ -204,6 +250,20 @@ pub(crate) fn run_here(
     unit: &Unit,
     step: StepId,
 ) -> Result<(Outcome, Vec<String>, Key)> {
+    if crate::steps::kind(step) == crate::steps::Kind::Model {
+        let key = match lay(ws, pool, unit, step)? {
+            Laying::Ready(laid) => laid.key,
+            Laying::Waiting => bail!("{step} on {unit} waits for what it reads"),
+            Laying::Unavailable => bail!("{step} cannot run in this build on {unit}"),
+            Laying::Skipped(why) => bail!("{step} does not apply on {unit}: {why}"),
+        };
+        let (outcome, logs) = {
+            let mut runner = crate::runner::Runner::new(ws, pool)?;
+            let outcome = runner.run(step, unit)?;
+            (outcome, runner.logs_out())
+        };
+        return Ok((outcome, logs, key));
+    }
     let packet = job::packet(ws, pool, pool.origins_root(), unit, step)?;
     let key = packet.key;
     let (done, blobs) = {
@@ -222,10 +282,21 @@ pub(crate) fn run_here(
 pub fn output(plan: &Plan, report: Option<&Report>) -> Value {
     let mut counts = Map::new();
     for state in STATES {
+        if state == State::Skipped {
+            continue;
+        }
         counts.insert(
             state.name().to_owned(),
             json!(plan.jobs.iter().filter(|job| job.state == state).count()),
         );
+    }
+    let skipped = plan
+        .jobs
+        .iter()
+        .filter(|job| job.state == State::Skipped)
+        .count();
+    if skipped > 0 {
+        counts.insert("skipped".to_owned(), json!(skipped));
     }
     let mut out = json!({
         "chapters": plan.chapters.iter().enumerate().map(|(at, id)| json!({
@@ -296,6 +367,7 @@ pub fn summary(plan: &Plan, report: Option<&Report>) -> String {
             }
             let counts = STATES
                 .iter()
+                .filter(|state| **state != State::Skipped)
                 .filter_map(|state| {
                     let n = plan.jobs.iter().filter(|job| job.state == *state).count();
                     (n > 0).then(|| format!("{n} {}", state.name()))
@@ -307,10 +379,20 @@ pub fn summary(plan: &Plan, report: Option<&Report>) -> String {
             } else {
                 counts
             };
+            let skipped = plan
+                .jobs
+                .iter()
+                .filter(|job| job.state == State::Skipped)
+                .count();
+            let tail = if skipped > 0 {
+                format!("; {skipped} skipped")
+            } else {
+                String::new()
+            };
             format!(
-                "{chapters} chapter{}, {} jobs: {counts}",
+                "{chapters} chapter{}, {} jobs: {counts}{tail}",
                 if chapters == 1 { "" } else { "s" },
-                plan.jobs.len()
+                plan.jobs.len() - skipped
             )
         }
         // The book's own job stopped the run before a chapter was planned.
@@ -422,17 +504,64 @@ pub(crate) fn job(
         asks: asks(ws.settings(), step),
         failure: None,
     };
-    let key = match lay(ws, pool, unit, step)? {
-        Laying::Ready(laid) => laid.key,
+    let laid = match lay(ws, pool, unit, step)? {
+        Laying::Ready(laid) => laid,
         Laying::Unavailable => return Ok(job),
         Laying::Waiting => {
             job.state = State::Waiting;
             return Ok(job);
         }
+        Laying::Skipped(_) => {
+            job.state = State::Skipped;
+            job.asks = 0;
+            return Ok(job);
+        }
     };
+    let key = laid.key;
     let writes = row.writes.expect("a step that lays writes a contract");
-    let latest = ws.ledger().latest(writes, unit, Some(step));
     job.key = Some(key);
+    if row.writes_parts {
+        let Unit::Chapter { id: chapter } = *unit else {
+            bail!("{step} runs on a chapter")
+        };
+        let count = laid.part_count.unwrap_or(0);
+        let records: Vec<_> = (1..=count)
+            .map(|index| {
+                ws.ledger().latest(
+                    writes,
+                    &Unit::Part {
+                        id: PartId {
+                            chapter,
+                            index: index as u16,
+                        },
+                    },
+                    Some(step),
+                )
+            })
+            .collect();
+        job.attempts = records
+            .iter()
+            .filter_map(|record| *record)
+            .map(|record| record.attempt)
+            .max()
+            .unwrap_or(0);
+        if count == 0
+            || records
+                .iter()
+                .all(|record| record.is_some_and(|record| record.key == key))
+        {
+            job.state = State::Current;
+        } else if let Some(failure) = ws.ledger().failed(unit, step, &key) {
+            job.state = State::Failed;
+            job.failure = Some(failure.to_string());
+        } else if records.iter().any(|record| record.is_some()) {
+            job.state = State::Stale;
+        } else {
+            job.state = State::Missing;
+        }
+        return Ok(job);
+    }
+    let latest = ws.ledger().latest(writes, unit, Some(step));
     job.attempts = ws.ledger().attempts(writes, unit, step, &key);
     if latest.is_some_and(|record| record.key == key) {
         job.state = State::Current;

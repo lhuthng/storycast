@@ -6,19 +6,23 @@ use std::rc::Rc;
 use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
 
+use crate::bible::{self, Bible};
 use crate::book::{Book, Node, NodeId};
 use crate::contracts::version;
 use crate::decl::{decl, KernelOp, Live};
 use crate::functions::{Function, Pool};
 use crate::ids::{ChapterId, Unit};
 use crate::keys::{artifact_key, sha256, Hash32, Key, KeyBuilder};
-use crate::steps::StepId;
+use crate::parts;
+use crate::steps::{kind, Kind, StepId};
 use crate::workspace::Workspace;
 
-/// The step's action: a kernel op, or the program a function ships.
+/// The step's action: a kernel op, the program a function ships, or one call
+/// to the provider, part by part.
 pub(crate) enum Act {
     Op(KernelOp),
     Program(Rc<Function>),
+    Model,
 }
 
 /// A step laid on a unit: what it runs, what it reads and what it writes.
@@ -33,17 +37,24 @@ pub(crate) struct Laid {
     pub input: Value,
     /// `ctx.artifacts`: the contracts it reads, by name.
     pub artifacts: Value,
+    /// How many parts the step writes, when it writes one artifact per part.
+    pub part_count: Option<usize>,
+    /// Pending jump feedback the next call must see.
+    pub feedback: Vec<String>,
     pub key: Key,
     pub implementation: Hash32,
 }
 
 /// How a step stands on a unit.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Laying {
     Ready(Laid),
     /// What it reads is not in the store.
     Waiting,
     /// This build cannot run it.
     Unavailable,
+    /// The step does not apply on this unit, for the reason given.
+    Skipped(&'static str),
 }
 
 /// Lays `step` on `unit`: whether it can run here, whether what it reads is
@@ -55,22 +66,169 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
     };
     let act = match row.op {
         Some(op) => Act::Op(op),
+        None if kind(step) == Kind::Model => match pool.provider() {
+            Some(_) => Act::Model,
+            None => return Ok(Laying::Unavailable),
+        },
         None => match pool.program(step) {
             Some(function) => Act::Program(function.clone()),
             None => return Ok(Laying::Unavailable),
         },
     };
+    if row.part_job {
+        let Unit::Part { id: part } = *unit else {
+            bail!("{step} runs on a part")
+        };
+        if step == StepId::DigestAttribution
+            && ws
+                .ledger()
+                .current("BibleChange", &Unit::Chapter { id: part.chapter })
+                .is_none()
+        {
+            return Ok(Laying::Waiting);
+        }
+    }
+    // The judge's rule needs no input, so it comes before its reads.
+    if step == StepId::DigestJudge {
+        let on = ws
+            .settings()
+            .get("features.judge")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !on {
+            return Ok(Laying::Skipped("the judge is off"));
+        }
+    }
     let mut fields = Map::new();
     let mut artifacts = Map::new();
     let mut keys = Vec::new();
-    for read in row.reads {
-        let Some(record) = ws.ledger().current(read, unit) else {
+    let mut chosen: Option<&'static str> = None;
+    if row.all_parts {
+        let Unit::Chapter { id: chapter } = *unit else {
+            bail!("{step} runs on a chapter")
+        };
+        if row.reads.is_empty() {
+            bail!("{step} reads no part contract")
+        }
+        let current = parts::current_parts(ws, pool, chapter);
+        let Some(ids) = current.all() else {
             return Ok(Laying::Waiting);
         };
-        let value: Value = ws.store().get_json(&record.hash)?;
-        keys.push(record.key);
-        artifacts.insert((*read).to_owned(), value.clone());
-        fields.insert((*read).to_owned(), value);
+        for read in row.reads {
+            let mut values = Vec::new();
+            for id in ids {
+                let part = Unit::Part { id: *id };
+                let Some(record) = ws.ledger().current(read, &part) else {
+                    return Ok(Laying::Waiting);
+                };
+                let value: Value = ws.store().get_json(&record.hash)?;
+                keys.push(record.key);
+                values.push(value);
+            }
+            let values = Value::Array(values);
+            artifacts.insert((*read).to_owned(), values.clone());
+            fields.insert((*read).to_owned(), values);
+        }
+    } else {
+        if !row.one_of.is_empty() {
+            let found = row.one_of.iter().find_map(|name| {
+                ws.ledger()
+                    .current(name, unit)
+                    .map(|record| (*name, record))
+            });
+            let Some((name, record)) = found else {
+                return Ok(Laying::Waiting);
+            };
+            let value: Value = ws.store().get_json(&record.hash)?;
+            keys.push(record.key);
+            artifacts.insert(name.to_owned(), value.clone());
+            fields.insert(name.to_owned(), value);
+            chosen = Some(name);
+        }
+        for read in row.reads {
+            let Some(record) = ws.ledger().current(read, unit) else {
+                return Ok(Laying::Waiting);
+            };
+            let value: Value = ws.store().get_json(&record.hash)?;
+            keys.push(record.key);
+            artifacts.insert((*read).to_owned(), value.clone());
+            fields.insert((*read).to_owned(), value);
+        }
+    }
+    if row.part_job && step == StepId::DigestAttribution {
+        let Unit::Part { id: part } = *unit else {
+            bail!("{step} runs on a part")
+        };
+        let book: Book = ws.tree()?;
+        let snapshot = bible::current(ws)?.as_of(&book, Some(part.chapter));
+        let mentioned =
+            bible::mentions(ws, pool, part.chapter, &snapshot).map_err(anyhow::Error::msg)?;
+        let ids = mentioned
+            .iter()
+            .find(|entry| entry.part == part)
+            .map_or_else(Vec::new, |entry| entry.entities.clone());
+        let entities: Vec<crate::bible::Entity> = snapshot
+            .entities
+            .into_iter()
+            .filter(|entity| ids.contains(&entity.id))
+            .collect();
+        let slice = json!({ "entities": entities });
+        fields.insert("Bible".to_owned(), slice.clone());
+        artifacts.insert("Bible".to_owned(), slice.clone());
+        keys.push(Key::from(sha256(&serde_json::to_vec(&slice)?)));
+        if let Some(vocab) = pool.vocab_key() {
+            keys.push(vocab);
+        }
+    }
+    if step == StepId::DigestBible {
+        let Unit::Chapter { id: chapter } = *unit else {
+            bail!("{step} runs on a chapter")
+        };
+        let book: Book = ws.tree()?;
+        let bible = bible::current(ws)?;
+        let chapters = book.chapters();
+        let Some(position) = chapters.iter().position(|found| *found == chapter) else {
+            bail!("chapter {chapter} is not in the book")
+        };
+        let previous = position.checked_sub(1).map(|at| chapters[at]);
+        let window = ws
+            .settings()
+            .get("digest.progress_chapters")
+            .and_then(Value::as_u64)
+            .map(|n| n.min(usize::MAX as u64) as usize)
+            .unwrap_or(10);
+        let slice = match previous {
+            Some(previous) => bible.slice_at(&book, Some(previous), window),
+            None => Bible::empty(),
+        };
+        let start = position.saturating_sub(window);
+        let mut missing = Vec::new();
+        for id in &chapters[start..position] {
+            if ws
+                .ledger()
+                .current("BibleChange", &Unit::Chapter { id: *id })
+                .is_none()
+            {
+                missing.push(id.to_string());
+            }
+        }
+        let slice_value = serde_json::to_value(&slice)?;
+        let missing_value = json!(missing);
+        fields.insert("Bible".to_owned(), slice_value.clone());
+        artifacts.insert("Bible".to_owned(), slice_value.clone());
+        fields.insert("missing".to_owned(), missing_value.clone());
+        artifacts.insert("missing".to_owned(), missing_value.clone());
+        let mut keyed = slice.clone();
+        keyed.version = 0;
+        let canonical = json!({
+            "Bible": keyed,
+            "missing": missing,
+            "progress_chapters": window,
+        });
+        keys.push(Key::from(sha256(&serde_json::to_vec(&canonical)?)));
+        if let Some(vocab) = pool.vocab_key() {
+            keys.push(vocab);
+        }
     }
     if row.live != Live::Nothing {
         // The settings are what the step runs on, so they are an input.
@@ -97,16 +255,67 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
             fields.insert("chapter".to_owned(), node);
         }
     }
-    let contract = if row.reads.len() == 1 && row.live == Live::Nothing {
-        Some(row.reads[0])
-    } else {
+    if step == StepId::DigestTranslate {
+        let target = ws
+            .settings()
+            .get("language.target")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let language = fields
+            .get("SourceText")
+            .and_then(|value| value.get("language"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if target.is_empty() || target == language {
+            return Ok(Laying::Skipped(
+                "the source and the target language are the same",
+            ));
+        }
+    }
+    let contract = if row.all_parts || row.part_job {
         None
+    } else {
+        chosen.or_else(|| {
+            if row.reads.len() == 1 && row.live == Live::Nothing {
+                Some(row.reads[0])
+            } else {
+                None
+            }
+        })
     };
     let input = match (contract, fields.len()) {
         (Some(_), 1) => fields.into_values().next().expect("one field"),
         _ => Value::Object(fields),
     };
+    let text = if row.parts {
+        match parts::text_of(&input) {
+            Some(text) => Some(text),
+            None => bail!("{step} has no text to cut in its input"),
+        }
+    } else {
+        None
+    };
+    let part_count = if row.writes_parts {
+        let provider = pool.provider();
+        let spec = provider.map(|p| p.spec(step)).unwrap_or_default();
+        let fixed = if kind(step) == Kind::Model {
+            super::model::fixed_chars(pool, step, provider)
+        } else {
+            0
+        };
+        let chars = parts::part_chars(ws.settings(), provider, &spec, fixed);
+        Some(parts::cut(text.as_deref().unwrap_or(""), chars).len())
+    } else {
+        None
+    };
     let implementation = pool.implementation(step, row.version);
+    if let Some(feedback) = ws.ledger().jump_feedback(unit, step) {
+        keys.push(Key::from(sha256(feedback.as_bytes())));
+    }
+    let feedback = ws
+        .ledger()
+        .pending_feedback(unit, step)
+        .map_or_else(Vec::new, |line| vec![line]);
     let key = artifact_key(
         writes,
         version(writes).map_err(anyhow::Error::msg)?[0],
@@ -121,6 +330,8 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
         inputs: keys,
         input,
         artifacts: Value::Object(artifacts),
+        part_count,
+        feedback,
         key,
         implementation,
     }))

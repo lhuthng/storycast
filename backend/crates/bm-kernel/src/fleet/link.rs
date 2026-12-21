@@ -69,7 +69,7 @@ impl Fleet {
         pool: &Pool,
         run: &mut Run,
         plan: &mut Plan,
-        owners: &[usize],
+        owners: &mut Vec<usize>,
         incoming: Incoming,
     ) -> Result<()> {
         match incoming {

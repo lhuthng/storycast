@@ -5,10 +5,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 
+use crate::bible::Bible;
 use crate::book::Book;
 use crate::contracts::{Cast, Contract};
-use crate::ids::Unit;
-use crate::ledger::{at_or_after, LogKind};
+use crate::decl::decl;
+use crate::ids::{PartId, Unit};
+use crate::ledger::{at_or_after, covers, LogKind};
 use crate::steps::StepId;
 use crate::workspace::Workspace;
 
@@ -143,7 +145,13 @@ pub fn apply(root: &Path, op: &Op, dry_run: bool) -> Result<OpResult> {
                 output: json!({ "path": path, "changed": changed }),
             })
         }
-        Op::Redo { from, units, .. } => redo(&mut ws, op, *from, units, dry_run),
+        Op::Redo { from, units, .. } => {
+            let result = redo(&mut ws, op, *from, units, dry_run)?;
+            if !dry_run {
+                crate::bible::rebuild(&mut ws)?;
+            }
+            Ok(result)
+        }
         Op::Read { query, args, .. } => read(&ws, query, args),
         Op::Edit { target, action, .. } => bail!("not built yet: edit {target:?} {action}"),
         Op::Stop { .. } => bail!("not built yet: stop"),
@@ -173,7 +181,7 @@ fn redo(
         let Some(step) = step else {
             continue;
         };
-        if !units.contains(&unit) || !at_or_after(step, from) || ws.ledger().redone(at, &unit, step)
+        if !covers(units, &unit) || !at_or_after(step, from) || ws.ledger().redone(at, &unit, step)
         {
             continue;
         }
@@ -223,7 +231,7 @@ fn read(ws: &Workspace, query: &str, args: &Value) -> Result<OpResult> {
         "status" => {
             let book: Book = ws.tree()?;
             let mut artifacts = Vec::new();
-            for contract in [Book::NAME, Cast::NAME] {
+            for contract in [Book::NAME, Bible::NAME, Cast::NAME] {
                 if let Some(record) = ws.ledger().latest(contract, &Unit::Book, None) {
                     artifacts.push(json!({
                         "contract": record.contract,
@@ -249,6 +257,15 @@ fn read(ws: &Workspace, query: &str, args: &Value) -> Result<OpResult> {
             None => ws.settings().to_json(),
         },
         "book" => serde_json::to_value(ws.tree()?)?,
+        "bible" => {
+            let book: Book = ws.tree()?;
+            let bible = crate::bible::current(ws)?;
+            let at = match args.get("at").and_then(Value::as_str) {
+                Some(text) => Some(ws.chapter(text)?),
+                None => None,
+            };
+            serde_json::to_value(bible.as_of(&book, at))?
+        }
         "cast" => serde_json::to_value(
             ws.get::<Cast>(&Unit::Book, None)?
                 .context("the workspace has no Cast")?,
@@ -262,16 +279,82 @@ fn read(ws: &Workspace, query: &str, args: &Value) -> Result<OpResult> {
                 .get("contract")
                 .and_then(Value::as_str)
                 .context("show needs args.contract")?;
-            let record = ws
-                .ledger()
-                .current(
-                    contract,
-                    &Unit::Chapter {
-                        id: ws.chapter(chapter)?,
-                    },
-                )
-                .with_context(|| format!("no {contract} for chapter {chapter}"))?;
+            let id = ws.chapter(chapter)?;
+            let part_contract = matches!(
+                contract,
+                "PreparedPart" | "Judgment" | "Attribution" | "StagedPart"
+            );
+            let record = if part_contract {
+                let part = args.get("part").and_then(Value::as_u64).unwrap_or(1) as u16;
+                ws.ledger()
+                    .current(
+                        contract,
+                        &Unit::Part {
+                            id: PartId {
+                                chapter: id,
+                                index: part,
+                            },
+                        },
+                    )
+                    .with_context(|| format!("no {contract} for chapter {chapter} part {part}"))?
+            } else {
+                ws.ledger()
+                    .current(contract, &Unit::Chapter { id })
+                    .with_context(|| format!("no {contract} for chapter {chapter}"))?
+            };
             ws.store().get_json(&record.hash)?
+        }
+        "prompt" => {
+            let chapter = args
+                .get("chapter")
+                .and_then(Value::as_str)
+                .context("show prompt needs args.chapter")?;
+            let step = args
+                .get("step")
+                .and_then(Value::as_str)
+                .context("show prompt needs args.step")?;
+            let step = step.parse::<StepId>().map_err(anyhow::Error::msg)?;
+            let part = args.get("part").and_then(Value::as_u64).unwrap_or(1) as u16;
+            let row = decl(step);
+            let id = ws.chapter(chapter)?;
+            let unit = if row.part_job {
+                Unit::Part {
+                    id: PartId {
+                        chapter: id,
+                        index: part,
+                    },
+                }
+            } else {
+                Unit::Chapter { id }
+            };
+            let one_call = row.all_parts || row.part_job;
+            let call = ws
+                .ledger()
+                .events()
+                .iter()
+                .rev()
+                .find_map(|event| match &event.kind {
+                    LogKind::Call {
+                        unit: at,
+                        step: at_step,
+                        part: at_part,
+                        call,
+                        ..
+                    } if *at == unit && *at_step == step && (one_call || *at_part == part) => {
+                        Some(*call)
+                    }
+                    _ => None,
+                })
+                .with_context(|| {
+                    if row.part_job {
+                        format!("no call of {step} on chapter {chapter} part {part}")
+                    } else if one_call {
+                        format!("no call of {step} on chapter {chapter}")
+                    } else {
+                        format!("no call of {step} on chapter {chapter} part {part}")
+                    }
+                })?;
+            ws.store().get_json(&call)?
         }
         other => bail!("unknown read: {other}"),
     };

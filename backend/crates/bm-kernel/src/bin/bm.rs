@@ -75,6 +75,11 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Secrets in a workspace's container.
+    Secret {
+        #[command(subcommand)]
+        command: Secret,
+    },
     /// Read the book's chapter tree again, for a serial that went on. A chapter that is new gets work; the rest keeps what it has.
     Recrawl {
         name: String,
@@ -114,11 +119,31 @@ enum Command {
         name: String,
         chapter: String,
         contract: String,
+        /// With `prompt`: the step, then the part (1 by default). With a part
+        /// contract: the part (1 by default).
+        #[arg(trailing_var_arg = true)]
+        rest: Vec<String>,
     },
     /// The functions a workspace can reach.
     Fn {
         #[command(subcommand)]
         command: Fn,
+    },
+    /// The book's bible.
+    Bible {
+        #[command(subcommand)]
+        command: Bible,
+    },
+}
+
+#[derive(Subcommand)]
+enum Bible {
+    /// Show the current bible, or the bible as of one chapter.
+    Show {
+        name: String,
+        /// The chapter, by its id or by its place in the book.
+        #[arg(long)]
+        at: Option<String>,
     },
 }
 
@@ -143,6 +168,14 @@ enum Settings {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum Secret {
+    /// Store a secret, read from the first line of standard input.
+    Set { name: String, key: String },
+    /// Whether the workspace's container holds a secret by that name.
+    Has { name: String, key: String },
 }
 
 #[derive(Subcommand)]
@@ -215,14 +248,35 @@ fn main() -> Result<()> {
                 name,
                 chapter,
                 contract,
-            } => inductor.apply(
-                &Op::Read {
-                    workspace: name,
-                    query: "show".to_owned(),
-                    args: json!({ "chapter": chapter, "contract": contract }),
-                },
-                false,
-            )?,
+                rest,
+            } => {
+                let (query, args) = if contract == "prompt" {
+                    let step = rest.first().cloned().context("show prompt needs a step")?;
+                    let part: u16 = match rest.get(1) {
+                        Some(text) => text.parse().context("the part is a number")?,
+                        None => 1,
+                    };
+                    (
+                        "prompt".to_owned(),
+                        json!({ "chapter": chapter, "step": step, "part": part }),
+                    )
+                } else {
+                    let mut args = json!({ "chapter": chapter, "contract": contract });
+                    if let Some(text) = rest.first() {
+                        let part: u16 = text.parse().context("the part is a number")?;
+                        args["part"] = json!(part);
+                    }
+                    ("show".to_owned(), args)
+                };
+                inductor.apply(
+                    &Op::Read {
+                        workspace: name,
+                        query,
+                        args,
+                    },
+                    false,
+                )?
+            }
             Command::Fn {
                 command: Fn::Ls { name },
             } => inductor.apply(
@@ -240,6 +294,19 @@ fn main() -> Result<()> {
                     workspace: name,
                     query: "chain".to_owned(),
                     args: json!({ "point": point }),
+                },
+                false,
+            )?,
+            Command::Bible {
+                command: Bible::Show { name, at },
+            } => inductor.apply(
+                &Op::Read {
+                    workspace: name,
+                    query: "bible".to_owned(),
+                    args: match at {
+                        Some(at) => json!({ "at": at }),
+                        None => json!({}),
+                    },
                 },
                 false,
             )?,
@@ -329,6 +396,27 @@ fn main() -> Result<()> {
                     },
                     dry_run,
                 )?
+            }
+            Command::Secret {
+                command: Secret::Set { name, key },
+            } => {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                let line = line.strip_suffix('\n').unwrap_or(&line);
+                let value = line.strip_suffix('\r').unwrap_or(line);
+                if value.is_empty() {
+                    bail!("the value is empty");
+                }
+                bm_kernel::secret_set(&root, &name, &key, value)?;
+                println!("set {key}");
+                return Ok(());
+            }
+            Command::Secret {
+                command: Secret::Has { name, key },
+            } => {
+                let found = bm_kernel::secret_has(&root, &name, &key)?;
+                println!("{}", if found { "yes" } else { "no" });
+                return Ok(());
             }
             Command::Recrawl { name, outline } => {
                 if !outline {

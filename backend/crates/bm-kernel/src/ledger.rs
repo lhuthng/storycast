@@ -119,6 +119,30 @@ pub enum LogKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         why: Option<String>,
     },
+    /// A step's gate sent a unit back to an earlier step, with feedback.
+    Jump {
+        /// The target unit: a part for a part-scope jump, else its chapter.
+        unit: Unit,
+        from: StepId,
+        to: StepId,
+        feedback: String,
+    },
+    /// One call to a model: what was sent, what came back, what it cost (spec §9).
+    Call {
+        unit: Unit,
+        step: StepId,
+        part: u16,
+        attempt: u32,
+        key: Key,
+        model: String,
+        tokens_in: u64,
+        tokens_out: u64,
+        cost: f64,
+        /// The call as JSON, and the answer as it came: text blobs in the store.
+        call: Hash32,
+        answer: Hash32,
+        verdict: Action,
+    },
 }
 
 /// The append-only log of one workspace, at `ledger.jsonl`.
@@ -211,9 +235,73 @@ impl Ledger {
                     class: OpClass::Redo,
                     op: Op::Redo { from, units, .. },
                     ..
-                } => units.contains(unit) && at_or_after(step, *from),
+                } => covers(units, unit) && at_or_after(step, *from),
+                LogKind::Jump {
+                    unit: jump_unit,
+                    to,
+                    ..
+                } => covers(std::slice::from_ref(jump_unit), unit) && at_or_after(step, *to),
                 _ => false,
             })
+    }
+
+    /// The newest jump feedback that landed on `step` for `unit`, even once
+    /// the jump is consumed; a key keeps it so the accepted artifact stays current.
+    pub fn jump_feedback(&self, unit: &Unit, step: StepId) -> Option<String> {
+        self.events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                LogKind::Jump {
+                    unit: at,
+                    to,
+                    feedback,
+                    ..
+                } if at == unit && *to == step => Some(feedback.clone()),
+                _ => None,
+            })
+    }
+
+    /// Feedback the next call must see: the newest jump that no accepted
+    /// artifact of `step` on `unit` has consumed yet.
+    pub fn pending_feedback(&self, unit: &Unit, step: StepId) -> Option<String> {
+        for event in self.events.iter().rev() {
+            match &event.kind {
+                LogKind::Jump {
+                    unit: at,
+                    to,
+                    feedback,
+                    ..
+                } if at == unit && *to == step => return Some(feedback.clone()),
+                LogKind::Artifact { record }
+                    if record.status == Status::Accepted
+                        && record.unit == *unit
+                        && record.step == Some(step) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Jumps from `from` to `to` with target `unit` already recorded.
+    pub fn jumps_from(&self, from: StepId, to: StepId, unit: &Unit) -> u32 {
+        self.events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    LogKind::Jump {
+                        unit: at,
+                        from: at_from,
+                        to: at_to,
+                        ..
+                    } if at == unit && *at_from == from && *at_to == to
+                )
+            })
+            .count() as u32
     }
 
     /// The newest accepted artifact of that contract for that unit and step.
@@ -295,6 +383,29 @@ impl Ledger {
             .count() as u32
     }
 
+    /// Calls that asked again under one key of one step on one unit, not redone.
+    pub fn retries(&self, unit: &Unit, step: StepId, key: &Key) -> u32 {
+        self.events
+            .iter()
+            .enumerate()
+            .filter(|(at, event)| match &event.kind {
+                LogKind::Call {
+                    unit: at_unit,
+                    step: at_step,
+                    key: at_key,
+                    verdict: Action::Retry,
+                    ..
+                } => {
+                    at_unit == unit
+                        && *at_step == step
+                        && at_key == key
+                        && !self.redone(*at, unit, step)
+                }
+                _ => false,
+            })
+            .count() as u32
+    }
+
     /// The failure that stopped `step` on `unit` for that key, unless an
     /// accepted artifact came after it.
     pub fn failed(&self, unit: &Unit, step: StepId, key: &Key) -> Option<&Failure> {
@@ -328,6 +439,12 @@ impl Ledger {
     fn next_seq(&self) -> u64 {
         self.events.last().map_or(1, |event| event.seq + 1)
     }
+}
+
+/// Whether a redo of `units` covers `unit`: a chapter covers its parts.
+pub(crate) fn covers(units: &[Unit], unit: &Unit) -> bool {
+    units.contains(unit)
+        || matches!(unit, Unit::Part { id } if units.contains(&Unit::Chapter { id: id.chapter }))
 }
 
 /// Whether `step` is `from` or comes after it on the path.

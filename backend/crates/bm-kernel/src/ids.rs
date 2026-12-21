@@ -50,7 +50,7 @@ impl From<ChapterId> for String {
     }
 }
 
-/// One event of a prepared part, numbered from 0 within its chapter.
+/// One event of a prepared part, numbered from 1 within its chapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct EventId {
@@ -247,6 +247,17 @@ pub enum Unit {
     Chapter { id: ChapterId },
     Part { id: PartId },
     Take { id: TakeId },
+}
+
+impl Unit {
+    /// The chapter a chapter or part unit belongs to.
+    pub fn chapter(self) -> Option<ChapterId> {
+        match self {
+            Unit::Chapter { id } => Some(id),
+            Unit::Part { id } => Some(id.chapter),
+            Unit::Book | Unit::Take { .. } => None,
+        }
+    }
 }
 
 impl fmt::Display for Unit {

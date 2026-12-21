@@ -359,19 +359,30 @@ fn a_plan_lists_every_step_of_every_chapter_and_where_it_stands() {
         of(&plan, one, StepId::DigestTranslate).state,
         State::Unavailable
     );
+    assert_eq!(of(&plan, one, StepId::DigestPrepare).state, State::Waiting);
+    assert_eq!(of(&plan, one, StepId::DigestAssemble).state, State::Waiting);
     assert_eq!(of(&plan, two, StepId::MergeMix).state, State::Unavailable);
     assert_eq!(of(&plan, two, StepId::CrawlClean).ordinal, 2);
     assert_eq!(
         schedule::summary(&plan, None),
-        "2 chapters, 32 jobs: 2 missing, 30 unavailable"
+        "2 chapters, 32 jobs: 2 missing, 4 waiting, 26 unavailable"
     );
     let out = schedule::output(&plan, None);
     assert_eq!(out["chapters"][1]["ordinal"], 2);
     let listed = out["jobs"].as_array().unwrap();
-    assert_eq!(listed.len(), 2);
+    assert_eq!(listed.len(), 6);
+    let ready: Vec<_> = listed
+        .iter()
+        .filter(|job| job["step"] == "crawl.clean")
+        .collect();
+    assert_eq!(ready.len(), 2);
+    assert!(ready
+        .iter()
+        .all(|job| job["key"].as_str().unwrap().len() == 64));
     assert!(listed
         .iter()
-        .all(|job| job["step"] == "crawl.clean" && job["key"].as_str().unwrap().len() == 64));
+        .filter(|job| job["step"] == "digest.prepare" || job["step"] == "digest.assemble")
+        .all(|job| job["state"] == "waiting" && job.get("key").is_none()));
 
     let report = rig.go();
     assert_eq!((report.ran, report.failed.len()), (1, 1));

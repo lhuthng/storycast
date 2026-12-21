@@ -1,6 +1,7 @@
 //! Kernel of the remade pipeline: contracts, ids, keys, the store, the ledger,
 //! the functions, and the loop that runs a step on a unit.
 
+mod bible;
 mod book;
 mod boxes;
 mod cache;
@@ -13,14 +14,18 @@ mod hex;
 mod host;
 mod ids;
 mod inductor;
+mod invariants;
 mod job;
 mod keys;
 mod ledger;
 mod lua;
 mod ops;
 mod origins;
+mod parts;
 mod protocol;
+mod provider;
 mod runner;
+mod secrets;
 mod settings;
 mod steps;
 mod store;
@@ -31,6 +36,11 @@ mod wire;
 mod worker;
 mod workspace;
 
+pub use bible::{
+    Bible, BibleChange, Entity, EntityChange, EntityKind, Glossary, GlossaryChange, Hint,
+    HintChange, Name, NameChange, NameKind, PartMentions, Progress, ProgressChange, Relation,
+    State, StateChange,
+};
 pub use book::{Book, ChapterKind, Node, NodeId, NodeKind};
 pub use boxes::Boxes;
 pub use cache::Cache;
@@ -54,7 +64,12 @@ pub use lua::{Context, Fault, Limits, Said, Vm};
 pub use ops::{apply, Mode, Op, OpClass, OpResult, Target};
 pub use origins::{select, Origin, OriginKind};
 pub use protocol::{new_secret, secret_matches, Message, INTERFACE};
+pub use provider::{
+    Auth, Backoff, Breaker, CallSpec, Capabilities, Cost, Endpoint, Policy, Provider, Reasoning,
+    Runtime,
+};
 pub use runner::Outcome;
+pub use secrets::Secrets;
 pub use settings::Settings;
 pub use steps::{hooks, jumps, kind, next, Hook, Jump, Kind, Scope, Stage, StepId};
 pub use store::{BlobKind, BlobRef, Store};
@@ -65,3 +80,17 @@ pub use wire::{
 };
 pub use worker::{Ended, Worker};
 pub use workspace::Workspace;
+
+use anyhow::Result;
+use std::path::Path;
+
+/// Stores a secret in a workspace's container.
+pub fn secret_set(root: &Path, name: &str, key: &str, value: &str) -> Result<()> {
+    let mut ws = Workspace::open(root, name)?;
+    ws.secrets_mut().set(key, value)
+}
+
+/// Whether the workspace's container holds a secret by that name.
+pub fn secret_has(root: &Path, name: &str, key: &str) -> Result<bool> {
+    Ok(Workspace::open(root, name)?.secrets().has(key))
+}

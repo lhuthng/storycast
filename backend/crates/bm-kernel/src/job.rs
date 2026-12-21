@@ -116,6 +116,7 @@ pub fn packet(
             }
         }
         Laying::Unavailable => bail!("{step} cannot run in this build on {unit}"),
+        Laying::Skipped(why) => bail!("{step} does not apply on {unit}: {why}"),
     };
     let key = laid.key;
     let mut entries = Vec::new();
@@ -165,25 +166,46 @@ pub fn packet(
             size: settings.len() as u64,
         },
     );
-    for read in decl(step).reads {
-        if let Some(record) = ws.ledger().current(read, unit) {
-            add_blob(&mut entries, ws, read, record)?;
+    let row = decl(step);
+    if row.all_parts {
+        let Unit::Chapter { .. } = *unit else {
+            bail!("{step} runs on a chapter")
+        };
+    } else {
+        for read in row.reads {
+            if let Some(record) = ws.ledger().current(read, unit) {
+                add_blob(&mut entries, ws, read, record)?;
+            }
         }
     }
-    for contract in ["Book", "Cast"] {
+    for contract in ["Book", "Bible", "Cast"] {
         if let Some(found) = ws.ledger().held(contract, &Unit::Book) {
             add_blob(&mut entries, ws, contract, found)?;
         }
     }
-    let events = ws
+    let events: Vec<LogKind> = ws
         .ledger()
         .events()
         .iter()
         .filter_map(|event| match &event.kind {
-            LogKind::Artifact { record } if record.unit == *unit || record.unit == Unit::Book => {
+            LogKind::Artifact { record }
+                if record.unit == *unit
+                    || record.unit == Unit::Book
+                    || (row.all_parts
+                        && crate::ledger::covers(std::slice::from_ref(unit), &record.unit)) =>
+            {
                 Some(event.kind.clone())
             }
-            LogKind::Verdict { unit: at, .. } | LogKind::Failed { unit: at, .. } if at == unit => {
+            LogKind::Verdict { unit: at, .. }
+            | LogKind::Failed { unit: at, .. }
+            | LogKind::Call { unit: at, .. }
+                if at == unit =>
+            {
+                Some(event.kind.clone())
+            }
+            LogKind::Jump { unit: at, .. }
+                if crate::ledger::covers(std::slice::from_ref(at), unit) =>
+            {
                 Some(event.kind.clone())
             }
             LogKind::Op {
@@ -194,6 +216,17 @@ pub fn packet(
             _ => None,
         })
         .collect();
+    if row.all_parts {
+        // Laying the parts in the job workspace needs the current upstream blobs.
+        for event in &events {
+            let LogKind::Artifact { record } = event else {
+                continue;
+            };
+            if ws.ledger().current(&record.contract, &record.unit) == Some(record) {
+                add_blob(&mut entries, ws, &record.contract, record)?;
+            }
+        }
+    }
     Ok(Packet {
         workspace: ws.name().to_owned(),
         unit: *unit,

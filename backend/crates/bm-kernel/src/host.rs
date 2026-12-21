@@ -3,7 +3,7 @@
 //! `ctx.store` only for one that declares them (spec §7, §18).
 
 mod html;
-mod net;
+pub(crate) mod net;
 
 use std::cell::RefCell;
 use std::rc::Rc;

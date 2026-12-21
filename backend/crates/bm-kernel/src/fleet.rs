@@ -3,7 +3,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -20,11 +20,11 @@ use crate::functions::Pool;
 use crate::ids::Unit;
 use crate::job::{self, Carried, Done, Source};
 use crate::keys::Key;
-use crate::ledger::{JobEvent, LogKind};
+use crate::ledger::{at_or_after, JobEvent, LogKind};
 use crate::protocol::{self, Message, INTERFACE};
 use crate::runner::schedule::{self, Plan, Report, State};
 use crate::runner::Outcome;
-use crate::steps::{kind, Kind, StepId};
+use crate::steps::{kind, Kind, Scope, StepId};
 use crate::wire::{self, Frame};
 use crate::workspace::Workspace;
 
@@ -133,6 +133,8 @@ struct Track {
     /// The worker that lost it, which another is preferred to.
     avoid: Option<usize>,
     done: bool,
+    /// Outside the plan the run started with; skipped unless a jump wakes it.
+    excluded: bool,
 }
 
 struct Chapter {
@@ -224,13 +226,14 @@ pub fn go(
     let mut fleet = Fleet::open(ws, listen, source)?;
     let wait = listen.map_or(Duration::ZERO, |l| l.wait);
     // Which chapter each job belongs to.
-    let owners: Vec<usize> = plan
+    let mut owners: Vec<usize> = plan
         .jobs
         .iter()
         .map(|job| {
+            let chapter = job.unit.chapter().context("every job is a chapter's")?;
             plan.chapters
                 .iter()
-                .position(|id| Unit::Chapter { id: *id } == job.unit)
+                .position(|id| *id == chapter)
                 .context("every job is a chapter's")
         })
         .collect::<Result<_>>()?;
@@ -254,10 +257,10 @@ pub fn go(
             let Ok(incoming) = fleet.rx.try_recv() else {
                 break;
             };
-            fleet.hear(ws, pool, &mut run, &mut plan, &owners, incoming)?;
+            fleet.hear(ws, pool, &mut run, &mut plan, &mut owners, incoming)?;
         }
         if let Some(failure) = fleet.expired(&run) {
-            fleet.lost(ws, pool, &mut run, &mut plan, &owners, failure)?;
+            fleet.lost(ws, pool, &mut run, &mut plan, &mut owners, failure)?;
         }
         if run.stop || run.report.stopped.is_some() {
             for chapter in &mut run.chapters {
@@ -282,7 +285,15 @@ pub fn go(
                         run.track[at].tries += 1;
                         let (outcome, logs, key) = schedule::run_here(ws, pool, &unit, step)?;
                         land(
-                            ws, pool, &mut run, &mut plan, &owners, at, outcome, logs, key,
+                            ws,
+                            pool,
+                            &mut run,
+                            &mut plan,
+                            &mut owners,
+                            at,
+                            outcome,
+                            logs,
+                            key,
                         )?;
                         continue;
                     }
@@ -295,7 +306,7 @@ pub fn go(
             break;
         }
         if let Ok(incoming) = fleet.rx.recv_timeout(next_wake(&run, tick)) {
-            fleet.hear(ws, pool, &mut run, &mut plan, &owners, incoming)?;
+            fleet.hear(ws, pool, &mut run, &mut plan, &mut owners, incoming)?;
         }
     }
     fleet.close();
@@ -383,7 +394,8 @@ fn ready(run: &mut Run, plan: &Plan, owners: &[usize], now: Instant) -> Option<u
         while at < plan.jobs.len() && owners[at] == owner {
             let job = &plan.jobs[at];
             let track = &run.track[at];
-            if !track.done && matches!(job.state, State::Missing | State::Stale) {
+            if !track.done && !track.excluded && matches!(job.state, State::Missing | State::Stale)
+            {
                 if track.not_before.is_some_and(|then| then > now) {
                     waiting = true;
                     break;
@@ -412,6 +424,7 @@ fn busy(run: &Run, plan: &Plan, owners: &[usize], now: Instant, wait: Duration) 
     let pending = |at: usize| {
         run.chapters[owners[at]].open
             && !run.track[at].done
+            && !run.track[at].excluded
             && matches!(plan.jobs[at].state, State::Missing | State::Stale)
     };
     for at in 0..plan.jobs.len() {
@@ -440,7 +453,7 @@ fn land(
     pool: &Pool,
     run: &mut Run,
     plan: &mut Plan,
-    owners: &[usize],
+    owners: &mut Vec<usize>,
     at: usize,
     outcome: Outcome,
     logs: Vec<String>,
@@ -460,7 +473,7 @@ fn again(
     ws: &mut Workspace,
     run: &mut Run,
     plan: &Plan,
-    owners: &[usize],
+    owners: &mut [usize],
     at: usize,
     failure: Failure,
     key: Key,
@@ -490,7 +503,7 @@ fn settled(
     pool: &Pool,
     run: &mut Run,
     plan: &mut Plan,
-    owners: &[usize],
+    owners: &mut Vec<usize>,
     at: usize,
     outcome: Outcome,
     logs: Vec<String>,
@@ -498,19 +511,11 @@ fn settled(
     run.track[at].done = true;
     run.report.logs.extend(logs);
     let unit = plan.jobs[at].unit;
-    let step = plan.jobs[at].step;
     let owner = owners[at];
     match outcome {
         Outcome::Next => {
             run.report.ran += 1;
-            run.chapters[owner].next = Some(at + 1);
-            for (j, at_owner) in owners.iter().enumerate().skip(at + 1) {
-                if *at_owner == owner {
-                    let job = &plan.jobs[j];
-                    let (unit, ordinal, step) = (job.unit, job.ordinal, job.step);
-                    plan.jobs[j] = schedule::job(ws, pool, &unit, ordinal, step)?;
-                }
-            }
+            relayout(ws, pool, run, plan, owners, owner)?;
         }
         Outcome::Fail(failure) if failure.stops_the_run() => {
             run.report.stopped = Some((unit, failure));
@@ -522,11 +527,115 @@ fn settled(
             run.report.failed.push((unit, failure));
             run.chapters[owner].open = false;
         }
-        Outcome::Jump { to, .. } => {
-            bail!("{step} on {unit} jumps to {to}, and no step in this build can follow a jump")
+        Outcome::Jump { to, scope, .. } => {
+            let target = match scope {
+                Scope::Part => unit,
+                Scope::Chapter => Unit::Chapter {
+                    id: unit
+                        .chapter()
+                        .context("a chapter jump starts on a chapter or part")?,
+                },
+            };
+            let start = relayout(ws, pool, run, plan, owners, owner)?;
+            for (at, job) in plan.jobs.iter().enumerate().skip(start) {
+                if owners[at] != owner {
+                    break;
+                }
+                let targeted = job.unit == target && job.step == to;
+                if jump_covers(&target, &job.unit)
+                    && at_or_after(job.step, to)
+                    && (!run.track[at].excluded || targeted)
+                {
+                    run.track[at].done = false;
+                    if targeted {
+                        run.track[at].excluded = false;
+                    }
+                }
+            }
+            crate::bible::rebuild(ws)?;
+            let cursor = plan
+                .jobs
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take_while(|(at, _)| owners[*at] == owner)
+                .find(|(_, job)| job.unit == target && job.step == to)
+                .map(|(at, _)| at)
+                .with_context(|| format!("the target job {to} on {target} is not in the plan"))?;
+            run.chapters[owner].open = true;
+            run.chapters[owner].next = Some(cursor);
         }
     }
     Ok(())
+}
+
+/// Replaces one chapter's range of jobs with what it holds now, keeping
+/// done marks by `(unit, step)` and moving later chapter cursors.
+fn relayout(
+    ws: &Workspace,
+    pool: &Pool,
+    run: &mut Run,
+    plan: &mut Plan,
+    owners: &mut Vec<usize>,
+    owner: usize,
+) -> Result<usize> {
+    let start = owners
+        .iter()
+        .position(|at| *at == owner)
+        .context("a chapter owns jobs")?;
+    let old_len = owners[start..]
+        .iter()
+        .take_while(|at| **at == owner)
+        .count();
+    let planned_steps: BTreeSet<StepId> = plan.jobs[start..start + old_len]
+        .iter()
+        .zip(&run.track[start..start + old_len])
+        .filter(|(_, track)| !track.excluded)
+        .map(|(job, _)| job.step)
+        .collect();
+    let chapter = plan.chapters[owner];
+    let jobs = schedule::chapter_jobs(ws, pool, chapter, owner as u32 + 1, plan.until)?;
+    let new_len = jobs.len();
+    let mut marks: BTreeMap<(Unit, StepId), Track> = plan
+        .jobs
+        .iter()
+        .zip(run.track.drain(..))
+        .map(|(job, track)| ((job.unit, job.step), track))
+        .collect();
+    plan.jobs.splice(start..start + old_len, jobs);
+    owners.splice(start..start + old_len, std::iter::repeat_n(owner, new_len));
+    run.track = plan
+        .jobs
+        .iter()
+        .enumerate()
+        .map(|(at, job)| {
+            marks.remove(&(job.unit, job.step)).unwrap_or_else(|| {
+                let mut track = Track::default();
+                if owners[at] == owner && !planned_steps.contains(&job.step) {
+                    track.excluded = true;
+                }
+                track
+            })
+        })
+        .collect();
+    let delta = new_len as isize - old_len as isize;
+    for chapter in &mut run.chapters[owner + 1..] {
+        if let Some(next) = chapter.next {
+            chapter.next = Some((next as isize + delta) as usize);
+        }
+    }
+    run.chapters[owner].open = true;
+    run.chapters[owner].next = (new_len > 0).then_some(start);
+    Ok(start)
+}
+
+fn jump_covers(target: &Unit, unit: &Unit) -> bool {
+    match target {
+        Unit::Chapter { id } => {
+            unit == target || matches!(unit, Unit::Part { id: part } if part.chapter == *id)
+        }
+        _ => unit == target,
+    }
 }
 
 #[cfg(test)]

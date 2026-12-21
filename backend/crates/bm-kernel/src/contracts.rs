@@ -32,6 +32,8 @@ macro_rules! named {
     ($check:ident, $name:expr) => {
         match $name {
             "Book" => $check!(crate::book::Book),
+            "Bible" => $check!(crate::bible::Bible),
+            "BibleChange" => $check!(crate::bible::BibleChange),
             "RawPage" => $check!(RawPage),
             "CrawlResult" => $check!(CrawlResult),
             "SourceText" => $check!(SourceText),
@@ -133,7 +135,7 @@ pub struct SourceText {
     pub paragraphs: Vec<String>,
 }
 
-/// One slice of a text, by character offsets into the joined text.
+/// One slice of a text, by byte offsets into the joined text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextSlice {
     pub start: usize,

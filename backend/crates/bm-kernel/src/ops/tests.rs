@@ -110,7 +110,7 @@ fn status_reports_the_book_and_its_artifacts() {
         .iter()
         .map(|a| a["contract"].as_str().unwrap())
         .collect();
-    assert_eq!(contracts, ["Book", "Cast"]);
+    assert_eq!(contracts, ["Book", "Bible", "Cast"]);
     assert_eq!(
         result.output["artifacts"][0]["version"],
         serde_json::json!([1, 0])
@@ -120,7 +120,7 @@ fn status_reports_the_book_and_its_artifacts() {
         64
     );
     let ws = opened(root.path());
-    assert_eq!(ws.ledger().events().len(), 3);
+    assert_eq!(ws.ledger().events().len(), 4);
 }
 
 #[test]

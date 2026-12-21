@@ -129,12 +129,63 @@ return {
 }
 "#;
 
+/// The spec's provider example (§12), with a test base and private access.
+pub(crate) const MANIFEST: &str = r#"return {
+  name = "openrouter",
+  runtime = { kind = "http", wire = "openai-chat" },
+  endpoint = { base = "__BASE__", auth = { secret = "openrouter" } },
+  models = { "x/a", "x/b" },
+  capabilities = { json = "schema", context = 200000,
+                   reasoning = { max = 8000, default = 0 } },
+  limits = { rpm = 60, tpm = 200000, concurrency = 4 },
+  cost = { ["in"] = 0.3, out = 1.2 },
+  policy = { timeout = 120, transport_retries = 3, backoff = { 2, 30 },
+             breaker = { fails = 5, skip = 300 } },
+  calls = { ["digest.translate"] = { model = "x/b", temperature = 0.2,
+                                      max_out = 4096, reasoning = 0 } },
+  allow_private = true,
+}
+"#;
+
+/// The body the local server gives to `/v1/chat/completions`, with the
+/// content put in by the test.
+pub(crate) const SERVER_ANSWER: &str = r#"{"model":"x/a","choices":[{"message":{"content":__CONTENT__},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":4}}"#;
+
+pub(crate) const TRANSLATE: &str = r#"
+return {
+  point = "digest.translate",
+  prompt = { { name = "how", order = 10, text = "Translate to the target language." } },
+  post = function(ctx, raw) return { text = raw.text } end,
+}
+"#;
+
+pub(crate) const REPAIR: &str = r#"
+return {
+  point = "digest.repair",
+  prompt = { { name = "how", order = 10, text = "Translate to the target language." } },
+  post = function(ctx, raw) return { text = raw.text, edits = raw.edits } end,
+}
+"#;
+
+pub(crate) const RETRY_ONCE: &str = r#"
+return {
+  point = "digest.repair.gate",
+  gate = function(ctx)
+    if ctx.step.attempt == 1 then
+      return { action = "retry", code = "thin", feedback = "More care." }
+    end
+    return { action = "next" }
+  end,
+}
+"#;
+
 /// One page of a chapter, as the tests' site serves it.
 pub(crate) fn prose(body: &str) -> String {
     format!("<html><h1>Tiny</h1><div class=\"prose\">{body}</div></html>")
 }
 
 /// One answer the local server gives to a path.
+#[derive(Clone)]
 pub(crate) struct Answer {
     pub(crate) path: &'static str,
     pub(crate) status: u16,
@@ -171,15 +222,35 @@ pub(crate) struct Server {
     hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
+type Responder = std::sync::Arc<dyn Fn(usize, &Value) -> Vec<Answer> + Send + Sync>;
+
 impl Server {
     /// Starts the server and gives `pages` its address, so a page can link to another.
     pub(crate) fn start(pages: impl FnOnce(&str) -> Vec<Answer>) -> Server {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let answers = std::sync::Arc::new(pages(&base));
+        Server::serve(
+            listener,
+            base,
+            std::sync::Arc::new(move |_, _| answers.as_ref().clone()),
+        )
+    }
+
+    /// Starts a server whose answer to each request is picked from the
+    /// request body (the first argument is the request's 1-based number).
+    pub(crate) fn responding(
+        responder: impl Fn(usize, &Value) -> Vec<Answer> + Send + Sync + 'static,
+    ) -> Server {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        Server::serve(listener, base, std::sync::Arc::new(responder))
+    }
+
+    fn serve(listener: std::net::TcpListener, base: String, responder: Responder) -> Server {
         use std::io::{Read, Write};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let answers = pages(&base);
         let hits = Arc::new(AtomicUsize::new(0));
         let count = hits.clone();
         // The thread lives as long as the tests do.
@@ -194,7 +265,32 @@ impl Server {
                         break;
                     }
                 }
-                count.fetch_add(1, Ordering::SeqCst);
+                // Drain the body first: closing with unread bytes resets the connection.
+                let head = String::from_utf8_lossy(&text);
+                let mut left = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut body = Vec::new();
+                let mut buf = [0u8; 4096];
+                while left > 0 {
+                    let want = left.min(buf.len());
+                    match stream.read(&mut buf[..want]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            body.extend_from_slice(&buf[..read]);
+                            left -= read;
+                        }
+                    }
+                }
+                let hit = count.fetch_add(1, Ordering::SeqCst) + 1;
+                let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let answers = responder(hit, &request);
                 let path = String::from_utf8_lossy(&text)
                     .split_whitespace()
                     .nth(1)
@@ -256,6 +352,31 @@ impl Rig {
         Rig { root }
     }
 
+    /// Copies the repository's core origin into the rig, functions and all.
+    pub(crate) fn core(&self) {
+        copy(
+            &shipped("core"),
+            &self.root.path().join("origins").join("core"),
+        );
+    }
+
+    /// Ships an adapter origin for `language` with its vocabulary file.
+    pub(crate) fn adapter_vocab(&self, language: &str, lua: &str) {
+        let dir = self
+            .root
+            .path()
+            .join("origins")
+            .join("adapters")
+            .join(language);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.lua"),
+            format!("return {{ name = \"{language}\", functions = {{}} }}\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("vocab.lua"), lua).unwrap();
+    }
+
     /// Puts a chapter in the book the way `crawl.extract` will: a node in the
     /// tree, and a `CrawlResult` for it.
     pub(crate) fn chapter(&self, url: &str, title: &str, text: &str) -> ChapterId {
@@ -284,6 +405,25 @@ impl Rig {
                 title: title.to_owned(),
                 text: text.to_owned(),
                 language: "en".to_owned(),
+            },
+        )
+        .unwrap();
+        id
+    }
+
+    /// Puts a chapter in the tree with a `SourceText` of its lines, in `vi`.
+    pub(crate) fn seed_source(&self, text: &str) -> ChapterId {
+        let id = self.chapter("https://e.com/1", "One", text);
+        let mut ws = Workspace::open(self.root.path(), "mybook").unwrap();
+        let paragraphs: Vec<String> = text.lines().map(str::to_owned).collect();
+        ws.seed(
+            StepId::CrawlClean,
+            &unit(id),
+            &SourceText {
+                chapter: id,
+                title: "One".to_owned(),
+                language: "vi".to_owned(),
+                paragraphs,
             },
         )
         .unwrap();
@@ -332,6 +472,20 @@ impl Rig {
         let mut settings = ws.settings().clone();
         settings.set(path, value).unwrap();
         ws.set_settings(settings).unwrap();
+    }
+
+    /// Ships a provider named `test` whose `model.lua` is `lua` with
+    /// `__BASE__` replaced by `base`, and names it in the settings.
+    pub(crate) fn provider_at(&self, lua: &str, base: &str) {
+        let dir = self
+            .root
+            .path()
+            .join("origins")
+            .join("engines")
+            .join("test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.lua"), lua.replace("__BASE__", base)).unwrap();
+        self.setting("models.llm", json!("test"));
     }
 
     /// Ships a crawler named `tiny` whose manifest lists `files`, and lets
@@ -439,6 +593,8 @@ pub(crate) fn kinds(events: &[LogEvent]) -> Vec<String> {
             ),
             LogKind::Failed { failure, .. } => format!("failed:{}", failure.code),
             LogKind::Job { worker, state, .. } => format!("job:{}:{worker}", state.name()),
+            LogKind::Call { verdict, .. } => format!("call:{}", verdict.name()),
+            LogKind::Jump { from, to, .. } => format!("jump:{from}->{to}"),
         })
         .collect()
 }

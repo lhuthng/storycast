@@ -26,29 +26,53 @@ fn the_rows_follow_the_table_of_the_spec() {
     assert_eq!(decl(StepId::CrawlDiscover).writes, Some("Book"));
     assert!(reads(StepId::CrawlFetch).is_empty());
     assert_eq!(reads(StepId::CrawlExtract), ["RawPage"]);
+    assert!(reads(StepId::DigestRepair).is_empty());
     assert_eq!(
-        reads(StepId::DigestRepair),
-        ["SourceText", "TranslatedText"]
+        decl(StepId::DigestRepair).one_of,
+        ["TranslatedText", "SourceText"]
     );
+    for step in StepId::ALL {
+        let parts = matches!(
+            step,
+            StepId::DigestTranslate
+                | StepId::DigestRepair
+                | StepId::DigestJudge
+                | StepId::DigestPrepare
+        );
+        assert_eq!(decl(step).parts, parts, "{step}");
+    }
     assert_eq!(
         reads(StepId::DigestStaging),
         ["PreparedPart", "Attribution"]
     );
-    assert_eq!(reads(StepId::DigestAssemble), ["PreparedPart", "SoundCues"]);
+    assert_eq!(
+        reads(StepId::DigestAssemble),
+        ["PreparedPart", "StagedPart"]
+    );
     assert_eq!(reads(StepId::RenderLines), ["Script", "Cast"]);
     assert_eq!(decl(StepId::MergeMix).writes, Some("ChapterAudio"));
-    // The bible's contract comes with the slice that builds the bible step.
-    assert!(decl(StepId::DigestBible).writes.is_none());
+    assert_eq!(decl(StepId::DigestBible).writes, Some("BibleChange"));
+    assert!(decl(StepId::DigestBible).all_parts);
+    assert!(decl(StepId::DigestAssemble).all_parts);
+    for step in StepId::ALL {
+        if !matches!(step, StepId::DigestBible | StepId::DigestAssemble) {
+            assert!(!decl(step).all_parts, "{step}");
+        }
+    }
 }
 
 #[test]
 fn in_this_build_only_crawl_clean_runs() {
     for step in StepId::ALL {
-        assert_eq!(
-            decl(step).op,
-            (step == StepId::CrawlClean).then_some(KernelOp::Clean),
-            "{step}"
-        );
+        let expected = match step {
+            StepId::CrawlClean => Some(KernelOp::Clean),
+            StepId::DigestPrepare => Some(KernelOp::Prepare),
+            StepId::DigestAssemble => Some(KernelOp::Assemble),
+            _ => None,
+        };
+        assert_eq!(decl(step).op, expected, "{step}");
+        let part_writes = matches!(step, StepId::DigestPrepare | StepId::DigestJudge);
+        assert_eq!(decl(step).writes_parts, part_writes, "{step}");
     }
 }
 

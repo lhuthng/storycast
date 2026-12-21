@@ -11,6 +11,7 @@ use crate::ids::{ChapterId, Unit};
 use crate::keys::{artifact_key, sha256};
 use crate::ledger::{ArtifactRecord, Ledger, LogKind, Status};
 use crate::ops::{Op, OpClass, Target};
+use crate::secrets::Secrets;
 use crate::settings::Settings;
 use crate::steps::StepId;
 use crate::store::{BlobKind, Store};
@@ -36,6 +37,7 @@ impl Workspace {
 pub struct Workspace {
     root: PathBuf,
     settings: Settings,
+    secrets: Secrets,
     ledger: Ledger,
     store: Store,
 }
@@ -89,13 +91,16 @@ impl Workspace {
             result: serde_json::json!({ "ok": true }),
         })?;
         let store = Store::open(&at.join("store"));
+        let secrets = Secrets::open(at)?;
         let mut ws = Workspace {
             root: at.to_path_buf(),
             settings,
+            secrets,
             ledger,
             store,
         };
         ws.put(&Unit::Book, &crate::book::Book::empty(name))?;
+        ws.put(&Unit::Book, &crate::bible::Bible::empty())?;
         ws.put(&Unit::Book, &crate::contracts::Cast::empty())?;
         Ok(ws)
     }
@@ -112,9 +117,11 @@ impl Workspace {
         )?)?)?;
         let ledger = Ledger::open(&at.join("ledger.jsonl"))?;
         let store = Store::open(&at.join("store"));
+        let secrets = Secrets::open(&at)?;
         Ok(Workspace {
             root: at,
             settings,
+            secrets,
             ledger,
             store,
         })
@@ -150,6 +157,14 @@ impl Workspace {
         fs::write(self.root.join("settings.json"), text)?;
         self.settings = settings;
         Ok(())
+    }
+
+    pub fn secrets(&self) -> &Secrets {
+        &self.secrets
+    }
+
+    pub fn secrets_mut(&mut self) -> &mut Secrets {
+        &mut self.secrets
     }
 
     pub fn ledger(&self) -> &Ledger {

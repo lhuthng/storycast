@@ -1,0 +1,261 @@
+-- The staging step: group consecutive events into lines by speaker.
+local function key(speaker)
+  if type(speaker) ~= "table" then
+    return nil
+  end
+  if speaker.kind == "entity" then
+    return "entity:" .. tostring(speaker.id)
+  elseif speaker.kind == "narrator" then
+    return "narrator"
+  elseif speaker.kind == "system" then
+    return "system"
+  elseif speaker.kind == "unnumbered" then
+    return "unnumbered:" .. tostring(speaker.n)
+  elseif speaker.kind == "anonymous" then
+    return "anonymous:" .. tostring(speaker.chapter) .. ":" .. tostring(speaker.n)
+  end
+  return nil
+end
+
+local function chars(text)
+  local out = {}
+  for ch in (text or ""):gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+    out[#out + 1] = ch
+  end
+  return out
+end
+
+local function prompt(ctx)
+  return {
+    {
+      name = "how",
+      order = 10,
+      text = [[
+Group consecutive events into lines by speaker.
+Answer with one JSON value: {"lines": [{"sources": ["<event id>", "..."], "mood": ["..."], "tokens": [{"class": "...", "phrase": "...", "start": 0, "end": 4, "reason": "..."}]}], "dropped": [{"event": "<event id>", "reason": "..."}]} and nothing else.
+Each line's sources are consecutive events in this part with the same speaker; keep their text unchanged.
+A token's start and end count characters in the line's text; spans do not overlap; say why each dropped event is dropped.
+]],
+    },
+  }
+end
+
+local function post(ctx, raw)
+  local input = ctx.input or {}
+  local part = input.PreparedPart or {}
+  local attribution = input.Attribution or {}
+  local events = {}
+  for _, event in ipairs(part.events or {}) do
+    events[event.id] = event
+  end
+  local speakers = {}
+  for _, call in ipairs(attribution.speakers or {}) do
+    speakers[call.event] = call.speaker
+  end
+  local lines = {}
+  for _, line in ipairs(raw.lines or {}) do
+    local sources = {}
+    for _, id in ipairs(line.sources or {}) do
+      sources[#sources + 1] = id
+    end
+    local text = ""
+    for _, id in ipairs(sources) do
+      local event = events[id]
+      if event then
+        text = text .. (event.text or "")
+      end
+    end
+    local speaker = nil
+    for _, id in ipairs(sources) do
+      if speakers[id] then
+        speaker = speakers[id]
+        break
+      end
+    end
+    local mood = {}
+    for _, item in ipairs(line.mood or {}) do
+      mood[#mood + 1] = item
+    end
+    local tokens = {}
+    for _, token in ipairs(line.tokens or {}) do
+      tokens[#tokens + 1] = {
+        class = token.class,
+        phrase = token.phrase,
+        start = token.start,
+        ["end"] = token["end"],
+        reason = token.reason,
+      }
+    end
+    lines[#lines + 1] = {
+      id = sources[1],
+      sources = sources,
+      speaker = speaker,
+      text = text,
+      mood = mood,
+      tokens = tokens,
+    }
+  end
+  local dropped = {}
+  for _, entry in ipairs(raw.dropped or {}) do
+    dropped[#dropped + 1] = { event = entry.event, reason = entry.reason }
+  end
+  return { part = part.id, lines = lines, dropped = dropped }
+end
+
+local function gate(ctx, output)
+  local input = ctx.input or {}
+  local part = input.PreparedPart or {}
+  local events = part.events or {}
+  local attribution = input.Attribution or {}
+  local speakers = {}
+  for _, call in ipairs(attribution.speakers or {}) do
+    speakers[call.event] = call.speaker
+  end
+  for _, line in ipairs(output.lines or {}) do
+    local sources = line.sources or {}
+    local first = nil
+    local conflict = false
+    for _, id in ipairs(sources) do
+      local who = key(speakers[id])
+      if who ~= nil then
+        if first == nil then
+          first = who
+        elseif first ~= who then
+          conflict = true
+        end
+      end
+    end
+    if conflict then
+      local ids = {}
+      for _, id in ipairs(sources) do
+        ids[#ids + 1] = tostring(id)
+      end
+      return {
+        action = "jump",
+        to = "digest.attribution",
+        scope = "part",
+        code = "speaker_conflict",
+        feedback = "Part " .. tostring(part.id) .. ": events " .. table.concat(ids, ", ")
+          .. " have different speakers; give them one speaker or put them in separate lines.",
+        why = "a line's sources have different speakers",
+      }
+    end
+  end
+  local position = {}
+  for at, event in ipairs(events) do
+    position[event.id] = at
+  end
+  local counts = {}
+  local faults = {}
+  local seen_fault = {}
+  local function fault(id)
+    local text = tostring(id)
+    if not seen_fault[text] then
+      seen_fault[text] = true
+      faults[#faults + 1] = text
+    end
+  end
+  local last_end = 0
+  for at, line in ipairs(output.lines or {}) do
+    local sources = line.sources or {}
+    if #sources == 0 then
+      fault("line " .. tostring(at))
+    end
+    local previous = nil
+    for _, id in ipairs(sources) do
+      counts[id] = (counts[id] or 0) + 1
+      local pos = position[id]
+      if pos == nil then
+        fault(id)
+      else
+        if previous == nil and pos <= last_end then
+          fault(id)
+        end
+        if previous ~= nil and pos ~= previous + 1 then
+          fault(id)
+        end
+        previous = pos
+        last_end = pos
+      end
+    end
+  end
+  for _, entry in ipairs(output.dropped or {}) do
+    local id = entry.event
+    counts[id] = (counts[id] or 0) + 1
+    if position[id] == nil then
+      fault(id)
+    end
+  end
+  for _, event in ipairs(events) do
+    local count = counts[event.id] or 0
+    if count == 0 then
+      fault(event.id)
+    elseif count > 1 then
+      fault(event.id)
+    end
+  end
+  if #faults > 0 then
+    return {
+      action = "retry",
+      code = "cover",
+      feedback = "Name every event once, in part order, with each line's sources consecutive; events at fault: "
+        .. table.concat(faults, ", ") .. ".",
+      why = "the lines and dropped do not cover every event once",
+    }
+  end
+  for _, entry in ipairs(output.dropped or {}) do
+    if type(entry.reason) ~= "string" or entry.reason:match("^%s*$") then
+      return {
+        action = "retry",
+        code = "dropped_reason",
+        feedback = "Say why an event is dropped.",
+        why = "a dropped event has no reason",
+      }
+    end
+  end
+  for _, line in ipairs(output.lines or {}) do
+    local text_chars = chars(line.text)
+    local spans = {}
+    for _, token in ipairs(line.tokens or {}) do
+      local start = token.start
+      local stop = token["end"]
+      local ok = type(start) == "number" and type(stop) == "number"
+        and start % 1 == 0 and stop % 1 == 0
+        and start >= 0 and stop > start and stop <= #text_chars
+      if ok then
+        local phrase = {}
+        for at = start + 1, stop do
+          phrase[#phrase + 1] = text_chars[at]
+        end
+        ok = table.concat(phrase) == token.phrase
+      end
+      if not ok then
+        return {
+          action = "retry",
+          code = "bad_tokens",
+          feedback = "Each token is its phrase at start..end in the line; spans do not overlap.",
+          why = "a token phrase is not at its span in the line",
+        }
+      end
+      for _, other in ipairs(spans) do
+        if start < other[2] and other[1] < stop then
+          return {
+            action = "retry",
+            code = "bad_tokens",
+            feedback = "Each token is its phrase at start..end in the line; spans do not overlap.",
+            why = "two token spans overlap",
+          }
+        end
+      end
+      spans[#spans + 1] = { start, stop }
+    end
+  end
+  return { action = "next" }
+end
+
+return {
+  point = "digest.staging",
+  prompt = prompt,
+  post = post,
+  gate = gate,
+}
