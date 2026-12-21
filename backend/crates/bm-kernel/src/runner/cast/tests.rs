@@ -1,0 +1,377 @@
+#[allow(unused_imports)]
+use super::*;
+
+use serde_json::json;
+
+use crate::bible::{Bible, BibleChange, EntityChange, EntityKind, HintChange};
+use crate::book::Book;
+use crate::contracts::{Anonymous, Cast, CastEntry, EditBy, Line, Script, Slot};
+use crate::ids::{ChapterId, EntityId, EventId, LineId, Speaker, Unit};
+use crate::ops::{self, Op, OpClass, Target};
+use crate::runner::schedule::{self, State};
+use crate::runner::{Outcome, Runner};
+use crate::steps::StepId;
+use crate::testkit::{unit, Rig};
+use crate::workspace::Workspace;
+
+const VOICES: &[(&str, &[&str], &[&str])] = &[
+    ("narrator", &["narrator"], &[]),
+    ("young-a", &["woman", "young"], &[]),
+    ("young-b", &["woman", "young"], &[]),
+    ("young-c", &["woman", "young"], &[]),
+    ("adult-a", &["man", "adult"], &[]),
+    ("adult-b", &["man", "adult"], &[]),
+];
+
+const VOCAB: &str = r#"return {
+  anonymous = { "woman+young" },
+  normalize = function(t) return t end,
+}"#;
+
+fn setup(rig: &Rig) {
+    rig.engine("http://127.0.0.1:9/tts", VOICES);
+    rig.adapter_vocab("en", VOCAB);
+    rig.setting("language.target", json!("en"));
+}
+
+fn seed_bible(rig: &Rig, chapter: ChapterId, entities: &[(u64, &str)]) {
+    let book = Book::empty("mybook");
+    let changes = entities
+        .iter()
+        .map(|(id, hint)| EntityChange {
+            id: EntityId(*id),
+            kind: EntityKind::Character,
+            names: Vec::new(),
+            state: Vec::new(),
+            hints: vec![HintChange {
+                field: "voice".to_owned(),
+                values: vec![(*hint).to_owned()],
+                avoid: Vec::new(),
+            }],
+            by: EditBy::Model,
+        })
+        .collect();
+    let bible = Bible::replay(
+        &[BibleChange {
+            chapter,
+            entities: changes,
+            glossary: Vec::new(),
+            progress: None,
+            mentions: Vec::new(),
+        }],
+        0,
+        &book,
+    );
+    let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
+    ws.seed(StepId::DigestBible, &Unit::Book, &bible).unwrap();
+}
+
+fn line(chapter: ChapterId, n: u32, speaker: Speaker, text: &str) -> Line {
+    Line {
+        id: LineId { chapter, n },
+        sources: vec![EventId { chapter, n }],
+        speaker,
+        text: text.to_owned(),
+        mood: Vec::new(),
+        tokens: Vec::new(),
+    }
+}
+
+fn script(chapter: ChapterId, speakers: &[Speaker]) -> Script {
+    let lines = speakers
+        .iter()
+        .enumerate()
+        .map(|(at, speaker)| line(chapter, at as u32 + 1, *speaker, "Hi."))
+        .collect();
+    Script {
+        chapter,
+        lines,
+        cues: Vec::new(),
+        dropped: Vec::new(),
+        warnings: Vec::new(),
+        anonymous: vec![Anonymous {
+            n: 1,
+            profile: "woman+young".to_owned(),
+        }],
+    }
+}
+
+fn seed_script(rig: &Rig, chapter: ChapterId, script: &Script) {
+    let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
+    ws.seed(StepId::DigestAssemble, &unit(chapter), script)
+        .unwrap();
+}
+
+fn read_cast(ws: &Workspace) -> Cast {
+    let record = ws.ledger().current("Cast", &Unit::Book).unwrap();
+    ws.store().get_json(&record.hash).unwrap()
+}
+
+#[test]
+fn render_cast_runs_when_scripts_exist_and_keeps_a_pinned_entry() {
+    let rig = Rig::new();
+    setup(&rig);
+    let chapter = rig.chapter("https://e.com/1", "One", "Hi.");
+    seed_bible(&rig, chapter, &[(1, "woman")]);
+    let script = script(
+        chapter,
+        &[
+            Speaker::Entity { id: EntityId(1) },
+            Speaker::Narrator,
+            Speaker::System,
+            Speaker::Anonymous { chapter, n: 1 },
+        ],
+    );
+    seed_script(&rig, chapter, &script);
+    let old = Cast {
+        version: 1,
+        engine: "tts".to_owned(),
+        entries: vec![CastEntry {
+            entity: EntityId(1),
+            voice: "adult-a".to_owned(),
+            pinned: true,
+        }],
+        slots: Vec::new(),
+    };
+    let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
+    ws.put::<Cast>(&Unit::Book, &old).unwrap();
+    drop(ws);
+
+    let (mut ws, pool) = rig.open();
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::RenderCast, &Unit::Book)
+        .unwrap();
+    assert_eq!(outcome, Outcome::Next);
+    let cast = read_cast(&ws);
+    assert_eq!(cast.version, 2);
+    assert_eq!(cast.engine, "tts");
+    assert_eq!(cast.entries.len(), 1);
+    assert_eq!(cast.entries[0].entity, EntityId(1));
+    assert_eq!(cast.entries[0].voice, "adult-a");
+    assert!(cast.entries[0].pinned);
+
+    let role = |profile: &str| -> Slot {
+        cast.slots
+            .iter()
+            .find(|slot| slot.profile == profile && slot.n == 1)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {profile} slot"))
+    };
+    assert_eq!(role("Narrator").voice, "narrator");
+    assert_eq!(role("System").n, 1);
+    let profile: Vec<_> = cast
+        .slots
+        .iter()
+        .filter(|slot| slot.profile == "woman+young")
+        .cloned()
+        .collect();
+    assert_eq!(profile.len(), 2);
+    assert_ne!(profile[0].voice, profile[1].voice);
+}
+
+#[test]
+fn a_changed_script_or_casting_setting_makes_cast_stale_and_reruns() {
+    let rig = Rig::new();
+    setup(&rig);
+    rig.setting("casting.anonymous.voices_per_profile", json!(2));
+    let chapter = rig.chapter("https://e.com/1", "One", "Hi.");
+    seed_bible(&rig, chapter, &[(1, "woman"), (2, "man")]);
+    let first = script(
+        chapter,
+        &[
+            Speaker::Entity { id: EntityId(1) },
+            Speaker::Narrator,
+            Speaker::Anonymous { chapter, n: 1 },
+        ],
+    );
+    seed_script(&rig, chapter, &first);
+
+    let (mut ws, pool) = rig.open();
+    let planned = schedule::plan(&ws, &pool, None, None, StepId::RenderSpeak).unwrap();
+    assert_eq!(planned.cast.as_ref().unwrap().state, State::Missing);
+    assert_eq!(
+        Runner::new(&mut ws, &pool)
+            .unwrap()
+            .run(StepId::RenderCast, &Unit::Book)
+            .unwrap(),
+        Outcome::Next
+    );
+    let version = read_cast(&ws).version;
+    assert_eq!(version, 1);
+    drop(ws);
+
+    let (ws, pool) = rig.open();
+    let planned = schedule::plan(&ws, &pool, None, None, StepId::RenderSpeak).unwrap();
+    assert_eq!(planned.cast.as_ref().unwrap().state, State::Current);
+
+    let changed = script(
+        chapter,
+        &[
+            Speaker::Entity { id: EntityId(1) },
+            Speaker::Entity { id: EntityId(2) },
+            Speaker::Narrator,
+            Speaker::Anonymous { chapter, n: 1 },
+        ],
+    );
+    seed_script(&rig, chapter, &changed);
+    let (ws, pool) = rig.open();
+    let planned = schedule::plan(&ws, &pool, None, None, StepId::RenderSpeak).unwrap();
+    assert_eq!(planned.cast.as_ref().unwrap().state, State::Stale);
+    drop(ws);
+
+    let (mut ws, pool) = rig.open();
+    assert_eq!(
+        Runner::new(&mut ws, &pool)
+            .unwrap()
+            .run(StepId::RenderCast, &Unit::Book)
+            .unwrap(),
+        Outcome::Next
+    );
+    let cast = read_cast(&ws);
+    assert_eq!(cast.version, version + 1);
+    assert_eq!(cast.entries.len(), 2);
+    drop(ws);
+
+    rig.setting("casting.anonymous.voices_per_profile", json!(3));
+    let (ws, pool) = rig.open();
+    let planned = schedule::plan(&ws, &pool, None, None, StepId::RenderSpeak).unwrap();
+    assert_eq!(planned.cast.as_ref().unwrap().state, State::Stale);
+    drop(ws);
+
+    let (mut ws, pool) = rig.open();
+    assert_eq!(
+        Runner::new(&mut ws, &pool)
+            .unwrap()
+            .run(StepId::RenderCast, &Unit::Book)
+            .unwrap(),
+        Outcome::Next
+    );
+    let cast = read_cast(&ws);
+    assert_eq!(cast.version, version + 2);
+    let slots: Vec<_> = cast
+        .slots
+        .iter()
+        .filter(|slot| slot.profile == "woman+young")
+        .collect();
+    assert_eq!(slots.len(), 3);
+}
+
+#[test]
+fn bm_cast_set_and_recast_move_only_what_the_user_did_not_pin() {
+    let rig = Rig::new();
+    setup(&rig);
+    let old = Cast {
+        version: 1,
+        engine: "tts".to_owned(),
+        entries: vec![
+            CastEntry {
+                entity: EntityId(1),
+                voice: "young-a".to_owned(),
+                pinned: false,
+            },
+            CastEntry {
+                entity: EntityId(2),
+                voice: "adult-a".to_owned(),
+                pinned: false,
+            },
+        ],
+        slots: vec![
+            Slot {
+                profile: "woman+young".to_owned(),
+                n: 1,
+                voice: "young-a".to_owned(),
+            },
+            Slot {
+                profile: "woman+young".to_owned(),
+                n: 2,
+                voice: "young-b".to_owned(),
+            },
+        ],
+    };
+    let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
+    ws.seed(StepId::RenderCast, &Unit::Book, &old).unwrap();
+    drop(ws);
+
+    let root = rig.root.path();
+    let edit = |action: &str, payload: serde_json::Value| {
+        ops::apply(
+            root,
+            &Op::Edit {
+                workspace: "mybook".to_owned(),
+                target: Target::Cast,
+                action: action.to_owned(),
+                payload,
+            },
+            false,
+        )
+    };
+    let result = edit("set", json!({ "entity": "E-1", "voice": "young-b" })).unwrap();
+    assert_eq!(result.output["changed"], json!(true));
+    let (ws, _) = rig.open();
+    let cast = ws.get::<Cast>(&Unit::Book, None).unwrap().unwrap();
+    assert_eq!(cast.version, 2);
+    assert_eq!(cast.entries[0].voice, "young-b");
+    assert!(cast.entries[0].pinned);
+    assert!(!cast.entries[1].pinned);
+    drop(ws);
+
+    let result = edit("recast", json!({ "entity": "E-2" })).unwrap();
+    assert_eq!(result.output["changed"], json!(true));
+    let (ws, _) = rig.open();
+    let cast = ws.get::<Cast>(&Unit::Book, None).unwrap().unwrap();
+    assert_eq!(cast.version, 3);
+    assert_eq!(cast.entries.len(), 1);
+    assert_eq!(cast.entries[0].entity, EntityId(1));
+    assert!(cast.entries[0].pinned);
+    assert_eq!(cast.slots.len(), 2);
+    drop(ws);
+
+    let result = edit("recast", json!({})).unwrap();
+    assert_eq!(result.output["changed"], json!(true));
+    let (ws, _) = rig.open();
+    let cast = ws.get::<Cast>(&Unit::Book, None).unwrap().unwrap();
+    assert_eq!(cast.version, 4);
+    assert_eq!(cast.entries.len(), 1);
+    assert_eq!(cast.entries[0].entity, EntityId(1));
+    assert!(cast.slots.is_empty());
+    drop(ws);
+
+    let err = edit("set", json!({ "entity": "E-1", "voice": "nope" })).unwrap_err();
+    assert!(format!("{err:#}").contains("nope"), "{err:#}");
+}
+
+#[test]
+fn show_cast_prints_the_current_cast() {
+    let rig = Rig::new();
+    let cast = Cast {
+        version: 3,
+        engine: "tts".to_owned(),
+        entries: vec![CastEntry {
+            entity: EntityId(1),
+            voice: "young-a".to_owned(),
+            pinned: true,
+        }],
+        slots: vec![Slot {
+            profile: "Narrator".to_owned(),
+            n: 1,
+            voice: "narrator".to_owned(),
+        }],
+    };
+    let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
+    ws.seed(StepId::RenderCast, &Unit::Book, &cast).unwrap();
+    drop(ws);
+
+    let result = ops::apply(
+        rig.root.path(),
+        &Op::Read {
+            workspace: "mybook".to_owned(),
+            query: "cast".to_owned(),
+            args: json!({}),
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(result.class, OpClass::Read);
+    assert_eq!(result.output, serde_json::to_value(&cast).unwrap());
+}

@@ -23,6 +23,7 @@ pub(crate) enum Act {
     Op(KernelOp),
     Program(Rc<Function>),
     Model,
+    Driver,
 }
 
 /// A step laid on a unit: what it runs, what it reads and what it writes.
@@ -68,17 +69,33 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
     if matches!(step, StepId::DigestSound | StepId::RenderSound) && !sound_on(ws) {
         return Ok(Laying::Skipped("sound is off"));
     }
+    if matches!(
+        step,
+        StepId::RenderCast | StepId::RenderLines | StepId::RenderSpeak
+    ) && pool.engine().is_none()
+    {
+        return Ok(Laying::Unavailable);
+    }
     let act = match row.op {
         Some(op) => Act::Op(op),
         None if kind(step) == Kind::Model => match pool.provider() {
             Some(_) => Act::Model,
             None => return Ok(Laying::Unavailable),
         },
+        None if kind(step) == Kind::Driver => Act::Driver,
         None => match pool.program(step) {
             Some(function) => Act::Program(function.clone()),
             None => return Ok(Laying::Unavailable),
         },
     };
+    if row.take_job {
+        let Unit::Take { id } = *unit else {
+            bail!("{step} runs on a take")
+        };
+        if matches!(id, crate::ids::TakeId::Sound { .. }) {
+            bail!("{step} runs on a speech take")
+        }
+    }
     if row.part_job {
         let Unit::Part { id: part } = *unit else {
             bail!("{step} runs on a part")
@@ -164,7 +181,12 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
             chosen = Some(name);
         }
         for read in row.reads {
-            let Some(record) = ws.ledger().current(read, unit) else {
+            let at = if matches!(*read, "Book" | "Bible" | "Cast") {
+                Unit::Book
+            } else {
+                *unit
+            };
+            let Some(record) = ws.ledger().current(read, &at) else {
                 return Ok(Laying::Waiting);
             };
             let value: Value = ws.store().get_json(&record.hash)?;
@@ -260,6 +282,64 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
         keys.push(Key::from(sha256(&serde_json::to_vec(&sound)?)));
         keys.push(pool.sound_key());
     }
+    if step == StepId::RenderCast {
+        let Unit::Book = *unit else {
+            bail!("{step} runs on the book")
+        };
+        let book: Book = ws.tree()?;
+        let chapters = cast_chapters(ws, &book)?;
+        let mut scripts = Vec::new();
+        for id in &chapters {
+            let Some(record) = ws.ledger().current("Script", &Unit::Chapter { id: *id }) else {
+                continue;
+            };
+            let script: Value = ws.store().get_json(&record.hash)?;
+            keys.push(record.key);
+            scripts.push(json!({ "chapter": id, "script": script }));
+        }
+        if scripts.is_empty() {
+            return Ok(Laying::Waiting);
+        }
+        fields.insert("Scripts".to_owned(), json!(scripts));
+        artifacts.insert("Scripts".to_owned(), json!(scripts));
+        for (name, path) in [("casting", "casting"), ("language", "language")] {
+            let value = ws
+                .settings()
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            keys.push(Key::from(sha256(&serde_json::to_vec(&value)?)));
+            fields.insert(name.to_owned(), value.clone());
+            artifacts.insert(name.to_owned(), value);
+        }
+        keys.push(pool.engine_key().expect("an engine is bound"));
+    }
+    if step == StepId::RenderLines {
+        let Unit::Chapter { id } = *unit else {
+            bail!("{step} runs on a chapter")
+        };
+        let Some(node) = chapter(ws, id)? else {
+            return Ok(Laying::Waiting);
+        };
+        let title = node
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        fields.insert("title".to_owned(), json!(title));
+        artifacts.insert("title".to_owned(), json!(title));
+        keys.push(Key::from(sha256(title.as_bytes())));
+        keys.push(pool.engine_key().expect("an engine is bound"));
+        let takes = ws
+            .settings()
+            .get("takes")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        keys.push(Key::from(sha256(&serde_json::to_vec(&takes)?)));
+    }
+    if step == StepId::RenderSpeak {
+        keys.push(pool.engine_key().expect("an engine is bound"));
+    }
     if row.live != Live::Nothing {
         // The settings are what the step runs on, so they are an input.
         let crawl = ws
@@ -302,7 +382,10 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
             ));
         }
     }
-    let contract = if row.all_parts || row.part_job {
+    let contract = if row.all_parts
+        || row.part_job
+        || matches!(step, StepId::RenderCast | StepId::RenderLines)
+    {
         None
     } else {
         chosen.or_else(|| {
@@ -365,6 +448,30 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
         key,
         implementation,
     }))
+}
+
+/// The chapters `render.cast` reads, in reading order: all of them, or the
+/// range `settings.range` names.
+fn cast_chapters(ws: &Workspace, book: &Book) -> Result<Vec<ChapterId>> {
+    let all = book.chapters();
+    let place = |name: &str| -> Result<usize> {
+        let id = ws.chapter(name).map_err(anyhow::Error::msg)?;
+        all.iter()
+            .position(|chapter| *chapter == id)
+            .ok_or_else(|| anyhow::anyhow!("chapter {name} is not in the book"))
+    };
+    let first = match ws.settings().get("range.first").and_then(Value::as_str) {
+        Some(name) if !name.is_empty() => place(name)?,
+        _ => 0,
+    };
+    let last = match ws.settings().get("range.last").and_then(Value::as_str) {
+        Some(name) if !name.is_empty() => place(name)?,
+        _ => all.len().saturating_sub(1),
+    };
+    if all.is_empty() || first > last || first >= all.len() {
+        return Ok(Vec::new());
+    }
+    Ok(all[first..=last.min(all.len() - 1)].to_vec())
 }
 
 /// The chapter's node in the Book, as `ctx.input.chapter`.

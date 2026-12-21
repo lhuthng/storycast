@@ -170,6 +170,8 @@ pub struct Pool {
     /// A crawler manifest said `allow_private = true`.
     allow_private: bool,
     provider: Option<Provider>,
+    engine: Option<crate::engine::Engine>,
+    engine_key: Option<Key>,
     vocab: Value,
     profiles: Vec<String>,
     normalize: Option<(usize, mlua::Function)>,

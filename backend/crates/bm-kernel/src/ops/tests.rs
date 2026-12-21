@@ -177,12 +177,6 @@ fn what_is_not_built_yet_says_so() {
     });
     not_built(Op::Edit {
         workspace: "mybook".to_owned(),
-        target: Target::Cast,
-        action: "set".to_owned(),
-        payload: serde_json::json!({}),
-    });
-    not_built(Op::Edit {
-        workspace: "mybook".to_owned(),
         target: Target::Settings,
         action: "delete".to_owned(),
         payload: serde_json::json!({}),

@@ -336,7 +336,13 @@ fn assemble_keeps_part_order_text_and_dropped_events() {
         "StagedPart": [staged2],
     });
     assert_eq!(
-        assemble(chapter, &mismatched, &[]).unwrap_err(),
+        assemble(
+            chapter,
+            &mismatched,
+            &[],
+            &std::collections::BTreeMap::new()
+        )
+        .unwrap_err(),
         "the staged parts do not match the chapter's parts"
     );
 }
@@ -804,8 +810,16 @@ fn assemble_reads_warning_text_falling_back_to_why_then_json() {
         json!({ "code": "b", "why": "because" }),
         json!({ "code": "c", "n": 1 }),
     ];
-    let script: Script =
-        serde_json::from_value(assemble(chapter, &input, &warnings).unwrap()).unwrap();
+    let script: Script = serde_json::from_value(
+        assemble(
+            chapter,
+            &input,
+            &warnings,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         script.warnings,
         [

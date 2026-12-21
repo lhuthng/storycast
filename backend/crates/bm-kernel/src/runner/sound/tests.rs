@@ -371,6 +371,7 @@ fn digest_sound_invariants_refuse_unknown_tags_unknown_anchors_and_unmatched_cue
     let check_script = |cues: Vec<Cue>| {
         let script = Script {
             chapter,
+            anonymous: Vec::new(),
             lines: vec![line(e1, Speaker::Narrator, "The forest wakes.")],
             cues,
             dropped: Vec::new(),

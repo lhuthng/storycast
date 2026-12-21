@@ -52,6 +52,14 @@ impl Pool {
         self.provider.as_ref()
     }
 
+    pub fn engine(&self) -> Option<&crate::engine::Engine> {
+        self.engine.as_ref()
+    }
+
+    pub fn engine_key(&self) -> Option<Key> {
+        self.engine_key
+    }
+
     /// The adapter vocabulary's data, as JSON without functions.
     pub fn vocab(&self) -> &Value {
         &self.vocab

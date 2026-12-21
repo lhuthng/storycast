@@ -164,14 +164,12 @@ fn default_max_out() -> u32 {
 impl Provider {
     /// Runs an origin's `model.lua` and reads the provider it returns.
     pub fn load(origin: &Origin, vm: &Vm) -> Result<Provider> {
-        let at = origin.manifest.display().to_string();
-        let source =
-            std::fs::read_to_string(&origin.manifest).with_context(|| format!("reading {at}"))?;
-        let chunk = vm.load(&at, &source)?;
-        let Some(value) = vm.call(&chunk, vec![])? else {
-            bail!("model.lua: the manifest returns a table");
-        };
-        let json = vm.from_lua(&value).map_err(|e| anyhow!("model.lua: {e}"))?;
+        let json = read_manifest(origin, vm)?;
+        Provider::from_json(json)
+    }
+
+    /// Reads a provider manifest that was already loaded as JSON.
+    pub fn from_json(json: Value) -> Result<Provider> {
         let provider: Provider = serde_json::from_value(json).map_err(|e| {
             anyhow!(
                 "model.lua: {}",
@@ -205,6 +203,18 @@ impl Provider {
         }
         spec
     }
+}
+
+/// Runs an origin's `model.lua` and returns its table as JSON.
+pub fn read_manifest(origin: &Origin, vm: &Vm) -> Result<Value> {
+    let at = origin.manifest.display().to_string();
+    let source =
+        std::fs::read_to_string(&origin.manifest).with_context(|| format!("reading {at}"))?;
+    let chunk = vm.load(&at, &source)?;
+    let Some(value) = vm.call(&chunk, vec![])? else {
+        bail!("model.lua: the manifest returns a table");
+    };
+    vm.from_lua(&value).map_err(|e| anyhow!("model.lua: {e}"))
 }
 
 /// One message of a call.
@@ -310,7 +320,7 @@ pub fn call(
 }
 
 /// The address under the trust rule of a crawler's fetch (spec §18).
-fn check_address(url: &str, allow_private: bool, blame: StepId) -> Result<(), Failure> {
+pub(crate) fn check_address(url: &str, allow_private: bool, blame: StepId) -> Result<(), Failure> {
     let at = reqwest::Url::parse(url).map_err(|e| {
         Failure::new(
             FailureKind::Config,

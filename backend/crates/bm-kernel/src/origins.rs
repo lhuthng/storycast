@@ -57,34 +57,45 @@ pub fn select(
         dir: root.join("core"),
         manifest: root.join("core").join("manifest.lua"),
     }];
-    for (kind, folder, setting, manifest) in [
+    for (kind, folder, setting_names, manifest) in [
         (
             OriginKind::Crawler,
             "crawlers",
-            "crawl.crawler",
+            &["crawl.crawler"][..],
             "manifest.lua",
         ),
         (
             OriginKind::Adapter,
             "adapters",
-            "language.target",
+            &["language.target"][..],
             "manifest.lua",
         ),
         (
             OriginKind::Pack,
             "packs",
-            "casting.voice_packs",
+            &["casting.voice_packs"][..],
             "manifest.lua",
         ),
-        (OriginKind::Model, "engines", "models.llm", "model.lua"),
+        (
+            OriginKind::Model,
+            "engines",
+            &["models.engine", "models.llm"][..],
+            "model.lua",
+        ),
     ] {
-        for named in names(settings, setting)? {
-            origins.push(Origin {
-                kind,
-                name: named.clone(),
-                dir: root.join(folder).join(&named),
-                manifest: root.join(folder).join(&named).join(manifest),
-            });
+        let mut seen = std::collections::BTreeSet::new();
+        for setting in setting_names {
+            for named in names(settings, setting)? {
+                if !seen.insert(named.clone()) {
+                    continue;
+                }
+                origins.push(Origin {
+                    kind,
+                    name: named.clone(),
+                    dir: root.join(folder).join(&named),
+                    manifest: root.join(folder).join(&named).join(manifest),
+                });
+            }
         }
     }
     origins.push(Origin {

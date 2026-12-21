@@ -9,6 +9,8 @@ pub enum KernelOp {
     Clean,
     Prepare,
     Assemble,
+    RenderCast,
+    RenderLines,
     RenderSound,
 }
 
@@ -42,6 +44,8 @@ pub struct Decl {
     pub writes_parts: bool,
     /// Whether each part is its own model job on a part unit.
     pub part_job: bool,
+    /// Whether each take is its own driver job on a take unit.
+    pub take_job: bool,
     /// Bumped when the step's own action changes, so that its artifacts re-key.
     pub version: u32,
 }
@@ -57,6 +61,7 @@ static CRAWL_DISCOVER: Decl = Decl {
     all_parts: false,
     writes_parts: false,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 
@@ -71,6 +76,7 @@ static CRAWL_FETCH: Decl = Decl {
     all_parts: false,
     writes_parts: false,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 
@@ -85,6 +91,7 @@ static CRAWL_EXTRACT: Decl = Decl {
     all_parts: false,
     writes_parts: false,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 
@@ -99,6 +106,7 @@ static CRAWL_CLEAN: Decl = Decl {
     all_parts: false,
     writes_parts: false,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 
@@ -113,6 +121,7 @@ static DIGEST_TRANSLATE: Decl = Decl {
     all_parts: false,
     writes_parts: false,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 
@@ -128,6 +137,7 @@ static DIGEST_REPAIR: Decl = Decl {
     all_parts: false,
     writes_parts: false,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 
@@ -142,6 +152,7 @@ static DIGEST_JUDGE: Decl = Decl {
     all_parts: false,
     writes_parts: true,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 
@@ -156,6 +167,7 @@ static DIGEST_PREPARE: Decl = Decl {
     all_parts: false,
     writes_parts: true,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 
@@ -170,6 +182,7 @@ static DIGEST_BIBLE: Decl = Decl {
     all_parts: true,
     writes_parts: false,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 
@@ -184,6 +197,7 @@ static DIGEST_ATTRIBUTION: Decl = Decl {
     all_parts: false,
     writes_parts: false,
     part_job: true,
+    take_job: false,
     version: 1,
 };
 
@@ -198,6 +212,7 @@ static DIGEST_STAGING: Decl = Decl {
     all_parts: false,
     writes_parts: false,
     part_job: true,
+    take_job: false,
     version: 1,
 };
 
@@ -212,6 +227,7 @@ static DIGEST_SOUND: Decl = Decl {
     all_parts: true,
     writes_parts: false,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 
@@ -226,20 +242,22 @@ static DIGEST_ASSEMBLE: Decl = Decl {
     all_parts: true,
     writes_parts: false,
     part_job: false,
+    take_job: false,
     version: 2,
 };
 
 static RENDER_CAST: Decl = Decl {
     step: StepId::RenderCast,
-    reads: &[],
+    reads: &["Bible"],
     one_of: &[],
     live: Live::Nothing,
     writes: Some("Cast"),
-    op: None,
+    op: Some(KernelOp::RenderCast),
     parts: false,
     all_parts: false,
     writes_parts: false,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 
@@ -249,11 +267,12 @@ static RENDER_LINES: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("TakeSpec"),
-    op: None,
+    op: Some(KernelOp::RenderLines),
     parts: false,
     all_parts: false,
     writes_parts: false,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 
@@ -268,6 +287,7 @@ static RENDER_SPEAK: Decl = Decl {
     all_parts: false,
     writes_parts: false,
     part_job: false,
+    take_job: true,
     version: 1,
 };
 
@@ -282,6 +302,7 @@ static RENDER_SOUND: Decl = Decl {
     all_parts: false,
     writes_parts: false,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 
@@ -296,6 +317,7 @@ static MERGE_MIX: Decl = Decl {
     all_parts: false,
     writes_parts: false,
     part_job: false,
+    take_job: false,
     version: 1,
 };
 

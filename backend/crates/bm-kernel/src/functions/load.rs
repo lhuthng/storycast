@@ -26,6 +26,8 @@ impl Pool {
             programs: BTreeMap::new(),
             allow_private: false,
             provider: None,
+            engine: None,
+            engine_key: None,
             vocab: Value::Null,
             profiles: Vec::new(),
             normalize: None,
@@ -96,13 +98,18 @@ impl Pool {
                 }
             }
         }
-        if let Some((rank, origin)) = origins
-            .iter()
-            .enumerate()
-            .find(|(_, origin)| origin.kind == OriginKind::Model)
-        {
-            let provider = Provider::load(origin, &pool.vms[rank])?;
-            pool.provider = Some(provider);
+        for (rank, origin) in origins.iter().enumerate() {
+            if origin.kind != OriginKind::Model {
+                continue;
+            }
+            let json = crate::provider::read_manifest(origin, &pool.vms[rank])?;
+            if crate::engine::Engine::looks_like(&json) {
+                let engine = crate::engine::Engine::load(json, &origin.dir, &pool.vms[rank])?;
+                pool.engine_key = Some(engine.key());
+                pool.engine = Some(engine);
+            } else if pool.provider.is_none() {
+                pool.provider = Some(Provider::from_json(json)?);
+            }
         }
         pool.bind(bindings)?;
         Ok(pool)

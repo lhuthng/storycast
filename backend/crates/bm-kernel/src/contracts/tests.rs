@@ -58,6 +58,7 @@ fn a_script_round_trips_and_keeps_its_json_shape() {
     };
     let script = Script {
         chapter: chapter(),
+        anonymous: Vec::new(),
         lines: vec![line],
         cues: vec![cue],
         dropped: vec![Dropped {

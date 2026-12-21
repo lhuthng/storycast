@@ -80,6 +80,16 @@ enum Command {
         #[command(subcommand)]
         command: Secret,
     },
+    /// The book's cast: show it, set or pin a voice, or let render.cast fill it.
+    Cast {
+        #[command(subcommand)]
+        command: Cast,
+    },
+    /// TTS takes: reroll a line, or pin a take.
+    Take {
+        #[command(subcommand)]
+        command: Take,
+    },
     /// Read the book's chapter tree again, for a serial that went on. A chapter that is new gets work; the rest keeps what it has.
     Recrawl {
         name: String,
@@ -171,6 +181,56 @@ enum Settings {
 }
 
 #[derive(Subcommand)]
+enum Cast {
+    /// Print the current cast.
+    Show { name: String },
+    /// Set and pin one entity's voice.
+    Set {
+        name: String,
+        entity: String,
+        voice: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Pin one entity's existing or given voice.
+    Pin {
+        name: String,
+        entity: String,
+        voice: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Let render.cast fill one entity again, or all non-pinned entries.
+    Recast {
+        name: String,
+        entity: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum Take {
+    /// Reroll one line: raise its salt and forget its take from render.speak.
+    Reroll {
+        name: String,
+        chapter: String,
+        line: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Pin the take hash for one line.
+    Pin {
+        name: String,
+        chapter: String,
+        line: String,
+        take: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Secret {
     /// Store a secret, read from the first line of standard input.
     Set { name: String, key: String },
@@ -244,6 +304,94 @@ fn main() -> Result<()> {
                 },
                 dry_run,
             )?,
+            Command::Cast { command } => match command {
+                Cast::Show { name } => inductor.apply(
+                    &Op::Read {
+                        workspace: name,
+                        query: "cast".to_owned(),
+                        args: json!({}),
+                    },
+                    false,
+                )?,
+                Cast::Set {
+                    name,
+                    entity,
+                    voice,
+                    dry_run,
+                } => inductor.apply(
+                    &Op::Edit {
+                        workspace: name,
+                        target: Target::Cast,
+                        action: "set".to_owned(),
+                        payload: json!({ "entity": entity, "voice": voice }),
+                    },
+                    dry_run,
+                )?,
+                Cast::Pin {
+                    name,
+                    entity,
+                    voice,
+                    dry_run,
+                } => inductor.apply(
+                    &Op::Edit {
+                        workspace: name,
+                        target: Target::Cast,
+                        action: "pin".to_owned(),
+                        payload: match voice {
+                            Some(voice) => json!({ "entity": entity, "voice": voice }),
+                            None => json!({ "entity": entity }),
+                        },
+                    },
+                    dry_run,
+                )?,
+                Cast::Recast {
+                    name,
+                    entity,
+                    dry_run,
+                } => inductor.apply(
+                    &Op::Edit {
+                        workspace: name,
+                        target: Target::Cast,
+                        action: "recast".to_owned(),
+                        payload: match entity {
+                            Some(entity) => json!({ "entity": entity }),
+                            None => json!({}),
+                        },
+                    },
+                    dry_run,
+                )?,
+            },
+            Command::Take { command } => match command {
+                Take::Reroll {
+                    name,
+                    chapter,
+                    line,
+                    dry_run,
+                } => inductor.apply(
+                    &Op::Edit {
+                        workspace: name,
+                        target: Target::Settings,
+                        action: "take_reroll".to_owned(),
+                        payload: json!({ "chapter": chapter, "line": line }),
+                    },
+                    dry_run,
+                )?,
+                Take::Pin {
+                    name,
+                    chapter,
+                    line,
+                    take,
+                    dry_run,
+                } => inductor.apply(
+                    &Op::Edit {
+                        workspace: name,
+                        target: Target::Settings,
+                        action: "take_pin".to_owned(),
+                        payload: json!({ "chapter": chapter, "line": line, "take": take }),
+                    },
+                    dry_run,
+                )?,
+            },
             Command::Show {
                 name,
                 chapter,
@@ -262,7 +410,11 @@ fn main() -> Result<()> {
                     )
                 } else {
                     let mut args = json!({ "chapter": chapter, "contract": contract });
-                    if let Some(text) = rest.first() {
+                    if matches!(contract.as_str(), "Take" | "TakeSpec") {
+                        if let Some(text) = rest.first() {
+                            args["line"] = json!(text);
+                        }
+                    } else if let Some(text) = rest.first() {
                         let part: u16 = text.parse().context("the part is a number")?;
                         args["part"] = json!(part);
                     }

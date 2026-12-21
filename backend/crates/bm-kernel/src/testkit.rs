@@ -507,6 +507,48 @@ impl Rig {
         self.setting("models.llm", json!("test"));
     }
 
+    /// Ships a TTS engine named `tts` at `base`, with one voice file of
+    /// `(id, tags, negative tags)` entries, and names it in the settings.
+    pub(crate) fn engine(&self, base: &str, voices: &[(&str, &[&str], &[&str])]) {
+        let dir = self.root.path().join("origins").join("engines").join("tts");
+        std::fs::create_dir_all(dir.join("voices")).unwrap();
+        let list = |tags: &[&str]| {
+            tags.iter()
+                .map(|tag| format!("{tag:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut entries = String::new();
+        for (id, tags, negative) in voices {
+            entries.push_str(&format!(
+                "  {{ id = {id:?}, languages = {{ \"en\" }}, tags = {{ {} }}, negative_tags = {{ {} }}, clips = {{ {{ hash = {:?} }} }} }},\n",
+                list(tags),
+                list(negative),
+                "a".repeat(64)
+            ));
+        }
+        std::fs::write(
+            dir.join("voices").join("all.lua"),
+            format!("return {{\n{entries}}}\n"),
+        )
+        .unwrap();
+        let manifest = format!(
+            r#"return {{
+  name = "tts",
+  runtime = {{ kind = "http", wire = "storycast-tts" }},
+  endpoint = {{ base = {base:?} }},
+  capabilities = {{ languages = {{ "en" }}, tokens = {{ "laugh" }},
+    moods = {{ mode = "none" }}, seed = true, format = "wav",
+    chars_per_second = {{ min = 1, max = 1000 }} }},
+  voices = {{ "voices/all.lua" }},
+  allow_private = true,
+}}
+"#
+        );
+        std::fs::write(dir.join("model.lua"), manifest).unwrap();
+        self.setting("models.engine", json!("tts"));
+    }
+
     /// Ships a crawler named `tiny` whose manifest lists `files`, and lets
     /// it reach the local server.
     pub(crate) fn crawler(&self, files: &[(&str, &str)]) {

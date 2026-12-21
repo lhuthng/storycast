@@ -128,6 +128,18 @@ pub fn packet(
         for file in lua_files(&origin.dir)? {
             files.push(origin.dir.join(file));
         }
+        if matches!(
+            origin.kind,
+            crate::origins::OriginKind::Model | crate::origins::OriginKind::Adapter
+        ) {
+            let mut extra = Vec::new();
+            lua_under(&origin.dir, &mut extra)?;
+            for path in extra {
+                if !path.starts_with(origin.dir.join("functions")) && !files.contains(&path) {
+                    files.push(path);
+                }
+            }
+        }
         for root in pool.sounds().roots() {
             if !root.starts_with(&origin.dir) {
                 continue;
@@ -181,8 +193,29 @@ pub fn packet(
         };
     } else {
         for read in row.reads {
-            if let Some(record) = ws.ledger().current(read, unit) {
+            let at = if matches!(*read, "Book" | "Bible" | "Cast") {
+                Unit::Book
+            } else {
+                *unit
+            };
+            if let Some(record) = ws.ledger().current(read, &at) {
                 add_blob(&mut entries, ws, read, record)?;
+            }
+        }
+        if step == StepId::RenderCast {
+            let book: Book = ws.tree()?;
+            for chapter in book.chapters() {
+                if let Some(record) = ws
+                    .ledger()
+                    .current("Script", &Unit::Chapter { id: chapter })
+                {
+                    add_blob(&mut entries, ws, "Script", record)?;
+                }
+            }
+        }
+        if matches!(step, StepId::RenderLines | StepId::RenderSpeak) {
+            if let Some(record) = ws.ledger().current("TakeSpec", unit) {
+                add_blob(&mut entries, ws, "TakeSpec", record)?;
             }
         }
     }
@@ -201,7 +234,10 @@ pub fn packet(
                     || record.unit == Unit::Book
                     || (row.all_parts
                         && crate::ledger::covers(std::slice::from_ref(unit), &record.unit))
-                    || sound_take_unit(unit, step, &record.unit) =>
+                    || take_unit_of(unit, step, &record.unit)
+                    || (step == StepId::RenderCast
+                        && record.contract == "Script"
+                        && record.unit.chapter().is_some()) =>
             {
                 Some(event.kind.clone())
             }
@@ -363,6 +399,8 @@ pub fn publish(
         .writes
         .context("a job's step writes a contract")?;
     let sound_step = packet.step == StepId::RenderSound;
+    let lines_step = packet.step == StepId::RenderLines;
+    let speak_step = packet.step == StepId::RenderSpeak;
     let chapter = packet.unit.chapter();
     let mut accepted: Vec<&ArtifactRecord> = Vec::new();
     for kind in &done.events {
@@ -393,11 +431,22 @@ pub fn publish(
                 );
             }
             accepted.push(record);
+        } else if lines_step || speak_step {
+            let Unit::Take {
+                id: id @ (TakeId::Title { .. } | TakeId::Line { .. }),
+            } = record.unit
+            else {
+                continue;
+            };
+            if Some(id.chapter()) != chapter {
+                continue;
+            }
+            accepted.push(record);
         } else if record.unit == packet.unit {
             accepted.push(record);
         }
     }
-    if accepted.iter().any(|record| record.key != packet.key) {
+    if !lines_step && accepted.iter().any(|record| record.key != packet.key) {
         bail!("the job published an artifact under another key");
     }
     let same = accepted.iter().any(|record| record.key == packet.key);
@@ -409,6 +458,13 @@ pub fn publish(
             }
             _ => false,
         }
+    } else if lines_step {
+        !accepted.is_empty()
+            && accepted.iter().all(|record| {
+                ws.ledger()
+                    .latest(writes, &record.unit, Some(packet.step))
+                    .is_some_and(|current| current.key == record.key)
+            })
     } else {
         same && ws
             .ledger()
@@ -480,18 +536,30 @@ pub fn broke(packet: &Packet, why: impl fmt::Display) -> Done {
     failed(packet, failure)
 }
 
-/// Whether `at` is one of the chapter's sound take units for a render.sound packet.
-fn sound_take_unit(unit: &Unit, step: StepId, at: &Unit) -> bool {
-    let (
-        Unit::Chapter { id: chapter },
-        Unit::Take {
-            id: TakeId::Sound { chapter: at, .. },
-        },
-    ) = (*unit, *at)
-    else {
+/// Whether `at` is one of the chapter's take units for a take-producing step.
+fn take_unit_of(unit: &Unit, step: StepId, at: &Unit) -> bool {
+    let (Unit::Chapter { id: chapter }, Unit::Take { id }) = (*unit, *at) else {
         return false;
     };
-    step == StepId::RenderSound && chapter == at
+    match step {
+        StepId::RenderSound => matches!(id, TakeId::Sound { chapter: at, .. } if chapter == at),
+        StepId::RenderLines | StepId::RenderSpeak => {
+            matches!(id, TakeId::Title { .. } | TakeId::Line { .. }) && id.chapter() == chapter
+        }
+        _ => false,
+    }
+}
+
+/// Every `.lua` file under `dir`, sorted, for an engine's voice files.
+fn lua_under(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut all = Vec::new();
+    files_under(dir, &mut all)?;
+    for path in all {
+        if path.extension().is_some_and(|ext| ext == "lua") {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 fn place(id: &str, root: &Path, home: &Path) -> Result<Option<PathBuf>> {

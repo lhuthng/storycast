@@ -7,9 +7,10 @@ use std::path::Path;
 
 use crate::bible::Bible;
 use crate::book::Book;
-use crate::contracts::{Cast, Contract};
+use crate::contracts::{Cast, CastEntry, Contract};
 use crate::decl::decl;
-use crate::ids::{PartId, Unit};
+use crate::functions::Pool;
+use crate::ids::{EntityId, PartId, TakeId, Unit};
 use crate::ledger::{at_or_after, covers, LogKind};
 use crate::steps::StepId;
 use crate::workspace::Workspace;
@@ -153,6 +154,24 @@ pub fn apply(root: &Path, op: &Op, dry_run: bool) -> Result<OpResult> {
             Ok(result)
         }
         Op::Read { query, args, .. } => read(&ws, query, args),
+        Op::Edit {
+            target: Target::Cast,
+            action,
+            payload,
+            ..
+        } => cast_edit(&mut ws, op, action, payload, dry_run, root),
+        Op::Edit {
+            target: Target::Settings,
+            action,
+            payload,
+            ..
+        } if action == "take_reroll" => take_reroll(&mut ws, op, payload, dry_run),
+        Op::Edit {
+            target: Target::Settings,
+            action,
+            payload,
+            ..
+        } if action == "take_pin" => take_pin(&mut ws, op, payload, dry_run),
         Op::Edit { target, action, .. } => bail!("not built yet: edit {target:?} {action}"),
         Op::Stop { .. } => bail!("not built yet: stop"),
         Op::Run { .. } => bail!("a run loads the functions first: apply it through the inductor"),
@@ -226,6 +245,236 @@ fn redo(
     })
 }
 
+fn current_cast(ws: &Workspace) -> Result<Option<Cast>> {
+    match ws.ledger().current("Cast", &Unit::Book) {
+        Some(record) => Ok(Some(ws.store().get_json(&record.hash)?)),
+        None => Ok(None),
+    }
+}
+
+fn cast_edit(
+    ws: &mut Workspace,
+    op: &Op,
+    action: &str,
+    payload: &Value,
+    dry_run: bool,
+    root: &Path,
+) -> Result<OpResult> {
+    let origins =
+        crate::origins::select(&root.join("origins"), ws.dir(), ws.name(), ws.settings())?;
+    let bindings = ws.settings().get("bindings").unwrap_or(&Value::Null);
+    let pool = Pool::load(&origins, bindings)?;
+    let engine = pool
+        .engine()
+        .context("cast edits need an engine in the workspace")?;
+    let target = ws
+        .settings()
+        .get("language.target")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let old = current_cast(ws)?.unwrap_or_else(Cast::empty);
+    let old_version = old.version;
+    let mut entries = old.entries.clone();
+    let mut slots = old.slots.clone();
+    let check_voice = |voice: &str| -> Result<()> {
+        let found = engine
+            .voice(voice)
+            .with_context(|| format!("no voice {voice:?} in the engine's registry"))?;
+        if !crate::engine::speaks(found, target) {
+            bail!("voice {voice:?} does not speak the target language {target:?}");
+        }
+        Ok(())
+    };
+    match action {
+        "set" | "pin" => {
+            let entity: EntityId = payload
+                .get("entity")
+                .and_then(Value::as_str)
+                .context("cast set needs payload.entity")
+                .and_then(|text| text.parse().map_err(anyhow::Error::msg))?;
+            let given = payload.get("voice").and_then(Value::as_str);
+            let existing = entries.iter().find(|entry| entry.entity == entity);
+            let voice = match (given, existing) {
+                (Some(voice), _) => voice.to_owned(),
+                (None, Some(entry)) => entry.voice.clone(),
+                (None, None) => bail!("cast pin needs payload.voice for a new entry"),
+            };
+            check_voice(&voice)?;
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.entity == entity) {
+                entry.voice = voice;
+                entry.pinned = true;
+            } else {
+                entries.push(CastEntry {
+                    entity,
+                    voice,
+                    pinned: true,
+                });
+            }
+        }
+        "recast" => {
+            let entity: Option<EntityId> = match payload.get("entity").and_then(Value::as_str) {
+                Some(text) => Some(text.parse().map_err(anyhow::Error::msg)?),
+                None => None,
+            };
+            match entity {
+                Some(entity) => entries.retain(|entry| entry.entity != entity || entry.pinned),
+                None => {
+                    entries.retain(|entry| entry.pinned);
+                    slots.clear();
+                }
+            }
+        }
+        other => bail!("unknown cast edit {other}"),
+    }
+    let changed = old.engine != engine.name || entries != old.entries || slots != old.slots;
+    let cast = Cast {
+        version: if changed {
+            old_version.saturating_add(1)
+        } else {
+            old_version
+        },
+        engine: engine.name.clone(),
+        entries,
+        slots,
+    };
+    if changed && !dry_run {
+        ws.put::<Cast>(&Unit::Book, &cast)?;
+        ws.ledger_mut().append(LogKind::Op {
+            class: OpClass::Edit,
+            op: op.clone(),
+            result: json!({ "changed": true, "version": cast.version }),
+        })?;
+    }
+    let summary = if changed {
+        format!("cast {action}: version {}", cast.version)
+    } else {
+        format!("cast {action}: unchanged")
+    };
+    Ok(OpResult {
+        class: OpClass::Edit,
+        dry_run,
+        summary,
+        stale: Vec::new(),
+        output: json!({ "changed": changed, "version": cast.version }),
+    })
+}
+
+fn take_line(ws: &Workspace, payload: &Value) -> Result<(String, TakeId)> {
+    let chapter = payload
+        .get("chapter")
+        .and_then(Value::as_str)
+        .context("the take needs payload.chapter")?;
+    let id = ws.chapter(chapter)?;
+    let line = match payload.get("line") {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(text)) => text.clone(),
+        _ => bail!("the take needs payload.line"),
+    };
+    if line == "#title" {
+        return Ok((format!("{chapter}:#title"), TakeId::Title { chapter: id }));
+    }
+    let n: u32 = line.parse().context("the line is a number or #title")?;
+    if n == 0 {
+        bail!("a line number starts at 1");
+    }
+    Ok((
+        format!("{chapter}:{n}"),
+        TakeId::Line {
+            chapter: id,
+            line: crate::ids::LineId { chapter: id, n },
+        },
+    ))
+}
+
+fn take_pin(ws: &mut Workspace, op: &Op, payload: &Value, dry_run: bool) -> Result<OpResult> {
+    let (key, _) = take_line(ws, payload)?;
+    let hash = payload
+        .get("take")
+        .and_then(Value::as_str)
+        .context("take pin needs payload.take")?
+        .to_owned();
+    let mut settings = ws.settings().clone();
+    let path = format!("takes.pinned.{key}");
+    let changed = settings.set(&path, Value::String(hash.clone()))?;
+    if changed && !dry_run {
+        ws.set_settings(settings)?;
+        ws.ledger_mut().append(LogKind::Op {
+            class: OpClass::Edit,
+            op: op.clone(),
+            result: json!({ "pinned": { "take": key, "hash": hash } }),
+        })?;
+    }
+    Ok(OpResult {
+        class: OpClass::Edit,
+        dry_run,
+        summary: if changed {
+            format!("pinned take {key} to {hash}")
+        } else {
+            format!("take {key} was already pinned to {hash}")
+        },
+        stale: Vec::new(),
+        output: json!({ "pinned": { "take": key, "hash": hash }, "changed": changed }),
+    })
+}
+
+fn take_reroll(ws: &mut Workspace, op: &Op, payload: &Value, dry_run: bool) -> Result<OpResult> {
+    let (key, id) = take_line(ws, payload)?;
+    let TakeId::Line { .. } = id else {
+        bail!("the title take has no reroll salt");
+    };
+    let mut settings = ws.settings().clone();
+    let current = settings
+        .get("takes.salts")
+        .and_then(Value::as_object)
+        .and_then(|salts| salts.get(&key))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let next = current.saturating_add(1);
+    settings.set(&format!("takes.salts.{key}"), json!(next))?;
+    if !dry_run {
+        ws.set_settings(settings)?;
+        ws.ledger_mut().append(LogKind::Op {
+            class: OpClass::Edit,
+            op: op.clone(),
+            result: json!({ "salt": { "take": key, "value": next } }),
+        })?;
+    }
+    let unit = Unit::Take { id };
+    let pin = ws
+        .settings()
+        .get("takes.pinned")
+        .and_then(Value::as_object)
+        .and_then(|pinned| pinned.get(&key))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let current_hash = ws
+        .ledger()
+        .latest("Take", &unit, Some(StepId::RenderSpeak))
+        .map(|record| record.hash.to_string());
+    if pin.is_some() && pin == current_hash {
+        return Ok(OpResult {
+            class: OpClass::Redo,
+            dry_run,
+            summary: format!("take {key} is pinned to its current take; kept it"),
+            stale: Vec::new(),
+            output: json!({ "salt": next, "pinned": true, "stale": [] }),
+        });
+    }
+    let redo_op = Op::Redo {
+        workspace: ws.name().to_owned(),
+        from: StepId::RenderSpeak,
+        units: vec![unit],
+    };
+    let result = redo(ws, &redo_op, StepId::RenderSpeak, &[unit], dry_run)?;
+    Ok(OpResult {
+        class: OpClass::Redo,
+        dry_run,
+        summary: format!("salt {next}; {}", result.summary),
+        stale: result.stale.clone(),
+        output: json!({ "salt": next, "stale": result.stale }),
+    })
+}
+
 fn read(ws: &Workspace, query: &str, args: &Value) -> Result<OpResult> {
     let output = match query {
         "status" => {
@@ -266,10 +515,7 @@ fn read(ws: &Workspace, query: &str, args: &Value) -> Result<OpResult> {
             };
             serde_json::to_value(bible.as_of(&book, at))?
         }
-        "cast" => serde_json::to_value(
-            ws.get::<Cast>(&Unit::Book, None)?
-                .context("the workspace has no Cast")?,
-        )?,
+        "cast" => serde_json::to_value(current_cast(ws)?.context("the workspace has no Cast")?)?,
         "show" => {
             let chapter = args
                 .get("chapter")
@@ -297,6 +543,27 @@ fn read(ws: &Workspace, query: &str, args: &Value) -> Result<OpResult> {
                 ws.ledger()
                     .current(contract, &crate::sounds::take_unit(id, cue))
                     .with_context(|| format!("no {contract} for chapter {chapter} cue {cue}"))?
+            } else if matches!(contract, "Take" | "TakeSpec") {
+                let line = match args.get("line").or_else(|| args.get("part")) {
+                    Some(Value::Number(n)) => n.to_string(),
+                    Some(Value::String(text)) => text.clone(),
+                    _ => "1".to_owned(),
+                };
+                let take = if line == "#title" {
+                    TakeId::Title { chapter: id }
+                } else {
+                    let n: u32 = line.parse().context("the line is a number or #title")?;
+                    if n == 0 {
+                        bail!("show expects a line number from 1");
+                    }
+                    TakeId::Line {
+                        chapter: id,
+                        line: crate::ids::LineId { chapter: id, n },
+                    }
+                };
+                ws.ledger()
+                    .current(contract, &Unit::Take { id: take })
+                    .with_context(|| format!("no {contract} for chapter {chapter} line {line}"))?
             } else if part_contract {
                 let part = args.get("part").and_then(Value::as_u64).unwrap_or(1) as u16;
                 ws.ledger()

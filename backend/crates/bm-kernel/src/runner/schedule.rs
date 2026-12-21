@@ -95,6 +95,8 @@ pub struct Plan {
     pub jobs: Vec<Job>,
     /// The book's own job, `crawl.discover`: `None` when this build cannot run it.
     pub outline: Option<Job>,
+    /// The book's cast job, `render.cast`: `None` without an engine.
+    pub cast: Option<Job>,
 }
 
 /// What a go run did.
@@ -146,6 +148,7 @@ pub fn plan(
     until: StepId,
 ) -> Result<Plan> {
     let outline = outline(ws, pool);
+    let cast = cast_job(ws, pool);
     let unread = outline
         .as_ref()
         .is_some_and(|job| job.state != State::Current);
@@ -162,12 +165,19 @@ pub fn plan(
         chapters,
         jobs,
         outline,
+        cast,
     })
 }
 
 /// `crawl.discover` on the book; `None` when this build cannot run it.
 fn outline(ws: &Workspace, pool: &Pool) -> Option<Job> {
     let job = job(ws, pool, &Unit::Book, 0, StepId::CrawlDiscover).ok()?;
+    (job.state != State::Unavailable).then_some(job)
+}
+
+/// `render.cast` on the book; `None` without an engine.
+pub(crate) fn cast_job(ws: &Workspace, pool: &Pool) -> Option<Job> {
+    let job = job(ws, pool, &Unit::Book, 0, StepId::RenderCast).ok()?;
     (job.state != State::Unavailable).then_some(job)
 }
 
@@ -199,7 +209,29 @@ pub(crate) fn chapter_jobs(
 ) -> Result<Vec<Job>> {
     let mut jobs = Vec::new();
     for step in steps(until)? {
-        if decl(step).part_job {
+        if decl(step).take_job {
+            let takes = crate::lines::known_takes(ws, chapter);
+            if takes.is_empty() {
+                jobs.push(Job {
+                    unit: Unit::Chapter { id: chapter },
+                    ordinal,
+                    step,
+                    state: if pool.engine().is_some() {
+                        State::Waiting
+                    } else {
+                        State::Unavailable
+                    },
+                    key: None,
+                    attempts: 0,
+                    asks: asks(ws.settings(), step),
+                    failure: None,
+                });
+            } else {
+                for id in takes {
+                    jobs.push(job(ws, pool, &Unit::Take { id }, ordinal, step)?);
+                }
+            }
+        } else if decl(step).part_job {
             let current = parts::current_parts(ws, pool, chapter);
             match current.all().filter(|ids| !ids.is_empty()) {
                 Some(ids) => {
@@ -250,7 +282,10 @@ pub(crate) fn run_here(
     unit: &Unit,
     step: StepId,
 ) -> Result<(Outcome, Vec<String>, Key)> {
-    if crate::steps::kind(step) == crate::steps::Kind::Model {
+    if matches!(
+        crate::steps::kind(step),
+        crate::steps::Kind::Model | crate::steps::Kind::Driver
+    ) {
         let key = match lay(ws, pool, unit, step)? {
             Laying::Ready(laid) => laid.key,
             Laying::Waiting => bail!("{step} on {unit} waits for what it reads"),
@@ -310,6 +345,11 @@ pub fn output(plan: &Plan, report: Option<&Report>) -> Value {
         out.as_object_mut()
             .expect("built as an object")
             .insert("outline".to_owned(), job_output(outline));
+    }
+    if let Some(cast) = &plan.cast {
+        out.as_object_mut()
+            .expect("built as an object")
+            .insert("cast".to_owned(), job_output(cast));
     }
     if let Some(report) = report {
         let object = out.as_object_mut().expect("built as an object");
@@ -389,8 +429,13 @@ pub fn summary(plan: &Plan, report: Option<&Report>) -> String {
             } else {
                 String::new()
             };
+            let cast = plan
+                .cast
+                .as_ref()
+                .map(|job| format!("; cast {}", job.state.name()))
+                .unwrap_or_default();
             format!(
-                "{chapters} chapter{}, {} jobs: {counts}{tail}",
+                "{chapters} chapter{}, {} jobs: {counts}{tail}{cast}",
                 if chapters == 1 { "" } else { "s" },
                 plan.jobs.len() - skipped
             )
@@ -520,6 +565,48 @@ pub(crate) fn job(
     let key = laid.key;
     let writes = row.writes.expect("a step that lays writes a contract");
     job.key = Some(key);
+    if step == StepId::RenderLines {
+        let Unit::Chapter { id: chapter } = *unit else {
+            bail!("{step} runs on a chapter")
+        };
+        let title = laid
+            .input
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let planned = laid.inputs.first().copied().and_then(|script_key| {
+            crate::lines::plan_takes(
+                ws,
+                pool,
+                chapter,
+                script_key,
+                title,
+                &laid.input,
+                laid.implementation,
+            )
+            .ok()
+        });
+        if let Some(planned) = &planned {
+            job.attempts = crate::lines::attempts_spent(ws, planned);
+            if crate::lines::takes_current(ws, planned) {
+                job.state = State::Current;
+                return Ok(job);
+            }
+        }
+        if let Some(failure) = ws.ledger().failed(unit, step, &key) {
+            job.state = State::Failed;
+            job.failure = Some(failure.to_string());
+        } else if planned.as_ref().is_some_and(|planned| {
+            planned
+                .iter()
+                .any(|take| ws.ledger().latest(writes, &take.unit, Some(step)).is_some())
+        }) {
+            job.state = State::Stale;
+        } else {
+            job.state = State::Missing;
+        }
+        return Ok(job);
+    }
     if step == StepId::RenderSound {
         let Unit::Chapter { id: chapter } = *unit else {
             bail!("{step} runs on a chapter")
@@ -599,7 +686,9 @@ pub(crate) fn job(
     }
     let latest = ws.ledger().latest(writes, unit, Some(step));
     job.attempts = ws.ledger().attempts(writes, unit, step, &key);
-    if latest.is_some_and(|record| record.key == key) {
+    if latest.is_some_and(|record| record.key == key)
+        || (step == StepId::RenderSpeak && crate::speak::pinned_matches(ws, unit))
+    {
         job.state = State::Current;
     } else if let Some(failure) = ws.ledger().failed(unit, step, &key) {
         job.state = State::Failed;

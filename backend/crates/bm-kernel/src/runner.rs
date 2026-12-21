@@ -5,15 +5,21 @@ mod assemble;
 #[cfg(test)]
 mod attribution;
 mod bible;
+#[cfg(test)]
+mod cast;
 mod clean;
 mod jump;
 mod lay;
+#[cfg(test)]
+mod lines;
 pub(crate) use lay::{lay, Act, Laid, Laying};
 mod model;
 mod part;
 mod prepare;
 pub(crate) mod schedule;
 mod sound;
+#[cfg(test)]
+mod speak;
 #[cfg(test)]
 mod staging;
 #[cfg(test)]
@@ -52,10 +58,10 @@ pub enum Outcome {
 }
 
 /// What every hook of one attempt is told: the same for all of them.
-struct Frame<'a> {
-    step: StepId,
-    unit: &'a Unit,
-    attempt: u32,
+pub(crate) struct Frame<'a> {
+    pub(crate) step: StepId,
+    pub(crate) unit: &'a Unit,
+    pub(crate) attempt: u32,
     /// The part of the step's text this call is for, from 1.
     part: Option<u32>,
     feedback: &'a [String],
@@ -64,29 +70,31 @@ struct Frame<'a> {
     /// `ctx.artifacts`.
     artifacts: &'a Value,
     /// The keys of what the step reads.
-    inputs: &'a [Key],
+    pub(crate) inputs: &'a [Key],
     /// The one contract it reads, when it reads only that.
     contract: Option<&'static str>,
-    key: Key,
-    writes: &'static str,
-    implementation: Hash32,
+    pub(crate) key: Key,
+    pub(crate) writes: &'static str,
+    pub(crate) implementation: Hash32,
 }
 
 /// How one attempt ended.
-enum Tried {
+pub(crate) enum Tried {
     /// The step asks again, having learned `feedback`.
     Again(Option<String>),
     Done(Outcome),
 }
 
-type SaidBy = Rc<RefCell<Said>>;
+pub(crate) type SaidBy = Rc<RefCell<Said>>;
 
 /// One step run: the workspace, its functions, and what the functions may see.
 pub struct Runner<'a> {
-    ws: &'a mut Workspace,
-    pool: &'a Pool,
-    /// What `ctx.model` shows: the provider's manifest, or `{}` without one.
+    pub(crate) ws: &'a mut Workspace,
+    pub(crate) pool: &'a Pool,
+    /// What `ctx.model` shows in digest: the provider's manifest, or `{}`.
     model: Value,
+    /// What `ctx.model` shows in render: the engine's manifest, or `{}`.
+    engine_model: Value,
     /// What `ctx.log` said, for the run's log.
     logs: Vec<String>,
     net: std::rc::Rc<std::cell::RefCell<crate::host::Net>>,
@@ -115,10 +123,15 @@ impl<'a> Runner<'a> {
             Some(provider) => serde_json::to_value(provider)?,
             None => json!({}),
         };
+        let engine_model = match pool.engine() {
+            Some(engine) => engine.manifest.clone(),
+            None => json!({}),
+        };
         Ok(Runner {
             ws,
             pool,
             model,
+            engine_model,
             logs: Vec::new(),
             net,
         })
@@ -139,7 +152,31 @@ impl<'a> Runner<'a> {
             Laying::Skipped(why) => bail!("{step} does not apply on {unit}: {why}"),
         };
         // Publish once: the first accepted attempt is the artifact (spec §9).
-        let published = if step == StepId::RenderSound {
+        let published = if step == StepId::RenderLines {
+            let Unit::Chapter { id: chapter } = *unit else {
+                bail!("{step} runs on a chapter")
+            };
+            let title = laid
+                .input
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match laid.inputs.first().copied() {
+                Some(script_key) => match crate::lines::plan_takes(
+                    self.ws,
+                    self.pool,
+                    chapter,
+                    script_key,
+                    title,
+                    &laid.input,
+                    laid.implementation,
+                ) {
+                    Ok(planned) => crate::lines::takes_current(self.ws, &planned),
+                    Err(_) => false,
+                },
+                None => false,
+            }
+        } else if step == StepId::RenderSound {
             let Unit::Chapter { id: chapter } = *unit else {
                 bail!("{step} runs on a chapter")
             };
@@ -171,6 +208,7 @@ impl<'a> Runner<'a> {
                 .ledger()
                 .latest(laid.writes, unit, Some(step))
                 .is_some_and(|record| record.key == laid.key)
+                || (step == StepId::RenderSpeak && crate::speak::pinned_matches(self.ws, unit))
         };
         if published {
             return Ok(Outcome::Next);
@@ -182,6 +220,32 @@ impl<'a> Runner<'a> {
             .attempts(laid.writes, unit, step, &laid.key);
         let spent = if decl(step).part_job {
             artifacts.max(self.ws.ledger().retries(unit, step, &laid.key))
+        } else if step == StepId::RenderLines {
+            let Unit::Chapter { id: chapter } = *unit else {
+                bail!("{step} runs on a chapter")
+            };
+            let title = laid
+                .input
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            laid.inputs
+                .first()
+                .copied()
+                .and_then(|script_key| {
+                    crate::lines::plan_takes(
+                        self.ws,
+                        self.pool,
+                        chapter,
+                        script_key,
+                        title,
+                        &laid.input,
+                        laid.implementation,
+                    )
+                    .ok()
+                    .map(|planned| crate::lines::attempts_spent(self.ws, &planned))
+                })
+                .unwrap_or(0)
         } else if step == StepId::RenderSound {
             let Unit::Chapter { id: chapter } = *unit else {
                 bail!("{step} runs on a chapter")
@@ -244,6 +308,12 @@ impl<'a> Runner<'a> {
         let raw = match act {
             Act::Op(KernelOp::RenderSound) => {
                 return sound::render_step(self, frame, &mapped, &said);
+            }
+            Act::Op(KernelOp::RenderLines) => {
+                return crate::lines::render_step(self, frame, &mapped, &said);
+            }
+            Act::Driver => {
+                return crate::speak::step(self, frame, &mapped, &said);
             }
             Act::Op(op) => {
                 if decl(frame.step).parts {
@@ -338,12 +408,17 @@ impl<'a> Runner<'a> {
     }
 
     /// A function broke: what it said still reaches the log.
-    fn stopped(&mut self, frame: &Frame<'_>, said: &SaidBy, failure: Failure) -> Result<Tried> {
+    pub(crate) fn stopped(
+        &mut self,
+        frame: &Frame<'_>,
+        said: &SaidBy,
+        failure: Failure,
+    ) -> Result<Tried> {
         self.take_logs(frame, said);
         Ok(Tried::Done(Outcome::Fail(failure)))
     }
 
-    fn take_logs(&mut self, frame: &Frame<'_>, said: &SaidBy) {
+    pub(crate) fn take_logs(&mut self, frame: &Frame<'_>, said: &SaidBy) {
         self.logs.extend(
             said.borrow()
                 .logs
@@ -354,7 +429,7 @@ impl<'a> Runner<'a> {
 
     /// The functions at a map hook, in order. Each gets what the previous one
     /// returned; returning nothing passes it through (spec §3).
-    fn maps(
+    pub(crate) fn maps(
         &mut self,
         frame: &Frame<'_>,
         hook: Hook,
@@ -377,7 +452,7 @@ impl<'a> Runner<'a> {
     /// The functions at the gate: each sees the same output. The first `exit`
     /// ends the chain; otherwise the most severe verdict wins, and the other
     /// reasons stay as warnings (spec §3).
-    fn gate(
+    pub(crate) fn gate(
         &mut self,
         frame: &Frame<'_>,
         output: &Value,
@@ -479,6 +554,11 @@ impl<'a> Runner<'a> {
         let book = self
             .book_for(frame)
             .map_err(|e| broke(frame, name(hook), Some(function), e))?;
+        let model = if frame.step.stage() == crate::steps::Stage::Render {
+            &self.engine_model
+        } else {
+            &self.model
+        };
         let ctx = Call {
             stage: frame.step.stage().name(),
             step: frame.step.name(),
@@ -489,7 +569,7 @@ impl<'a> Runner<'a> {
             params: &function.params,
             input: frame.input,
             artifacts: frame.artifacts,
-            model: &self.model,
+            model,
             book: &book,
             vocab: &vocab,
             settings: &settings,
@@ -569,6 +649,55 @@ impl<'a> Runner<'a> {
                 Ok(serde_json::to_value(clean::clean(&input))?)
             }
             KernelOp::Prepare => bail!("prepare runs part by part"),
+            KernelOp::RenderCast => {
+                let Unit::Book = *unit else {
+                    bail!("render.cast runs on the book")
+                };
+                let engine = self
+                    .pool
+                    .engine()
+                    .ok_or_else(|| anyhow::anyhow!("render.cast needs an engine"))?;
+                let old: crate::contracts::Cast =
+                    match self.ws.ledger().current("Cast", &Unit::Book) {
+                        Some(record) => self.ws.store().get_json(&record.hash)?,
+                        None => crate::contracts::Cast::empty(),
+                    };
+                let target = input
+                    .get("language")
+                    .and_then(|value| value.get("target"))
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        self.ws
+                            .settings()
+                            .get("language.target")
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("");
+                let casting = input.get("casting").cloned().unwrap_or_else(|| json!({}));
+                let announce_title = input
+                    .get("book")
+                    .and_then(|value| value.get("announce_title"))
+                    .and_then(Value::as_bool)
+                    .or_else(|| {
+                        self.ws
+                            .settings()
+                            .get("book.announce_title")
+                            .and_then(Value::as_bool)
+                    })
+                    .unwrap_or(true);
+                let cast = crate::cast::render(
+                    input,
+                    &old,
+                    engine,
+                    target,
+                    self.pool.profiles(),
+                    &casting,
+                    announce_title,
+                )
+                .map_err(anyhow::Error::msg)?;
+                Ok(serde_json::to_value(cast)?)
+            }
+            KernelOp::RenderLines => bail!("render.lines runs take by take"),
             KernelOp::RenderSound => bail!("render.sound runs cue by cue"),
             KernelOp::Assemble => {
                 let Unit::Chapter { id } = *unit else {
@@ -582,14 +711,32 @@ impl<'a> Runner<'a> {
                 } else {
                     &[][..]
                 };
-                assemble::assemble(id, input, warnings).map_err(anyhow::Error::msg)
+                let mut profiles = std::collections::BTreeMap::new();
+                let staged: Vec<crate::contracts::StagedPart> = input
+                    .get("StagedPart")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?
+                    .unwrap_or_default();
+                for part in &staged {
+                    let part_unit = Unit::Part { id: part.part };
+                    let Some(record) = self.ws.ledger().current("Attribution", &part_unit) else {
+                        continue;
+                    };
+                    let attribution: crate::contracts::Attribution =
+                        self.ws.store().get_json(&record.hash)?;
+                    for entry in &attribution.anonymous {
+                        profiles.insert((part.part.index, entry.n), entry.profile.clone());
+                    }
+                }
+                assemble::assemble(id, input, warnings, &profiles).map_err(anyhow::Error::msg)
             }
         }
     }
 
     /// Stores one attempt and records it. The first accepted one is the
     /// artifact; the others stay in history (spec §9).
-    fn keep(
+    pub(crate) fn keep(
         &mut self,
         frame: &Frame<'_>,
         status: Status,
@@ -609,11 +756,26 @@ impl<'a> Runner<'a> {
         value: &Value,
         warnings: Vec<Value>,
     ) -> Result<()> {
+        let key = frame.key;
+        self.keep_at_key(frame, unit, key, status, value, warnings)
+    }
+
+    /// Stores one attempt on `unit` under `key`, for a step that keeps
+    /// each of its outputs under its own key.
+    pub(crate) fn keep_at_key(
+        &mut self,
+        frame: &Frame<'_>,
+        unit: Unit,
+        key: Key,
+        status: Status,
+        value: &Value,
+        warnings: Vec<Value>,
+    ) -> Result<()> {
         let hash = self.ws.store().put_json(value)?;
         let record = ArtifactRecord {
             contract: frame.writes.to_owned(),
             version: version(frame.writes).map_err(anyhow::Error::msg)?,
-            key: frame.key,
+            key,
             hash,
             unit,
             step: Some(frame.step),
@@ -629,7 +791,13 @@ impl<'a> Runner<'a> {
 
     /// Refuses an attempt for a reason of the kernel's own: the verdict is
     /// recorded, then the attempt.
-    fn refuse(&mut self, frame: &Frame<'_>, code: &str, why: &str, value: &Value) -> Result<()> {
+    pub(crate) fn refuse(
+        &mut self,
+        frame: &Frame<'_>,
+        code: &str,
+        why: &str,
+        value: &Value,
+    ) -> Result<()> {
         self.refuse_at(frame, *frame.unit, code, why, value)
     }
 
@@ -642,17 +810,31 @@ impl<'a> Runner<'a> {
         why: &str,
         value: &Value,
     ) -> Result<()> {
+        let key = frame.key;
+        self.refuse_at_key(frame, unit, key, code, why, value)
+    }
+
+    /// Refuses an attempt on `unit` under `key`.
+    pub(crate) fn refuse_at_key(
+        &mut self,
+        frame: &Frame<'_>,
+        unit: Unit,
+        key: Key,
+        code: &str,
+        why: &str,
+        value: &Value,
+    ) -> Result<()> {
         self.ws.ledger_mut().append(LogKind::Verdict {
             unit,
             step: frame.step,
             attempt: frame.attempt,
-            key: frame.key,
+            key,
             action: Action::Retry,
             code: Some(code.to_owned()),
             why: Some(why.to_owned()),
             by: None,
         })?;
-        self.keep_at(frame, unit, Status::Rejected, value, Vec::new())
+        self.keep_at_key(frame, unit, key, Status::Rejected, value, Vec::new())
     }
 
     fn settle(&mut self, unit: &Unit, key: Key, outcome: Outcome) -> Result<Outcome> {
@@ -779,7 +961,7 @@ pub(super) fn feedback_tail(message: &mut String, feedback: &[String]) {
 }
 
 /// `ctx.rand` is seeded from the artifact key.
-fn seed(key: Key) -> u64 {
+pub(crate) fn seed(key: Key) -> u64 {
     u64::from_le_bytes(key.as_bytes()[..8].try_into().expect("eight bytes"))
 }
 

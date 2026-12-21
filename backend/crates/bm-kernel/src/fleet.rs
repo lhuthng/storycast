@@ -269,6 +269,34 @@ pub fn go(
             run.idle_since = None;
         }
         if fleet.lease.is_none() && !run.stop && run.report.stopped.is_none() {
+            plan.cast = schedule::cast_job(ws, pool);
+            let cast_due = plan
+                .cast
+                .as_ref()
+                .is_some_and(|job| matches!(job.state, State::Missing | State::Stale));
+            if cast_due {
+                let (outcome, logs, _) =
+                    schedule::run_here(ws, pool, &Unit::Book, StepId::RenderCast)?;
+                run.report.logs.extend(logs);
+                match outcome {
+                    Outcome::Next => {
+                        run.report.ran += 1;
+                        for owner in 0..run.chapters.len() {
+                            relayout(ws, pool, &mut run, &mut plan, &mut owners, owner)?;
+                        }
+                        continue;
+                    }
+                    Outcome::Fail(failure) if failure.stops_the_run() => {
+                        run.report.stopped = Some((Unit::Book, failure));
+                        continue;
+                    }
+                    Outcome::Fail(failure) => {
+                        run.report.failed.push((Unit::Book, failure));
+                        continue;
+                    }
+                    Outcome::Jump { .. } => continue,
+                }
+            }
             let now = Instant::now();
             if let Some(at) = ready(&mut run, &plan, &owners, now) {
                 let waiting = {

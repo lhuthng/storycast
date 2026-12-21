@@ -271,12 +271,13 @@ pub enum Unit {
 }
 
 impl Unit {
-    /// The chapter a chapter or part unit belongs to.
+    /// The chapter a chapter, part or take unit belongs to.
     pub fn chapter(self) -> Option<ChapterId> {
         match self {
             Unit::Chapter { id } => Some(id),
             Unit::Part { id } => Some(id.chapter),
-            Unit::Book | Unit::Take { .. } => None,
+            Unit::Take { id } => Some(id.chapter()),
+            Unit::Book => None,
         }
     }
 }

@@ -334,6 +334,9 @@ pub struct Script {
     pub cues: Vec<Cue>,
     pub dropped: Vec<Dropped>,
     pub warnings: Vec<Warning>,
+    /// The anonymous speakers' profiles, by chapter number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anonymous: Vec<Anonymous>,
 }
 
 /// What one take says and how it should sound, for any engine.
