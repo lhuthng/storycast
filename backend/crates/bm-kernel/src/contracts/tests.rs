@@ -155,9 +155,9 @@ fn audio_contracts_carry_a_blob_reference() {
         size: 5,
     };
     let take = Take {
-        id: TakeId {
+        id: TakeId::Line {
             chapter: chapter(),
-            line: Some(event(0)),
+            line: event(0),
         },
         audio,
         format: "wav".to_owned(),
@@ -165,6 +165,16 @@ fn audio_contracts_carry_a_blob_reference() {
     };
     let sound = SoundTake {
         take: take.clone(),
+        asset: sha256(b"asset"),
+    };
+    let sound_take = SoundTake {
+        take: Take {
+            id: TakeId::Sound {
+                chapter: chapter(),
+                cue: 3,
+            },
+            ..take.clone()
+        },
         asset: sha256(b"asset"),
     };
     let chapter_audio = ChapterAudio {
@@ -203,8 +213,14 @@ fn audio_contracts_carry_a_blob_reference() {
         serde_json::json!({ "at": "start" })
     );
     assert_eq!(json["cues"][0]["cue"]["kind"], serde_json::json!("hit"));
+    let json = serde_json::to_value(&sound_take).unwrap();
+    assert_eq!(
+        json["take"]["id"],
+        serde_json::json!(format!("{}#s3", chapter()))
+    );
     round_trip(take);
     round_trip(sound);
+    round_trip(sound_take);
     round_trip(chapter_audio);
     round_trip(sheet);
 }
@@ -212,10 +228,7 @@ fn audio_contracts_carry_a_blob_reference() {
 #[test]
 fn a_take_spec_keeps_its_controls_as_given() {
     let spec = TakeSpec {
-        id: TakeId {
-            chapter: chapter(),
-            line: None,
-        },
+        id: TakeId::Title { chapter: chapter() },
         speaker: Speaker::Anonymous {
             chapter: chapter(),
             n: 1,

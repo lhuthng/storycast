@@ -64,6 +64,10 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
     let Some(writes) = row.writes else {
         return Ok(Laying::Unavailable);
     };
+    // Sound off skips both sound steps before what runs them is looked up.
+    if matches!(step, StepId::DigestSound | StepId::RenderSound) && !sound_on(ws) {
+        return Ok(Laying::Skipped("sound is off"));
+    }
     let act = match row.op {
         Some(op) => Act::Op(op),
         None if kind(step) == Kind::Model => match pool.provider() {
@@ -115,6 +119,20 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
             return Ok(Laying::Waiting);
         };
         for read in row.reads {
+            if *read == "SoundCues" {
+                // A chapter contract read beside the parts, not one per part.
+                if step == StepId::DigestAssemble && !sound_on(ws) {
+                    continue;
+                }
+                let Some(record) = ws.ledger().current(read, &Unit::Chapter { id: chapter }) else {
+                    return Ok(Laying::Waiting);
+                };
+                let value: Value = ws.store().get_json(&record.hash)?;
+                keys.push(record.key);
+                artifacts.insert((*read).to_owned(), value.clone());
+                fields.insert((*read).to_owned(), value);
+                continue;
+            }
             let mut values = Vec::new();
             for id in ids {
                 let part = Unit::Part { id: *id };
@@ -229,6 +247,18 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
         if let Some(vocab) = pool.vocab_key() {
             keys.push(vocab);
         }
+    }
+    if step == StepId::DigestSound {
+        keys.push(pool.sound_key());
+    }
+    if step == StepId::RenderSound {
+        let sound = ws
+            .settings()
+            .get("sound")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        keys.push(Key::from(sha256(&serde_json::to_vec(&sound)?)));
+        keys.push(pool.sound_key());
     }
     if row.live != Live::Nothing {
         // The settings are what the step runs on, so they are an input.
@@ -366,3 +396,11 @@ fn chapter(ws: &Workspace, id: ChapterId) -> Result<Option<Value>> {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether the sound steps run (`features.sound`, on unless turned off).
+fn sound_on(ws: &Workspace) -> bool {
+    ws.settings()
+        .get("features.sound")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}

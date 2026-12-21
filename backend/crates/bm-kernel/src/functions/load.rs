@@ -30,6 +30,7 @@ impl Pool {
             profiles: Vec::new(),
             normalize: None,
             vocab_key: None,
+            sounds: crate::sounds::SoundPools::default(),
         };
         for (rank, origin) in origins.iter().enumerate() {
             let files = origin.dir.join("functions");
@@ -40,6 +41,7 @@ impl Pool {
             let mut loaded = manifest(origin, &pool.vms[rank])?.unwrap_or(Manifest {
                 files: Vec::new(),
                 allow_private: false,
+                assets: None,
             });
             pool.allow_private |= origin.kind == OriginKind::Crawler && loaded.allow_private;
             for file in &loaded.files {
@@ -54,6 +56,32 @@ impl Pool {
                 if let Some(function) = pool.opt_in(rank, &file)? {
                     loaded.files.push(file);
                     pool.functions.push(function);
+                }
+            }
+            if origin.kind == OriginKind::Pack {
+                let root = if let Some(folder) = loaded.assets.as_deref() {
+                    let dir = origin.dir.join(folder);
+                    if !dir.is_dir() {
+                        bail!(
+                            "{}: the assets folder {} is not there",
+                            origin.manifest.display(),
+                            dir.display()
+                        );
+                    }
+                    Some(dir)
+                } else {
+                    let dir = origin.dir.join("assets");
+                    dir.is_dir().then_some(dir)
+                };
+                if let Some(root) = root {
+                    let path = root.join("sounds.lua");
+                    pool.sounds.add_root(root);
+                    if path.is_file() {
+                        let entries = load_sounds(&path, &pool.vms[rank])?;
+                        for entry in entries {
+                            pool.sounds.add(entry);
+                        }
+                    }
                 }
             }
             if origin.kind == OriginKind::Adapter {
@@ -467,6 +495,7 @@ fn vocabulary_data(value: &LuaValue) -> Result<Option<Value>, Fault> {
 struct Manifest {
     files: Vec<String>,
     allow_private: bool,
+    assets: Option<String>,
 }
 
 /// The files an origin's manifest attaches. A workspace without a manifest
@@ -509,9 +538,21 @@ fn manifest(origin: &Origin, vm: &Vm) -> Result<Option<Manifest>> {
         Some(LuaValue::Boolean(set)) => set,
         Some(_) => bail!("{at}: `allow_private` is true or false"),
     };
+    let assets = match get(&table, "assets")? {
+        None => None,
+        Some(LuaValue::String(folder)) => {
+            let folder = folder.to_string_lossy();
+            if folder.trim().is_empty() || !crate::sounds::relative_path(&folder) {
+                bail!("{at}: `assets` names a folder inside the origin");
+            }
+            Some(folder.trim_end_matches('/').to_owned())
+        }
+        Some(_) => bail!("{at}: `assets` names a folder inside the origin"),
+    };
     Ok(Some(Manifest {
         files,
         allow_private,
+        assets,
     }))
 }
 
@@ -628,4 +669,30 @@ fn member(m: &Map<String, Value>, key: &str) -> Result<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .with_context(|| format!("each move has a `{key}`"))
+}
+
+/// Loads one pack's `assets/sounds.lua`: its pool entries, checked and in
+/// order. A repeated id inside one pack is an error.
+fn load_sounds(path: &Path, vm: &Vm) -> Result<Vec<crate::sounds::SoundEntry>> {
+    let at = path.display().to_string();
+    let source = std::fs::read_to_string(path).with_context(|| format!("reading {at}"))?;
+    let chunk = vm.load(&at, &source)?;
+    let data = match vm.call(&chunk, vec![])? {
+        Some(value) => vm.from_lua(&value)?,
+        None => bail!("{at}: sounds.lua returns a list of entries"),
+    };
+    let list = data
+        .as_array()
+        .ok_or_else(|| anyhow!("{at}: sounds.lua returns a list of entries"))?;
+    let mut entries: Vec<crate::sounds::SoundEntry> = Vec::with_capacity(list.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, item) in list.iter().enumerate() {
+        let entry =
+            crate::sounds::parse_entry(index + 1, item).map_err(|e| anyhow!("{at}: {e}"))?;
+        if !seen.insert(entry.id.clone()) {
+            bail!("{at}: entry {}: id {:?} is repeated", index + 1, entry.id);
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
 }

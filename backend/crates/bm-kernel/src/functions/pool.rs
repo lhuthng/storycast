@@ -62,6 +62,27 @@ impl Pool {
         &self.profiles
     }
 
+    /// The bound packs' sound pools.
+    pub fn sounds(&self) -> &crate::sounds::SoundPools {
+        &self.sounds
+    }
+
+    /// The pool key: every entry, in id order.
+    pub fn sound_key(&self) -> Key {
+        self.sounds.key()
+    }
+
+    /// What `ctx.vocab` holds in a call: the adapter vocabulary, with the
+    /// cues' tag lists from the sound pools under `cue`.
+    pub fn vocab_for_call(&self) -> Value {
+        let mut base = match &self.vocab {
+            Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        base.insert("cue".to_owned(), self.sounds.cue_vocab());
+        Value::Object(base)
+    }
+
     /// The adapter's normalization of text, or the text itself when absent.
     pub fn normalize(&self, text: &str) -> Result<String> {
         let Some((rank, function)) = &self.normalize else {

@@ -6,12 +6,14 @@ mod assemble;
 mod attribution;
 mod bible;
 mod clean;
+mod jump;
 mod lay;
 pub(crate) use lay::{lay, Act, Laid, Laying};
 mod model;
 mod part;
 mod prepare;
 pub(crate) mod schedule;
+mod sound;
 #[cfg(test)]
 mod staging;
 #[cfg(test)]
@@ -20,7 +22,7 @@ mod tests;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use mlua::{Function as LuaFunction, Value as LuaValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -32,7 +34,7 @@ use crate::functions::{Function, MapScope, Pool};
 use crate::host;
 use crate::ids::{PartId, Unit};
 use crate::keys::{Hash32, Key};
-use crate::ledger::{at_or_after, ArtifactRecord, LogKind, Status};
+use crate::ledger::{ArtifactRecord, LogKind, Status};
 use crate::lua::{Context as Call, Fault, Said};
 use crate::steps::{jumps, Hook, Scope, StepId};
 use crate::workspace::Workspace;
@@ -137,7 +139,13 @@ impl<'a> Runner<'a> {
             Laying::Skipped(why) => bail!("{step} does not apply on {unit}: {why}"),
         };
         // Publish once: the first accepted attempt is the artifact (spec §9).
-        let published = if decl(step).writes_parts {
+        let published = if step == StepId::RenderSound {
+            let Unit::Chapter { id: chapter } = *unit else {
+                bail!("{step} runs on a chapter")
+            };
+            let count = sound::cue_count(&laid.input)?;
+            crate::sounds::takes_current(self.ws, chapter, count, &laid.key)
+        } else if decl(step).writes_parts {
             let Unit::Chapter { id: chapter } = *unit else {
                 bail!("{step} runs on a chapter")
             };
@@ -174,6 +182,12 @@ impl<'a> Runner<'a> {
             .attempts(laid.writes, unit, step, &laid.key);
         let spent = if decl(step).part_job {
             artifacts.max(self.ws.ledger().retries(unit, step, &laid.key))
+        } else if step == StepId::RenderSound {
+            let Unit::Chapter { id: chapter } = *unit else {
+                bail!("{step} runs on a chapter")
+            };
+            let count = sound::cue_count(&laid.input)?;
+            sound::attempts_spent(self.ws, chapter, count, &laid.key)
         } else {
             artifacts
         };
@@ -228,6 +242,9 @@ impl<'a> Runner<'a> {
             }
         }
         let raw = match act {
+            Act::Op(KernelOp::RenderSound) => {
+                return sound::render_step(self, frame, &mapped, &said);
+            }
             Act::Op(op) => {
                 if decl(frame.step).parts {
                     return prepare::step(self, frame, &mapped, *op, &said);
@@ -251,7 +268,9 @@ impl<'a> Runner<'a> {
             }
             Act::Model => {
                 let row = decl(frame.step);
-                return if row.all_parts {
+                return if frame.step == StepId::DigestSound {
+                    sound::digest_step(self, frame, &mapped, &said)
+                } else if row.all_parts {
                     bible::step(self, frame, &mapped, &said)
                 } else if row.part_job {
                     part::step(self, frame, &mapped, &said)
@@ -455,6 +474,7 @@ impl<'a> Runner<'a> {
         }
         let vm = self.pool.vm(function);
         let settings = self.ws.settings().to_json();
+        let vocab = self.pool.vocab_for_call();
         let unit = frame.unit.to_string();
         let book = self
             .book_for(frame)
@@ -471,7 +491,7 @@ impl<'a> Runner<'a> {
             artifacts: frame.artifacts,
             model: &self.model,
             book: &book,
-            vocab: self.pool.vocab(),
+            vocab: &vocab,
             settings: &settings,
             feedback: frame.feedback,
             seed: seed(frame.key),
@@ -549,11 +569,20 @@ impl<'a> Runner<'a> {
                 Ok(serde_json::to_value(clean::clean(&input))?)
             }
             KernelOp::Prepare => bail!("prepare runs part by part"),
+            KernelOp::RenderSound => bail!("render.sound runs cue by cue"),
             KernelOp::Assemble => {
                 let Unit::Chapter { id } = *unit else {
                     bail!("assemble runs on a chapter")
                 };
-                assemble::assemble(id, input).map_err(anyhow::Error::msg)
+                let warnings = if input.get("SoundCues").is_some() {
+                    self.ws
+                        .ledger()
+                        .current("SoundCues", unit)
+                        .map_or(&[][..], |record| record.warnings.as_slice())
+                } else {
+                    &[][..]
+                };
+                assemble::assemble(id, input, warnings).map_err(anyhow::Error::msg)
             }
         }
     }
@@ -567,13 +596,26 @@ impl<'a> Runner<'a> {
         value: &Value,
         warnings: Vec<Value>,
     ) -> Result<()> {
+        self.keep_at(frame, *frame.unit, status, value, warnings)
+    }
+
+    /// Stores one attempt on `unit`, for the step that writes on other units
+    /// than its own: one take for each of a chapter's speech lines or cues.
+    fn keep_at(
+        &mut self,
+        frame: &Frame<'_>,
+        unit: Unit,
+        status: Status,
+        value: &Value,
+        warnings: Vec<Value>,
+    ) -> Result<()> {
         let hash = self.ws.store().put_json(value)?;
         let record = ArtifactRecord {
             contract: frame.writes.to_owned(),
             version: version(frame.writes).map_err(anyhow::Error::msg)?,
             key: frame.key,
             hash,
-            unit: *frame.unit,
+            unit,
             step: Some(frame.step),
             inputs: frame.inputs.to_vec(),
             attempt: frame.attempt,
@@ -588,8 +630,20 @@ impl<'a> Runner<'a> {
     /// Refuses an attempt for a reason of the kernel's own: the verdict is
     /// recorded, then the attempt.
     fn refuse(&mut self, frame: &Frame<'_>, code: &str, why: &str, value: &Value) -> Result<()> {
+        self.refuse_at(frame, *frame.unit, code, why, value)
+    }
+
+    /// Refuses an attempt on `unit`.
+    fn refuse_at(
+        &mut self,
+        frame: &Frame<'_>,
+        unit: Unit,
+        code: &str,
+        why: &str,
+        value: &Value,
+    ) -> Result<()> {
         self.ws.ledger_mut().append(LogKind::Verdict {
-            unit: *frame.unit,
+            unit,
             step: frame.step,
             attempt: frame.attempt,
             key: frame.key,
@@ -598,7 +652,7 @@ impl<'a> Runner<'a> {
             why: Some(why.to_owned()),
             by: None,
         })?;
-        self.keep(frame, Status::Rejected, value, Vec::new())
+        self.keep_at(frame, unit, Status::Rejected, value, Vec::new())
     }
 
     fn settle(&mut self, unit: &Unit, key: Key, outcome: Outcome) -> Result<Outcome> {
@@ -614,100 +668,6 @@ impl<'a> Runner<'a> {
             }
         }
         Ok(outcome)
-    }
-
-    /// Records a jump: the target's live artifacts are rejected, the jump is
-    /// appended, and the stored Bible is rebuilt; a spent jump fails.
-    fn resolve_jump(
-        &mut self,
-        frame: &Frame<'_>,
-        to: StepId,
-        feedback: Option<String>,
-    ) -> Result<Outcome> {
-        let jump = jumps(frame.step)
-            .iter()
-            .find(|jump| jump.to == to)
-            .copied()
-            .expect("a jump the gate checked");
-        let target = match jump.scope {
-            Scope::Part => *frame.unit,
-            Scope::Chapter => Unit::Chapter {
-                id: frame
-                    .unit
-                    .chapter()
-                    .context("a chapter jump starts on a chapter or part")?,
-            },
-        };
-        let feedback = feedback.unwrap_or_default();
-        if self.ws.ledger().jumps_from(frame.step, jump.to, &target) >= jump.times {
-            return Ok(Outcome::Fail(Failure::new(
-                FailureKind::Permanent,
-                "jump_spent",
-                format!("{} on {} already jumped to {}", frame.step, target, jump.to),
-                frame.step,
-                frame.attempt,
-            )));
-        }
-        self.reject_target(&target, jump.to)?;
-        self.ws.ledger_mut().append(LogKind::Jump {
-            unit: target,
-            from: frame.step,
-            to: jump.to,
-            feedback: feedback.clone(),
-        })?;
-        crate::bible::rebuild(self.ws)?;
-        Ok(Outcome::Jump {
-            to: jump.to,
-            scope: jump.scope,
-            feedback,
-        })
-    }
-
-    /// Rejects the live artifacts the jump's target covers from its step on.
-    fn reject_target(&mut self, target: &Unit, to: StepId) -> Result<()> {
-        let mut seen = std::collections::HashSet::new();
-        let mut rejected = Vec::new();
-        for (at, event) in self.ws.ledger().events().iter().enumerate().rev() {
-            let LogKind::Artifact { record } = &event.kind else {
-                continue;
-            };
-            if record.status != Status::Accepted {
-                continue;
-            }
-            let Some(step) = record.step else {
-                continue;
-            };
-            let step_reached = match target {
-                Unit::Chapter { .. } => at_or_after(step, to),
-                _ => step == to,
-            };
-            if !step_reached || !jump_covers(target, &record.unit) {
-                continue;
-            }
-            if self.ws.ledger().redone(at, &record.unit, step) {
-                continue;
-            }
-            let live = self
-                .ws
-                .ledger()
-                .current(&record.contract, &record.unit)
-                .is_some_and(|current| {
-                    current.key == record.key
-                        && current.hash == record.hash
-                        && current.step == record.step
-                        && current.attempt == record.attempt
-                });
-            if !live || !seen.insert((record.contract.clone(), record.unit)) {
-                continue;
-            }
-            let mut copy = record.clone();
-            copy.status = Status::Rejected;
-            rejected.push(copy);
-        }
-        for record in rejected {
-            self.ws.ledger_mut().append(LogKind::Artifact { record })?;
-        }
-        Ok(())
     }
 
     /// The last verdict of the step on the unit, as `code: why`.
@@ -821,15 +781,6 @@ pub(super) fn feedback_tail(message: &mut String, feedback: &[String]) {
 /// `ctx.rand` is seeded from the artifact key.
 fn seed(key: Key) -> u64 {
     u64::from_le_bytes(key.as_bytes()[..8].try_into().expect("eight bytes"))
-}
-
-fn jump_covers(target: &Unit, unit: &Unit) -> bool {
-    match target {
-        Unit::Chapter { id } => {
-            unit == target || matches!(unit, Unit::Part { id: part } if part.chapter == *id)
-        }
-        _ => unit == target,
-    }
 }
 
 /// The newest artifact of a contract, as JSON; `null` when there is none.

@@ -137,19 +137,33 @@ impl From<PartId> for String {
 /// A line is named by the id of its first source event.
 pub type LineId = EventId;
 
-/// One take: the speech of one line, or the chapter's title when `line` is `None`.
+/// One take: the speech of one line, the chapter's title, or one cue's sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct TakeId {
-    pub chapter: ChapterId,
-    pub line: Option<LineId>,
+pub enum TakeId {
+    Line { chapter: ChapterId, line: LineId },
+    Title { chapter: ChapterId },
+    Sound { chapter: ChapterId, cue: u32 },
+}
+
+impl TakeId {
+    pub fn chapter(&self) -> ChapterId {
+        match *self {
+            TakeId::Line { chapter, .. }
+            | TakeId::Title { chapter }
+            | TakeId::Sound { chapter, .. } => chapter,
+        }
+    }
 }
 
 impl fmt::Display for TakeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.line {
-            Some(line) => write!(f, "{chapter}:{n}", chapter = self.chapter, n = line.n),
-            None => write!(f, "{}#title", self.chapter),
+        match *self {
+            TakeId::Line { chapter, line } => {
+                write!(f, "{chapter}:{n}", n = line.n)
+            }
+            TakeId::Title { chapter } => write!(f, "{chapter}#title"),
+            TakeId::Sound { chapter, cue } => write!(f, "{chapter}#s{cue}"),
         }
     }
 }
@@ -158,19 +172,26 @@ impl FromStr for TakeId {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
-        match s.strip_suffix("#title") {
-            Some(chapter) => Ok(Self {
+        if let Some(chapter) = s.strip_suffix("#title") {
+            return Ok(Self::Title {
                 chapter: chapter.parse()?,
-                line: None,
-            }),
-            None => {
-                let line: EventId = s.parse()?;
-                Ok(Self {
-                    chapter: line.chapter,
-                    line: Some(line),
-                })
-            }
+            });
         }
+        if let Some((chapter, cue)) = s.rsplit_once("#s") {
+            let cue: u32 = cue.parse().map_err(|_| format!("not a take id: {s}"))?;
+            if cue == 0 {
+                return Err(format!("not a take id: {s}"));
+            }
+            return Ok(Self::Sound {
+                chapter: chapter.parse()?,
+                cue,
+            });
+        }
+        let line: EventId = s.parse()?;
+        Ok(Self::Line {
+            chapter: line.chapter,
+            line,
+        })
     }
 }
 

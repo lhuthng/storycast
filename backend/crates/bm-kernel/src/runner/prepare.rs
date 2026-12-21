@@ -145,7 +145,9 @@ pub(super) fn step(
                 json!({ "events": list })
             }
             KernelOp::Clean => bail!("{} runs clean, not prepare", frame.step),
-            KernelOp::Assemble => bail!("{} runs assemble, not prepare", frame.step),
+            KernelOp::Assemble | KernelOp::RenderSound => {
+                bail!("{} runs {}, not prepare", frame.step, frame.step)
+            }
         };
         raw_parts.push((range.clone(), raw));
     }

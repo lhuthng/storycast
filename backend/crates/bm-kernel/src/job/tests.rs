@@ -1,7 +1,9 @@
 use super::*;
 use crate::book::{Book, Node, NodeId, NodeKind};
-use crate::contracts::{RawPage, SourceText};
-use crate::ids::ChapterId;
+use crate::contracts::{
+    Event, EventType, Line, PreparedPart, RawPage, Script, SoundCues, SourceText, StagedPart,
+};
+use crate::ids::{ChapterId, EventId, PartId, Speaker};
 use crate::ledger::ArtifactRecord;
 use crate::runner::Runner;
 use crate::testkit::{kinds, prose, unit, Answer, Rig, Server, PAGE, POST, PRE, TEXT};
@@ -573,4 +575,172 @@ fn publishing_the_tree_lays_it_over_the_one_the_book_has() {
     assert_eq!(book.chapters(), [one, two]);
     let titles: Vec<&str> = book.tree.iter().map(|node| node.title.as_str()).collect();
     assert_eq!(titles, ["New name", "Two"]);
+}
+
+fn seed_assemble_parts(rig: &Rig) -> (ChapterId, ArtifactRecord) {
+    let chapter = rig.chapter("https://e.com/1", "One", "Hello.Hi.Hey.");
+    let event = |n: u32| EventId { chapter, n };
+    let part = |index| PartId { chapter, index };
+    let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
+    let old = ws
+        .seed(
+            StepId::DigestPrepare,
+            &Unit::Part { id: part(1) },
+            &PreparedPart {
+                id: part(1),
+                start: 0,
+                end: 4,
+                events: vec![Event {
+                    id: event(1),
+                    kind: EventType::Narration,
+                    text: "Old.".to_owned(),
+                }],
+            },
+        )
+        .unwrap();
+    let parts = [
+        (
+            part(1),
+            PreparedPart {
+                id: part(1),
+                start: 0,
+                end: 9,
+                events: vec![
+                    Event {
+                        id: event(1),
+                        kind: EventType::Narration,
+                        text: "Hello.".to_owned(),
+                    },
+                    Event {
+                        id: event(2),
+                        kind: EventType::Dialogue,
+                        text: "Hi.".to_owned(),
+                    },
+                ],
+            },
+            StagedPart {
+                part: part(1),
+                lines: vec![
+                    Line {
+                        id: event(1),
+                        sources: vec![event(1)],
+                        speaker: Speaker::Narrator,
+                        text: "Hello.".to_owned(),
+                        mood: Vec::new(),
+                        tokens: Vec::new(),
+                    },
+                    Line {
+                        id: event(2),
+                        sources: vec![event(2)],
+                        speaker: Speaker::Unnumbered { n: 1 },
+                        text: "Hi.".to_owned(),
+                        mood: Vec::new(),
+                        tokens: Vec::new(),
+                    },
+                ],
+                dropped: Vec::new(),
+            },
+        ),
+        (
+            part(2),
+            PreparedPart {
+                id: part(2),
+                start: 9,
+                end: 13,
+                events: vec![Event {
+                    id: event(3),
+                    kind: EventType::Dialogue,
+                    text: "Hey.".to_owned(),
+                }],
+            },
+            StagedPart {
+                part: part(2),
+                lines: vec![Line {
+                    id: event(3),
+                    sources: vec![event(3)],
+                    speaker: Speaker::Unnumbered { n: 1 },
+                    text: "Hey.".to_owned(),
+                    mood: Vec::new(),
+                    tokens: Vec::new(),
+                }],
+                dropped: Vec::new(),
+            },
+        ),
+    ];
+    for (id, prepared, staged) in parts {
+        let at = Unit::Part { id };
+        ws.seed(StepId::DigestPrepare, &at, &prepared).unwrap();
+        ws.seed(StepId::DigestStaging, &at, &staged).unwrap();
+    }
+    ws.seed(
+        StepId::DigestSound,
+        &unit(chapter),
+        &SoundCues {
+            chapter,
+            cues: Vec::new(),
+        },
+    )
+    .unwrap();
+    (chapter, old)
+}
+
+#[test]
+fn an_all_parts_job_packet_carries_its_parts_and_runs_elsewhere() {
+    let first = Rig::new();
+    let (chapter, _) = seed_assemble_parts(&first);
+    let (mut ws, pool) = first.open();
+    let outcome = {
+        let mut runner = Runner::new(&mut ws, &pool).unwrap();
+        runner.run(StepId::DigestAssemble, &unit(chapter)).unwrap()
+    };
+    assert_eq!(outcome, Outcome::Next);
+    let in_place: Script = ws
+        .get(&unit(chapter), Some(StepId::DigestAssemble))
+        .unwrap()
+        .unwrap();
+    assert_eq!(in_place.lines.len(), 3);
+    assert_eq!(
+        in_place.lines.last().unwrap().speaker,
+        Speaker::Anonymous { chapter, n: 2 }
+    );
+    drop(ws);
+
+    let second = Rig::new();
+    let (same, old) = seed_assemble_parts(&second);
+    let (mut other, other_pool) = second.open();
+    let packet = packet(
+        &other,
+        &other_pool,
+        other_pool.origins_root(),
+        &unit(same),
+        StepId::DigestAssemble,
+    )
+    .unwrap();
+    for index in [1, 2] {
+        let part_unit = Unit::Part {
+            id: PartId {
+                chapter: same,
+                index,
+            },
+        };
+        for contract in ["PreparedPart", "StagedPart"] {
+            let record = other.ledger().current(contract, &part_unit).unwrap();
+            assert!(packet
+                .entries
+                .iter()
+                .any(|entry| entry.kind == BlobKind::Text && entry.hash == record.hash));
+        }
+    }
+    assert!(!packet.entries.iter().any(|entry| entry.hash == old.hash));
+    let (done, blobs) = {
+        let source = AtHand::new(&other, other_pool.origins_root());
+        execute(&packet, &source).unwrap()
+    };
+    assert_eq!(done.outcome, Outcome::Next);
+    assert!(publish(&mut other, &packet, &done, &blobs).unwrap());
+    let from_packet: Script = other
+        .get(&unit(same), Some(StepId::DigestAssemble))
+        .unwrap()
+        .unwrap();
+    assert_eq!(from_packet, in_place);
 }

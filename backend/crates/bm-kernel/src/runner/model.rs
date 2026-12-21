@@ -649,6 +649,246 @@ pub(super) fn join(
     }
 }
 
+/// What one chapter-level model call came to, after `post` and the gate.
+pub(super) enum Asked {
+    Next { output: Value, warnings: Vec<Value> },
+    Again(Option<String>),
+    Done(Outcome),
+}
+
+fn stopped(
+    r: &mut Runner<'_>,
+    frame: &Frame<'_>,
+    said: &SaidBy,
+    failure: Failure,
+) -> Result<Asked> {
+    Ok(match r.stopped(frame, said, failure)? {
+        Tried::Done(outcome) => Asked::Done(outcome),
+        Tried::Again(_) => unreachable!("a stop ends the attempt"),
+    })
+}
+
+/// One model call for a chapter step: the prompt chain, the request map, the
+/// call, `post`, the gate and the call record. The caller builds the user
+/// message; the pending feedback is appended here.
+pub(super) fn one_call(
+    r: &mut Runner<'_>,
+    frame: &Frame<'_>,
+    said: &SaidBy,
+    user: &str,
+) -> Result<Asked> {
+    let Some(provider) = r.pool.provider().cloned() else {
+        bail!("{} has no provider", frame.step);
+    };
+    let system = match system_message(r, &provider, frame, said) {
+        Ok(system) => system,
+        Err(failure) => return stopped(r, frame, said, failure),
+    };
+    let mut user = user.to_owned();
+    feedback_tail(&mut user, frame.feedback);
+    let messages = vec![
+        Message {
+            role: "system".to_owned(),
+            content: system,
+        },
+        Message {
+            role: "user".to_owned(),
+            content: user,
+        },
+    ];
+    let mut spec = provider.spec(frame.step);
+    let request = json!({
+        "model": spec.model,
+        "temperature": spec.temperature,
+        "max_out": spec.max_out,
+        "reasoning": spec.reasoning,
+    });
+    let request = match r.maps(frame, Hook::Request, request, said) {
+        Ok(value) => value,
+        Err(failure) => return stopped(r, frame, said, failure),
+    };
+    if let Some(model) = request.get("model").and_then(Value::as_str) {
+        spec.model = Some(model.to_owned());
+    }
+    if let Some(temperature) = request.get("temperature").and_then(Value::as_f64) {
+        spec.temperature = temperature;
+    }
+    if let Some(max_out) = request.get("max_out").and_then(Value::as_u64) {
+        spec.max_out = max_out.min(u32::MAX as u64) as u32;
+    }
+    if let Some(reasoning) = request.get("reasoning").and_then(Value::as_u64) {
+        spec.reasoning = reasoning.min(u32::MAX as u64) as u32;
+    }
+    let secret = provider
+        .endpoint
+        .auth
+        .as_ref()
+        .and_then(|auth| r.ws.secrets().get(&auth.secret));
+    let answer = match provider::call(
+        &provider,
+        secret.as_deref(),
+        &spec,
+        frame.step,
+        &messages,
+        None,
+    ) {
+        Ok(answer) => answer,
+        Err(failure) if failure.kind == FailureKind::Content => {
+            let refused = match failure.code.as_str() {
+                "no_answer" => "The answer was not one JSON value.".to_owned(),
+                "truncated" => "The answer was cut off; answer more shortly.".to_owned(),
+                _ => failure.why.clone(),
+            };
+            let model = spec.model.clone().unwrap_or_default();
+            let blob = call_blob(&model, &spec, &messages)?;
+            record_call(
+                r,
+                frame,
+                0,
+                frame.attempt,
+                &model,
+                0,
+                0,
+                0.0,
+                &blob,
+                &failure.why,
+                Action::Retry,
+            )?;
+            return Ok(Asked::Again(Some(refused)));
+        }
+        Err(failure) => return stopped(r, frame, said, failure),
+    };
+    let raw = match provider.capabilities.json.as_str() {
+        "none" => Value::String(answer.text.clone()),
+        _ => answer.json.clone(),
+    };
+    let cost = answer.tokens_in as f64 / 1_000_000.0 * provider.cost.r#in
+        + answer.tokens_out as f64 / 1_000_000.0 * provider.cost.out;
+    let blob = call_blob(&answer.model, &spec, &messages)?;
+    let output = match r.maps(frame, Hook::Post, raw, said) {
+        Ok(output) => output,
+        Err(failure) => {
+            record_call(
+                r,
+                frame,
+                0,
+                frame.attempt,
+                &answer.model,
+                answer.tokens_in,
+                answer.tokens_out,
+                cost,
+                &blob,
+                &answer.text,
+                Action::Retry,
+            )?;
+            return stopped(r, frame, said, failure);
+        }
+    };
+    let mut more = Vec::new();
+    let verdict = match r.gate(frame, &output, said, &mut more) {
+        Ok(verdict) => verdict,
+        Err(failure) => {
+            record_call(
+                r,
+                frame,
+                0,
+                frame.attempt,
+                &answer.model,
+                answer.tokens_in,
+                answer.tokens_out,
+                cost,
+                &blob,
+                &answer.text,
+                Action::Retry,
+            )?;
+            return stopped(r, frame, said, failure);
+        }
+    };
+    match verdict.action {
+        Action::Next => {
+            record_call(
+                r,
+                frame,
+                0,
+                frame.attempt,
+                &answer.model,
+                answer.tokens_in,
+                answer.tokens_out,
+                cost,
+                &blob,
+                &answer.text,
+                Action::Next,
+            )?;
+            r.take_logs(frame, said);
+            let mut warnings = more;
+            warnings.extend(said.borrow().warnings.iter().cloned());
+            Ok(Asked::Next { output, warnings })
+        }
+        Action::Retry => {
+            record_call(
+                r,
+                frame,
+                0,
+                frame.attempt,
+                &answer.model,
+                answer.tokens_in,
+                answer.tokens_out,
+                cost,
+                &blob,
+                &answer.text,
+                Action::Retry,
+            )?;
+            r.take_logs(frame, said);
+            Ok(Asked::Again(verdict.feedback))
+        }
+        Action::Jump => {
+            let jump = jumps(frame.step)
+                .iter()
+                .find(|jump| Some(jump.to) == verdict.to)
+                .expect("a jump the gate checked");
+            record_call(
+                r,
+                frame,
+                0,
+                frame.attempt,
+                &answer.model,
+                answer.tokens_in,
+                answer.tokens_out,
+                cost,
+                &blob,
+                &answer.text,
+                Action::Jump,
+            )?;
+            r.take_logs(frame, said);
+            let outcome = r.resolve_jump(frame, jump.to, verdict.feedback)?;
+            Ok(Asked::Done(outcome))
+        }
+        Action::Exit => {
+            record_call(
+                r,
+                frame,
+                0,
+                frame.attempt,
+                &answer.model,
+                answer.tokens_in,
+                answer.tokens_out,
+                cost,
+                &blob,
+                &answer.text,
+                Action::Exit,
+            )?;
+            r.take_logs(frame, said);
+            Ok(Asked::Done(Outcome::Fail(Failure::new(
+                FailureKind::Permanent,
+                verdict.code.unwrap_or_default(),
+                verdict.why.unwrap_or_default(),
+                frame.step,
+                frame.attempt,
+            ))))
+        }
+    }
+}
+
 /// The characters a step's fixed prompt blocks add to each call, plus a
 /// margin: what `fill` of the auto part size leaves out. Built prompt blocks
 /// are not counted here; a step that writes parts has fixed blocks only.

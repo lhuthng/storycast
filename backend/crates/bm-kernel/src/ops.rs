@@ -284,7 +284,20 @@ fn read(ws: &Workspace, query: &str, args: &Value) -> Result<OpResult> {
                 contract,
                 "PreparedPart" | "Judgment" | "Attribution" | "StagedPart"
             );
-            let record = if part_contract {
+            let record = if contract == "SoundTake" {
+                // The command line's positional number arrives as `part`.
+                let cue = args
+                    .get("cue")
+                    .or_else(|| args.get("part"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1) as u32;
+                if cue == 0 {
+                    bail!("show expects a cue position from 1");
+                }
+                ws.ledger()
+                    .current(contract, &crate::sounds::take_unit(id, cue))
+                    .with_context(|| format!("no {contract} for chapter {chapter} cue {cue}"))?
+            } else if part_contract {
                 let part = args.get("part").and_then(Value::as_u64).unwrap_or(1) as u16;
                 ws.ledger()
                     .current(

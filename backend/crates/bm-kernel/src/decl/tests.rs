@@ -47,15 +47,23 @@ fn the_rows_follow_the_table_of_the_spec() {
     );
     assert_eq!(
         reads(StepId::DigestAssemble),
-        ["PreparedPart", "StagedPart"]
+        ["PreparedPart", "StagedPart", "SoundCues"]
     );
+    assert_eq!(reads(StepId::DigestSound), ["StagedPart"]);
+    assert_eq!(reads(StepId::RenderSound), ["SoundCues"]);
+    assert_eq!(decl(StepId::RenderSound).writes, Some("SoundTake"));
     assert_eq!(reads(StepId::RenderLines), ["Script", "Cast"]);
     assert_eq!(decl(StepId::MergeMix).writes, Some("ChapterAudio"));
     assert_eq!(decl(StepId::DigestBible).writes, Some("BibleChange"));
     assert!(decl(StepId::DigestBible).all_parts);
+    assert!(decl(StepId::DigestSound).all_parts);
     assert!(decl(StepId::DigestAssemble).all_parts);
+    assert!(!decl(StepId::RenderSound).all_parts);
     for step in StepId::ALL {
-        if !matches!(step, StepId::DigestBible | StepId::DigestAssemble) {
+        if !matches!(
+            step,
+            StepId::DigestBible | StepId::DigestSound | StepId::DigestAssemble
+        ) {
             assert!(!decl(step).all_parts, "{step}");
         }
     }
@@ -68,6 +76,7 @@ fn in_this_build_only_crawl_clean_runs() {
             StepId::CrawlClean => Some(KernelOp::Clean),
             StepId::DigestPrepare => Some(KernelOp::Prepare),
             StepId::DigestAssemble => Some(KernelOp::Assemble),
+            StepId::RenderSound => Some(KernelOp::RenderSound),
             _ => None,
         };
         assert_eq!(decl(step).op, expected, "{step}");

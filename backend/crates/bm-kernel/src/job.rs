@@ -12,7 +12,7 @@ use crate::cache::Cache;
 use crate::decl::decl;
 use crate::failure::{Failure, FailureKind};
 use crate::functions::{lua_files, Pool};
-use crate::ids::Unit;
+use crate::ids::{TakeId, Unit};
 use crate::keys::{sha256, Key};
 use crate::ledger::{ArtifactRecord, LogEvent, LogKind, Status};
 use crate::ops::{Op, OpClass};
@@ -128,6 +128,14 @@ pub fn packet(
         for file in lua_files(&origin.dir)? {
             files.push(origin.dir.join(file));
         }
+        for root in pool.sounds().roots() {
+            if !root.starts_with(&origin.dir) {
+                continue;
+            }
+            let mut assets = Vec::new();
+            files_under(root, &mut assets)?;
+            files.extend(assets);
+        }
         for path in files {
             let (prefix, base) = if origin.dir.as_path() == ws.dir() {
                 ("workspace", ws.dir())
@@ -192,7 +200,8 @@ pub fn packet(
                 if record.unit == *unit
                     || record.unit == Unit::Book
                     || (row.all_parts
-                        && crate::ledger::covers(std::slice::from_ref(unit), &record.unit)) =>
+                        && crate::ledger::covers(std::slice::from_ref(unit), &record.unit))
+                    || sound_take_unit(unit, step, &record.unit) =>
             {
                 Some(event.kind.clone())
             }
@@ -353,30 +362,60 @@ pub fn publish(
     let writes = decl(packet.step)
         .writes
         .context("a job's step writes a contract")?;
-    let accepted: Vec<&ArtifactRecord> = done
-        .events
-        .iter()
-        .filter_map(|kind| match kind {
-            LogKind::Artifact { record }
-                if record.status == Status::Accepted
-                    && record.unit == packet.unit
-                    && record.step == Some(packet.step) =>
-            {
-                Some(record)
+    let sound_step = packet.step == StepId::RenderSound;
+    let chapter = packet.unit.chapter();
+    let mut accepted: Vec<&ArtifactRecord> = Vec::new();
+    for kind in &done.events {
+        let LogKind::Artifact { record } = kind else {
+            continue;
+        };
+        if record.status != Status::Accepted || record.step != Some(packet.step) {
+            continue;
+        }
+        if sound_step {
+            let Unit::Take {
+                id:
+                    TakeId::Sound {
+                        chapter: at,
+                        cue: _,
+                    },
+            } = record.unit
+            else {
+                continue;
+            };
+            if Some(at) != chapter {
+                continue;
             }
-            _ => None,
-        })
-        .collect();
+            if record.contract != writes {
+                bail!(
+                    "render.sound published a {} instead of a SoundTake",
+                    record.contract
+                );
+            }
+            accepted.push(record);
+        } else if record.unit == packet.unit {
+            accepted.push(record);
+        }
+    }
     if accepted.iter().any(|record| record.key != packet.key) {
         bail!("the job published an artifact under another key");
     }
     let same = accepted.iter().any(|record| record.key == packet.key);
-    if same
-        && ws
+    let late = if sound_step {
+        match (same, chapter) {
+            (true, Some(chapter)) => {
+                let count = cue_count_of(ws, chapter)?;
+                crate::sounds::takes_current(ws, chapter, count, &packet.key)
+            }
+            _ => false,
+        }
+    } else {
+        same && ws
             .ledger()
             .latest(writes, &packet.unit, Some(packet.step))
             .is_some_and(|record| record.key == packet.key)
-    {
+    };
+    if late {
         return Ok(false);
     }
     for (entry, bytes) in blobs {
@@ -441,6 +480,20 @@ pub fn broke(packet: &Packet, why: impl fmt::Display) -> Done {
     failed(packet, failure)
 }
 
+/// Whether `at` is one of the chapter's sound take units for a render.sound packet.
+fn sound_take_unit(unit: &Unit, step: StepId, at: &Unit) -> bool {
+    let (
+        Unit::Chapter { id: chapter },
+        Unit::Take {
+            id: TakeId::Sound { chapter: at, .. },
+        },
+    ) = (*unit, *at)
+    else {
+        return false;
+    };
+    step == StepId::RenderSound && chapter == at
+}
+
 fn place(id: &str, root: &Path, home: &Path) -> Result<Option<PathBuf>> {
     let bad = || anyhow::anyhow!("{id:?} is not a place a job's file may go");
     if id.starts_with('/')
@@ -478,6 +531,16 @@ fn push_entry(entries: &mut Vec<Entry>, entry: Entry) {
         return;
     }
     entries.push(entry);
+}
+
+/// How many cues the chapter's current `SoundCues` holds.
+fn cue_count_of(ws: &Workspace, chapter: crate::ids::ChapterId) -> Result<usize> {
+    let record = ws
+        .ledger()
+        .current("SoundCues", &Unit::Chapter { id: chapter })
+        .context("render.sound needs a SoundCues")?;
+    let cues: crate::contracts::SoundCues = ws.store().get_json(&record.hash)?;
+    Ok(cues.cues.len())
 }
 
 fn add_blob(
@@ -523,6 +586,25 @@ fn add_blob(
                 size,
             },
         );
+    }
+    Ok(())
+}
+
+/// Every file under `dir`, sorted, for the pack assets a job carries.
+fn files_under(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+    };
+    let mut entries = entries.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if entry.file_type()?.is_dir() {
+            files_under(&entry.path(), out)?;
+        } else {
+            out.push(entry.path());
+        }
     }
     Ok(())
 }

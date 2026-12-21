@@ -9,6 +9,7 @@ pub enum KernelOp {
     Clean,
     Prepare,
     Assemble,
+    RenderSound,
 }
 
 /// What a step reads that no step wrote (spec §4): the `crawl` section of
@@ -208,7 +209,7 @@ static DIGEST_SOUND: Decl = Decl {
     writes: Some("SoundCues"),
     op: None,
     parts: false,
-    all_parts: false,
+    all_parts: true,
     writes_parts: false,
     part_job: false,
     version: 1,
@@ -216,7 +217,7 @@ static DIGEST_SOUND: Decl = Decl {
 
 static DIGEST_ASSEMBLE: Decl = Decl {
     step: StepId::DigestAssemble,
-    reads: &["PreparedPart", "StagedPart"],
+    reads: &["PreparedPart", "StagedPart", "SoundCues"],
     one_of: &[],
     live: Live::Nothing,
     writes: Some("Script"),
@@ -225,7 +226,7 @@ static DIGEST_ASSEMBLE: Decl = Decl {
     all_parts: true,
     writes_parts: false,
     part_job: false,
-    version: 1,
+    version: 2,
 };
 
 static RENDER_CAST: Decl = Decl {
@@ -276,7 +277,7 @@ static RENDER_SOUND: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("SoundTake"),
-    op: None,
+    op: Some(KernelOp::RenderSound),
     parts: false,
     all_parts: false,
     writes_parts: false,

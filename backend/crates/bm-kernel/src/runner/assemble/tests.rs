@@ -1,5 +1,5 @@
 use super::*;
-use crate::contracts::{Dropped, Event, EventType, Line, SourceText, Token};
+use crate::contracts::{Dropped, Event, EventType, Line, SoundCues, SourceText, Token, Warning};
 use crate::failure::FailureKind;
 use crate::ids::{EntityId, EventId, PartId, Unit};
 use crate::ledger::{LogKind, Status};
@@ -66,6 +66,15 @@ fn seed_pair(rig: &Rig, prepared: &PreparedPart, staged: &StagedPart) {
     let at = Unit::Part { id: prepared.id };
     ws.seed(StepId::DigestPrepare, &at, prepared).unwrap();
     ws.seed(StepId::DigestStaging, &at, staged).unwrap();
+    ws.seed(
+        StepId::DigestSound,
+        &unit(prepared.id.chapter),
+        &SoundCues {
+            chapter: prepared.id.chapter,
+            cues: Vec::new(),
+        },
+    )
+    .unwrap();
 }
 
 #[test]
@@ -218,6 +227,17 @@ fn assemble_keeps_part_order_text_and_dropped_events() {
     let kp2 = ws.seed(StepId::DigestPrepare, &u2, &prepared2).unwrap().key;
     let ks1 = ws.seed(StepId::DigestStaging, &u1, &staged1).unwrap().key;
     let ks2 = ws.seed(StepId::DigestStaging, &u2, &staged2).unwrap().key;
+    let kc = ws
+        .seed(
+            StepId::DigestSound,
+            &unit(chapter),
+            &SoundCues {
+                chapter,
+                cues: Vec::new(),
+            },
+        )
+        .unwrap()
+        .key;
     drop(ws);
     let (mut ws, pool) = rig.open();
     let outcome = Runner::new(&mut ws, &pool)
@@ -284,7 +304,7 @@ fn assemble_keeps_part_order_text_and_dropped_events() {
         Laying::Ready(laid) => laid,
         _ => panic!("assemble is ready"),
     };
-    assert_eq!(laid.inputs, [kp1, kp2, ks1, ks2]);
+    assert_eq!(laid.inputs, [kp1, kp2, ks1, ks2, kc]);
     let key = laid.key;
     drop(ws);
     let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
@@ -316,12 +336,12 @@ fn assemble_keeps_part_order_text_and_dropped_events() {
         "StagedPart": [staged2],
     });
     assert_eq!(
-        assemble(chapter, &mismatched).unwrap_err(),
+        assemble(chapter, &mismatched, &[]).unwrap_err(),
         "the staged parts do not match the chapter's parts"
     );
 }
 
-fn refused(rig: &Rig, chapter: ChapterId) {
+fn refused(rig: &Rig, chapter: ChapterId, why: &str) {
     let (mut ws, pool) = rig.open();
     let outcome = Runner::new(&mut ws, &pool)
         .unwrap()
@@ -334,6 +354,7 @@ fn refused(rig: &Rig, chapter: ChapterId) {
     assert_eq!(failure.kind, FailureKind::Permanent);
     assert_eq!(failure.code, "budget_spent");
     assert!(failure.why.contains("contract.Script"), "{}", failure.why);
+    assert!(failure.why.contains(why), "{}", failure.why);
     let (ws, _) = rig.open();
     assert!(ws
         .get::<Script>(&unit(chapter), Some(StepId::DigestAssemble))
@@ -390,7 +411,7 @@ fn assemble_refuses_a_script_that_breaks_cover_or_speaker_shape() {
         dropped: Vec::new(),
     };
     seed_pair(&rig, &prepared, &missing);
-    refused(&rig, chapter);
+    refused(&rig, chapter, "appears 0 times");
 
     let rig = Rig::new();
     let chapter = rig.chapter("https://e.com/1", "One", "Hi.");
@@ -416,7 +437,120 @@ fn assemble_refuses_a_script_that_breaks_cover_or_speaker_shape() {
         dropped: Vec::new(),
     };
     seed_pair(&rig, &prepared, &wrong);
-    refused(&rig, chapter);
+    refused(&rig, chapter, "anonymous speaker of chapter");
+}
+
+#[test]
+fn assemble_refuses_a_script_with_a_bad_token_span() {
+    for (why, tokens) in [
+        (
+            "has a token span out of range",
+            vec![Token {
+                class: "sfx".to_owned(),
+                phrase: "door".to_owned(),
+                start: 16,
+                end: 20,
+                reason: "a door sounds".to_owned(),
+            }],
+        ),
+        (
+            "is not at 5..9",
+            vec![Token {
+                class: "sfx".to_owned(),
+                phrase: "door".to_owned(),
+                start: 5,
+                end: 9,
+                reason: "a door sounds".to_owned(),
+            }],
+        ),
+        (
+            "overlapping tokens",
+            vec![
+                Token {
+                    class: "sfx".to_owned(),
+                    phrase: "door".to_owned(),
+                    start: 4,
+                    end: 8,
+                    reason: "a door sounds".to_owned(),
+                },
+                Token {
+                    class: "sfx".to_owned(),
+                    phrase: "or o".to_owned(),
+                    start: 6,
+                    end: 10,
+                    reason: "overlapping".to_owned(),
+                },
+            ],
+        ),
+    ] {
+        let rig = Rig::new();
+        let chapter = rig.chapter("https://e.com/1", "One", "The door opens.");
+        let p1 = part(chapter, 1);
+        let e = |n: u32| event(chapter, n);
+        let prepared = PreparedPart {
+            id: p1,
+            start: 0,
+            end: 15,
+            events: vec![event_of(
+                chapter,
+                1,
+                EventType::Narration,
+                "The door opens.",
+            )],
+        };
+        let mut marked = line(e(1), vec![e(1)], Speaker::Narrator, "The door opens.");
+        marked.tokens = tokens;
+        let staged = StagedPart {
+            part: p1,
+            lines: vec![marked],
+            dropped: Vec::new(),
+        };
+        seed_pair(&rig, &prepared, &staged);
+        refused(&rig, chapter, why);
+    }
+}
+
+#[test]
+fn assemble_refuses_anonymous_numbers_out_of_first_appearance_order() {
+    for numbers in [vec![2], vec![1, 3]] {
+        let rig = Rig::new();
+        let chapter = rig.chapter("https://e.com/1", "One", "One.Two.");
+        let p1 = part(chapter, 1);
+        let texts = ["One.", "Two."];
+        let events = (0..numbers.len())
+            .map(|at| event_of(chapter, at as u32 + 1, EventType::Dialogue, texts[at]))
+            .collect();
+        let prepared = PreparedPart {
+            id: p1,
+            start: 0,
+            end: 8,
+            events,
+        };
+        let lines = numbers
+            .iter()
+            .enumerate()
+            .map(|(at, n)| {
+                let event = event(chapter, at as u32 + 1);
+                line(
+                    event,
+                    vec![event],
+                    Speaker::Anonymous { chapter, n: *n },
+                    texts[at],
+                )
+            })
+            .collect();
+        let staged = StagedPart {
+            part: p1,
+            lines,
+            dropped: Vec::new(),
+        };
+        seed_pair(&rig, &prepared, &staged);
+        refused(
+            &rig,
+            chapter,
+            "anonymous numbers are not in first-appearance order",
+        );
+    }
 }
 
 fn message_of(request: &Value) -> (String, String) {
@@ -532,6 +666,8 @@ fn the_whole_digest_runs_from_source_text_to_a_script_with_anonymous_speakers() 
             attribution_answer(&user).to_string()
         } else if system.contains("Group consecutive events into lines by speaker") {
             staging_answer(&user).to_string()
+        } else if system.contains("sound cues") {
+            json!({ "cues": [] }).to_string()
         } else {
             json!({}).to_string()
         };
@@ -568,8 +704,8 @@ fn the_whole_digest_runs_from_source_text_to_a_script_with_anonymous_speakers() 
     let report = schedule::go(&mut ws, &pool, &plan).unwrap();
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     assert_eq!(report.stopped, None);
-    assert_eq!(report.ran, 6);
-    assert_eq!(server.hits(), 4);
+    assert_eq!(report.ran, 7);
+    assert_eq!(server.hits(), 5);
     let prepared: PreparedPart = ws
         .get(
             &Unit::Part {
@@ -644,4 +780,47 @@ fn the_whole_digest_runs_from_source_text_to_a_script_with_anonymous_speakers() 
     assert!(again.failed.is_empty(), "{:?}", again.failed);
     assert_eq!(server.hits(), hits);
     assert_eq!(ws.ledger().events().len(), before);
+}
+
+#[test]
+fn assemble_reads_warning_text_falling_back_to_why_then_json() {
+    let chapter = ChapterId::from_url("https://e.com/1");
+    let p1 = part(chapter, 1);
+    let e = |n: u32| event(chapter, n);
+    let prepared = PreparedPart {
+        id: p1,
+        start: 0,
+        end: 4,
+        events: vec![event_of(chapter, 1, EventType::Narration, "One.")],
+    };
+    let staged = StagedPart {
+        part: p1,
+        lines: vec![line(e(1), vec![e(1)], Speaker::Narrator, "One.")],
+        dropped: Vec::new(),
+    };
+    let input = json!({ "PreparedPart": [prepared], "StagedPart": [staged] });
+    let warnings = [
+        json!({ "code": "a", "text": "said" }),
+        json!({ "code": "b", "why": "because" }),
+        json!({ "code": "c", "n": 1 }),
+    ];
+    let script: Script =
+        serde_json::from_value(assemble(chapter, &input, &warnings).unwrap()).unwrap();
+    assert_eq!(
+        script.warnings,
+        [
+            Warning {
+                code: "a".to_owned(),
+                text: "said".to_owned(),
+            },
+            Warning {
+                code: "b".to_owned(),
+                text: "because".to_owned(),
+            },
+            Warning {
+                code: "c".to_owned(),
+                text: "{\"code\":\"c\",\"n\":1}".to_owned(),
+            },
+        ]
+    );
 }

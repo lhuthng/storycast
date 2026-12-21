@@ -8,5 +8,6 @@ return {
     "functions/bible.lua",
     "functions/attribution.lua",
     "functions/staging.lua",
+    "functions/sound.lua",
   },
 }

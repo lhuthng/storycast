@@ -27,6 +27,7 @@ mod provider;
 mod runner;
 mod secrets;
 mod settings;
+mod sounds;
 mod steps;
 mod store;
 #[cfg(test)]

@@ -542,7 +542,7 @@ fn settled(
                     break;
                 }
                 let targeted = job.unit == target && job.step == to;
-                if jump_covers(&target, &job.unit)
+                if crate::ledger::covers(std::slice::from_ref(&target), &job.unit)
                     && at_or_after(job.step, to)
                     && (!run.track[at].excluded || targeted)
                 {
@@ -627,15 +627,6 @@ fn relayout(
     run.chapters[owner].open = true;
     run.chapters[owner].next = (new_len > 0).then_some(start);
     Ok(start)
-}
-
-fn jump_covers(target: &Unit, unit: &Unit) -> bool {
-    match target {
-        Unit::Chapter { id } => {
-            unit == target || matches!(unit, Unit::Part { id: part } if part.chapter == *id)
-        }
-        _ => unit == target,
-    }
 }
 
 #[cfg(test)]

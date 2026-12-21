@@ -12,6 +12,7 @@ use crate::keys::{Hash32, Key};
 use crate::lua::Vm;
 use crate::origins::{Origin, OriginKind};
 use crate::provider::Provider;
+use crate::sounds::SoundPools;
 use crate::steps::{Hook, StepId};
 
 mod load;
@@ -173,6 +174,8 @@ pub struct Pool {
     profiles: Vec<String>,
     normalize: Option<(usize, mlua::Function)>,
     vocab_key: Option<Key>,
+    /// The bound packs' sound pools and clip folders.
+    sounds: SoundPools,
 }
 
 impl fmt::Debug for Pool {

@@ -1,13 +1,15 @@
 //! The locked checks on accepted artifacts that this slice adds (spec §6).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
 use crate::bible::{active_name, Bible};
-use crate::contracts::{Attribution, Event, EventType, Line, PreparedPart, Script, StagedPart};
+use crate::contracts::{
+    Attribution, Cue, Event, EventType, Line, PreparedPart, Script, SoundCues, StagedPart,
+};
 use crate::functions::Pool;
-use crate::ids::{EventId, Speaker, Unit};
+use crate::ids::{EventId, LineId, Speaker, Unit};
 use crate::steps::StepId;
 use crate::workspace::Workspace;
 
@@ -23,7 +25,8 @@ pub(crate) fn check(
     match step {
         StepId::DigestAttribution => check_attribution(ws, unit, value, pool),
         StepId::DigestStaging => check_staged(ws, unit, value, pool),
-        StepId::DigestAssemble => check_script(unit, value, input),
+        StepId::DigestSound => check_sound_cues(unit, value, pool, input),
+        StepId::DigestAssemble => check_script(unit, value, input, pool),
         _ => Ok(()),
     }
 }
@@ -369,7 +372,38 @@ fn check_tokens(line: &Line) -> Result<(), String> {
     Ok(())
 }
 
-fn check_script(unit: &Unit, value: &Value, input: &Value) -> Result<(), String> {
+fn check_cues(pool: &Pool, cues: &[Cue], lines: &BTreeSet<LineId>) -> Result<(), String> {
+    for (at, cue) in cues.iter().enumerate() {
+        if let Some(why) = pool.sounds().cue_problem(cue, Some(lines)) {
+            return Err(format!("cue {} {why}", at + 1));
+        }
+    }
+    Ok(())
+}
+
+fn check_sound_cues(unit: &Unit, value: &Value, pool: &Pool, input: &Value) -> Result<(), String> {
+    let Unit::Chapter { id: chapter } = *unit else {
+        return Err("SoundCues runs on a chapter".to_owned());
+    };
+    let cues: SoundCues =
+        serde_json::from_value(value.clone()).map_err(|e| format!("not a SoundCues: {e}"))?;
+    if cues.chapter != chapter {
+        return Err(format!(
+            "SoundCues names chapter {}, not {chapter}",
+            cues.chapter
+        ));
+    }
+    let parts: Vec<StagedPart> =
+        serde_json::from_value(input.get("StagedPart").cloned().unwrap_or(Value::Null))
+            .map_err(|e| format!("not a list of StagedPart: {e}"))?;
+    let lines: BTreeSet<LineId> = parts
+        .iter()
+        .flat_map(|part| part.lines.iter().map(|line| line.id))
+        .collect();
+    check_cues(pool, &cues.cues, &lines)
+}
+
+fn check_script(unit: &Unit, value: &Value, input: &Value, pool: &Pool) -> Result<(), String> {
     let Unit::Chapter { id: chapter } = *unit else {
         return Err("Script runs on a chapter".to_owned());
     };
@@ -493,5 +527,7 @@ fn check_script(unit: &Unit, value: &Value, input: &Value) -> Result<(), String>
             return Err(format!("event {event} appears {count} times, not once"));
         }
     }
+    let lines: BTreeSet<LineId> = script.lines.iter().map(|line| line.id).collect();
+    check_cues(pool, &script.cues, &lines)?;
     Ok(())
 }

@@ -360,6 +360,25 @@ impl Rig {
         );
     }
 
+    /// Ships a pack origin with `assets = "assets/"`, its files written
+    /// relative to the pack folder (`assets/sounds.lua`, `assets/files/<hash>`).
+    pub(crate) fn pack(&self, name: &str, files: &[(&str, &str)]) {
+        let dir = self.root.path().join("origins").join("packs").join(name);
+        std::fs::create_dir_all(dir.join("functions")).unwrap();
+        std::fs::write(
+            dir.join("manifest.lua"),
+            format!(
+                "return {{ name = {name:?}, version = \"1.0.0\", assets = \"assets/\", functions = {{}} }}\n"
+            ),
+        )
+        .unwrap();
+        for (path, source) in files {
+            let at = dir.join(path);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, source).unwrap();
+        }
+    }
+
     /// Ships an adapter origin for `language` with its vocabulary file.
     pub(crate) fn adapter_vocab(&self, language: &str, lua: &str) {
         let dir = self

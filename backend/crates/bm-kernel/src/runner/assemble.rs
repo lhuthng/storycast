@@ -4,11 +4,28 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::contracts::{PreparedPart, Script, StagedPart};
+use crate::contracts::{PreparedPart, Script, SoundCues, StagedPart, Warning};
 use crate::ids::{ChapterId, Speaker};
 
-/// Numbers a chapter's anonymous speakers in text order and joins its parts.
-pub fn assemble(chapter: ChapterId, input: &Value) -> Result<Value, String> {
+/// A warning record from the ledger as the Script shows it.
+fn warning_of(value: &Value) -> Warning {
+    let code = value
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("warning")
+        .to_owned();
+    let text = value
+        .get("text")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("why").and_then(Value::as_str))
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string());
+    Warning { code, text }
+}
+
+/// Numbers a chapter's anonymous speakers in text order, joins its parts, and
+/// carries the sound cues and warnings the chapter steps recorded.
+pub fn assemble(chapter: ChapterId, input: &Value, warnings: &[Value]) -> Result<Value, String> {
     let prepared: Vec<PreparedPart> =
         serde_json::from_value(input.get("PreparedPart").cloned().unwrap_or(Value::Null))
             .map_err(|e| format!("not a list of PreparedPart: {e}"))?;
@@ -42,12 +59,26 @@ pub fn assemble(chapter: ChapterId, input: &Value) -> Result<Value, String> {
         }
         dropped.extend(part.dropped.iter().cloned());
     }
+    let cues = match input.get("SoundCues") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => {
+            let cues: SoundCues = serde_json::from_value(value.clone())
+                .map_err(|e| format!("not a SoundCues: {e}"))?;
+            if cues.chapter != chapter {
+                return Err(format!(
+                    "SoundCues names chapter {}, not {chapter}",
+                    cues.chapter
+                ));
+            }
+            cues.cues
+        }
+    };
     let script = Script {
         chapter,
         lines,
-        cues: Vec::new(),
+        cues,
         dropped,
-        warnings: Vec::new(),
+        warnings: warnings.iter().map(warning_of).collect(),
     };
     serde_json::to_value(script).map_err(|e| e.to_string())
 }

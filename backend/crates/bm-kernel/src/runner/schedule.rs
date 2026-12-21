@@ -520,6 +520,42 @@ pub(crate) fn job(
     let key = laid.key;
     let writes = row.writes.expect("a step that lays writes a contract");
     job.key = Some(key);
+    if step == StepId::RenderSound {
+        let Unit::Chapter { id: chapter } = *unit else {
+            bail!("{step} runs on a chapter")
+        };
+        let count = super::sound::cue_count(&laid.input)?;
+        let records: Vec<_> = (1..=count)
+            .map(|cue| {
+                ws.ledger().latest(
+                    writes,
+                    &crate::sounds::take_unit(chapter, cue as u32),
+                    Some(step),
+                )
+            })
+            .collect();
+        job.attempts = records
+            .iter()
+            .filter_map(|record| *record)
+            .map(|record| record.attempt)
+            .max()
+            .unwrap_or(0);
+        if count == 0
+            || records
+                .iter()
+                .all(|record| record.is_some_and(|record| record.key == key))
+        {
+            job.state = State::Current;
+        } else if let Some(failure) = ws.ledger().failed(unit, step, &key) {
+            job.state = State::Failed;
+            job.failure = Some(failure.to_string());
+        } else if records.iter().any(|record| record.is_some()) {
+            job.state = State::Stale;
+        } else {
+            job.state = State::Missing;
+        }
+        return Ok(job);
+    }
     if row.writes_parts {
         let Unit::Chapter { id: chapter } = *unit else {
             bail!("{step} runs on a chapter")
