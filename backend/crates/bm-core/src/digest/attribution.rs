@@ -365,8 +365,9 @@ no narration or system ids, no invented ids, no dropped line.
 - Every `thought_events` id is an inner thought — an unquoted passage in the
   thinker's own voice — so it maps to the character **thinking** it, using the
   same `speakers` map: never Narrator, never the addressee. The thinker is the
-  character whose head the scene is in: the `I` of a first-person passage, or
-  the nearby character whose thought or reaction a third-person passage reports
+  viewpoint character, the character whose head the scene is in: the `I` of a
+  first-person passage, or the nearby character whose thought or reaction a
+  third-person passage reports
   — the `you` of `You know no one is going to come visit you` mused over a
   consort is hers, not a stranger's. If no cast member thinks it, give it
   `Anonymous`. An unquoted dash-led paragraph (`-Where is this? ...`) is inner
@@ -466,27 +467,27 @@ no narration or system ids, no invented ids, no dropped line.
   `decided_by` will not point at it. The context objects beside each quote are
   evidence for that id; they are never themselves speaker-map entries.
 - **A name inside the quote is evidence when the quote claims it in the first
-  person, and no evidence otherwise.** `chí bảo của Huyền Vũ tông ta` — "my sect
-  Huyền Vũ" — is the speaker saying whose house they belong to, so the speaker is
-  `Huyền Vũ lão tổ`, and that is stronger than any name in the narration around
-  it. The same goes for `đệ tử của ta`, `Chấn Thiên Thạch của ta`, `sư phụ ta`.
-  What is *not* evidence is a name the quote merely addresses or mentions in the
-  second person: `"Dịch sư phụ."` or `"Sư tôn, chính là nơi này."` names the
-  LISTENER, so never the speaker. `Đồ nhi`, `đệ tử`, `sư tôn` and similar forms
-  are scenario-dependent, so they are never a reason on their own and belong in
-  no `mentions` entry.
+  person, and no evidence otherwise.** `the heirloom of Ren land, my house` —
+  "my house Ren" — is the speaker saying whose house they belong to, so the
+  speaker is `Kaito Ren`, and that is stronger than any name in the narration
+  around it. The same goes for `my guild`, `my brother`, `my master`. What is
+  *not* evidence is a name the quote merely addresses or mentions in the second
+  person: `\"Master.\"` or `\"Your Highness, this is the place.\"` names the
+  LISTENER, so never the speaker. `Master`, `Young Master`, `Elder`, `Lady`,
+  `Princess` and similar forms are scenario-dependent, so they are never a
+  reason on their own and belong in no `mentions` entry.
 - Worked example, one chapter's own words, `decided_by` deciding it:
   ```
-  e0009 narration  "… Ninh Huyền Vũ … nhìn chằm chằm Yêu Linh Nhi từng chữ từng câu hỏi:"
-  e0010 dialogue   "Ngươi nói Chấn Thiên Thạch của ta, chí bảo của Huyền Vũ tông ta, bị hắn lấy ra lấp bậc thang ư?"
-  e0011 narration  "Nhìn vẻ nổi giận của sư tôn mình, Yêu Linh Nhi … nàng đành kiên trì gật đầu nói:"
+  e0009 narration  \"… Kaito Ren … stared at Elara and asked, word by word:\"
+  e0010 dialogue   \"You say the seal of House Ren is mine, the heirloom of Ren land, and he took it to pave the stairs?\"
+  e0011 narration  \"Seeing her master's anger, Elara … she could only nod and say:\"
   ```
-  `e0010.decided_by` is `"previous_context"`, so e0009 tags it and the answer is
-  `Huyền Vũ lão tổ` — even though e0009's last name before the verb is Yêu Linh
-  Nhi, and even though e0011 opens by naming Yêu Linh Nhi. e0011 ends in `nói:`
-  and tags e0012, not e0010. The quote's own `Huyền Vũ tông ta` agrees. Answering
-  `Yêu Linh Nhi` here is wrong twice over: it takes the next line's tag, and it
-  reads the addressee as the speaker.
+  `e0010.decided_by` is `\"previous_context\"`, so e0009 tags it and the answer is
+  `Kaito Ren` — even though e0009's last name before the verb is Elara, and even
+  though e0011 opens by naming Elara. e0011 ends in `say:` and tags e0012, not
+  e0010. The quote's own `seal of House Ren` agrees. Answering `Elara` here is
+  wrong twice over: it takes the next line's tag, and it reads the addressee as
+  the speaker.
 - Quoted game-system notifications are dialogue for the character who reads or
   says them. Unquoted status readouts are prepared as `system_events` and spoken
   by the reserved `System` speaker; code assigns that speaker, so never answer
@@ -501,7 +502,9 @@ no narration or system ids, no invented ids, no dropped line.
   use. When a character's `proper_aliases` list holds the form you can see in the
   prose (`Ninh Huyền Vũ` under `Huyền Vũ lão tổ`, `Lạc Ly` under `Doãn Lạc Ly`,
   `Sở Cuồng sư` under `Sở Cuồng`), answer with the canonical `name` and put the
-  surface form in `mentions`. A description in that list is not a name: do not
+  surface form in `mentions`. The bible's `name` is canonical even when the
+  chapter spells it differently: when the prose says `Kaito Ren` and INPUT 1
+  has `Kaito`, answer `Kaito`, never the chapter's spelling. A description in that list is not a name: do not
   use it to name a figure the chapter only describes. An alias where a canonical
   name belongs is refused, which costs the whole round: a rejected answer is
   re-asked from scratch, so copying the chapter's spelling is slower than

@@ -123,3 +123,11 @@ session-*.md
 /renders/*.anim.jsonl
 /renders/*.fcproj
 /renders/*.script.jsonl
+
+# The shared script/audio/engine/voice library lives outside the repo.
+# Only the shipped core and storya script packages are tracked here.
+/library/*
+!/library/scripts
+/library/scripts/*
+!/library/scripts/core
+!/library/scripts/storya

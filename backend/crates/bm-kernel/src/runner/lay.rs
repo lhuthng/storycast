@@ -8,20 +8,20 @@ use serde_json::{json, Map, Value};
 
 use crate::bible::{self, Bible};
 use crate::book::{Book, Node, NodeId};
+use crate::chain::Chain;
 use crate::contracts::version;
-use crate::decl::{decl, KernelOp, Live};
-use crate::functions::{Function, Pool};
+use crate::decl::{decl, Live};
 use crate::ids::{ChapterId, Unit};
 use crate::keys::{artifact_key, sha256, Hash32, Key, KeyBuilder};
 use crate::parts;
+use crate::script::Script;
 use crate::steps::{kind, Kind, StepId};
 use crate::workspace::Workspace;
 
-/// The step's action: a kernel op, the program a function ships, or one call
-/// to the provider, part by part.
+/// The step's action: the program a function ships, or one call to the
+/// provider, part by part.
 pub(crate) enum Act {
-    Op(KernelOp),
-    Program(Rc<Function>),
+    Program(Rc<Script>),
     Model,
     Driver,
 }
@@ -60,7 +60,7 @@ pub(crate) enum Laying {
 
 /// Lays `step` on `unit`: whether it can run here, whether what it reads is
 /// there, and the key it writes under.
-pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Result<Laying> {
+pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Result<Laying> {
     let row = decl(step);
     let Some(writes) = row.writes else {
         return Ok(Laying::Unavailable);
@@ -72,21 +72,22 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
     if matches!(
         step,
         StepId::RenderCast | StepId::RenderLines | StepId::RenderSpeak
-    ) && pool.engine().is_none()
+    ) && chain.engine().is_none()
     {
         return Ok(Laying::Unavailable);
     }
-    let act = match row.op {
-        Some(op) => Act::Op(op),
-        None if kind(step) == Kind::Model => match pool.provider() {
+    let act = if kind(step) == Kind::Model {
+        match chain.provider() {
             Some(_) => Act::Model,
             None => return Ok(Laying::Unavailable),
-        },
-        None if kind(step) == Kind::Driver => Act::Driver,
-        None => match pool.program(step) {
+        }
+    } else if kind(step) == Kind::Driver {
+        Act::Driver
+    } else {
+        match chain.program(step) {
             Some(function) => Act::Program(function.clone()),
             None => return Ok(Laying::Unavailable),
-        },
+        }
     };
     if row.take_job {
         let Unit::Take { id } = *unit else {
@@ -131,7 +132,7 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
         if row.reads.is_empty() {
             bail!("{step} reads no part contract")
         }
-        let current = parts::current_parts(ws, pool, chapter);
+        let current = parts::current_parts(ws, chain, chapter);
         let Some(ids) = current.all() else {
             return Ok(Laying::Waiting);
         };
@@ -202,7 +203,7 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
         let book: Book = ws.tree()?;
         let snapshot = bible::current(ws)?.as_of(&book, Some(part.chapter));
         let mentioned =
-            bible::mentions(ws, pool, part.chapter, &snapshot).map_err(anyhow::Error::msg)?;
+            bible::mentions(ws, chain, part.chapter, &snapshot).map_err(anyhow::Error::msg)?;
         let ids = mentioned
             .iter()
             .find(|entry| entry.part == part)
@@ -216,7 +217,7 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
         fields.insert("Bible".to_owned(), slice.clone());
         artifacts.insert("Bible".to_owned(), slice.clone());
         keys.push(Key::from(sha256(&serde_json::to_vec(&slice)?)));
-        if let Some(vocab) = pool.vocab_key() {
+        if let Some(vocab) = chain.vocab_key() {
             keys.push(vocab);
         }
     }
@@ -266,12 +267,12 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
             "progress_chapters": window,
         });
         keys.push(Key::from(sha256(&serde_json::to_vec(&canonical)?)));
-        if let Some(vocab) = pool.vocab_key() {
+        if let Some(vocab) = chain.vocab_key() {
             keys.push(vocab);
         }
     }
     if step == StepId::DigestSound {
-        keys.push(pool.sound_key());
+        keys.push(chain.sound_key());
     }
     if step == StepId::RenderSound {
         let sound = ws
@@ -280,7 +281,7 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
             .cloned()
             .unwrap_or_else(|| json!({}));
         keys.push(Key::from(sha256(&serde_json::to_vec(&sound)?)));
-        keys.push(pool.sound_key());
+        keys.push(chain.sound_key());
     }
     if step == StepId::RenderCast {
         let Unit::Book = *unit else {
@@ -312,7 +313,7 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
             fields.insert(name.to_owned(), value.clone());
             artifacts.insert(name.to_owned(), value);
         }
-        keys.push(pool.engine_key().expect("an engine is bound"));
+        keys.push(chain.engine_key().expect("an engine is bound"));
     }
     if step == StepId::RenderLines {
         let Unit::Chapter { id } = *unit else {
@@ -329,7 +330,7 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
         fields.insert("title".to_owned(), json!(title));
         artifacts.insert("title".to_owned(), json!(title));
         keys.push(Key::from(sha256(title.as_bytes())));
-        keys.push(pool.engine_key().expect("an engine is bound"));
+        keys.push(chain.engine_key().expect("an engine is bound"));
         let takes = ws
             .settings()
             .get("takes")
@@ -338,7 +339,7 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
         keys.push(Key::from(sha256(&serde_json::to_vec(&takes)?)));
     }
     if step == StepId::RenderSpeak {
-        keys.push(pool.engine_key().expect("an engine is bound"));
+        keys.push(chain.engine_key().expect("an engine is bound"));
     }
     if row.live != Live::Nothing {
         // The settings are what the step runs on, so they are an input.
@@ -383,13 +384,11 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
         keys.push(Key::from(sha256(&serde_json::to_vec(&raw_mix)?)));
         let rel = crate::mix::output_rel_path(ws, chapter).map_err(anyhow::Error::msg)?;
         keys.push(Key::from(sha256(rel.as_bytes())));
-        let mix = crate::mix::MixSettings::from_settings(ws.settings()).to_json();
         let takes = Value::Array(collected.takes.clone());
         let sound_takes = Value::Array(collected.sound_takes.clone());
         fields.insert("Script".to_owned(), collected.script.clone());
         fields.insert("Takes".to_owned(), takes.clone());
         fields.insert("SoundTakes".to_owned(), sound_takes.clone());
-        fields.insert("mix".to_owned(), mix);
         fields.insert("output".to_owned(), json!(rel));
         artifacts.insert("Script".to_owned(), collected.script);
         artifacts.insert("Takes".to_owned(), takes);
@@ -439,10 +438,10 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
         None
     };
     let part_count = if row.writes_parts {
-        let provider = pool.provider();
+        let provider = chain.provider();
         let spec = provider.map(|p| p.spec(step)).unwrap_or_default();
         let fixed = if kind(step) == Kind::Model {
-            super::model::fixed_chars(pool, step, provider)
+            super::model::fixed_chars(chain, step, provider)
         } else {
             0
         };
@@ -451,7 +450,7 @@ pub(crate) fn lay(ws: &Workspace, pool: &Pool, unit: &Unit, step: StepId) -> Res
     } else {
         None
     };
-    let implementation = pool.implementation(step, row.version);
+    let implementation = chain.implementation(step, row.version);
     if let Some(feedback) = ws.ledger().jump_feedback(unit, step) {
         keys.push(Key::from(sha256(feedback.as_bytes())));
     }

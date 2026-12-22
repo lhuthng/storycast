@@ -19,7 +19,7 @@ fn a_clean_step_lays_on_one_contract() {
     );
     assert_eq!(laid.input["title"], "One");
     assert_eq!(laid.artifacts["CrawlResult"]["title"], "One");
-    assert!(matches!(laid.act, Act::Op(KernelOp::Clean)));
+    assert!(matches!(laid.act, Act::Program(_)));
     let job = crate::runner::schedule::job(&ws, &pool, &unit(id), 1, StepId::CrawlClean).unwrap();
     assert_eq!(laid.key, job.key.unwrap());
 }

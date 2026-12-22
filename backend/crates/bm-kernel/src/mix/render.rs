@@ -1,7 +1,9 @@
+use super::plan::MixPlan;
 use super::*;
 
-use super::graph::{cue_slice_graph, mix_graph, music_gain_filter};
-use super::timeline::{cue_sheet, plan, Plan};
+use crate::chain::Chain;
+use crate::contracts::CueKind;
+use crate::keys::Hash32;
 
 pub(crate) struct MixOutput {
     pub audio: ChapterAudio,
@@ -40,19 +42,19 @@ fn run(bin: &str, args: &[String], code: &'static str) -> Result<Vec<u8>, MixErr
     Ok(out.stdout)
 }
 
-fn blob_path(ws: &Workspace, audio: &BlobRef) -> Result<PathBuf, MixError> {
-    let path = ws.store().path(BlobKind::Audio, &audio.hash);
+fn blob_path(ws: &Workspace, hash: &Hash32) -> Result<PathBuf, MixError> {
+    let path = ws.store().path(BlobKind::Audio, hash);
     if !path.is_file() {
         return Err(MixError::failed(
             "bad_input",
-            format!("take audio {} is not in the store", audio.hash),
+            format!("take audio {hash} is not in the store"),
         ));
     }
     Ok(path)
 }
 
-fn place(slices: &[Slice], out: &Path, total: f64) -> Result<(), MixError> {
-    if slices.is_empty() {
+fn place(inputs: &[PathBuf], filter: &str, out: &Path, total: f64) -> Result<(), MixError> {
+    if inputs.is_empty() {
         let args = vec![
             "-y".into(),
             "-v".into(),
@@ -70,40 +72,12 @@ fn place(slices: &[Slice], out: &Path, total: f64) -> Result<(), MixError> {
         return run("ffmpeg", &args, "mix_failed").map(|_| ());
     }
     let mut args: Vec<String> = vec!["-y".into(), "-v".into(), "error".into()];
-    let mut chains: Vec<String> = Vec::new();
-    for (n, slice) in slices.iter().enumerate() {
+    for path in inputs {
         args.push("-i".into());
-        args.push(s(slice.path.display()));
-        let fi = slice.fade_in.clamp(0.0, slice.dur / 2.0);
-        let fo = slice.fade_out.clamp(0.0, slice.dur / 2.0);
-        let mut chain: Vec<String> = Vec::new();
-        if fi > 0.0 {
-            chain.push(format!("afade=t=in:st=0:d={fi:.3}"));
-        }
-        if fo > 0.0 {
-            chain.push(format!(
-                "afade=t=out:st={:.3}:d={fo:.3}",
-                (slice.dur - fo).max(0.0)
-            ));
-        }
-        let ms = (slice.start.max(0.0) * 1000.0).round() as i64;
-        chain.push(format!("adelay={ms}|{ms}"));
-        chains.push(format!("[{n}:a]{}[s{n}]", chain.join(",")));
-    }
-    let mut filters = chains.join(";");
-    if slices.len() == 1 {
-        filters.push_str(&format!(
-            ";[s0]apad=whole_dur={total:.3},atrim=end={total:.3},aformat=sample_rates=48000:channel_layouts=mono[out]"
-        ));
-    } else {
-        let labels: String = (0..slices.len()).map(|n| format!("[s{n}]")).collect();
-        filters.push_str(&format!(
-            ";{labels}amix=inputs={}:normalize=0,apad=whole_dur={total:.3},atrim=end={total:.3},aformat=sample_rates=48000:channel_layouts=mono[out]",
-            slices.len()
-        ));
+        args.push(s(path.display()));
     }
     args.push("-filter_complex".into());
-    args.push(filters);
+    args.push(filter.to_owned());
     args.push("-map".into());
     args.push("[out]".into());
     args.push("-ar".into());
@@ -148,53 +122,18 @@ fn probe_decode(path: &Path) -> Result<f64, MixError> {
         })
 }
 
-fn plan_from_input(input: &Value) -> Result<(Plan, MixSettings), MixError> {
-    let script_json = input
-        .get("Script")
-        .cloned()
-        .ok_or_else(|| MixError::failed("bad_input", "merge.mix has no Script"))?;
-    let script: Script = serde_json::from_value(script_json)
-        .map_err(|e| MixError::failed("bad_input", format!("not a Script: {e}")))?;
-    let takes: Vec<Take> =
-        serde_json::from_value(input.get("Takes").cloned().unwrap_or(Value::Null))
-            .map_err(|e| MixError::failed("bad_input", format!("not a list of Take: {e}")))?;
-    let sound_takes: Vec<SoundTake> =
-        serde_json::from_value(input.get("SoundTakes").cloned().unwrap_or(Value::Null))
-            .map_err(|e| MixError::failed("bad_input", format!("not a list of SoundTake: {e}")))?;
-    let mix = MixSettings::from_json(input.get("mix").unwrap_or(&Value::Null));
-    let timeline = plan(&script, &takes, &sound_takes, &mix)?;
-    Ok((timeline, mix))
-}
-
-struct Slice {
-    path: PathBuf,
-    start: f64,
-    dur: f64,
-    fade_in: f64,
-    fade_out: f64,
-}
-
-/// Mixes the chapter's takes to one MP3 and builds its cue sheet.
-pub(crate) fn render(ws: &Workspace, input: &Value) -> Result<MixOutput, MixError> {
-    let (plan, mix) = plan_from_input(input)?;
+/// Mixes the chapter's takes to one MP3 and builds its cue sheet from the
+/// plan the core program returned.
+pub(crate) fn render(ws: &Workspace, plan: &MixPlan) -> Result<MixOutput, MixError> {
     let chapter = plan.chapter;
     let dir = tempfile::tempdir()
         .map_err(|e| MixError::failed("mix_failed", format!("making a scratch folder: {e}")))?;
     let work = dir.path();
     // The voice track.
-    let mut voice_slices = Vec::new();
+    let mut voice_files = Vec::with_capacity(plan.speech.len());
     for (i, item) in plan.speech.iter().enumerate() {
-        let raw = blob_path(ws, &item.take.audio)?;
-        let len = (item.end - item.start).max(0.0);
+        let raw = blob_path(ws, &item.hash)?;
         let out = work.join(format!("v{i}.wav"));
-        let mut chain =
-            String::from("aresample=48000,aformat=sample_rates=48000:channel_layouts=mono");
-        if (mix.speed - 1.0).abs() > 1e-9 {
-            chain.push_str(&format!(",atempo={:.6}", mix.speed));
-        }
-        chain.push_str(&format!(
-            ",apad=whole_dur={len:.6},atrim=end={len:.6},asetpts=PTS-STARTPTS"
-        ));
         let args = vec![
             "-y".into(),
             "-v".into(),
@@ -202,7 +141,7 @@ pub(crate) fn render(ws: &Workspace, input: &Value) -> Result<MixOutput, MixErro
             "-i".into(),
             s(raw.display()),
             "-af".into(),
-            chain,
+            item.chain.clone(),
             "-ar".into(),
             "48000".into(),
             "-ac".into(),
@@ -210,57 +149,16 @@ pub(crate) fn render(ws: &Workspace, input: &Value) -> Result<MixOutput, MixErro
             s(out.display()),
         ];
         run("ffmpeg", &args, "mix_failed")?;
-        voice_slices.push(Slice {
-            path: out,
-            start: item.start,
-            dur: len,
-            fade_in: mix.fades.voice_s,
-            fade_out: mix.fades.voice_s,
-        });
+        voice_files.push(out);
     }
     let voice = work.join("voice.wav");
-    place(&voice_slices, &voice, plan.total)?;
+    place(&voice_files, &plan.voice, &voice, plan.total)?;
     // The cue layers.
-    let mut bed_slices = Vec::new();
-    let mut music_slices = Vec::new();
-    let mut hit_slices = Vec::new();
+    let mut bed_files = Vec::new();
+    let mut music_files = Vec::new();
+    let mut hit_files = Vec::new();
     for (i, cue) in plan.cues.iter().enumerate() {
-        let len = (cue.play_end - cue.at).max(0.0);
-        if len <= 0.001 {
-            continue;
-        }
-        let raw = blob_path(ws, &cue.take.take.audio)?;
-        let base = mix.levels.of(cue.cue.kind) * cue.take.level.max(0.0);
-        let gain = match cue.cue.kind {
-            CueKind::Hit => match cue.tail_from {
-                Some(cut) => format!(
-                    "volume=volume='if(lt(t,{cut:.6}),{base:.6},{:.6})':eval=frame",
-                    base * mix.tail_gain.max(0.0)
-                ),
-                None => format!("volume={base:.6}"),
-            },
-            CueKind::Music => {
-                let pauses: Vec<(f64, f64)> = plan
-                    .beats
-                    .iter()
-                    .filter_map(|(a, b)| {
-                        let lo = a.max(cue.at) - cue.at;
-                        let hi = b.min(cue.play_end) - cue.at;
-                        (hi > lo + 1e-9).then_some((lo, hi))
-                    })
-                    .collect();
-                music_gain_filter(base, mix.music.pause_gain, mix.music.ramp_s, &pauses)
-            }
-            CueKind::Bed => format!("volume={base:.6}"),
-        };
-        let graph = cue_slice_graph(
-            cue.cue.kind,
-            len,
-            cue.take.take.duration,
-            cue.take.looped,
-            &gain,
-            &mix.fades,
-        );
+        let raw = blob_path(ws, &cue.hash)?;
         let out = work.join(format!("c{i}.wav"));
         let args = vec![
             "-y".into(),
@@ -269,7 +167,7 @@ pub(crate) fn render(ws: &Workspace, input: &Value) -> Result<MixOutput, MixErro
             "-i".into(),
             s(raw.display()),
             "-filter_complex".into(),
-            graph,
+            cue.graph.clone(),
             "-map".into(),
             "[out]".into(),
             "-ar".into(),
@@ -279,27 +177,19 @@ pub(crate) fn render(ws: &Workspace, input: &Value) -> Result<MixOutput, MixErro
             s(out.display()),
         ];
         run("ffmpeg", &args, "mix_failed")?;
-        let slice = Slice {
-            path: out,
-            start: cue.at,
-            dur: len,
-            fade_in: cue.fade_in,
-            fade_out: cue.fade_out,
-        };
-        match cue.cue.kind {
-            CueKind::Bed => bed_slices.push(slice),
-            CueKind::Music => music_slices.push(slice),
-            CueKind::Hit => hit_slices.push(slice),
+        match cue.track {
+            CueKind::Bed => bed_files.push(out),
+            CueKind::Music => music_files.push(out),
+            CueKind::Hit => hit_files.push(out),
         }
     }
     let bed = work.join("bed.wav");
-    place(&bed_slices, &bed, plan.total)?;
+    place(&bed_files, &plan.bed, &bed, plan.total)?;
     let music = work.join("music.wav");
-    place(&music_slices, &music, plan.total)?;
+    place(&music_files, &plan.music, &music, plan.total)?;
     let hit = work.join("hit.wav");
-    place(&hit_slices, &hit, plan.total)?;
+    place(&hit_files, &plan.hit, &hit, plan.total)?;
     // The mix and the mp3.
-    let graph = mix_graph(plan.title_end, &mix.duck, mix.loudness, mix.peak_db);
     let out = work.join("out.mp3");
     let args = vec![
         "-y".into(),
@@ -314,7 +204,7 @@ pub(crate) fn render(ws: &Workspace, input: &Value) -> Result<MixOutput, MixErro
         "-i".into(),
         s(hit.display()),
         "-filter_complex".into(),
-        graph,
+        plan.graph.clone(),
         "-map".into(),
         "[out]".into(),
         "-ac".into(),
@@ -344,7 +234,6 @@ pub(crate) fn render(ws: &Workspace, input: &Value) -> Result<MixOutput, MixErro
         .store()
         .put(BlobKind::Audio, &bytes)
         .map_err(|e| MixError::failed("mix_failed", format!("storing the mix: {e:#}")))?;
-    let sheet = cue_sheet(&plan);
     Ok(MixOutput {
         audio: ChapterAudio {
             chapter,
@@ -352,18 +241,11 @@ pub(crate) fn render(ws: &Workspace, input: &Value) -> Result<MixOutput, MixErro
             format: "mp3".to_owned(),
             duration: probed,
         },
-        sheet,
+        sheet: plan.sheet.clone(),
     })
 }
 
-/// Checks a `ChapterAudio`: it decodes, its format and blob are right, and its
-/// duration is near the plan's.
-pub(crate) fn check_audio(
-    ws: &Workspace,
-    unit: &Unit,
-    value: &Value,
-    input: &Value,
-) -> Result<(), String> {
+fn check_audio_total(ws: &Workspace, unit: &Unit, value: &Value, total: f64) -> Result<(), String> {
     let Unit::Chapter { id: chapter } = *unit else {
         return Err("ChapterAudio runs on a chapter".to_owned());
     };
@@ -386,14 +268,36 @@ pub(crate) fn check_audio(
         .map_err(|e| format!("{e:#}"))?;
     let path = ws.store().path(BlobKind::Audio, &audio.audio.hash);
     let probed = probe_decode(&path).map_err(|e| e.message().to_owned())?;
-    let (plan, _) = plan_from_input(input).map_err(|e| e.message().to_owned())?;
-    if (probed - plan.total).abs() > 0.25 + 0.02 * plan.total {
+    if (probed - total).abs() > 0.25 + 0.02 * total {
         return Err(format!(
-            "ChapterAudio duration {probed:.3}s is not near the plan's {:.3}s",
-            plan.total
+            "ChapterAudio duration {probed:.3}s is not near the plan's {total:.3}s"
         ));
     }
     Ok(())
+}
+
+/// Checks a `ChapterAudio` against the plan the core program makes from the
+/// step input: it decodes, its format and blob are right, and its duration is
+/// near the plan's.
+pub(crate) fn check_audio(
+    ws: &Workspace,
+    unit: &Unit,
+    value: &Value,
+    chain: &Chain,
+    input: &Value,
+) -> Result<(), String> {
+    let plan = plan(ws, chain, input)?;
+    check_audio_total(ws, unit, value, plan.total)
+}
+
+/// Checks a `ChapterAudio` against a plan already made in this run.
+pub(crate) fn check_audio_plan(
+    ws: &Workspace,
+    unit: &Unit,
+    value: &Value,
+    plan: &MixPlan,
+) -> Result<(), String> {
+    check_audio_total(ws, unit, value, plan.total)
 }
 
 /// Checks a `CueSheet`: one timed cue per script cue, in time order, from 0.

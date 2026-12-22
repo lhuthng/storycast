@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use serde_json::Value;
 
-use crate::functions::Pool;
+use crate::chain::Chain;
 use crate::ids::{ChapterId, PartId, Unit};
 use crate::ledger::{ArtifactRecord, LogKind, Status};
 use crate::provider::{CallSpec, Provider};
@@ -138,7 +138,7 @@ impl CurrentParts {
 
 /// One helper owns which parts are current: a shorter recut drops the older
 /// parts above the new cut.
-pub(crate) fn current_parts(ws: &Workspace, pool: &Pool, chapter: ChapterId) -> CurrentParts {
+pub(crate) fn current_parts(ws: &Workspace, chain: &Chain, chapter: ChapterId) -> CurrentParts {
     let ledger = ws.ledger();
     let mut latest: BTreeMap<u16, (usize, &ArtifactRecord)> = BTreeMap::new();
     for (at, event) in ledger.events().iter().enumerate() {
@@ -163,7 +163,7 @@ pub(crate) fn current_parts(ws: &Workspace, pool: &Pool, chapter: ChapterId) -> 
         latest.insert(id.index, (at, record));
     }
     let unit = Unit::Chapter { id: chapter };
-    let expected = match crate::runner::lay(ws, pool, &unit, StepId::DigestPrepare) {
+    let expected = match crate::runner::lay(ws, chain, &unit, StepId::DigestPrepare) {
         Ok(crate::runner::Laying::Ready(laid)) => laid.part_count.map(|count| (laid.key, count)),
         _ => None,
     };

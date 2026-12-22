@@ -1,14 +1,20 @@
 use super::*;
-use crate::contracts::{Dropped, Event, EventType, Line, SoundCues, SourceText, Token, Warning};
+use crate::contracts::{
+    Dropped, Event, EventType, Line, PreparedPart, Script, SoundCues, SourceText, StagedPart,
+    Token, Warning,
+};
 use crate::failure::FailureKind;
-use crate::ids::{EntityId, EventId, PartId, Unit};
+use crate::ids::{ChapterId, EntityId, EventId, PartId, Speaker, Unit};
 use crate::ledger::{LogKind, Status};
+use crate::lua::{Context as Call, Said};
 use crate::runner::schedule::{self, State};
 use crate::runner::{lay, Laying, Outcome, Runner};
 use crate::steps::StepId;
 use crate::testkit::{unit, Answer, Rig, Server, MANIFEST, SERVER_ANSWER};
 use crate::workspace::Workspace;
 use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 const VOCAB: &str = r#"return {
   anonymous = { "woman+young", "man+adult" },
@@ -335,15 +341,47 @@ fn assemble_keeps_part_order_text_and_dropped_events() {
         "PreparedPart": [prepared1],
         "StagedPart": [staged2],
     });
-    assert_eq!(
-        assemble(
-            chapter,
-            &mismatched,
-            &[],
-            &std::collections::BTreeMap::new()
+    let script = pool.program(StepId::DigestAssemble).unwrap();
+    let program = script.parts.program.clone().unwrap();
+    let vm = pool.vm(script);
+    let said = Rc::new(RefCell::new(Said::default()));
+    let ctx = vm
+        .context(
+            &Call {
+                stage: StepId::DigestAssemble.stage().name(),
+                step: StepId::DigestAssemble.name(),
+                scope: "chapter",
+                unit: "chapter test",
+                part: None,
+                attempt: 1,
+                params: &script.params,
+                input: &mismatched,
+                artifacts: &mismatched,
+                model: &Value::Null,
+                book: &Value::Null,
+                vocab: &Value::Null,
+                settings: &Value::Null,
+                feedback: &[],
+                seed: 1,
+            },
+            &said,
         )
-        .unwrap_err(),
-        "the staged parts do not match the chapter's parts"
+        .unwrap();
+    let extra = json!({ "profiles": [], "warnings": [] });
+    let error = vm
+        .call(
+            &program,
+            vec![
+                ctx,
+                vm.to_lua(&mismatched).unwrap(),
+                vm.to_lua(&extra).unwrap(),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("the staged parts do not match the chapter's parts"),
+        "{error}"
     );
 }
 
@@ -733,7 +771,7 @@ fn the_whole_digest_runs_from_source_text_to_a_script_with_anonymous_speakers() 
     assert_eq!(
         speakers
             .iter()
-            .filter(|speaker| matches!(speaker, Speaker::Entity { id } if *id == EntityId(1)))
+            .filter(|speaker| matches!(**speaker, Speaker::Entity { id } if id == EntityId(1)))
             .count(),
         1
     );
@@ -790,38 +828,16 @@ fn the_whole_digest_runs_from_source_text_to_a_script_with_anonymous_speakers() 
 
 #[test]
 fn assemble_reads_warning_text_falling_back_to_why_then_json() {
-    let chapter = ChapterId::from_url("https://e.com/1");
-    let p1 = part(chapter, 1);
-    let e = |n: u32| event(chapter, n);
-    let prepared = PreparedPart {
-        id: p1,
-        start: 0,
-        end: 4,
-        events: vec![event_of(chapter, 1, EventType::Narration, "One.")],
-    };
-    let staged = StagedPart {
-        part: p1,
-        lines: vec![line(e(1), vec![e(1)], Speaker::Narrator, "One.")],
-        dropped: Vec::new(),
-    };
-    let input = json!({ "PreparedPart": [prepared], "StagedPart": [staged] });
-    let warnings = [
+    let warnings: Vec<Warning> = [
         json!({ "code": "a", "text": "said" }),
         json!({ "code": "b", "why": "because" }),
         json!({ "code": "c", "n": 1 }),
-    ];
-    let script: Script = serde_json::from_value(
-        assemble(
-            chapter,
-            &input,
-            &warnings,
-            &std::collections::BTreeMap::new(),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    ]
+    .iter()
+    .map(warning_of)
+    .collect();
     assert_eq!(
-        script.warnings,
+        warnings,
         [
             Warning {
                 code: "a".to_owned(),

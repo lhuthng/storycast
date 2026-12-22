@@ -7,7 +7,7 @@ impl Fleet {
     pub(super) fn answer(
         &mut self,
         ws: &mut Workspace,
-        pool: &Pool,
+        chain: &Chain,
         run: &mut Run,
         plan: &mut Plan,
         owners: &mut Vec<usize>,
@@ -61,7 +61,7 @@ impl Fleet {
                 })()
             };
             if let Err(e) = outcome {
-                return self.gone(ws, pool, run, plan, owners, id, e.to_string());
+                return self.gone(ws, chain, run, plan, owners, id, e.to_string());
             }
             self.boxes
                 .note(&name, "synced", json!({ "job": job, "bytes": synced }))?;
@@ -81,7 +81,7 @@ impl Fleet {
     pub(super) fn result(
         &mut self,
         ws: &mut Workspace,
-        pool: &Pool,
+        chain: &Chain,
         run: &mut Run,
         plan: &mut Plan,
         owners: &mut Vec<usize>,
@@ -138,7 +138,7 @@ impl Fleet {
                     let next = matches!(done.outcome, Outcome::Next);
                     land(
                         ws,
-                        pool,
+                        chain,
                         run,
                         plan,
                         owners,
@@ -177,7 +177,7 @@ impl Fleet {
                     .map_or(StepId::CrawlClean, |lease| lease.packet.step);
                 self.lost(
                     ws,
-                    pool,
+                    chain,
                     run,
                     plan,
                     owners,
@@ -192,7 +192,7 @@ impl Fleet {
     pub(super) fn gone(
         &mut self,
         ws: &mut Workspace,
-        pool: &Pool,
+        chain: &Chain,
         run: &mut Run,
         plan: &mut Plan,
         owners: &mut Vec<usize>,
@@ -214,7 +214,7 @@ impl Fleet {
                 .map_or(StepId::CrawlClean, |lease| lease.packet.step);
             self.lost(
                 ws,
-                pool,
+                chain,
                 run,
                 plan,
                 owners,
@@ -233,19 +233,13 @@ impl Fleet {
     pub(super) fn offer(
         &mut self,
         ws: &mut Workspace,
-        pool: &Pool,
+        chain: &Chain,
         run: &mut Run,
         plan: &Plan,
         at: usize,
         id: usize,
     ) -> Result<()> {
-        let packet = job::packet(
-            ws,
-            pool,
-            pool.origins_root(),
-            &plan.jobs[at].unit,
-            plan.jobs[at].step,
-        )?;
+        let packet = job::packet(ws, chain, &plan.jobs[at].unit, plan.jobs[at].step)?;
         self.job += 1;
         let number = self.job;
         let unit = packet.unit;
@@ -370,7 +364,7 @@ impl Fleet {
     pub(super) fn lost(
         &mut self,
         ws: &mut Workspace,
-        pool: &Pool,
+        chain: &Chain,
         run: &mut Run,
         plan: &mut Plan,
         owners: &mut Vec<usize>,
@@ -411,7 +405,7 @@ impl Fleet {
             let outcome = done.outcome.clone();
             let logs = done.logs.clone();
             job::publish(ws, &lease.packet, &done, &[])?;
-            settled(ws, pool, run, plan, owners, lease.at, outcome, logs)?;
+            settled(ws, chain, run, plan, owners, lease.at, outcome, logs)?;
         } else {
             run.track[lease.at].not_before = Some(Instant::now() + run.timing.backoff);
         }

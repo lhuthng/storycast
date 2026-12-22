@@ -11,7 +11,7 @@ use crate::ids::{ChapterId, EventId, PartId, Speaker, TakeId, Unit};
 use crate::job;
 use crate::keys::sha256;
 use crate::ledger::{LogKind, Status};
-use crate::mix::{self, MixSettings};
+use crate::mix;
 use crate::runner::schedule::{self, State};
 use crate::runner::{lay, Laying, Outcome, Runner};
 use crate::steps::StepId;
@@ -241,8 +241,7 @@ fn merge_mix_writes_chapter_audio_and_cue_sheet_and_its_output_file() {
     assert!(!bytes.is_empty());
     // The planned total: speech 1.5 s pre-tempo / 1.25, then the bed's 3 s
     // end fade; the hit at the end fits inside it.
-    let mix = MixSettings::from_settings(ws.settings());
-    let planned = (0.4 + 0.3 + 0.5 + 0.3 + 0.6) / mix.speed + mix.fades.bed_end_s;
+    let planned = (0.4 + 0.3 + 0.5 + 0.3 + 0.6) / 1.25 + 3.0;
     assert!(
         (audio.duration - planned).abs() <= 0.25 + 0.02 * planned,
         "{} vs {planned}",
@@ -269,7 +268,7 @@ fn merge_mix_writes_chapter_audio_and_cue_sheet_and_its_output_file() {
         .output()
         .unwrap();
     assert!(decoded.status.success(), "{:?}", decoded);
-    assert!(crate::mix::check_audio(&ws, &unit(chapter), &audio_value, &laid.input).is_ok());
+    assert!(crate::mix::check_audio(&ws, &unit(chapter), &audio_value, &pool, &laid.input).is_ok());
 
     let sheet_value = take_of(&ws, "CueSheet", &unit(chapter)).unwrap();
     let sheet: crate::contracts::CueSheet = serde_json::from_value(sheet_value.clone()).unwrap();
@@ -277,7 +276,7 @@ fn merge_mix_writes_chapter_audio_and_cue_sheet_and_its_output_file() {
     assert_eq!(sheet.cues.len(), 2);
     assert_eq!(sheet.cues[0].at, 0.0);
     assert_eq!(sheet.cues[0].cue.kind, CueKind::Bed);
-    let speech_end = (0.4 + 0.3 + 0.5 + 0.3 + 0.6) / mix.speed;
+    let speech_end = (0.4 + 0.3 + 0.5 + 0.3 + 0.6) / 1.25;
     assert!((sheet.cues[1].at - speech_end).abs() < 1e-9);
     assert_eq!(sheet.cues[1].cue.kind, CueKind::Hit);
     assert!(crate::mix::check_cue_sheet(&unit(chapter), &sheet_value, &laid.input).is_ok());
@@ -383,14 +382,7 @@ fn merge_mix_runs_through_a_job_packet_and_publishes_both_artifacts_once() {
     }
     let (rig, chapter) = merge_rig();
     let (mut ws, pool) = rig.open();
-    let packet = job::packet(
-        &ws,
-        &pool,
-        pool.origins_root(),
-        &unit(chapter),
-        StepId::MergeMix,
-    )
-    .unwrap();
+    let packet = job::packet(&ws, &pool, &unit(chapter), StepId::MergeMix).unwrap();
     // The script, every take and every sound take ride in the packet.
     let script = ws.ledger().current("Script", &unit(chapter)).unwrap();
     assert!(packet
@@ -412,7 +404,7 @@ fn merge_mix_runs_through_a_job_packet_and_publishes_both_artifacts_once() {
         );
     }
     let (done, blobs) = {
-        let source = job::AtHand::new(&ws, pool.origins_root());
+        let source = job::AtHand::new(&ws, pool.library_root());
         job::execute(&packet, &source).unwrap()
     };
     assert_eq!(done.outcome, Outcome::Next);
@@ -485,7 +477,7 @@ fn the_whole_pipeline_runs_from_script_to_merge_mix_and_stays_current() {
         "return {{\n  {{ id = \"forest\", mode = \"bed\", tags = {{ \"x\" }}, files = {{ {{ hash = \"{bed_hash}\", duration = 0.6 }} }} }},\n  {{ id = \"sword\", mode = \"hit\", tags = {{ \"x\" }}, files = {{ {{ hash = \"{hit_hash}\", duration = 0.3 }} }} }},\n}}\n"
     );
     rig.pack("sound", &[("assets/sounds.lua", lua.as_str())]);
-    let pack = rig.root.path().join("origins/packs/sound/assets/files");
+    let pack = rig.root.path().join("fixtures/packs/sound/assets/files");
     std::fs::create_dir_all(&pack).unwrap();
     std::fs::write(pack.join(bed_hash.to_string()), &bed).unwrap();
     std::fs::write(pack.join(hit_hash.to_string()), &hit).unwrap();

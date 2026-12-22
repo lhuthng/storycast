@@ -15,14 +15,7 @@ fn a_packet_holds_the_files_the_settings_the_inputs_and_the_lines_the_job_starts
     rig.function("note", PRE);
     let (ws, pool) = rig.open();
     let root = rig.root.path();
-    let packet = packet(
-        &ws,
-        &pool,
-        &root.join("origins"),
-        &unit(id),
-        StepId::CrawlClean,
-    )
-    .unwrap();
+    let packet = packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();
 
     let plan = schedule::plan(&ws, &pool, None, None, StepId::CrawlClean).unwrap();
     let job = plan
@@ -35,17 +28,72 @@ fn a_packet_holds_the_files_the_settings_the_inputs_and_the_lines_the_job_starts
     let bundles: Vec<&Entry> = packet
         .entries
         .iter()
-        .filter(|entry| entry.kind == BlobKind::Bundle)
+        .filter(|entry| entry.kind == BlobKind::Bundle && !entry.id.ends_with("/.keep"))
         .collect();
     let workspace = root.join("workspaces").join("mybook");
     let expected = [
         (
-            "origins/core/manifest.lua",
-            root.join("origins").join("core").join("manifest.lua"),
+            "library/scripts/core/1.0.0/functions/assemble.lua",
+            root.join("library")
+                .join("scripts")
+                .join("core")
+                .join("1.0.0")
+                .join("functions")
+                .join("assemble.lua"),
         ),
         (
-            "workspace/functions/manifest.lua",
-            workspace.join("functions").join("manifest.lua"),
+            "library/scripts/core/1.0.0/functions/cast.lua",
+            root.join("library")
+                .join("scripts")
+                .join("core")
+                .join("1.0.0")
+                .join("functions")
+                .join("cast.lua"),
+        ),
+        (
+            "library/scripts/core/1.0.0/functions/clean.lua",
+            root.join("library")
+                .join("scripts")
+                .join("core")
+                .join("1.0.0")
+                .join("functions")
+                .join("clean.lua"),
+        ),
+        (
+            "library/scripts/core/1.0.0/functions/lines.lua",
+            root.join("library")
+                .join("scripts")
+                .join("core")
+                .join("1.0.0")
+                .join("functions")
+                .join("lines.lua"),
+        ),
+        (
+            "library/scripts/core/1.0.0/functions/mix.lua",
+            root.join("library")
+                .join("scripts")
+                .join("core")
+                .join("1.0.0")
+                .join("functions")
+                .join("mix.lua"),
+        ),
+        (
+            "library/scripts/core/1.0.0/functions/prepare.lua",
+            root.join("library")
+                .join("scripts")
+                .join("core")
+                .join("1.0.0")
+                .join("functions")
+                .join("prepare.lua"),
+        ),
+        (
+            "library/scripts/core/1.0.0/functions/sound_takes.lua",
+            root.join("library")
+                .join("scripts")
+                .join("core")
+                .join("1.0.0")
+                .join("functions")
+                .join("sound_takes.lua"),
         ),
         (
             "workspace/functions/note.lua",
@@ -127,16 +175,9 @@ fn a_job_run_from_a_packet_writes_what_a_job_run_in_place_writes() {
     let same = second.chapter("https://x/1", "One", "Hello.");
     second.function("post", POST);
     let (mut other, other_pool) = second.open();
-    let packet = packet(
-        &other,
-        &other_pool,
-        other_pool.origins_root(),
-        &unit(same),
-        StepId::CrawlClean,
-    )
-    .unwrap();
+    let packet = packet(&other, &other_pool, &unit(same), StepId::CrawlClean).unwrap();
     let (done, blobs) = {
-        let source = AtHand::new(&other, other_pool.origins_root());
+        let source = AtHand::new(&other, other_pool.library_root());
         execute(&packet, &source).unwrap()
     };
     assert!(publish(&mut other, &packet, &done, &blobs).unwrap());
@@ -161,15 +202,8 @@ fn a_worker_cache_is_a_source() {
     let id = rig.chapter("https://x/1", "One", "Hello.");
     rig.function("note", PRE);
     let (ws, pool) = rig.open();
-    let packet = packet(
-        &ws,
-        &pool,
-        pool.origins_root(),
-        &unit(id),
-        StepId::CrawlClean,
-    )
-    .unwrap();
-    let hand = AtHand::new(&ws, pool.origins_root());
+    let packet = packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();
+    let hand = AtHand::new(&ws, pool.library_root());
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache::open(dir.path(), 1_000_000);
     for entry in &packet.entries {
@@ -190,16 +224,9 @@ fn publish_appends_the_lines_once_and_stores_the_blobs() {
     let id = rig.chapter("https://x/1", "One", "Hello.");
     rig.function("post", POST);
     let (mut ws, pool) = rig.open();
-    let packet = packet(
-        &ws,
-        &pool,
-        pool.origins_root(),
-        &unit(id),
-        StepId::CrawlClean,
-    )
-    .unwrap();
+    let packet = packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();
     let (done, blobs) = {
-        let source = AtHand::new(&ws, pool.origins_root());
+        let source = AtHand::new(&ws, pool.library_root());
         execute(&packet, &source).unwrap()
     };
     assert!(publish(&mut ws, &packet, &done, &blobs).unwrap());
@@ -221,16 +248,9 @@ fn publish_refuses_the_result_of_a_superseded_job() {
     let id = first.chapter("https://x/1", "One", "Hello.");
     first.function("post", POST);
     let (ws, pool) = first.open();
-    let packet = packet(
-        &ws,
-        &pool,
-        pool.origins_root(),
-        &unit(id),
-        StepId::CrawlClean,
-    )
-    .unwrap();
+    let packet = packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();
     let (done, blobs) = {
-        let source = AtHand::new(&ws, pool.origins_root());
+        let source = AtHand::new(&ws, pool.library_root());
         execute(&packet, &source).unwrap()
     };
 
@@ -253,16 +273,9 @@ fn publish_refuses_an_artifact_under_another_key() {
     let id = rig.chapter("https://x/1", "One", "Hello.");
     rig.function("post", POST);
     let (mut ws, pool) = rig.open();
-    let packet = packet(
-        &ws,
-        &pool,
-        pool.origins_root(),
-        &unit(id),
-        StepId::CrawlClean,
-    )
-    .unwrap();
+    let packet = packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();
     let (mut done, blobs) = {
-        let source = AtHand::new(&ws, pool.origins_root());
+        let source = AtHand::new(&ws, pool.library_root());
         execute(&packet, &source).unwrap()
     };
     let other: Key = "11".repeat(32).parse().unwrap();
@@ -288,16 +301,9 @@ fn publish_refuses_a_blob_that_is_not_what_it_says() {
     let id = rig.chapter("https://x/1", "One", "Hello.");
     rig.function("post", POST);
     let (mut ws, pool) = rig.open();
-    let packet = packet(
-        &ws,
-        &pool,
-        pool.origins_root(),
-        &unit(id),
-        StepId::CrawlClean,
-    )
-    .unwrap();
+    let packet = packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();
     let (done, blobs) = {
-        let source = AtHand::new(&ws, pool.origins_root());
+        let source = AtHand::new(&ws, pool.library_root());
         execute(&packet, &source).unwrap()
     };
     let mut bad = blobs.clone();
@@ -324,15 +330,9 @@ fn a_job_that_cannot_be_built_says_what_is_missing() {
         children: Vec::new(),
     });
     ws.put(&Unit::Book, &book).unwrap();
-    let err = packet(
-        &ws,
-        &pool,
-        pool.origins_root(),
-        &unit(id),
-        StepId::CrawlClean,
-    )
-    .unwrap_err()
-    .to_string();
+    let err = packet(&ws, &pool, &unit(id), StepId::CrawlClean)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("no CrawlResult for chapter"), "{err}");
 }
 
@@ -342,22 +342,15 @@ fn a_file_entry_cannot_escape_its_place() {
     let id = rig.chapter("https://x/1", "One", "Hello.");
     rig.function("note", PRE);
     let (ws, pool) = rig.open();
-    let mut packet = packet(
-        &ws,
-        &pool,
-        pool.origins_root(),
-        &unit(id),
-        StepId::CrawlClean,
-    )
-    .unwrap();
+    let mut packet = packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();
     let bytes = b"escape".to_vec();
     packet.entries.push(Entry {
         kind: BlobKind::Bundle,
-        id: "origins/../../outside.lua".to_owned(),
+        id: "library/../../outside.lua".to_owned(),
         hash: sha256(&bytes),
         size: bytes.len() as u64,
     });
-    let source = AtHand::new(&ws, pool.origins_root());
+    let source = AtHand::new(&ws, pool.library_root());
     let err = execute(&packet, &source).unwrap_err().to_string();
     assert!(err.contains("is not a place a job's file may go"), "{err}");
 }
@@ -367,14 +360,7 @@ fn a_job_that_broke_is_a_config_failure_named_job_broke() {
     let rig = Rig::new();
     let id = rig.chapter("https://x/1", "One", "Hello.");
     let (mut ws, pool) = rig.open();
-    let packet = packet(
-        &ws,
-        &pool,
-        pool.origins_root(),
-        &unit(id),
-        StepId::CrawlClean,
-    )
-    .unwrap();
+    let packet = packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();
     let done = broke(&packet, "disk full");
     let Outcome::Fail(failure) = &done.outcome else {
         panic!("{:?}", done.outcome);
@@ -400,28 +386,26 @@ fn two_files_with_the_same_bytes_are_both_in_the_packet() {
     let core = rig
         .root
         .path()
-        .join("origins")
+        .join("library")
+        .join("scripts")
         .join("core")
+        .join("1.0.0")
         .join("functions");
     fs::create_dir_all(&core).unwrap();
     fs::write(core.join("lib.lua"), library).unwrap();
     rig.opt_in("lib", library);
     let (ws, pool) = rig.open();
-    let packet = packet(
-        &ws,
-        &pool,
-        &rig.root.path().join("origins"),
-        &unit(id),
-        StepId::CrawlClean,
-    )
-    .unwrap();
+    let packet = packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();
     let ids: Vec<&str> = packet
         .entries
         .iter()
         .filter(|entry| entry.kind == BlobKind::Bundle)
         .map(|entry| entry.id.as_str())
         .collect();
-    assert!(ids.contains(&"origins/core/functions/lib.lua"), "{ids:?}");
+    assert!(
+        ids.contains(&"library/scripts/core/1.0.0/functions/lib.lua"),
+        "{ids:?}"
+    );
     assert!(ids.contains(&"workspace/functions/lib.lua"), "{ids:?}");
 }
 
@@ -453,14 +437,7 @@ fn a_packet_carries_the_blobs_its_input_refers_to() {
         .unwrap()
         .unwrap();
     let body = raw.pages[0].body;
-    let packet = packet(
-        &ws,
-        &pool,
-        pool.origins_root(),
-        &unit(id),
-        StepId::CrawlExtract,
-    )
-    .unwrap();
+    let packet = packet(&ws, &pool, &unit(id), StepId::CrawlExtract).unwrap();
     let entry = packet
         .entries
         .iter()
@@ -481,16 +458,9 @@ fn a_job_carries_the_blobs_its_artifact_refers_to() {
     rig.crawler(&[("functions/fetch.lua", PAGE)]);
     rig.crawl_to(&site);
     let (mut ws, pool) = rig.open();
-    let packet = packet(
-        &ws,
-        &pool,
-        pool.origins_root(),
-        &unit(id),
-        StepId::CrawlFetch,
-    )
-    .unwrap();
+    let packet = packet(&ws, &pool, &unit(id), StepId::CrawlFetch).unwrap();
     let (done, blobs) = {
-        let source = AtHand::new(&ws, pool.origins_root());
+        let source = AtHand::new(&ws, pool.library_root());
         execute(&packet, &source).unwrap()
     };
     let raw_hash = done
@@ -708,14 +678,7 @@ fn an_all_parts_job_packet_carries_its_parts_and_runs_elsewhere() {
     let second = Rig::new();
     let (same, old) = seed_assemble_parts(&second);
     let (mut other, other_pool) = second.open();
-    let packet = packet(
-        &other,
-        &other_pool,
-        other_pool.origins_root(),
-        &unit(same),
-        StepId::DigestAssemble,
-    )
-    .unwrap();
+    let packet = packet(&other, &other_pool, &unit(same), StepId::DigestAssemble).unwrap();
     for index in [1, 2] {
         let part_unit = Unit::Part {
             id: PartId {
@@ -733,7 +696,7 @@ fn an_all_parts_job_packet_carries_its_parts_and_runs_elsewhere() {
     }
     assert!(!packet.entries.iter().any(|entry| entry.hash == old.hash));
     let (done, blobs) = {
-        let source = AtHand::new(&other, other_pool.origins_root());
+        let source = AtHand::new(&other, other_pool.library_root());
         execute(&packet, &source).unwrap()
     };
     assert_eq!(done.outcome, Outcome::Next);

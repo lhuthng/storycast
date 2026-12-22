@@ -516,7 +516,7 @@ fn a_late_name_rekeys_only_the_attribution_whose_part_mentions_it() {
     let first_change = change(chapter, vec![entity(1, &[("Mai Lan", NameKind::Real)])]);
     add_change(&rig, &first_change);
     let (mut ws, pool) = rig.open();
-    let key = |ws: &Workspace, pool: &Pool, index: u16| {
+    let key = |ws: &Workspace, pool: &Chain, index: u16| {
         let Laying::Ready(laid) =
             lay(ws, pool, &part(chapter, index), StepId::DigestAttribution).unwrap()
         else {

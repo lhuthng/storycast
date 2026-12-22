@@ -1,28 +1,51 @@
 use super::*;
+use crate::contracts::{CrawlResult, SourceText};
 use crate::ids::ChapterId;
+use crate::testkit::{text_of, unit, Rig};
 
-fn cleaned(text: &str) -> Vec<String> {
-    paragraphs(text)
+fn clean_result(title: &str, language: &str, text: &str) -> SourceText {
+    let rig = Rig::new();
+    let id = rig.chapter("https://e.com/1", title, text);
+    if language != "en" {
+        let mut ws = crate::workspace::Workspace::open(rig.root.path(), "mybook").unwrap();
+        ws.seed(
+            StepId::CrawlExtract,
+            &unit(id),
+            &CrawlResult {
+                chapter: id,
+                url: "https://e.com/1".to_owned(),
+                title: title.to_owned(),
+                text: text.to_owned(),
+                language: language.to_owned(),
+            },
+        )
+        .unwrap();
+    }
+    let (mut ws, chain) = rig.open();
+    let mut runner = Runner::new(&mut ws, &chain).unwrap();
+    assert_eq!(
+        runner.run(StepId::CrawlClean, &unit(id)).unwrap(),
+        Outcome::Next
+    );
+    text_of(&rig, id).unwrap()
 }
 
-fn result(title: &str, language: &str, text: &str) -> CrawlResult {
-    CrawlResult {
-        chapter: ChapterId::from_url("https://e.com/1"),
-        url: "https://e.com/1".to_owned(),
-        title: title.to_owned(),
-        text: text.to_owned(),
-        language: language.to_owned(),
-    }
+fn cleaned(text: &str) -> Vec<String> {
+    clean_result("T", "en", text).paragraphs
+}
+
+fn result(title: &str, language: &str, text: &str) -> SourceText {
+    clean_result(title, language, text)
 }
 
 #[test]
 fn a_chapter_becomes_paragraphs_with_its_id_and_language() {
-    let out = clean(&result("  Chương 81\u{200b} ", " en ", "One.\r\n\r\nTwo."));
+    let out = clean_result("  Chương 81\u{200b} ", " en ", "One.\r\n\r\nTwo.");
     assert_eq!(out.chapter, ChapterId::from_url("https://e.com/1"));
     assert_eq!(out.title, "Chương 81");
     assert_eq!(out.language, "en");
     assert_eq!(out.paragraphs, ["One.", "Two."]);
-    assert!(clean(&result("T", "en", " \n\n. . .\n\n"))
+    assert!(clean_result("T", "en", " \n\n. . .\n\n")
         .paragraphs
         .is_empty());
 }
@@ -43,7 +66,7 @@ fn entities_are_decoded_and_a_bare_ampersand_stays() {
         cleaned("&#xZZ; &#999999999; a&b"),
         ["&#xZZ; &#999999999; a&b"]
     );
-    assert_eq!(clean(&result("&quot;Ừm&quot;", "en", "")).title, "\"Ừm\"");
+    assert_eq!(result("&quot;Ừm&quot;", "en", "").title, "\"Ừm\"");
 }
 
 #[test]

@@ -71,10 +71,6 @@ impl Workspace {
 
     fn make(at: &Path, name: &str) -> Result<Workspace> {
         fs::create_dir_all(at.join("functions"))?;
-        fs::write(
-            at.join("functions").join("manifest.lua"),
-            format!("return {{ name = {name:?} }}\n"),
-        )?;
         let mut settings = Settings::defaults();
         settings.set("book.title", Value::String(name.to_owned()))?;
         let text = serde_json::to_string_pretty(&settings.to_json())?;

@@ -270,7 +270,7 @@ pub(super) fn step(
         );
         return r.stopped(frame, said, failure);
     }
-    let Some(engine) = r.pool.engine().cloned() else {
+    let Some(engine) = r.chain.engine().cloned() else {
         bail!("{} has no engine", frame.step);
     };
     let defaults = json!({
@@ -327,7 +327,7 @@ pub(super) fn step(
         Action::Next => match shaped("Take", &output) {
             Ok(value) => {
                 if let Err(why) =
-                    crate::invariants::check(r.ws, frame.step, frame.unit, &value, r.pool, mapped)
+                    crate::invariants::check(r.ws, frame.step, frame.unit, &value, r.chain, mapped)
                 {
                     r.refuse(frame, "contract.Take", &why, &value)?;
                     r.take_logs(frame, said);

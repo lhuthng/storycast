@@ -3,18 +3,6 @@
 
 use crate::steps::StepId;
 
-/// The kernel ops. A step whose action is a kernel callback names one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KernelOp {
-    Clean,
-    Prepare,
-    Assemble,
-    RenderCast,
-    RenderLines,
-    RenderSound,
-    MergeMix,
-}
-
 /// What a step reads that no step wrote (spec §4): the `crawl` section of
 /// the settings, and the chapter's node in the Book.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,8 +23,6 @@ pub struct Decl {
     pub live: Live,
     /// What the step writes; `None` where its contract is not built yet.
     pub writes: Option<&'static str>,
-    /// The kernel op that runs the step in this build.
-    pub op: Option<KernelOp>,
     /// Whether the step works part by part on its input's text.
     pub parts: bool,
     /// Whether a chapter step reads its contracts across every current part.
@@ -57,7 +43,6 @@ static CRAWL_DISCOVER: Decl = Decl {
     one_of: &[],
     live: Live::Crawl,
     writes: Some("Book"),
-    op: None,
     parts: false,
     all_parts: false,
     writes_parts: false,
@@ -72,7 +57,6 @@ static CRAWL_FETCH: Decl = Decl {
     one_of: &[],
     live: Live::CrawlAndChapter,
     writes: Some("RawPage"),
-    op: None,
     parts: false,
     all_parts: false,
     writes_parts: false,
@@ -87,7 +71,6 @@ static CRAWL_EXTRACT: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("CrawlResult"),
-    op: None,
     parts: false,
     all_parts: false,
     writes_parts: false,
@@ -102,7 +85,6 @@ static CRAWL_CLEAN: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("SourceText"),
-    op: Some(KernelOp::Clean),
     parts: false,
     all_parts: false,
     writes_parts: false,
@@ -117,7 +99,6 @@ static DIGEST_TRANSLATE: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("TranslatedText"),
-    op: None,
     parts: true,
     all_parts: false,
     writes_parts: false,
@@ -133,7 +114,6 @@ static DIGEST_REPAIR: Decl = Decl {
     one_of: &["TranslatedText", "SourceText"],
     live: Live::Nothing,
     writes: Some("ChapterText"),
-    op: None,
     parts: true,
     all_parts: false,
     writes_parts: false,
@@ -148,7 +128,6 @@ static DIGEST_JUDGE: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("Judgment"),
-    op: None,
     parts: true,
     all_parts: false,
     writes_parts: true,
@@ -163,7 +142,6 @@ static DIGEST_PREPARE: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("PreparedPart"),
-    op: Some(KernelOp::Prepare),
     parts: true,
     all_parts: false,
     writes_parts: true,
@@ -178,7 +156,6 @@ static DIGEST_BIBLE: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("BibleChange"),
-    op: None,
     parts: false,
     all_parts: true,
     writes_parts: false,
@@ -193,7 +170,6 @@ static DIGEST_ATTRIBUTION: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("Attribution"),
-    op: None,
     parts: false,
     all_parts: false,
     writes_parts: false,
@@ -208,7 +184,6 @@ static DIGEST_STAGING: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("StagedPart"),
-    op: None,
     parts: false,
     all_parts: false,
     writes_parts: false,
@@ -223,7 +198,6 @@ static DIGEST_SOUND: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("SoundCues"),
-    op: None,
     parts: false,
     all_parts: true,
     writes_parts: false,
@@ -238,7 +212,6 @@ static DIGEST_ASSEMBLE: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("Script"),
-    op: Some(KernelOp::Assemble),
     parts: false,
     all_parts: true,
     writes_parts: false,
@@ -253,7 +226,6 @@ static RENDER_CAST: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("Cast"),
-    op: Some(KernelOp::RenderCast),
     parts: false,
     all_parts: false,
     writes_parts: false,
@@ -268,7 +240,6 @@ static RENDER_LINES: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("TakeSpec"),
-    op: Some(KernelOp::RenderLines),
     parts: false,
     all_parts: false,
     writes_parts: false,
@@ -283,7 +254,6 @@ static RENDER_SPEAK: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("Take"),
-    op: None,
     parts: false,
     all_parts: false,
     writes_parts: false,
@@ -298,7 +268,6 @@ static RENDER_SOUND: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("SoundTake"),
-    op: Some(KernelOp::RenderSound),
     parts: false,
     all_parts: false,
     writes_parts: false,
@@ -313,7 +282,6 @@ static MERGE_MIX: Decl = Decl {
     one_of: &[],
     live: Live::Nothing,
     writes: Some("ChapterAudio"),
-    op: Some(KernelOp::MergeMix),
     parts: false,
     all_parts: false,
     writes_parts: false,

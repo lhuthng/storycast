@@ -104,16 +104,20 @@ fn a_workspace_goes_from_new_to_status_to_settings() {
     assert!(!out.status.success());
 }
 
-/// A root with the core origin and a workspace named `mybook`.
+/// A root with the core script package and a workspace named `mybook`.
 fn box_with_core() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
-    let core = root.path().join("origins").join("core");
+    let core = root
+        .path()
+        .join("library")
+        .join("scripts")
+        .join("core")
+        .join("1.0.0")
+        .join("functions");
     std::fs::create_dir_all(&core).unwrap();
-    std::fs::write(
-        core.join("manifest.lua"),
-        "return { name = \"core\", version = \"1.0.0\", functions = {} }\n",
-    )
-    .unwrap();
+    let clean = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../library/scripts/core/1.0.0/functions/clean.lua");
+    std::fs::copy(clean, core.join("clean.lua")).unwrap();
     bm(root.path(), &["ws", "new", "mybook"]);
     root
 }
@@ -155,15 +159,9 @@ fn stderr(out: &Output) -> String {
 #[test]
 fn a_run_cleans_the_book_and_says_so_in_its_exit_code() {
     let root = box_with_core();
-    let origins = root.path().join("origins");
     let run = |args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_bm"));
-        command
-            .args(args)
-            .arg("--origins")
-            .arg(&origins)
-            .arg("--root")
-            .arg(root.path());
+        command.args(args).arg("--root").arg(root.path());
         command.output().unwrap()
     };
 
@@ -195,11 +193,6 @@ fn a_run_cleans_the_book_and_says_so_in_its_exit_code() {
 end }"#,
     )
     .unwrap();
-    std::fs::write(
-        functions.join("manifest.lua"),
-        "return { name = \"mybook\", functions = { \"functions/gate.lua\" } }\n",
-    )
-    .unwrap();
 
     let out = run(&["run", "mybook", "--plan", "--until", "crawl.clean"]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -215,17 +208,20 @@ end }"#,
     assert!(out.status.success(), "{}", stderr(&out));
     let listed = json(&out);
     assert_eq!(
-        listed["output"]["origins"],
-        json!([{ "kind": "core", "name": "core" }, { "kind": "workspace", "name": "mybook" }])
+        listed["output"]["packages"],
+        json!([{ "name": "core", "version": "1.0.0" }])
     );
     assert_eq!(
-        listed["output"]["functions"],
-        json!([{ "id": "workspace:mybook/gate", "step": "crawl.clean", "hooks": ["gate"], "scope": "chapter" }])
+        listed["output"]["scripts"],
+        json!([
+            { "id": "core/clean", "step": "crawl.clean", "hooks": [], "scope": "chapter" },
+            { "id": "workspace/gate", "step": "crawl.clean", "hooks": ["gate"], "scope": "chapter" }
+        ])
     );
     let out = run(&["fn", "chain", "mybook", "crawl.clean.gate"]);
     assert_eq!(
         json(&out)["output"]["chain"][0]["id"],
-        json!("workspace:mybook/gate")
+        json!("workspace/gate")
     );
 
     let out = run(&["run", "mybook"]);
@@ -244,7 +240,7 @@ end }"#,
     // What does not load names what to fix.
     let out = Command::new(env!("CARGO_BIN_EXE_bm"))
         .args(["run", "mybook", "--plan"])
-        .arg("--origins")
+        .arg("--library")
         .arg(root.path().join("nowhere"))
         .arg("--root")
         .arg(root.path())
@@ -252,7 +248,7 @@ end }"#,
         .unwrap();
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("no core manifest at"),
+        stderr(&out).contains("no script package \"core\""),
         "{}",
         stderr(&out)
     );

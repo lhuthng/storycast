@@ -32,7 +32,7 @@ fn html_select_and_chapter_id_are_in_every_vm() {
 #[test]
 fn an_undeclared_host_call_says_what_to_declare() {
     let vm = Vm::new(Limits::default()).unwrap();
-    let sealed = sealed(&vm, "crawler:tiny/fetch", "http").unwrap();
+    let sealed = sealed(&vm, "tiny/fetch", "http").unwrap();
     let chunk = vm
         .load("take", "return function(t) return t.get end")
         .unwrap();
@@ -42,7 +42,7 @@ fn an_undeclared_host_call_says_what_to_declare() {
     };
     let err = take.call::<LuaValue>(sealed).unwrap_err().to_string();
     assert!(
-        err.contains("crawler:tiny/fetch: ctx.http.get needs `http = true` in the module"),
+        err.contains("tiny/fetch: ctx.http.get needs `http = true` in the module"),
         "{err}"
     );
 }

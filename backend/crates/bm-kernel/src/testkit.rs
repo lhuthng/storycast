@@ -1,13 +1,18 @@
 use serde_json::{json, Value};
+use std::cell::RefCell;
 
 use crate::book::{Book, Node, NodeId, NodeKind};
+use crate::chain::Chain;
 use crate::contracts::{CrawlResult, SourceText};
-use crate::functions::Pool;
+use crate::engine::Engine;
 use crate::ids::{ChapterId, Unit};
 use crate::ledger::{LogEvent, LogKind};
+use crate::lua::{Limits, Vm};
+use crate::provider::Provider;
 use crate::runner::schedule::{self, Plan, Report};
 use crate::steps::StepId;
 use crate::workspace::Workspace;
+use mlua::Value as LuaValue;
 
 pub(crate) const PRE: &str = r#"
 return {
@@ -332,68 +337,80 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// A root with the core origin and a workspace named `mybook`.
+type EngineFixture = (String, Vec<(String, Vec<String>, Vec<String>)>);
+
+/// A root with the core script package and a workspace named `mybook`.
 pub(crate) struct Rig {
     pub(crate) root: tempfile::TempDir,
+    engine: RefCell<Option<EngineFixture>>,
+    provider: RefCell<Option<(String, String)>>,
+    vocab: RefCell<Option<(String, String)>>,
+    packs: RefCell<Vec<String>>,
 }
 
 impl Rig {
     pub(crate) fn new() -> Rig {
         crate::host::hurry();
         let root = tempfile::tempdir().unwrap();
-        let core = root.path().join("origins").join("core");
+        let core = root
+            .path()
+            .join("library")
+            .join("scripts")
+            .join("core")
+            .join("1.0.0")
+            .join("functions");
         std::fs::create_dir_all(&core).unwrap();
-        std::fs::write(
-            core.join("manifest.lua"),
-            "return { name = \"core\", version = \"1.0.0\", functions = {} }\n",
-        )
-        .unwrap();
+        for name in [
+            "clean.lua",
+            "prepare.lua",
+            "assemble.lua",
+            "cast.lua",
+            "lines.lua",
+            "mix.lua",
+            "sound_takes.lua",
+        ] {
+            std::fs::copy(
+                shipped("core").join("functions").join(name),
+                core.join(name),
+            )
+            .unwrap();
+        }
         Workspace::create(root.path(), "mybook").unwrap();
-        Rig { root }
+        Rig {
+            root,
+            engine: RefCell::new(None),
+            provider: RefCell::new(None),
+            vocab: RefCell::new(None),
+            packs: RefCell::new(Vec::new()),
+        }
     }
 
-    /// Copies the repository's core origin into the rig, functions and all.
+    /// Copies the repository's core script package into the rig.
     pub(crate) fn core(&self) {
-        copy(
-            &shipped("core"),
-            &self.root.path().join("origins").join("core"),
-        );
+        let core = self
+            .root
+            .path()
+            .join("library")
+            .join("scripts")
+            .join("core")
+            .join("1.0.0");
+        copy(&shipped("core"), &core);
     }
 
-    /// Ships a pack origin with `assets = "assets/"`, its files written
-    /// relative to the pack folder (`assets/sounds.lua`, `assets/files/<hash>`).
+    /// Saves a pack's files under the rig's fixtures for the sound pool.
     pub(crate) fn pack(&self, name: &str, files: &[(&str, &str)]) {
-        let dir = self.root.path().join("origins").join("packs").join(name);
-        std::fs::create_dir_all(dir.join("functions")).unwrap();
-        std::fs::write(
-            dir.join("manifest.lua"),
-            format!(
-                "return {{ name = {name:?}, version = \"1.0.0\", assets = \"assets/\", functions = {{}} }}\n"
-            ),
-        )
-        .unwrap();
+        let dir = self.root.path().join("fixtures").join("packs").join(name);
         for (path, source) in files {
             let at = dir.join(path);
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             std::fs::write(at, source).unwrap();
         }
+        self.packs.borrow_mut().push(name.to_owned());
     }
 
-    /// Ships an adapter origin for `language` with its vocabulary file.
+    /// Supplies an adapter vocabulary for `language`.
     pub(crate) fn adapter_vocab(&self, language: &str, lua: &str) {
-        let dir = self
-            .root
-            .path()
-            .join("origins")
-            .join("adapters")
-            .join(language);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("manifest.lua"),
-            format!("return {{ name = \"{language}\", functions = {{}} }}\n"),
-        )
-        .unwrap();
-        std::fs::write(dir.join("vocab.lua"), lua).unwrap();
+        *self.vocab.borrow_mut() = Some((language.to_owned(), lua.to_owned()));
     }
 
     /// Puts a chapter in the book the way `crawl.extract` will: a node in the
@@ -449,7 +466,8 @@ impl Rig {
         id
     }
 
-    /// Ships a function the workspace does not attach: a binding reaches it by id.
+    /// Ships a script the workspace does not attach yet: a binding replaces
+    /// with it by id.
     pub(crate) fn opt_in(&self, name: &str, source: &str) {
         std::fs::write(
             self.root
@@ -463,7 +481,7 @@ impl Rig {
         .unwrap();
     }
 
-    /// Gives the workspace a function and lists it in its manifest.
+    /// Gives the workspace a script.
     pub(crate) fn function(&self, name: &str, source: &str) {
         let at = self
             .root
@@ -472,18 +490,6 @@ impl Rig {
             .join("mybook")
             .join("functions");
         std::fs::write(at.join(format!("{name}.lua")), source).unwrap();
-        let mut listed: Vec<String> = std::fs::read_dir(&at)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".lua") && name != "manifest.lua")
-            .map(|name| format!("{:?}", format!("functions/{name}")))
-            .collect();
-        listed.sort();
-        let text = format!(
-            "return {{ name = \"mybook\", functions = {{{}}} }}\n",
-            listed.join(", ")
-        );
-        std::fs::write(at.join("manifest.lua"), text).unwrap();
     }
 
     pub(crate) fn setting(&self, path: &str, value: Value) {
@@ -493,83 +499,44 @@ impl Rig {
         ws.set_settings(settings).unwrap();
     }
 
-    /// Ships a provider named `test` whose `model.lua` is `lua` with
+    /// Supplies a provider named `test` whose `model.lua` is `lua` with
     /// `__BASE__` replaced by `base`, and names it in the settings.
     pub(crate) fn provider_at(&self, lua: &str, base: &str) {
-        let dir = self
-            .root
-            .path()
-            .join("origins")
-            .join("engines")
-            .join("test");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("model.lua"), lua.replace("__BASE__", base)).unwrap();
+        *self.provider.borrow_mut() = Some((lua.to_owned(), base.to_owned()));
         self.setting("models.llm", json!("test"));
     }
 
-    /// Ships a TTS engine named `tts` at `base`, with one voice file of
+    /// Supplies a TTS engine named `tts` at `base`, with one voice file of
     /// `(id, tags, negative tags)` entries, and names it in the settings.
     pub(crate) fn engine(&self, base: &str, voices: &[(&str, &[&str], &[&str])]) {
-        let dir = self.root.path().join("origins").join("engines").join("tts");
-        std::fs::create_dir_all(dir.join("voices")).unwrap();
-        let list = |tags: &[&str]| {
-            tags.iter()
-                .map(|tag| format!("{tag:?}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let mut entries = String::new();
-        for (id, tags, negative) in voices {
-            entries.push_str(&format!(
-                "  {{ id = {id:?}, languages = {{ \"en\" }}, tags = {{ {} }}, negative_tags = {{ {} }}, clips = {{ {{ hash = {:?} }} }} }},\n",
-                list(tags),
-                list(negative),
-                "a".repeat(64)
-            ));
-        }
-        std::fs::write(
-            dir.join("voices").join("all.lua"),
-            format!("return {{\n{entries}}}\n"),
-        )
-        .unwrap();
-        let manifest = format!(
-            r#"return {{
-  name = "tts",
-  runtime = {{ kind = "http", wire = "storycast-tts" }},
-  endpoint = {{ base = {base:?} }},
-  capabilities = {{ languages = {{ "en" }}, tokens = {{ "laugh" }},
-    moods = {{ mode = "none" }}, seed = true, format = "wav",
-    chars_per_second = {{ min = 1, max = 1000 }} }},
-  voices = {{ "voices/all.lua" }},
-  allow_private = true,
-}}
-"#
-        );
-        std::fs::write(dir.join("model.lua"), manifest).unwrap();
+        let owned = voices
+            .iter()
+            .map(|(id, tags, negative)| {
+                (
+                    (*id).to_owned(),
+                    tags.iter().map(|tag| (*tag).to_owned()).collect(),
+                    negative.iter().map(|tag| (*tag).to_owned()).collect(),
+                )
+            })
+            .collect();
+        *self.engine.borrow_mut() = Some((base.to_owned(), owned));
         self.setting("models.engine", json!("tts"));
     }
 
-    /// Ships a crawler named `tiny` whose manifest lists `files`, and lets
-    /// it reach the local server.
+    /// Ships a crawler named `tiny` whose files are written under the package,
+    /// and lets it reach the local server.
     pub(crate) fn crawler(&self, files: &[(&str, &str)]) {
         let dir = self
             .root
             .path()
-            .join("origins")
-            .join("crawlers")
-            .join("tiny");
-        std::fs::create_dir_all(dir.join("functions")).unwrap();
-        let listed: Vec<String> = files.iter().map(|(path, _)| format!("{path:?}")).collect();
-        std::fs::write(
-            dir.join("manifest.lua"),
-            format!(
-                "return {{ name = \"tiny\", version = \"1.0.0\", allow_private = true, functions = {{{}}} }}\n",
-                listed.join(", ")
-            ),
-        )
-        .unwrap();
+            .join("library")
+            .join("scripts")
+            .join("tiny")
+            .join("1.0.0");
         for (path, source) in files {
-            std::fs::write(dir.join(path), source).unwrap();
+            let at = dir.join(path);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, allow_private(source)).unwrap();
         }
     }
 
@@ -581,51 +548,209 @@ impl Rig {
         );
     }
 
-    /// Puts the repository's `crawlers/storya` under the rig's origins, as
-    /// the tests' crawler is, and lets it reach the local server.
+    /// Copies the repository's `storya` script package into the rig's
+    /// library and lets it reach the local server.
     pub(crate) fn storya(&self, site: &str) {
         let dir = self
             .root
             .path()
-            .join("origins")
-            .join("crawlers")
-            .join("storya");
-        copy(&shipped("crawlers/storya"), &dir);
-        let manifest = dir.join("manifest.lua");
-        let text = std::fs::read_to_string(&manifest).unwrap();
-        let patched = text.replacen("return {", "return { allow_private = true,", 1);
+            .join("library")
+            .join("scripts")
+            .join("storya")
+            .join("1.0.0");
+        copy(&shipped("storya"), &dir);
+        let script = dir.join("functions").join("discover.lua");
+        let text = std::fs::read_to_string(&script).unwrap();
+        let patched = allow_private(&text);
         assert!(patched.contains("allow_private = true"), "{text}");
-        std::fs::write(&manifest, patched).unwrap();
+        std::fs::write(&script, patched).unwrap();
         self.setting(
             "crawl",
             json!({ "crawler": "storya", "site": site, "params": {} }),
         );
     }
 
-    pub(crate) fn open(&self) -> (Workspace, Pool) {
-        schedule::open(
-            self.root.path(),
-            &self.root.path().join("origins"),
-            "mybook",
-        )
-        .unwrap()
+    pub(crate) fn open(&self) -> (Workspace, Chain) {
+        let library = self.root.path().join("library");
+        let (ws, mut chain) = schedule::open(self.root.path(), &library, "mybook").unwrap();
+        self.inject(&mut chain);
+        (ws, chain)
+    }
+
+    /// Passes the rig's engine, provider, vocabulary and sound fixtures
+    /// straight into the chain, with no loader on disk.
+    fn inject(&self, chain: &mut Chain) {
+        if let Some((lua, base)) = self.provider.borrow().as_ref() {
+            chain.set_provider(load_provider(lua, base).unwrap());
+        }
+        if let Some((base, voices)) = self.engine.borrow().as_ref() {
+            let dir = self.root.path().join("fixtures").join("engine");
+            let vm = Vm::new(Limits::default()).unwrap();
+            crate::host::globals(&vm).unwrap();
+            std::fs::create_dir_all(dir.join("voices")).unwrap();
+            let list = |tags: &[String]| {
+                tags.iter()
+                    .map(|tag| format!("{tag:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut entries = String::new();
+            for (id, tags, negative) in voices {
+                entries.push_str(&format!(
+                    "  {{ id = {id:?}, languages = {{ \"en\" }}, tags = {{ {} }}, negative_tags = {{ {} }}, clips = {{ {{ hash = {:?} }} }} }},\n",
+                    list(tags),
+                    list(negative),
+                    "a".repeat(64)
+                ));
+            }
+            std::fs::write(
+                dir.join("voices").join("all.lua"),
+                format!("return {{\n{entries}}}\n"),
+            )
+            .unwrap();
+            let source = format!(
+                r#"return {{
+  name = "tts",
+  runtime = {{ kind = "http", wire = "storycast-tts" }},
+  endpoint = {{ base = {base:?} }},
+  capabilities = {{ languages = {{ "en" }}, tokens = {{ "laugh" }},
+    moods = {{ mode = "none" }}, seed = true, format = "wav",
+    chars_per_second = {{ min = 1, max = 1000 }} }},
+  voices = {{ "voices/all.lua" }},
+  allow_private = true,
+}}
+"#
+            );
+            let chunk = vm.load("model.lua", &source).unwrap();
+            let value = vm.call(&chunk, vec![]).unwrap().unwrap();
+            let json = vm.from_lua(&value).unwrap();
+            let engine = Engine::load(json, &dir, &vm).unwrap();
+            chain.set_engine(engine);
+        }
+        if let Some((language, source)) = self.vocab.borrow().as_ref() {
+            let vm = Vm::new(Limits::default()).unwrap();
+            crate::host::globals(&vm).unwrap();
+            let chunk = vm.load("vocab.lua", source).unwrap();
+            let Some(LuaValue::Table(module)) = vm.call(&chunk, vec![]).unwrap() else {
+                panic!("vocab.lua returns a table");
+            };
+            let data = crate::script::lua_data(&LuaValue::Table(module.clone()))
+                .unwrap()
+                .unwrap_or_else(|| json!({}));
+            let mut profiles = Vec::new();
+            if let Some(LuaValue::Table(list)) = crate::script::get(&module, "anonymous").unwrap() {
+                for item in list.sequence_values::<LuaValue>() {
+                    if let LuaValue::String(name) = item.unwrap() {
+                        profiles.push(name.to_string_lossy());
+                    }
+                }
+            }
+            let normalize = match crate::script::get(&module, "normalize").unwrap() {
+                Some(LuaValue::Function(f)) => Some(f),
+                _ => None,
+            };
+            let data_hash = crate::keys::sha256(&serde_json::to_vec(&data).unwrap());
+            let code = crate::tokens::hash(source).unwrap();
+            let key = crate::keys::KeyBuilder::new()
+                .text("AdapterVocabulary")
+                .text(language)
+                .field(data_hash.as_bytes())
+                .field(code.as_bytes())
+                .finish();
+            chain.set_vocab(data, profiles, normalize.map(|f| (vm, f)), key);
+        }
+        let packs = self.packs.borrow().clone();
+        if !packs.is_empty() {
+            let mut pools = crate::sounds::SoundPools::default();
+            for name in packs {
+                let dir = self.root.path().join("fixtures").join("packs").join(name);
+                let root = dir.join("assets");
+                let path = root.join("sounds.lua");
+                if !root.is_dir() {
+                    continue;
+                }
+                pools.add_root(root);
+                if !path.is_file() {
+                    continue;
+                }
+                let vm = Vm::new(Limits::default()).unwrap();
+                crate::host::globals(&vm).unwrap();
+                let source = std::fs::read_to_string(&path).unwrap();
+                let chunk = vm.load("sounds.lua", &source).unwrap();
+                let value = vm.call(&chunk, vec![]).unwrap().unwrap();
+                let json = vm.from_lua(&value).unwrap();
+                for (index, item) in json.as_array().unwrap().iter().enumerate() {
+                    let entry = crate::sounds::parse_entry(index + 1, item).unwrap();
+                    pools.add(entry);
+                }
+            }
+            chain.set_sounds(pools);
+        }
+    }
+
+    /// Applies a cast edit with the rig's injected engine.
+    pub(crate) fn cast_edit(
+        &self,
+        action: &str,
+        payload: Value,
+    ) -> anyhow::Result<crate::ops::OpResult> {
+        let (mut ws, chain) = self.open();
+        let engine = chain.engine().expect("cast edit needs an engine");
+        let op = crate::ops::Op::Edit {
+            workspace: "mybook".to_owned(),
+            target: crate::ops::Target::Cast,
+            action: action.to_owned(),
+            payload: payload.clone(),
+        };
+        crate::ops::cast_edit_with(&mut ws, &op, action, &payload, false, engine)
     }
 
     pub(crate) fn plan(&self) -> Plan {
-        let (ws, pool) = self.open();
-        schedule::plan(&ws, &pool, None, None, StepId::MergeMix).unwrap()
+        let (ws, chain) = self.open();
+        schedule::plan(&ws, &chain, None, None, StepId::MergeMix).unwrap()
     }
 
     pub(crate) fn go(&self) -> Report {
-        let (mut ws, pool) = self.open();
-        let plan = schedule::plan(&ws, &pool, None, None, StepId::MergeMix).unwrap();
-        schedule::go(&mut ws, &pool, &plan).unwrap()
+        let (mut ws, chain) = self.open();
+        let plan = schedule::plan(&ws, &chain, None, None, StepId::MergeMix).unwrap();
+        schedule::go(&mut ws, &chain, &plan).unwrap()
     }
 
     pub(crate) fn events(&self) -> Vec<LogEvent> {
         let (ws, _) = self.open();
         ws.ledger().events().to_vec()
     }
+}
+
+/// A chain with the repository's core package and an empty workspace.
+pub(crate) fn core_chain() -> Chain {
+    let root = tempfile::tempdir().unwrap();
+    let core = root
+        .path()
+        .join("library")
+        .join("scripts")
+        .join("core")
+        .join("1.0.0");
+    copy(&shipped("core"), &core);
+    let workspace = root.path().join("workspaces").join("book");
+    std::fs::create_dir_all(workspace.join("functions")).unwrap();
+    let library = crate::library::Library::open(&root.path().join("library"));
+    Chain::resolve(&library, &workspace, None, &json!([]), &json!({})).unwrap()
+}
+
+/// Parses a provider manifest the way the test fixtures supply it.
+pub(crate) fn load_provider(lua: &str, base: &str) -> anyhow::Result<Provider> {
+    let vm = Vm::new(Limits::default()).unwrap();
+    crate::host::globals(&vm).unwrap();
+    let source = lua.replace("__BASE__", base);
+    let chunk = vm.load("model.lua", &source).unwrap();
+    let value = vm.call(&chunk, vec![]).unwrap().unwrap();
+    let json = vm.from_lua(&value).unwrap();
+    Provider::from_json(json)
+}
+
+fn allow_private(source: &str) -> String {
+    source.replacen("return {", "return { allow_private = true,", 1)
 }
 
 pub(crate) fn unit(id: ChapterId) -> Unit {
@@ -660,22 +785,26 @@ pub(crate) fn kinds(events: &[LogEvent]) -> Vec<String> {
         .collect()
 }
 
-/// A folder of the repository's `origins/`, found by walking up from the
-/// crate: the crate sits at `backend/crates/bm-kernel` or in `tmp/`.
-pub(crate) fn shipped(folder: &str) -> std::path::PathBuf {
+/// A shipped script package of the repository, found by walking up from the
+/// crate: `library/scripts/<name>/<version>/`.
+pub(crate) fn shipped(name: &str) -> std::path::PathBuf {
     use std::path::{Path, PathBuf};
-    fn find(dir: &Path, folder: &str, left: usize) -> PathBuf {
-        let found = dir.join("origins").join(folder);
-        if found.join("manifest.lua").is_file() {
-            return found;
+    fn find(dir: &Path, name: &str, left: usize) -> PathBuf {
+        let root = dir.join("library").join("scripts").join(name);
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            let mut versions: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|path| path.is_dir())
+                .collect();
+            versions.sort();
+            if let Some(version) = versions.pop() {
+                return version;
+            }
         }
-        assert!(
-            left > 0,
-            "no origins/{folder}/manifest.lua above this crate"
-        );
-        find(dir.parent().unwrap(), folder, left - 1)
+        assert!(left > 0, "no library/scripts/{name} above this crate");
+        find(dir.parent().unwrap(), name, left - 1)
     }
-    find(Path::new(env!("CARGO_MANIFEST_DIR")), folder, 6)
+    find(Path::new(env!("CARGO_MANIFEST_DIR")), name, 6)
 }
 
 fn copy(from: &std::path::Path, to: &std::path::Path) {

@@ -4,14 +4,13 @@ use crate::bible::{
 };
 use crate::contracts::{EditBy, Event, EventType, PreparedPart};
 use crate::failure::{Failure, FailureKind};
-use crate::functions::{Pool, Prompt};
 use crate::ids::{ChapterId, EntityId, EventId, PartId, Unit};
 use crate::keys::{sha256, Key};
 use crate::ledger::LogKind;
 use crate::lua::{Context as LuaContext, Said};
-use crate::origins::{Origin, OriginKind};
 use crate::runner::schedule::{self, State};
 use crate::runner::{lay, Laying, Runner};
+use crate::script::Prompt;
 use crate::steps::StepId;
 use crate::testkit::{unit, Answer, Rig, Server, MANIFEST, SERVER_ANSWER};
 use crate::workspace::Workspace;
@@ -434,20 +433,9 @@ fn bible_waits_for_its_parts_and_for_the_provider() {
 
 #[test]
 fn the_core_function_of_bible_loads() {
-    let dir = crate::testkit::shipped("core");
-    let origin = Origin {
-        kind: OriginKind::Core,
-        name: "core".to_owned(),
-        manifest: dir.join("manifest.lua"),
-        dir,
-    };
-    let pool = Pool::load(&[origin], &json!({})).unwrap();
-    let bible = pool.function("core:core/bible").unwrap();
+    let pool = crate::testkit::core_chain();
+    let bible = pool.script("core/bible").unwrap();
     assert_eq!(bible.step, StepId::DigestBible);
-    assert_eq!(
-        bible.needs["bible"],
-        json!(["names", "state", "hints", "glossary", "progress"])
-    );
     assert!(matches!(bible.parts.prompt, Some(Prompt::Built(_))));
     assert!(bible.parts.post.is_some());
     assert!(bible.parts.gate.is_some());

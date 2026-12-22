@@ -284,7 +284,7 @@ fn a_call_is_recorded_and_shown_as_the_model_received_it() {
     );
     drop(runner);
     drop(ws);
-    let inductor = Inductor::new(rig.root.path(), &rig.root.path().join("origins"));
+    let inductor = Inductor::new(rig.root.path(), &rig.root.path().join("library"));
     let shown = inductor
         .apply(
             &Op::Read {

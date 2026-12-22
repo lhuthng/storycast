@@ -235,9 +235,19 @@ fn end_of_line(b: &[u8], from: usize) -> usize {
 /// The hash of a function's code: its tokens, so a comment or a reindentation
 /// changes no key.
 pub fn hash(source: &str) -> Result<Hash32, String> {
+    Ok(hash_tokens(&tokens(source)?))
+}
+
+/// The hash of a Lua file with some fields of its returned table left out,
+/// so editing a script's `summary` or `tags` changes no key.
+pub fn hash_stripped(source: &str, fields: &[&str]) -> Result<Hash32, String> {
+    Ok(hash_tokens(&strip_fields(&tokens(source)?, fields)))
+}
+
+fn hash_tokens(tokens: &[Lexeme]) -> Hash32 {
     let mut builder = KeyBuilder::new();
-    for token in tokens(source)? {
-        let (tag, bytes): (u8, &[u8]) = match &token {
+    for token in tokens {
+        let (tag, bytes): (u8, &[u8]) = match token {
             Lexeme::Word(w) => (b'w', w.as_bytes()),
             Lexeme::Number(n) => (b'n', n.as_bytes()),
             Lexeme::Text(t) => (b's', t),
@@ -245,7 +255,77 @@ pub fn hash(source: &str) -> Result<Hash32, String> {
         };
         builder = builder.field(&[tag]).field(bytes);
     }
-    Ok(sha256(&builder.bytes()))
+    sha256(&builder.bytes())
+}
+
+/// The tokens of the last `return { ... }` at the top level, with the named
+/// fields removed from that returned table.
+fn strip_fields(tokens: &[Lexeme], fields: &[&str]) -> Vec<Lexeme> {
+    let mut found = None;
+    let mut depth = 0i64;
+    for at in 0..tokens.len().saturating_sub(1) {
+        match &tokens[at] {
+            Lexeme::Symbol(s) if s == "{" || s == "(" || s == "[" => depth += 1,
+            Lexeme::Symbol(s) if s == "}" || s == ")" || s == "]" => depth -= 1,
+            Lexeme::Word(w)
+                if depth == 0
+                    && w == "return"
+                    && matches!(&tokens[at + 1], Lexeme::Symbol(s) if s == "{") =>
+            {
+                found = Some(at);
+            }
+            _ => {}
+        }
+    }
+    let Some(start) = found else {
+        return tokens.to_vec();
+    };
+    let mut out = tokens[..=start + 1].to_vec();
+    let mut at = start + 2;
+    let mut depth = 1i64;
+    while at < tokens.len() {
+        let token = &tokens[at];
+        if depth == 1 {
+            let after_delimiter =
+                matches!(out.last(), Some(Lexeme::Symbol(s)) if s == "{" || s == "," || s == ";");
+            if after_delimiter
+                && matches!(token, Lexeme::Word(name) if fields.contains(&name.as_str()))
+                && matches!(tokens.get(at + 1), Some(Lexeme::Symbol(s)) if s == "=")
+            {
+                at += 2;
+                let mut inner = 0i64;
+                while at < tokens.len() {
+                    match &tokens[at] {
+                        Lexeme::Symbol(s) if s == "{" || s == "(" || s == "[" => {
+                            inner += 1;
+                            at += 1;
+                        }
+                        Lexeme::Symbol(s) if s == "}" || s == ")" || s == "]" => {
+                            if inner == 0 {
+                                break;
+                            }
+                            inner -= 1;
+                            at += 1;
+                        }
+                        Lexeme::Symbol(s) if s == "," && inner == 0 => {
+                            at += 1;
+                            break;
+                        }
+                        _ => at += 1,
+                    }
+                }
+                continue;
+            }
+        }
+        match token {
+            Lexeme::Symbol(s) if s == "{" || s == "(" || s == "[" => depth += 1,
+            Lexeme::Symbol(s) if s == "}" || s == ")" || s == "]" => depth -= 1,
+            _ => {}
+        }
+        out.push(token.clone());
+        at += 1;
+    }
+    out
 }
 
 #[cfg(test)]

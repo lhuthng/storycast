@@ -386,11 +386,7 @@ fn a_redo_leaves_another_chapter_alone() {
 fn a_failed_step_is_asks_again_from_the_first_ask() {
     let rig = Rig::new();
     let id = rig.chapter("https://e.com/1", "One", "One.");
-    rig.opt_in("retrier", RETRY);
-    rig.setting(
-        "bindings",
-        serde_json::json!({ "crawl.clean.gate": { "add": [{ "use": "workspace:mybook/retrier" }] } }),
-    );
+    rig.function("retrier", RETRY);
     let report = rig.go();
     assert_eq!(report.failed.len(), 1);
     assert_eq!(report.failed[0].1.code, "budget_spent");

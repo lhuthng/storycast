@@ -3,15 +3,12 @@
 use anyhow::Result;
 use bm_kernel::{
     Book, ChapterId, CrawlResult, Inductor, LogKind, Mode, Node, NodeId, NodeKind, Op, OpClass,
-    OpResult, StepId, Target, Unit, Workspace,
+    OpResult, StepId, Unit, Workspace,
 };
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::Path;
 
-/// What the shipped `origins/core/manifest.lua` says.
-const CORE: &str = "return { name = \"core\", version = \"1.0.0\", functions = {} }\n";
-
-/// A root with the core origin and a workspace named `mybook`.
+/// A root with the core script package and a workspace named `mybook`.
 struct Rig {
     root: tempfile::TempDir,
 }
@@ -19,19 +16,37 @@ struct Rig {
 impl Rig {
     fn new() -> Rig {
         let root = tempfile::tempdir().unwrap();
-        let core = root.path().join("origins").join("core");
+        let core = root
+            .path()
+            .join("library")
+            .join("scripts")
+            .join("core")
+            .join("1.0.0")
+            .join("functions");
         std::fs::create_dir_all(&core).unwrap();
-        std::fs::write(core.join("manifest.lua"), CORE).unwrap();
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../library/scripts/core/1.0.0/functions");
+        for name in [
+            "clean.lua",
+            "prepare.lua",
+            "assemble.lua",
+            "cast.lua",
+            "lines.lua",
+            "mix.lua",
+            "sound_takes.lua",
+        ] {
+            std::fs::copy(shipped.join(name), core.join(name)).unwrap();
+        }
         Workspace::create(root.path(), "mybook").unwrap();
         Rig { root }
     }
 
-    fn origins(&self) -> PathBuf {
-        self.root.path().join("origins")
+    fn library(&self) -> std::path::PathBuf {
+        self.root.path().join("library")
     }
 
     fn inductor(&self) -> Inductor {
-        Inductor::new(self.root.path(), &self.origins())
+        Inductor::new(self.root.path(), &self.library())
     }
 
     /// Puts a chapter in the book the way `crawl.extract` will.
@@ -81,7 +96,7 @@ impl Rig {
         .unwrap();
     }
 
-    /// Gives the workspace a function and lists it in its manifest.
+    /// Gives the workspace a script.
     fn function(&self, name: &str, source: &str) {
         let at = self
             .root
@@ -90,21 +105,6 @@ impl Rig {
             .join("mybook")
             .join("functions");
         std::fs::write(at.join(format!("{name}.lua")), source).unwrap();
-        let mut listed: Vec<String> = std::fs::read_dir(&at)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".lua") && name != "manifest.lua")
-            .map(|name| format!("{:?}", format!("functions/{name}")))
-            .collect();
-        listed.sort();
-        std::fs::write(
-            at.join("manifest.lua"),
-            format!(
-                "return {{ name = \"mybook\", functions = {{{}}} }}\n",
-                listed.join(", ")
-            ),
-        )
-        .unwrap();
     }
 
     fn run_op(&self, op: &Op) -> Result<OpResult> {
@@ -222,23 +222,11 @@ fn a_run_plans_then_goes_then_finds_everything_current() {
 }
 
 #[test]
-fn a_bound_function_rekeys_its_chapter_and_shows_in_the_chain() {
+fn a_workspace_script_rekeys_its_chapter_and_shows_in_the_chain() {
     let rig = Rig::new();
     rig.chapter("https://e.com/1", "One", "One.");
     rig.run(Mode::Go).unwrap();
     rig.opt_in("close", CLOSE);
-    let set = rig
-        .run_op(&Op::Edit {
-            workspace: "mybook".to_owned(),
-            target: Target::Settings,
-            action: "set".to_owned(),
-            payload: json!({
-                "path": "bindings",
-                "value": { "crawl.clean.post": { "add": [{ "use": "workspace:mybook/close" }] } }
-            }),
-        })
-        .unwrap();
-    assert_eq!(set.output["changed"], json!(true));
     assert_eq!(
         rig.run(Mode::Plan).unwrap().summary,
         "1 chapter, 16 jobs: 1 stale, 4 waiting, 11 unavailable"
@@ -251,7 +239,7 @@ fn a_bound_function_rekeys_its_chapter_and_shows_in_the_chain() {
         })
         .unwrap()
         .output;
-    assert_eq!(listed["chain"][0]["id"], "workspace:mybook/close");
+    assert_eq!(listed["chain"][0]["id"], "workspace/close");
     let every = rig
         .run_op(&Op::Read {
             workspace: "mybook".to_owned(),
@@ -261,10 +249,25 @@ fn a_bound_function_rekeys_its_chapter_and_shows_in_the_chain() {
         .unwrap()
         .output;
     assert_eq!(
-        every["origins"],
-        json!([{ "kind": "core", "name": "core" }, { "kind": "workspace", "name": "mybook" }])
+        every["packages"],
+        json!([{ "name": "core", "version": "1.0.0" }])
     );
-    assert_eq!(every["functions"][0]["hooks"], json!(["post"]));
+    assert_eq!(every["scripts"][0]["id"], "core/assemble");
+    assert_eq!(every["scripts"][0]["hooks"], json!([]));
+    assert_eq!(every["scripts"][1]["id"], "core/cast");
+    assert_eq!(every["scripts"][1]["hooks"], json!([]));
+    assert_eq!(every["scripts"][2]["id"], "core/clean");
+    assert_eq!(every["scripts"][2]["hooks"], json!([]));
+    assert_eq!(every["scripts"][3]["id"], "core/lines");
+    assert_eq!(every["scripts"][3]["hooks"], json!([]));
+    assert_eq!(every["scripts"][4]["id"], "core/mix");
+    assert_eq!(every["scripts"][4]["hooks"], json!([]));
+    assert_eq!(every["scripts"][5]["id"], "core/prepare");
+    assert_eq!(every["scripts"][5]["hooks"], json!([]));
+    assert_eq!(every["scripts"][6]["id"], "core/sound_takes");
+    assert_eq!(every["scripts"][6]["hooks"], json!([]));
+    assert_eq!(every["scripts"][7]["id"], "workspace/close");
+    assert_eq!(every["scripts"][7]["hooks"], json!(["post"]));
     assert_eq!(rig.run(Mode::Go).unwrap().output["ran"], 1);
     let shown = rig.show("1", "SourceText").unwrap().output;
     assert_eq!(
@@ -318,21 +321,23 @@ fn a_failed_chapter_and_a_stopped_run_say_so_in_the_result() {
 fn what_does_not_load_names_the_file_or_the_setting_to_fix() {
     let rig = Rig::new();
     rig.chapter("https://e.com/1", "One", "One.");
-    let no_origins = Inductor::new(rig.root.path(), &rig.root.path().join("nowhere"));
-    let err = no_origins
-        .apply(
-            &Op::Run {
-                workspace: "mybook".to_owned(),
-                first: None,
-                last: None,
-                until: StepId::MergeMix,
-                mode: Mode::Plan,
-            },
-            false,
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("no core manifest at"), "{err}");
+    let no_library = Inductor::new(rig.root.path(), &rig.root.path().join("nowhere"));
+    let err = format!(
+        "{:#}",
+        no_library
+            .apply(
+                &Op::Run {
+                    workspace: "mybook".to_owned(),
+                    first: None,
+                    last: None,
+                    until: StepId::MergeMix,
+                    mode: Mode::Plan,
+                },
+                false,
+            )
+            .unwrap_err()
+    );
+    assert!(err.contains("no script package \"core\""), "{err}");
 
     let err = rig
         .run_op(&Op::Run {

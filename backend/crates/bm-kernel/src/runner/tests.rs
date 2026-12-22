@@ -48,7 +48,7 @@ fn a_step_runs_its_hooks_its_action_and_its_gate_then_stores_once() {
     let events = &ws.ledger().events()[before..];
     assert_eq!(
         kinds(events),
-        ["verdict:next:-:workspace:mybook/gate", "artifact:accepted",]
+        ["verdict:next:-:workspace/gate", "artifact:accepted",]
     );
     let LogKind::Artifact { record } = &events[1].kind else {
         unreachable!()
@@ -140,9 +140,9 @@ fn a_retry_loops_inside_the_step_until_its_asks_are_spent() {
     assert_eq!(
         kinds(&ws.ledger().events()[before..]),
         [
-            "verdict:retry:thin:workspace:mybook/retry",
+            "verdict:retry:thin:workspace/retry",
             "artifact:rejected",
-            "verdict:retry:thin:workspace:mybook/retry",
+            "verdict:retry:thin:workspace/retry",
             "artifact:rejected",
             "failed:budget_spent",
         ]
@@ -214,7 +214,7 @@ fn an_exit_verdict_fails_the_unit_with_its_code_and_a_step_that_cannot_run_says_
     assert_eq!(
         kinds(&ws.ledger().events()[before..]),
         [
-            "verdict:exit:bad_title:workspace:mybook/gate",
+            "verdict:exit:bad_title:workspace/gate",
             "artifact:rejected",
             "failed:bad_title",
         ]
@@ -237,7 +237,7 @@ fn a_broken_function_is_a_config_failure_that_names_it() {
     assert_eq!(failure.code, "lua.crawl.clean.pre");
     assert_eq!(
         failure.why,
-        "workspace:mybook/broken: functions/broken.lua:1: the tidy function is broken"
+        "workspace/broken: functions/broken.lua:1: the tidy function is broken"
     );
     assert_eq!((failure.blame, failure.attempt), (StepId::CrawlClean, 1));
     // Nothing retries it: one event, and no attempt kept.
@@ -276,7 +276,7 @@ fn a_gate_that_is_not_a_verdict_or_jumps_nowhere_is_a_config_failure() {
         assert_eq!(failure.code, "lua.crawl.clean.gate");
         assert!(failure.why.contains(why), "{}", failure.why);
         assert!(
-            failure.why.starts_with("workspace:mybook/gate: "),
+            failure.why.starts_with("workspace/gate: "),
             "{}",
             failure.why
         );
@@ -316,13 +316,13 @@ fn an_input_the_pre_hook_breaks_is_a_contract_failure_that_spends_an_ask() {
 fn a_function_at_another_scope_keeps_the_run_from_starting() {
     let rig = Rig::new();
     rig.function("lines", r#"return { point = "crawl.clean.post", scope = "line", post = function(ctx, line) return line end }"#);
-    let err = schedule::open(rig.root.path(), &rig.root.path().join("origins"), "mybook")
+    let err = schedule::open(rig.root.path(), &rig.root.path().join("library"), "mybook")
         .err()
         .unwrap()
         .to_string();
     assert_eq!(
         err,
-        "workspace:mybook/lines has scope Line, and crawl.clean runs on a chapter"
+        "workspace/lines has scope Line, and crawl.clean runs on a chapter"
     );
 }
 
@@ -460,11 +460,7 @@ fn a_changed_function_makes_the_chapter_stale_and_the_old_artifact_stays() {
     let before = text_of(&rig, id).unwrap();
     assert_eq!(before.paragraphs, ["One."]);
     let old_key = rig.plan().jobs[2].key.unwrap();
-    rig.opt_in("post", POST);
-    rig.setting(
-        "bindings",
-        json!({ "crawl.clean.post": { "add": [{ "use": "workspace:mybook/post" }] } }),
-    );
+    rig.function("post", POST);
     let clean = rig
         .plan()
         .jobs
@@ -490,15 +486,15 @@ fn a_changed_function_makes_the_chapter_stale_and_the_old_artifact_stays() {
     // A binding that names nothing is refused before anything runs.
     rig.setting(
         "bindings",
-        json!({ "crawl.clean.post": { "disable": ["workspace:mybook/nothing"] } }),
+        json!({ "crawl.clean.post": { "disable": ["workspace/nothing"] } }),
     );
-    let err = schedule::open(rig.root.path(), &rig.root.path().join("origins"), "mybook")
+    let err = schedule::open(rig.root.path(), &rig.root.path().join("library"), "mybook")
         .err()
         .unwrap()
         .to_string();
     assert!(
         err.contains(
-            "settings.bindings[\"crawl.clean.post\"]: disable names \"workspace:mybook/nothing\""
+            "settings.bindings[\"crawl.clean.post\"]: disable names \"workspace/nothing\""
         ),
         "{err}"
     );

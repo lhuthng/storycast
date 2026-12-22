@@ -16,9 +16,9 @@ struct Cli {
     /// The directory that holds `workspaces/`.
     #[arg(long, global = true, default_value = ".")]
     root: PathBuf,
-    /// The directory that holds the origins: `core/`, `crawlers/`, `adapters/`, `packs/`, `engines/`.
-    #[arg(long, global = true, default_value = "origins")]
-    origins: PathBuf,
+    /// The folder that holds the script library; by default `<root>/library`.
+    #[arg(long, global = true)]
+    library: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -139,6 +139,13 @@ enum Command {
         #[command(subcommand)]
         command: Fn,
     },
+    /// The script library: show its index, grouped by stage and step.
+    Library {
+        #[command(subcommand)]
+        command: LibraryCmd,
+    },
+    /// The script chain at one point: core first, then recipe packages, then workspace scripts.
+    Chain { name: String, point: String },
     /// The book's bible.
     Bible {
         #[command(subcommand)]
@@ -240,17 +247,26 @@ enum Secret {
 
 #[derive(Subcommand)]
 enum Fn {
-    /// Every function the book's workspace can reach, and the origins they come from.
+    /// Every script the book's workspace can reach, and the packages they come from.
     Ls { name: String },
     /// What is attached at a point of that workspace, in the order it runs.
     Chain { name: String, point: String },
 }
 
+#[derive(Subcommand)]
+enum LibraryCmd {
+    /// Show the library index, grouped by stage and step; with --write, also write index.json.
+    Index {
+        #[arg(long)]
+        write: bool,
+    },
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let root = cli.root;
-    let origins = cli.origins;
-    let mut inductor = Inductor::new(&root, &origins);
+    let library_path = cli.library.unwrap_or_else(|| root.join("library"));
+    let mut inductor = Inductor::new(&root, &library_path);
     let result =
         match cli.command {
             Command::Ws {
@@ -445,6 +461,26 @@ fn main() -> Result<()> {
                 &Op::Read {
                     workspace: name,
                     query: "chain".to_owned(),
+                    args: json!({ "point": point }),
+                },
+                false,
+            )?,
+            Command::Library {
+                command: LibraryCmd::Index { write },
+            } => {
+                let library = bm_kernel::Library::open(&library_path);
+                let index = if write {
+                    library.write_index()?
+                } else {
+                    library.index()?
+                };
+                println!("{}", serde_json::to_string_pretty(&index)?);
+                return Ok(());
+            }
+            Command::Chain { name, point } => inductor.apply(
+                &Op::Read {
+                    workspace: name,
+                    query: "script_chain".to_owned(),
                     args: json!({ "point": point }),
                 },
                 false,

@@ -83,7 +83,7 @@ pub(super) fn step(
     mapped: &Value,
     said: &SaidBy,
 ) -> Result<Tried> {
-    let Some(provider) = r.pool.provider().cloned() else {
+    let Some(provider) = r.chain.provider().cloned() else {
         bail!("{} has no provider", frame.step);
     };
     if !matches!(frame.unit, Unit::Part { .. }) {
@@ -239,7 +239,7 @@ pub(super) fn step(
                 }
             };
             if let Err(why) =
-                crate::invariants::check(r.ws, frame.step, frame.unit, &value, r.pool, mapped)
+                crate::invariants::check(r.ws, frame.step, frame.unit, &value, r.chain, mapped)
             {
                 let code = format!("contract.{}", frame.writes);
                 r.refuse(frame, &code, &why, &value)?;

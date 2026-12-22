@@ -223,7 +223,7 @@ fn a_result_from_a_worker_that_holds_no_lease_is_refused() {
     let mut plan = rig.plan();
     let (mut ws, pool) = rig.open();
     let root = rig.root.path().to_path_buf();
-    let mut fleet = Fleet::open(&ws, None, job::AtHand::new(&ws, &root.join("origins"))).unwrap();
+    let mut fleet = Fleet::open(&ws, None, job::AtHand::new(&ws, &root.join("library"))).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, _) = listener.accept().unwrap();
@@ -250,14 +250,7 @@ fn a_result_from_a_worker_that_holds_no_lease_is_refused() {
         idle_since: None,
         timing: Timing::default(),
     };
-    let packet = job::packet(
-        &ws,
-        &pool,
-        &root.join("origins"),
-        &unit(id),
-        StepId::CrawlClean,
-    )
-    .unwrap();
+    let packet = job::packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();
     let done = job::failed(
         &packet,
         Failure::new(

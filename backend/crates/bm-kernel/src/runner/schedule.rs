@@ -8,15 +8,15 @@ use std::path::Path;
 
 use super::{asks, Outcome};
 use crate::book::Book;
+use crate::chain::Chain;
 use crate::decl::decl;
 use crate::failure::Failure;
-use crate::functions::{MapScope, Pool};
 use crate::ids::{ChapterId, PartId, Unit};
 use crate::job;
 use crate::keys::Key;
-use crate::origins;
 use crate::parts;
 use crate::runner::{lay, Laying};
+use crate::script::MapScope;
 use crate::steps::{hooks, next, StepId};
 use crate::workspace::Workspace;
 
@@ -118,13 +118,23 @@ pub struct Report {
 
 /// Opens a workspace and loads its functions: what a run needs before it
 /// offers anything. What does not load names the file or the setting to fix.
-pub fn open(root: &Path, origins: &Path, name: &str) -> Result<(Workspace, Pool)> {
+pub fn open(root: &Path, library: &Path, name: &str) -> Result<(Workspace, Chain)> {
     let ws = Workspace::open(root, name)?;
-    let origins = origins::select(origins, ws.dir(), name, ws.settings())?;
-    let bindings = ws.settings().get("bindings").unwrap_or(&Value::Null);
-    let pool = Pool::load(&origins, bindings)?;
+    let crawler = ws
+        .settings()
+        .get("crawl.crawler")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let recipe = ws.settings().get("scripts").cloned().unwrap_or(Value::Null);
+    let bindings = ws
+        .settings()
+        .get("bindings")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let library = crate::library::Library::open(library);
+    let chain = Chain::resolve(&library, ws.dir(), Some(crawler), &recipe, &bindings)?;
     for hook in hooks(StepId::CrawlClean) {
-        for function in pool.chain(StepId::CrawlClean, *hook) {
+        for function in chain.chain_at(StepId::CrawlClean, *hook) {
             if function.scope != MapScope::Chapter {
                 bail!(
                     "{} has scope {:?}, and crawl.clean runs on a chapter",
@@ -134,7 +144,7 @@ pub fn open(root: &Path, origins: &Path, name: &str) -> Result<(Workspace, Pool)
             }
         }
     }
-    Ok((ws, pool))
+    Ok((ws, chain))
 }
 
 /// The jobs of a run: `crawl.discover` on the book when the tree is missing
@@ -142,13 +152,13 @@ pub fn open(root: &Path, origins: &Path, name: &str) -> Result<(Workspace, Pool)
 /// of the range, in reading order (spec §5).
 pub fn plan(
     ws: &Workspace,
-    pool: &Pool,
+    chain: &Chain,
     first: Option<&str>,
     last: Option<&str>,
     until: StepId,
 ) -> Result<Plan> {
-    let outline = outline(ws, pool);
-    let cast = cast_job(ws, pool);
+    let outline = outline(ws, chain);
+    let cast = cast_job(ws, chain);
     let unread = outline
         .as_ref()
         .is_some_and(|job| job.state != State::Current);
@@ -156,7 +166,7 @@ pub fn plan(
     let (chapters, jobs) = if unread {
         (Vec::new(), Vec::new())
     } else {
-        chapters(ws, pool, first, last, until)?
+        chapters(ws, chain, first, last, until)?
     };
     Ok(Plan {
         first: first.map(str::to_owned),
@@ -170,21 +180,21 @@ pub fn plan(
 }
 
 /// `crawl.discover` on the book; `None` when this build cannot run it.
-fn outline(ws: &Workspace, pool: &Pool) -> Option<Job> {
-    let job = job(ws, pool, &Unit::Book, 0, StepId::CrawlDiscover).ok()?;
+fn outline(ws: &Workspace, chain: &Chain) -> Option<Job> {
+    let job = job(ws, chain, &Unit::Book, 0, StepId::CrawlDiscover).ok()?;
     (job.state != State::Unavailable).then_some(job)
 }
 
 /// `render.cast` on the book; `None` without an engine.
-pub(crate) fn cast_job(ws: &Workspace, pool: &Pool) -> Option<Job> {
-    let job = job(ws, pool, &Unit::Book, 0, StepId::RenderCast).ok()?;
+pub(crate) fn cast_job(ws: &Workspace, chain: &Chain) -> Option<Job> {
+    let job = job(ws, chain, &Unit::Book, 0, StepId::RenderCast).ok()?;
     (job.state != State::Unavailable).then_some(job)
 }
 
 /// The chapters of the range and their jobs, as the tree stands now.
 pub(crate) fn chapters(
     ws: &Workspace,
-    pool: &Pool,
+    chain: &Chain,
     first: Option<&str>,
     last: Option<&str>,
     until: StepId,
@@ -193,7 +203,7 @@ pub(crate) fn chapters(
     let chapters = range(ws, &book, first, last)?;
     let mut jobs = Vec::new();
     for (at, id) in chapters.iter().enumerate() {
-        jobs.extend(chapter_jobs(ws, pool, *id, at as u32 + 1, until)?);
+        jobs.extend(chapter_jobs(ws, chain, *id, at as u32 + 1, until)?);
     }
     Ok((chapters, jobs))
 }
@@ -202,7 +212,7 @@ pub(crate) fn chapters(
 /// its chapter has prepared parts, else as one waiting placeholder.
 pub(crate) fn chapter_jobs(
     ws: &Workspace,
-    pool: &Pool,
+    chain: &Chain,
     chapter: ChapterId,
     ordinal: u32,
     until: StepId,
@@ -216,7 +226,7 @@ pub(crate) fn chapter_jobs(
                     unit: Unit::Chapter { id: chapter },
                     ordinal,
                     step,
-                    state: if pool.engine().is_some() {
+                    state: if chain.engine().is_some() {
                         State::Waiting
                     } else {
                         State::Unavailable
@@ -228,22 +238,22 @@ pub(crate) fn chapter_jobs(
                 });
             } else {
                 for id in takes {
-                    jobs.push(job(ws, pool, &Unit::Take { id }, ordinal, step)?);
+                    jobs.push(job(ws, chain, &Unit::Take { id }, ordinal, step)?);
                 }
             }
         } else if decl(step).part_job {
-            let current = parts::current_parts(ws, pool, chapter);
+            let current = parts::current_parts(ws, chain, chapter);
             match current.all().filter(|ids| !ids.is_empty()) {
                 Some(ids) => {
                     for id in ids {
-                        jobs.push(job(ws, pool, &Unit::Part { id: *id }, ordinal, step)?);
+                        jobs.push(job(ws, chain, &Unit::Part { id: *id }, ordinal, step)?);
                     }
                 }
                 None => jobs.push(Job {
                     unit: Unit::Chapter { id: chapter },
                     ordinal,
                     step,
-                    state: if pool.provider().is_some() {
+                    state: if chain.provider().is_some() {
                         State::Waiting
                     } else {
                         State::Unavailable
@@ -257,7 +267,7 @@ pub(crate) fn chapter_jobs(
         } else {
             jobs.push(job(
                 ws,
-                pool,
+                chain,
                 &Unit::Chapter { id: chapter },
                 ordinal,
                 step,
@@ -271,38 +281,40 @@ pub(crate) fn chapter_jobs(
 /// failed chapter stops there and the next one goes on; a config failure
 /// stops the run (spec §5).
 #[cfg(test)]
-pub(crate) fn go(ws: &mut Workspace, pool: &Pool, plan: &Plan) -> Result<Report> {
-    crate::fleet::go(ws, pool, plan, None, &crate::fleet::Timing::default())
+pub(crate) fn go(ws: &mut Workspace, chain: &Chain, plan: &Plan) -> Result<Report> {
+    crate::fleet::go(ws, chain, plan, None, &crate::fleet::Timing::default())
 }
 
 /// Runs one job here, from a packet, the way a worker would (spec §13).
 pub(crate) fn run_here(
     ws: &mut Workspace,
-    pool: &Pool,
+    chain: &Chain,
     unit: &Unit,
     step: StepId,
 ) -> Result<(Outcome, Vec<String>, Key)> {
-    if matches!(
-        crate::steps::kind(step),
-        crate::steps::Kind::Model | crate::steps::Kind::Driver
-    ) {
-        let key = match lay(ws, pool, unit, step)? {
+    if (chain.has_fixtures() && step != StepId::MergeMix)
+        || matches!(
+            crate::steps::kind(step),
+            crate::steps::Kind::Model | crate::steps::Kind::Driver
+        )
+    {
+        let key = match lay(ws, chain, unit, step)? {
             Laying::Ready(laid) => laid.key,
             Laying::Waiting => bail!("{step} on {unit} waits for what it reads"),
             Laying::Unavailable => bail!("{step} cannot run in this build on {unit}"),
             Laying::Skipped(why) => bail!("{step} does not apply on {unit}: {why}"),
         };
         let (outcome, logs) = {
-            let mut runner = crate::runner::Runner::new(ws, pool)?;
+            let mut runner = crate::runner::Runner::new(ws, chain)?;
             let outcome = runner.run(step, unit)?;
             (outcome, runner.logs_out())
         };
         return Ok((outcome, logs, key));
     }
-    let packet = job::packet(ws, pool, pool.origins_root(), unit, step)?;
+    let packet = job::packet(ws, chain, unit, step)?;
     let key = packet.key;
     let (done, blobs) = {
-        let source = job::AtHand::new(ws, pool.origins_root());
+        let source = job::AtHand::new(ws, chain.library_root());
         match job::execute(&packet, &source) {
             Ok(found) => found,
             Err(e) => (job::broke(&packet, format!("{e:#}")), Vec::new()),
@@ -533,7 +545,7 @@ fn steps(until: StepId) -> Result<Vec<StepId>> {
 /// Where one step stands on one chapter.
 pub(crate) fn job(
     ws: &Workspace,
-    pool: &Pool,
+    chain: &Chain,
     unit: &Unit,
     ordinal: u32,
     step: StepId,
@@ -549,7 +561,7 @@ pub(crate) fn job(
         asks: asks(ws.settings(), step),
         failure: None,
     };
-    let laid = match lay(ws, pool, unit, step)? {
+    let laid = match lay(ws, chain, unit, step)? {
         Laying::Ready(laid) => laid,
         Laying::Unavailable => return Ok(job),
         Laying::Waiting => {
@@ -577,7 +589,7 @@ pub(crate) fn job(
         let planned = laid.inputs.first().copied().and_then(|script_key| {
             crate::lines::plan_takes(
                 ws,
-                pool,
+                chain,
                 chapter,
                 script_key,
                 title,

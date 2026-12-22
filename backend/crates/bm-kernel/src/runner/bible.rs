@@ -59,7 +59,7 @@ pub(super) fn step(
         Asked::Again(feedback) => return Ok(Tried::Again(feedback)),
         Asked::Next { output, warnings } => (output, warnings),
     };
-    let change = match crate::bible::settle(r.ws, r.pool, chapter, &output) {
+    let change = match crate::bible::settle(r.ws, r.chain, chapter, &output) {
         Ok(change) => change,
         Err(why) => {
             r.refuse(frame, "contract.BibleChange", &why, &output)?;
@@ -74,7 +74,8 @@ pub(super) fn step(
             return Ok(Tried::Again(Some(why)));
         }
     };
-    if let Err(why) = crate::invariants::check(r.ws, frame.step, frame.unit, &value, r.pool, mapped)
+    if let Err(why) =
+        crate::invariants::check(r.ws, frame.step, frame.unit, &value, r.chain, mapped)
     {
         r.refuse(frame, "contract.BibleChange", &why, &value)?;
         return Ok(Tried::Again(Some(why)));

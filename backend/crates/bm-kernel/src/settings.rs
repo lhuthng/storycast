@@ -67,6 +67,7 @@ impl Settings {
                 "tail_gain": 0.1
             },
             "range": { "first": null, "last": null },
+            "scripts": [],
             "bindings": {}
         }))
     }

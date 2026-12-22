@@ -2,19 +2,19 @@ use super::*;
 use crate::bible::{
     Bible, BibleChange, EntityChange, EntityKind, NameChange, NameKind, ProgressChange,
 };
+use crate::chain::Chain;
 use crate::contracts::{
     Attribution, Dropped, EditBy, Event, EventType, Judgment, PreparedPart, SpeakerCall,
     StagedPart, Token,
 };
 use crate::failure::FailureKind;
-use crate::functions::{Pool, Prompt};
 use crate::ids::{ChapterId, EntityId, EventId, PartId, Speaker, Unit};
 use crate::ledger::{LogKind, Status};
 use crate::lua::{Context as LuaContext, Said};
 use crate::ops::{apply, Op};
-use crate::origins::{Origin, OriginKind};
 use crate::runner::schedule;
 use crate::runner::{Outcome, Runner};
+use crate::script::Prompt;
 use crate::steps::{Hook, Scope, StepId};
 use crate::testkit::{unit, Answer, Rig, Server, MANIFEST, SERVER_ANSWER};
 use crate::workspace::Workspace;
@@ -846,7 +846,7 @@ fn a_judge_jump_to_repair_restarts_repair_with_feedback() {
     assert_eq!(jumps, 1);
 }
 
-fn hook_fn(function: &crate::functions::Function, hook: Hook) -> mlua::Function {
+fn hook_fn(function: &crate::script::Script, hook: Hook) -> mlua::Function {
     match hook {
         Hook::Prompt => match &function.parts.prompt {
             Some(Prompt::Built(f)) => f.clone(),
@@ -859,8 +859,8 @@ fn hook_fn(function: &crate::functions::Function, hook: Hook) -> mlua::Function 
 }
 
 fn call_hook(
-    pool: &Pool,
-    function: &crate::functions::Function,
+    pool: &Chain,
+    function: &crate::script::Script,
     hook: Hook,
     input: &Value,
     book: &Value,
@@ -903,16 +903,9 @@ fn call_hook(
 
 #[test]
 fn the_core_functions_of_attribution_and_staging_load() {
-    let dir = crate::testkit::shipped("core");
-    let origin = Origin {
-        kind: OriginKind::Core,
-        name: "core".to_owned(),
-        manifest: dir.join("manifest.lua"),
-        dir,
-    };
-    let pool = Pool::load(&[origin], &json!({})).unwrap();
-    let attribution = pool.function("core:core/attribution").unwrap();
-    let staging = pool.function("core:core/staging").unwrap();
+    let pool = crate::testkit::core_chain();
+    let attribution = pool.script("core/attribution").unwrap();
+    let staging = pool.script("core/staging").unwrap();
     assert_eq!(attribution.step, StepId::DigestAttribution);
     assert_eq!(staging.step, StepId::DigestStaging);
     assert!(matches!(attribution.parts.prompt, Some(Prompt::Built(_))));

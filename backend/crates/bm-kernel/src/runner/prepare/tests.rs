@@ -1,15 +1,16 @@
 use super::*;
+use crate::chain::Chain;
+use crate::contracts::EventType;
 use crate::contracts::{ChapterText, Judgment, PreparedPart, TranslatedText};
 use crate::failure::FailureKind;
-use crate::functions::{Pool, Prompt};
-use crate::ids::{ChapterId, PartId};
+use crate::ids::{ChapterId, EventId, PartId, Unit};
 use crate::inductor::Inductor;
 use crate::ledger::{LogKind, Status};
 use crate::lua::{Context as Call, Said};
 use crate::ops::Op;
-use crate::origins::{Origin, OriginKind};
 use crate::runner::schedule::{self, State};
 use crate::runner::Outcome;
+use crate::script::Prompt;
 use crate::steps::{Hook, StepId};
 use crate::testkit::{unit, Answer, Rig, Server, MANIFEST, REPAIR, SERVER_ANSWER, TRANSLATE};
 use crate::workspace::Workspace;
@@ -60,7 +61,7 @@ fn with_provider(rig: &Rig, server: &Server) {
     ws.secrets_mut().set("openrouter", "sk-test").unwrap();
 }
 
-fn lua_part(function: &crate::functions::Function, hook: Hook) -> mlua::Function {
+fn lua_part(function: &crate::script::Script, hook: Hook) -> mlua::Function {
     match hook {
         Hook::Prompt => match &function.parts.prompt {
             Some(Prompt::Built(f)) => f.clone(),
@@ -73,8 +74,8 @@ fn lua_part(function: &crate::functions::Function, hook: Hook) -> mlua::Function
 }
 
 fn lua_call(
-    pool: &Pool,
-    function: &crate::functions::Function,
+    pool: &Chain,
+    function: &crate::script::Script,
     hook: Hook,
     input: &Value,
     settings: &Value,
@@ -135,30 +136,6 @@ fn seed_text(rig: &Rig, text: &str) -> ChapterId {
 #[test]
 fn prepare_splits_text_into_events_and_numbers_them() {
     let text = "Anh nói: “Xin chào.” Rồi đi.\nCô ấy ‘vui’ lắm.";
-    let split = events(text);
-    let kinds: Vec<EventType> = split.iter().map(|(_, kind)| *kind).collect();
-    assert_eq!(
-        kinds,
-        [
-            EventType::Narration,
-            EventType::Dialogue,
-            EventType::Narration,
-            EventType::Thought,
-            EventType::Narration,
-        ]
-    );
-    let pieces: Vec<&str> = split
-        .iter()
-        .map(|(range, _)| &text[range.clone()])
-        .collect();
-    assert_eq!(pieces.join(""), text);
-    assert_eq!(pieces[0], "Anh nói:");
-    assert_eq!(pieces[1], " “Xin chào.”");
-    assert_eq!(pieces[3], " ‘vui’");
-    for pair in split.windows(2) {
-        assert_eq!(pair[0].0.end, pair[1].0.start);
-    }
-
     let rig = Rig::new();
     rig.setting("digest.part_chars", json!(25));
     let id = seed_text(&rig, text);
@@ -170,6 +147,8 @@ fn prepare_splits_text_into_events_and_numbers_them() {
     );
     drop(runner);
     let mut n = 0;
+    let mut kinds = Vec::new();
+    let mut pieces = Vec::new();
     for index in 1..=2u16 {
         let part: PreparedPart = ws
             .get(
@@ -191,9 +170,31 @@ fn prepare_splits_text_into_events_and_numbers_them() {
         for event in &part.events {
             n += 1;
             assert_eq!(event.id, EventId { chapter: id, n });
+            kinds.push(event.kind);
+            pieces.push(event.text.clone());
         }
     }
     assert_eq!(n, 5);
+    assert_eq!(
+        kinds,
+        [
+            EventType::Narration,
+            EventType::Dialogue,
+            EventType::Narration,
+            EventType::Thought,
+            EventType::Narration,
+        ]
+    );
+    assert_eq!(
+        pieces,
+        [
+            "Anh nói:",
+            " “Xin chào.”",
+            "Rồi đi.\nCô ấy",
+            " ‘vui’",
+            " lắm.",
+        ]
+    );
 }
 
 #[test]
@@ -231,7 +232,7 @@ fn prepare_writes_one_part_each_and_the_plan_sees_them_current() {
     assert_eq!(job.attempts, 1);
     drop(ws);
 
-    let inductor = Inductor::new(rig.root.path(), &rig.root.path().join("origins"));
+    let inductor = Inductor::new(rig.root.path(), &rig.root.path().join("library"));
     let second = inductor
         .apply(
             &Op::Read {
@@ -485,15 +486,8 @@ fn the_whole_text_prep_runs_end_to_end_with_the_fake_provider() {
 
 #[test]
 fn the_core_functions_of_text_prep_load() {
-    let dir = crate::testkit::shipped("core");
-    let origin = Origin {
-        kind: OriginKind::Core,
-        name: "core".to_owned(),
-        manifest: dir.join("manifest.lua"),
-        dir,
-    };
-    let pool = Pool::load(&[origin], &json!({})).unwrap();
-    let translate = pool.function("core:core/translate").unwrap();
+    let pool = crate::testkit::core_chain();
+    let translate = pool.script("core/translate").unwrap();
     assert_eq!(translate.step, StepId::DigestTranslate);
     assert!(matches!(translate.parts.prompt, Some(Prompt::Built(_))));
     assert!(translate.parts.post.is_some());
@@ -507,12 +501,12 @@ fn the_core_functions_of_text_prep_load() {
     ] {
         let expected = matches!(hook, Hook::Prompt | Hook::Post | Hook::Gate);
         assert_eq!(
-            pool.chain(StepId::DigestTranslate, hook).len(),
+            pool.chain_at(StepId::DigestTranslate, hook).len(),
             usize::from(expected),
             "{hook:?}"
         );
     }
-    let repair = pool.function("core:core/repair").unwrap();
+    let repair = pool.script("core/repair").unwrap();
     assert_eq!(repair.step, StepId::DigestRepair);
     assert!(matches!(repair.parts.prompt, Some(Prompt::Fixed(_))));
     assert!(repair.parts.post.is_some());
@@ -526,12 +520,12 @@ fn the_core_functions_of_text_prep_load() {
     ] {
         let expected = matches!(hook, Hook::Prompt | Hook::Post | Hook::Gate);
         assert_eq!(
-            pool.chain(StepId::DigestRepair, hook).len(),
+            pool.chain_at(StepId::DigestRepair, hook).len(),
             usize::from(expected),
             "{hook:?}"
         );
     }
-    let judge = pool.function("core:core/judge").unwrap();
+    let judge = pool.script("core/judge").unwrap();
     assert_eq!(judge.step, StepId::DigestJudge);
     assert!(matches!(judge.parts.prompt, Some(Prompt::Fixed(_))));
     assert!(judge.parts.post.is_some());
@@ -545,12 +539,12 @@ fn the_core_functions_of_text_prep_load() {
     ] {
         let expected = matches!(hook, Hook::Prompt | Hook::Post | Hook::Gate);
         assert_eq!(
-            pool.chain(StepId::DigestJudge, hook).len(),
+            pool.chain_at(StepId::DigestJudge, hook).len(),
             usize::from(expected),
             "{hook:?}"
         );
     }
-    assert_eq!(pool.chain(StepId::DigestPrepare, Hook::Prompt).len(), 0);
+    assert_eq!(pool.chain_at(StepId::DigestPrepare, Hook::Prompt).len(), 0);
     if let Some(Prompt::Fixed(blocks)) = &repair.parts.prompt {
         assert!(
             blocks.iter().any(|block| block.text.contains("Proofread")),

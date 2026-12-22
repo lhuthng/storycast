@@ -17,16 +17,20 @@ fn json(out: &Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-/// A root with the core origin; the workspace is made by the test.
+/// A root with the core script package; the workspace is made by the test.
 fn box_with_core() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
-    let core = root.path().join("origins").join("core");
+    let core = root
+        .path()
+        .join("library")
+        .join("scripts")
+        .join("core")
+        .join("1.0.0")
+        .join("functions");
     std::fs::create_dir_all(&core).unwrap();
-    std::fs::write(
-        core.join("manifest.lua"),
-        "return { name = \"core\", version = \"1.0.0\", functions = {} }\n",
-    )
-    .unwrap();
+    let clean = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../library/scripts/core/1.0.0/functions/clean.lua");
+    std::fs::copy(clean, core.join("clean.lua")).unwrap();
     root
 }
 
@@ -86,8 +90,6 @@ fn a_job_runs_on_a_worker_through_the_command_line() {
         ])
         .arg("--root")
         .arg(root.path())
-        .arg("--origins")
-        .arg(root.path().join("origins"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

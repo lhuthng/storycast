@@ -8,15 +8,16 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
 use super::{asks, broke, feedback_tail, Frame, Outcome, Runner, SaidBy, Tried};
+use crate::chain::Chain;
 use crate::contracts::{shaped, version};
 use crate::decl::decl;
 use crate::failure::{Action, Failure, FailureKind};
-use crate::functions::{Block, Pool, Prompt};
 use crate::ids::{ChapterId, PartId, Unit};
 use crate::ledger::{ArtifactRecord, LogKind, Status};
 use crate::lua::Said;
 use crate::parts;
 use crate::provider::{self, CallSpec, Message, Provider};
+use crate::script::{Block, Prompt};
 use crate::settings::Settings;
 use crate::steps::{jumps, Hook, StepId};
 use crate::store::BlobKind;
@@ -35,7 +36,7 @@ pub(super) fn step(
     mapped: &Value,
     said: &SaidBy,
 ) -> Result<Tried> {
-    let Some(provider) = r.pool.provider().cloned() else {
+    let Some(provider) = r.chain.provider().cloned() else {
         bail!("{} has no provider", frame.step);
     };
     let Some(text) = parts::text_of(mapped) else {
@@ -142,7 +143,7 @@ pub(super) fn finish(
                         },
                     };
                     if let Err(why) =
-                        crate::invariants::check(r.ws, frame.step, &unit, &value, r.pool, mapped)
+                        crate::invariants::check(r.ws, frame.step, &unit, &value, r.chain, mapped)
                     {
                         r.take_logs(frame, said);
                         let code = format!("contract.{}", frame.writes);
@@ -168,7 +169,7 @@ pub(super) fn finish(
         Ok(value) => {
             r.take_logs(frame, said);
             if let Err(why) =
-                crate::invariants::check(r.ws, frame.step, frame.unit, &value, r.pool, mapped)
+                crate::invariants::check(r.ws, frame.step, frame.unit, &value, r.chain, mapped)
             {
                 let code = format!("contract.{}", frame.writes);
                 r.refuse(frame, &code, &why, &value)?;
@@ -677,7 +678,7 @@ pub(super) fn one_call(
     said: &SaidBy,
     user: &str,
 ) -> Result<Asked> {
-    let Some(provider) = r.pool.provider().cloned() else {
+    let Some(provider) = r.chain.provider().cloned() else {
         bail!("{} has no provider", frame.step);
     };
     let system = match system_message(r, &provider, frame, said) {
@@ -892,9 +893,9 @@ pub(super) fn one_call(
 /// The characters a step's fixed prompt blocks add to each call, plus a
 /// margin: what `fill` of the auto part size leaves out. Built prompt blocks
 /// are not counted here; a step that writes parts has fixed blocks only.
-pub(super) fn fixed_chars(pool: &Pool, step: StepId, provider: Option<&Provider>) -> usize {
+pub(super) fn fixed_chars(chain: &Chain, step: StepId, provider: Option<&Provider>) -> usize {
     let mut blocks = Vec::new();
-    for function in pool.chain(step, Hook::Prompt) {
+    for function in chain.chain_at(step, Hook::Prompt) {
         if let Some(Prompt::Fixed(list)) = function.parts.prompt.as_ref() {
             blocks.extend(list.iter().cloned());
         }
@@ -917,7 +918,7 @@ pub(super) fn system_message(
     said: &SaidBy,
 ) -> Result<String, Failure> {
     let mut blocks: Vec<Block> = Vec::new();
-    let functions = r.pool.chain(frame.step, Hook::Prompt);
+    let functions = r.chain.chain_at(frame.step, Hook::Prompt);
     for function in functions {
         match function.parts.prompt.as_ref() {
             Some(Prompt::Fixed(list)) => blocks.extend(list.iter().cloned()),

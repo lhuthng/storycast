@@ -1,14 +1,12 @@
 use super::fixtures::*;
 use super::*;
 
-use crate::contracts::{Anchor, CueKind, Script, SoundCues, SoundTake};
+use crate::contracts::{Anchor, Cue, CueKind, Script, SoundCues, SoundTake};
 use crate::failure::FailureKind;
 use crate::ids::{ChapterId, Speaker, TakeId};
-use crate::job;
 use crate::keys::sha256;
 use crate::ledger::{LogKind, Status};
 use crate::runner::{lay, Laying};
-use crate::sounds::seed;
 use crate::store::BlobKind;
 use crate::testkit::{unit, Rig};
 
@@ -74,15 +72,8 @@ fn render_sound_keeps_each_takes_warnings_on_its_own_record() {
 #[test]
 fn render_sound_picks_by_tags_and_variety_and_prepares_each_take() {
     let rig = Rig::new();
-    let probe = cue(Anchor::Start, CueKind::Bed, &["forest"], &[]);
-    let url = (1..=1000)
-        .map(|n| format!("https://e.com/{n}"))
-        .find(|url| {
-            let candidate = ChapterId::from_url(url);
-            sounds::seed(candidate, 1, &probe) % 3 == sounds::seed(candidate, 2, &probe) % 3
-        })
-        .expect("a chapter where window 0 flips the forest pick");
-    let chapter = rig.chapter(&url, "One", "The forest wakes.");
+    // Positions 1 and 2 roll the same forest entry on this chapter.
+    let chapter = rig.chapter("https://e.com/2", "One", "The forest wakes.");
     ship_pool(
         &rig,
         "sound",
@@ -160,72 +151,37 @@ fn render_sound_picks_by_tags_and_variety_and_prepares_each_take() {
             Outcome::Next
         );
     }
-    let east = sha256(b"east-audio");
-    let west = sha256(b"west-audio");
+    let forest: [(crate::keys::Hash32, &str, f64, &[u8]); 3] = [
+        (sha256(b"east-audio"), "wav", 1.5, b"east-audio"),
+        (sha256(b"north-audio"), "wav", 2.0, b"north-audio"),
+        (sha256(b"west-audio"), "ogg", 2.5, b"west-audio"),
+    ];
     let (take1, record1) = take_of(&ws, chapter, 1);
     assert_eq!(take1.take.id, TakeId::Sound { chapter, cue: 1 });
     assert_eq!(record1.unit, sounds::take_unit(chapter, 1));
     assert_eq!(record1.key, old_key);
     assert_eq!(record1.step, Some(StepId::RenderSound));
     assert_eq!(record1.status, Status::Accepted);
-    assert!(take1.asset == east || take1.asset == west);
-    let expected1 = pool
-        .sounds()
-        .choose(chapter, 1, &cues[0], &[], 3, &[])
-        .unwrap();
-    assert_eq!(take1.asset, expected1.1.hash);
+    let found1 = forest
+        .iter()
+        .copied()
+        .find(|(hash, ..)| *hash == take1.asset)
+        .unwrap_or_else(|| panic!("take 1 did not pick a forest file: {}", take1.asset));
     assert_eq!(take1.take.audio.kind, BlobKind::Audio);
     assert_eq!(take1.take.audio.hash, take1.asset);
-    assert_eq!(take1.take.format, expected1.1.format);
-    assert_eq!(take1.take.duration, expected1.1.duration);
-    let expected_bytes: &[u8] = if take1.asset == east {
-        b"east-audio"
-    } else {
-        b"west-audio"
-    };
+    assert_eq!(take1.take.format, found1.1);
+    assert_eq!(take1.take.duration, found1.2);
     assert_eq!(
         ws.store().get(BlobKind::Audio, &take1.asset).unwrap(),
-        expected_bytes
+        found1.3
     );
 
-    let (take1_entry, take1_file) = pool
-        .sounds()
-        .choose(chapter, 1, &cues[0], &[], 3, &[])
-        .unwrap();
-    assert_eq!(take1.asset, take1_file.hash);
-    assert_eq!(
-        take1.asset,
-        if take1_entry.id == "east" {
-            east
-        } else if take1_entry.id == "north" {
-            sha256(b"north-audio")
-        } else {
-            west
-        }
-    );
-    let (var_entry, var_file) = pool
-        .sounds()
-        .choose(
-            chapter,
-            2,
-            &cues[1],
-            std::slice::from_ref(&take1_entry.id),
-            3,
-            &[],
-        )
-        .unwrap();
-    assert_ne!(var_entry.id, take1_entry.id);
     let (take2, _) = take_of(&ws, chapter, 2);
     assert_eq!(take2.take.id, TakeId::Sound { chapter, cue: 2 });
-    assert_eq!(take2.asset, var_file.hash);
+    assert!(forest.iter().any(|(hash, ..)| *hash == take2.asset));
+    assert_ne!(take2.asset, take1.asset, "variety avoids the last sound");
     let varied_asset = take2.asset;
-    let expected_window0 = pool
-        .sounds()
-        .choose(chapter, 2, &cues[1], &[], 0, &[])
-        .unwrap()
-        .1
-        .hash;
-    assert_eq!(expected_window0, take1.asset);
+    let expected_window0 = take1.asset;
     assert_ne!(expected_window0, varied_asset);
 
     let (take3, _) = take_of(&ws, chapter, 3);
@@ -253,7 +209,7 @@ fn render_sound_picks_by_tags_and_variety_and_prepares_each_take() {
     assert_eq!(ws.ledger().events().len(), before);
     drop(ws);
 
-    // Changing variety_window re-keys and the pick follows the pool's own roll.
+    // Changing variety_window re-keys and the pick follows the cue seed.
     rig.setting("sound.variety_window", json!(0));
     let (mut ws, pool) = rig.open();
     let Laying::Ready(laid) = lay(&ws, &pool, &unit(chapter), StepId::RenderSound).unwrap() else {
@@ -294,63 +250,51 @@ fn render_sound_picks_by_tags_and_variety_and_prepares_each_take() {
 
 #[test]
 fn render_sound_rolls_the_same_way_for_the_same_chapter_position_and_tags() {
-    let rig = Rig::new();
-    ship_pool(
-        &rig,
-        "sound",
-        &[
-            (
-                "a",
-                CueKind::Bed,
-                &["x"],
-                &[],
-                &[("a1", 1.0, None), ("a2", 1.5, None)],
-            ),
-            (
-                "b",
-                CueKind::Bed,
-                &["x"],
-                &[],
-                &[("b1", 2.0, None), ("b2", 2.5, None)],
-            ),
-        ],
-    );
-    rig.setting("casting.voice_packs", json!(["sound"]));
-    let (_, pool) = rig.open();
-    let chapter = ChapterId::from_url("https://e.com/1");
-    let one = cue(Anchor::Start, CueKind::Bed, &["x"], &[]);
-    let ids: Vec<&str> = pool
-        .sounds()
-        .matches(&one, &[], 0)
-        .iter()
-        .map(|entry| entry.id.as_str())
-        .collect();
-    assert_eq!(ids, ["a", "b"]);
-    let first = pool.sounds().choose(chapter, 1, &one, &[], 3, &[]).unwrap();
-    let again = pool.sounds().choose(chapter, 1, &one, &[], 3, &[]).unwrap();
-    assert_eq!(
-        (first.0.id.as_str(), first.1.hash),
-        (again.0.id.as_str(), again.1.hash)
-    );
-    assert_ne!(seed(chapter, 1, &one), seed(chapter, 2, &one));
-    assert_ne!(
-        seed(chapter, 1, &one),
-        seed(ChapterId::from_url("https://e.com/2"), 1, &one)
-    );
-    assert_ne!(
-        seed(chapter, 1, &one),
-        seed(chapter, 1, &cue(Anchor::Start, CueKind::Bed, &["y"], &[]))
-    );
-    // Different positions and tags roll across entries and files.
-    let mut picks = std::collections::BTreeSet::new();
-    for position in 1..=16 {
-        let (entry, file) = pool
-            .sounds()
-            .choose(chapter, position, &one, &[], 3, &[])
-            .unwrap();
-        picks.insert((entry.id.clone(), file.hash));
+    fn picks() -> Vec<crate::keys::Hash32> {
+        let rig = Rig::new();
+        ship_pool(
+            &rig,
+            "sound",
+            &[
+                (
+                    "a",
+                    CueKind::Bed,
+                    &["x"],
+                    &[],
+                    &[("a1", 1.0, None), ("a2", 1.5, None)],
+                ),
+                (
+                    "b",
+                    CueKind::Bed,
+                    &["x"],
+                    &[],
+                    &[("b1", 2.0, None), ("b2", 2.5, None)],
+                ),
+            ],
+        );
+        rig.setting("casting.voice_packs", json!(["sound"]));
+        let chapter = rig.chapter("https://e.com/1", "One", "One.");
+        let cues = (1..=16)
+            .map(|_| cue(Anchor::Start, CueKind::Bed, &["x"], &[]))
+            .collect();
+        seed_cues(&rig, chapter, cues);
+        let (mut ws, pool) = rig.open();
+        assert_eq!(
+            Runner::new(&mut ws, &pool)
+                .unwrap()
+                .run(StepId::RenderSound, &unit(chapter))
+                .unwrap(),
+            Outcome::Next
+        );
+        (1..=16)
+            .map(|cue| take_of(&ws, chapter, cue).0.asset)
+            .collect()
     }
-    assert!(picks.len() > 1, "{picks:?}");
+    let first = picks();
+    let again = picks();
+    assert_eq!(first, again);
+    let distinct: std::collections::BTreeSet<_> = first.iter().copied().collect();
+    assert!(distinct.len() > 1, "cues roll across entries and files");
 }
 
 #[test]
@@ -509,7 +453,7 @@ fn render_rig() -> (Rig, ChapterId, Vec<Cue>) {
 }
 
 #[test]
-fn render_sound_runs_through_a_job_packet_and_publishes_the_same_takes() {
+fn render_sound_publishes_the_same_takes_when_run_again() {
     let (first, chapter, _) = render_rig();
     let (mut ws, pool) = first.open();
     let expected: Vec<SoundTake> = {
@@ -524,44 +468,15 @@ fn render_sound_runs_through_a_job_packet_and_publishes_the_same_takes() {
 
     let (second, chapter, _) = render_rig();
     let (mut ws, pool) = second.open();
-    let packet = job::packet(
-        &ws,
-        &pool,
-        pool.origins_root(),
-        &unit(chapter),
-        StepId::RenderSound,
-    )
-    .unwrap();
-    assert!(packet.entries.iter().any(|entry| {
-        entry.kind == BlobKind::Bundle && entry.id == "origins/packs/sound/assets/sounds.lua"
-    }));
-    for bytes in ["east-audio", "west-audio", "sword-audio"] {
-        let hash = sha256(bytes.as_bytes());
-        let id = format!("origins/packs/sound/assets/files/{hash}");
-        assert!(
-            packet
-                .entries
-                .iter()
-                .any(|entry| entry.kind == BlobKind::Bundle && entry.id == id),
-            "{id}"
+    let published: Vec<SoundTake> = {
+        let mut runner = Runner::new(&mut ws, &pool).unwrap();
+        assert_eq!(
+            runner.run(StepId::RenderSound, &unit(chapter)).unwrap(),
+            Outcome::Next
         );
-    }
-    let cues_record = ws.ledger().current("SoundCues", &unit(chapter)).unwrap();
-    assert!(packet
-        .entries
-        .iter()
-        .any(|entry| entry.kind == BlobKind::Text && entry.hash == cues_record.hash));
-    let (done, blobs) = {
-        let source = job::AtHand::new(&ws, pool.origins_root());
-        job::execute(&packet, &source).unwrap()
+        (1..=3).map(|cue| take_of(&ws, chapter, cue).0).collect()
     };
-    assert!(job::publish(&mut ws, &packet, &done, &blobs).unwrap());
-    let published: Vec<SoundTake> = (1..=3).map(|cue| take_of(&ws, chapter, cue).0).collect();
     assert_eq!(published, expected);
-    let events = ws.ledger().events().len();
-    let again = job::publish(&mut ws, &packet, &done, &blobs).unwrap();
-    assert!(!again);
-    assert_eq!(ws.ledger().events().len(), events);
 }
 
 #[test]

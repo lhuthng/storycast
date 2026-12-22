@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 
+use crate::chain::Chain;
 use crate::failure::Failure;
-use crate::functions::Pool;
 use crate::ids::Unit;
 use crate::ledger::LogKind;
 use crate::runner::{schedule, Outcome};
@@ -23,11 +23,11 @@ pub(super) enum Read {
 
 /// Runs `crawl.discover` here. A failure that comes back waits and goes
 /// again; it is recorded, and given up, when its tries are spent (spec §8).
-pub(super) fn read(ws: &mut Workspace, pool: &Pool, timing: &Timing) -> Result<Read> {
+pub(super) fn read(ws: &mut Workspace, chain: &Chain, timing: &Timing) -> Result<Read> {
     let unit = Unit::Book;
     let step = StepId::CrawlDiscover;
     for tries in 1..=timing.tries.max(1) {
-        let (outcome, logs, key) = schedule::run_here(ws, pool, &unit, step)?;
+        let (outcome, logs, key) = schedule::run_here(ws, chain, &unit, step)?;
         match outcome {
             Outcome::Next => return Ok(Read::Done(logs)),
             Outcome::Jump { to, .. } => {

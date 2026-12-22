@@ -9,7 +9,6 @@ use crate::bible::Bible;
 use crate::book::Book;
 use crate::contracts::{Cast, CastEntry, Contract};
 use crate::decl::decl;
-use crate::functions::Pool;
 use crate::ids::{EntityId, PartId, TakeId, Unit};
 use crate::ledger::{at_or_after, covers, LogKind};
 use crate::steps::StepId;
@@ -106,6 +105,11 @@ pub struct OpResult {
 /// Runs one op on the workspace it names, under `root/workspaces/`. A dry run
 /// computes the result and writes nothing.
 pub fn apply(root: &Path, op: &Op, dry_run: bool) -> Result<OpResult> {
+    apply_in(root, &root.join("library"), op, dry_run)
+}
+
+/// Runs one op with the script library at `library`.
+pub(crate) fn apply_in(root: &Path, library: &Path, op: &Op, dry_run: bool) -> Result<OpResult> {
     let mut ws = Workspace::open(root, op.workspace())?;
     match op {
         Op::Edit {
@@ -159,7 +163,7 @@ pub fn apply(root: &Path, op: &Op, dry_run: bool) -> Result<OpResult> {
             action,
             payload,
             ..
-        } => cast_edit(&mut ws, op, action, payload, dry_run, root),
+        } => cast_edit(&mut ws, op, action, payload, dry_run, root, library),
         Op::Edit {
             target: Target::Settings,
             action,
@@ -259,14 +263,24 @@ fn cast_edit(
     payload: &Value,
     dry_run: bool,
     root: &Path,
+    library: &Path,
 ) -> Result<OpResult> {
-    let origins =
-        crate::origins::select(&root.join("origins"), ws.dir(), ws.name(), ws.settings())?;
-    let bindings = ws.settings().get("bindings").unwrap_or(&Value::Null);
-    let pool = Pool::load(&origins, bindings)?;
-    let engine = pool
+    let (_, chain) = crate::runner::schedule::open(root, library, ws.name())?;
+    let engine = chain
         .engine()
         .context("cast edits need an engine in the workspace")?;
+    cast_edit_with(ws, op, action, payload, dry_run, engine)
+}
+
+/// Applies a cast edit with the engine it names.
+pub(crate) fn cast_edit_with(
+    ws: &mut Workspace,
+    op: &Op,
+    action: &str,
+    payload: &Value,
+    dry_run: bool,
+    engine: &crate::engine::Engine,
+) -> Result<OpResult> {
     let target = ws
         .settings()
         .get("language.target")

@@ -66,7 +66,7 @@ impl Fleet {
     pub(super) fn hear(
         &mut self,
         ws: &mut Workspace,
-        pool: &Pool,
+        pool: &Chain,
         run: &mut Run,
         plan: &mut Plan,
         owners: &mut Vec<usize>,

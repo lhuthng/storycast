@@ -5,13 +5,12 @@ mod bible;
 mod book;
 mod boxes;
 mod cache;
-mod cast;
+mod chain;
 mod contracts;
 mod decl;
 mod engine;
 mod failure;
 mod fleet;
-mod functions;
 mod hex;
 mod host;
 mod ids;
@@ -20,15 +19,16 @@ mod invariants;
 mod job;
 mod keys;
 mod ledger;
+mod library;
 mod lines;
 mod lua;
 mod mix;
 mod ops;
-mod origins;
 mod parts;
 mod protocol;
 mod provider;
 mod runner;
+mod script;
 mod secrets;
 mod settings;
 mod sounds;
@@ -50,6 +50,7 @@ pub use bible::{
 pub use book::{Book, ChapterKind, Node, NodeId, NodeKind};
 pub use boxes::Boxes;
 pub use cache::Cache;
+pub use chain::Chain;
 pub use contracts::{fits, version};
 pub use contracts::{
     Anchor, Anonymous, Attribution, Cast, CastEntry, ChapterAudio, ChapterText, Contract,
@@ -57,24 +58,24 @@ pub use contracts::{
     Judgment, Line, Page, PreparedPart, RawPage, Script, Slot, SoundCues, SoundTake, SourceText,
     SpeakerCall, StagedPart, Take, TakeSpec, TextSlice, TimedCue, Token, TranslatedText, Warning,
 };
-pub use decl::{decl, Decl, KernelOp};
+pub use decl::{decl, Decl};
 pub use failure::{Action, Failure, FailureKind, Verdict};
 pub use fleet::{stop, Listen, Timing};
-pub use functions::{Block, Function, MapScope, Parts, Point, Pool, Prompt};
 pub use ids::{ChapterId, EntityId, EventId, LineId, PartId, Speaker, TakeId, Unit};
 pub use inductor::Inductor;
 pub use job::{AtHand, Carried, Done, Packet, Source};
 pub use keys::{artifact_key, impl_hash, sha256, Hash32, Key, KeyBuilder};
 pub use ledger::{ArtifactRecord, JobEvent, Ledger, LogEvent, LogKind, Status};
+pub use library::{Index, Library};
 pub use lua::{Context, Fault, Limits, Said, Vm};
 pub use ops::{apply, Mode, Op, OpClass, OpResult, Target};
-pub use origins::{select, Origin, OriginKind};
 pub use protocol::{new_secret, secret_matches, Message, INTERFACE};
 pub use provider::{
     Auth, Backoff, Breaker, CallSpec, Capabilities, Cost, Endpoint, Policy, Provider, Reasoning,
     Runtime,
 };
 pub use runner::Outcome;
+pub use script::{Block, MapScope, Parts, Point, Prompt};
 pub use secrets::Secrets;
 pub use settings::Settings;
 pub use steps::{hooks, jumps, kind, next, Hook, Jump, Kind, Scope, Stage, StepId};

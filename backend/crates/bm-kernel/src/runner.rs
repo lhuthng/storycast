@@ -5,12 +5,11 @@ mod assemble;
 #[cfg(test)]
 mod attribution;
 mod bible;
-#[cfg(test)]
 mod cast;
-mod clean;
+#[cfg(test)]
+mod clean_tests;
 mod jump;
 mod lay;
-#[cfg(test)]
 mod lines;
 mod merge;
 pub(crate) use lay::{lay, Act, Laid, Laying};
@@ -34,15 +33,16 @@ use mlua::{Function as LuaFunction, Value as LuaValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::contracts::{fits, shaped, version, CrawlResult};
-use crate::decl::{decl, KernelOp};
+use crate::chain::Chain;
+use crate::contracts::{fits, shaped, version};
+use crate::decl::decl;
 use crate::failure::{Action, Failure, FailureKind, Verdict};
-use crate::functions::{Function, MapScope, Pool};
 use crate::host;
 use crate::ids::{PartId, Unit};
 use crate::keys::{Hash32, Key};
 use crate::ledger::{ArtifactRecord, LogKind, Status};
 use crate::lua::{Context as Call, Fault, Said};
+use crate::script::{MapScope, Script};
 use crate::steps::{jumps, Hook, Scope, StepId};
 use crate::workspace::Workspace;
 
@@ -91,7 +91,7 @@ pub(crate) type SaidBy = Rc<RefCell<Said>>;
 /// One step run: the workspace, its functions, and what the functions may see.
 pub struct Runner<'a> {
     pub(crate) ws: &'a mut Workspace,
-    pub(crate) pool: &'a Pool,
+    pub(crate) chain: &'a Chain,
     /// What `ctx.model` shows in digest: the provider's manifest, or `{}`.
     model: Value,
     /// What `ctx.model` shows in render: the engine's manifest, or `{}`.
@@ -103,10 +103,10 @@ pub struct Runner<'a> {
 
 impl<'a> Runner<'a> {
     /// Opens what the functions may see beside their input.
-    pub fn new(ws: &'a mut Workspace, pool: &'a Pool) -> Result<Runner<'a>> {
+    pub fn new(ws: &'a mut Workspace, chain: &'a Chain) -> Result<Runner<'a>> {
         let net = crate::host::Net::new(
             ws.store().clone(),
-            pool.allow_private(),
+            chain.allow_private(),
             crate::host::delay(),
         )?;
         let net = match ws
@@ -120,17 +120,17 @@ impl<'a> Runner<'a> {
             None => net,
         };
         let net = Rc::new(RefCell::new(net));
-        let model = match pool.provider() {
+        let model = match chain.provider() {
             Some(provider) => serde_json::to_value(provider)?,
             None => json!({}),
         };
-        let engine_model = match pool.engine() {
+        let engine_model = match chain.engine() {
             Some(engine) => engine.manifest.clone(),
             None => json!({}),
         };
         Ok(Runner {
             ws,
-            pool,
+            chain,
             model,
             engine_model,
             logs: Vec::new(),
@@ -146,7 +146,7 @@ impl<'a> Runner<'a> {
     /// Runs `step` on `unit`: `pre`, the action, `post`, the gate, the store.
     /// A retry loops in here until the step's asks are spent (spec §5).
     pub fn run(&mut self, step: StepId, unit: &Unit) -> Result<Outcome> {
-        let laid: Laid = match lay(self.ws, self.pool, unit, step)? {
+        let laid: Laid = match lay(self.ws, self.chain, unit, step)? {
             Laying::Ready(laid) => laid,
             Laying::Waiting => bail!("{step} on {unit} waits for what it reads"),
             Laying::Unavailable => bail!("{step} cannot run in this build"),
@@ -165,7 +165,7 @@ impl<'a> Runner<'a> {
             match laid.inputs.first().copied() {
                 Some(script_key) => match crate::lines::plan_takes(
                     self.ws,
-                    self.pool,
+                    self.chain,
                     chapter,
                     script_key,
                     title,
@@ -243,7 +243,7 @@ impl<'a> Runner<'a> {
                 .and_then(|script_key| {
                     crate::lines::plan_takes(
                         self.ws,
-                        self.pool,
+                        self.chain,
                         chapter,
                         script_key,
                         title,
@@ -314,26 +314,33 @@ impl<'a> Runner<'a> {
             }
         }
         let raw = match act {
-            Act::Op(KernelOp::RenderSound) => {
-                return sound::render_step(self, frame, &mapped, &said);
-            }
-            Act::Op(KernelOp::RenderLines) => {
-                return crate::lines::render_step(self, frame, &mapped, &said);
-            }
-            Act::Op(KernelOp::MergeMix) => {
-                return merge::render_step(self, frame, &mapped, &said);
-            }
             Act::Driver => {
                 return crate::speak::step(self, frame, &mapped, &said);
             }
-            Act::Op(op) => {
-                if decl(frame.step).parts {
-                    return prepare::step(self, frame, &mapped, *op, &said);
-                }
-                self.act(*op, frame.unit, &mapped)?
-            }
             Act::Program(function) => {
-                match self.call(frame, None, function, vec![mapped.clone()], &said) {
+                if decl(frame.step).parts {
+                    return prepare::step(self, frame, &mapped, function, &said);
+                }
+                if frame.step == StepId::RenderLines {
+                    return lines::step(self, frame, &mapped, function, &said);
+                }
+                if frame.step == StepId::RenderSound {
+                    return sound::render_step(self, frame, &mapped, function, &said);
+                }
+                if frame.step == StepId::MergeMix {
+                    return merge::render_step(self, frame, &mapped, function, &said);
+                }
+                let args = match frame.step {
+                    StepId::DigestAssemble => vec![
+                        mapped.clone(),
+                        assemble::context(self.ws, frame.unit, &mapped)?,
+                    ],
+                    StepId::RenderCast => {
+                        vec![mapped.clone(), cast::context(self.ws, self.chain, &mapped)?]
+                    }
+                    _ => vec![mapped.clone()],
+                };
+                match self.call(frame, None, function, args, &said) {
                     Ok(Some(raw)) => raw,
                     Ok(None) => {
                         let failure = broke(
@@ -376,7 +383,7 @@ impl<'a> Runner<'a> {
                 // The store holds the contract's shape, nothing the contract has no field for.
                 Ok(value) => {
                     if let Err(why) = crate::invariants::check(
-                        self.ws, frame.step, frame.unit, &value, self.pool, &mapped,
+                        self.ws, frame.step, frame.unit, &value, self.chain, &mapped,
                     ) {
                         let code = format!("contract.{}", frame.writes);
                         self.refuse(frame, &code, &why, &value)?;
@@ -448,7 +455,7 @@ impl<'a> Runner<'a> {
         said: &SaidBy,
     ) -> Result<Value, Failure> {
         let mut value = value;
-        for function in self.pool.chain(frame.step, hook) {
+        for function in self.chain.chain_at(frame.step, hook) {
             let mut args = vec![value.clone()];
             if hook == Hook::Post {
                 args.push(frame.input.clone());
@@ -471,7 +478,7 @@ impl<'a> Runner<'a> {
         warnings: &mut Vec<Value>,
     ) -> Result<Verdict, Failure> {
         let mut worst: Option<Verdict> = None;
-        for function in self.pool.chain(frame.step, Hook::Gate) {
+        for function in self.chain.chain_at(frame.step, Hook::Gate) {
             let back = self.call(
                 frame,
                 Some(Hook::Gate),
@@ -543,7 +550,7 @@ impl<'a> Runner<'a> {
         &mut self,
         frame: &Frame<'_>,
         hook: Option<Hook>,
-        function: &Function,
+        function: &Script,
         args: Vec<Value>,
         said: &SaidBy,
     ) -> Result<Option<Value>, Failure> {
@@ -558,9 +565,9 @@ impl<'a> Runner<'a> {
                 ),
             ));
         }
-        let vm = self.pool.vm(function);
+        let vm = self.chain.vm(function);
         let settings = self.ws.settings().to_json();
-        let vocab = self.pool.vocab_for_call();
+        let vocab = self.chain.vocab_for_call();
         let unit = frame.unit.to_string();
         let book = self
             .book_for(frame)
@@ -650,100 +657,6 @@ impl<'a> Runner<'a> {
             "Bible": snapshot,
             "Cast": stored(self.ws, "Cast")?,
         }))
-    }
-
-    /// The kernel op: what a step does where no function has to.
-    fn act(&self, op: KernelOp, unit: &Unit, input: &Value) -> Result<Value> {
-        match op {
-            KernelOp::Clean => {
-                let input: CrawlResult = serde_json::from_value(input.clone())?;
-                Ok(serde_json::to_value(clean::clean(&input))?)
-            }
-            KernelOp::Prepare => bail!("prepare runs part by part"),
-            KernelOp::RenderCast => {
-                let Unit::Book = *unit else {
-                    bail!("render.cast runs on the book")
-                };
-                let engine = self
-                    .pool
-                    .engine()
-                    .ok_or_else(|| anyhow::anyhow!("render.cast needs an engine"))?;
-                let old: crate::contracts::Cast =
-                    match self.ws.ledger().current("Cast", &Unit::Book) {
-                        Some(record) => self.ws.store().get_json(&record.hash)?,
-                        None => crate::contracts::Cast::empty(),
-                    };
-                let target = input
-                    .get("language")
-                    .and_then(|value| value.get("target"))
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        self.ws
-                            .settings()
-                            .get("language.target")
-                            .and_then(Value::as_str)
-                    })
-                    .unwrap_or("");
-                let casting = input.get("casting").cloned().unwrap_or_else(|| json!({}));
-                let announce_title = input
-                    .get("book")
-                    .and_then(|value| value.get("announce_title"))
-                    .and_then(Value::as_bool)
-                    .or_else(|| {
-                        self.ws
-                            .settings()
-                            .get("book.announce_title")
-                            .and_then(Value::as_bool)
-                    })
-                    .unwrap_or(true);
-                let cast = crate::cast::render(
-                    input,
-                    &old,
-                    engine,
-                    target,
-                    self.pool.profiles(),
-                    &casting,
-                    announce_title,
-                )
-                .map_err(anyhow::Error::msg)?;
-                Ok(serde_json::to_value(cast)?)
-            }
-            KernelOp::RenderLines => bail!("render.lines runs take by take"),
-            KernelOp::RenderSound => bail!("render.sound runs cue by cue"),
-            KernelOp::MergeMix => bail!("merge.mix runs from the chapter's takes"),
-            KernelOp::Assemble => {
-                let Unit::Chapter { id } = *unit else {
-                    bail!("assemble runs on a chapter")
-                };
-                let warnings = if input.get("SoundCues").is_some() {
-                    self.ws
-                        .ledger()
-                        .current("SoundCues", unit)
-                        .map_or(&[][..], |record| record.warnings.as_slice())
-                } else {
-                    &[][..]
-                };
-                let mut profiles = std::collections::BTreeMap::new();
-                let staged: Vec<crate::contracts::StagedPart> = input
-                    .get("StagedPart")
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()?
-                    .unwrap_or_default();
-                for part in &staged {
-                    let part_unit = Unit::Part { id: part.part };
-                    let Some(record) = self.ws.ledger().current("Attribution", &part_unit) else {
-                        continue;
-                    };
-                    let attribution: crate::contracts::Attribution =
-                        self.ws.store().get_json(&record.hash)?;
-                    for entry in &attribution.anonymous {
-                        profiles.insert((part.part.index, entry.n), entry.profile.clone());
-                    }
-                }
-                assemble::assemble(id, input, warnings, &profiles).map_err(anyhow::Error::msg)
-            }
-        }
     }
 
     /// Stores one attempt and records it. The first accepted one is the
@@ -931,7 +844,7 @@ impl<'a> Runner<'a> {
 fn broke(
     frame: &Frame<'_>,
     part: &str,
-    function: Option<&Function>,
+    function: Option<&Script>,
     why: impl std::fmt::Display,
 ) -> Failure {
     Failure::new(
@@ -948,14 +861,14 @@ fn broke(
 
 /// The part a hook calls: a hook's own, or the program. A function is on a
 /// chain only when it holds that part.
-fn part(function: &Function, hook: Option<Hook>) -> &LuaFunction {
+fn part(function: &Script, hook: Option<Hook>) -> &LuaFunction {
     match hook {
         Some(Hook::Pre) => function.parts.pre.as_ref(),
         Some(Hook::Request) => function.parts.request.as_ref(),
         Some(Hook::Post) => function.parts.post.as_ref(),
         Some(Hook::Gate) => function.parts.gate.as_ref(),
         Some(Hook::Prompt) => match &function.parts.prompt {
-            Some(crate::functions::Prompt::Built(f)) => Some(f),
+            Some(crate::script::Prompt::Built(f)) => Some(f),
             _ => None,
         },
         None => function.parts.program.as_ref(),

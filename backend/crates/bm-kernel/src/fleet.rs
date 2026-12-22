@@ -15,8 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::boxes::Boxes;
+use crate::chain::Chain;
 use crate::failure::{Failure, FailureKind};
-use crate::functions::Pool;
 use crate::ids::Unit;
 use crate::job::{self, Carried, Done, Source};
 use crate::keys::Key;
@@ -185,7 +185,7 @@ mod outline;
 /// none is connected (spec §5, §13).
 pub fn go(
     ws: &mut Workspace,
-    pool: &Pool,
+    chain: &Chain,
     plan: &Plan,
     listen: Option<&Listen>,
     timing: &Timing,
@@ -198,7 +198,7 @@ pub fn go(
         .as_ref()
         .is_some_and(|job| job.state != State::Current)
     {
-        match outline::read(ws, pool, timing)? {
+        match outline::read(ws, chain, timing)? {
             outline::Read::Done(logs) => {
                 report.ran += 1;
                 report.logs.extend(logs);
@@ -214,7 +214,7 @@ pub fn go(
         }
         let (chapters, jobs) = schedule::chapters(
             ws,
-            pool,
+            chain,
             plan.first.as_deref(),
             plan.last.as_deref(),
             plan.until,
@@ -222,7 +222,7 @@ pub fn go(
         plan.chapters = chapters;
         plan.jobs = jobs;
     }
-    let source = job::AtHand::new(ws, pool.origins_root());
+    let source = job::AtHand::new(ws, chain.library_root());
     let mut fleet = Fleet::open(ws, listen, source)?;
     let wait = listen.map_or(Duration::ZERO, |l| l.wait);
     // Which chapter each job belongs to.
@@ -257,10 +257,10 @@ pub fn go(
             let Ok(incoming) = fleet.rx.try_recv() else {
                 break;
             };
-            fleet.hear(ws, pool, &mut run, &mut plan, &mut owners, incoming)?;
+            fleet.hear(ws, chain, &mut run, &mut plan, &mut owners, incoming)?;
         }
         if let Some(failure) = fleet.expired(&run) {
-            fleet.lost(ws, pool, &mut run, &mut plan, &mut owners, failure)?;
+            fleet.lost(ws, chain, &mut run, &mut plan, &mut owners, failure)?;
         }
         if run.stop || run.report.stopped.is_some() {
             for chapter in &mut run.chapters {
@@ -269,20 +269,20 @@ pub fn go(
             run.idle_since = None;
         }
         if fleet.lease.is_none() && !run.stop && run.report.stopped.is_none() {
-            plan.cast = schedule::cast_job(ws, pool);
+            plan.cast = schedule::cast_job(ws, chain);
             let cast_due = plan
                 .cast
                 .as_ref()
                 .is_some_and(|job| matches!(job.state, State::Missing | State::Stale));
             if cast_due {
                 let (outcome, logs, _) =
-                    schedule::run_here(ws, pool, &Unit::Book, StepId::RenderCast)?;
+                    schedule::run_here(ws, chain, &Unit::Book, StepId::RenderCast)?;
                 run.report.logs.extend(logs);
                 match outcome {
                     Outcome::Next => {
                         run.report.ran += 1;
                         for owner in 0..run.chapters.len() {
-                            relayout(ws, pool, &mut run, &mut plan, &mut owners, owner)?;
+                            relayout(ws, chain, &mut run, &mut plan, &mut owners, owner)?;
                         }
                         continue;
                     }
@@ -304,17 +304,17 @@ pub fn go(
                     run.patient && now.duration_since(*idle) < wait
                 };
                 match fleet.pick(&run, &plan, at) {
-                    Some(id) => fleet.offer(ws, pool, &mut run, &plan, at, id)?,
+                    Some(id) => fleet.offer(ws, chain, &mut run, &plan, at, id)?,
                     None if waiting => {}
                     None => {
                         run.idle_since = None;
                         run.patient = false;
                         let (unit, step) = (plan.jobs[at].unit, plan.jobs[at].step);
                         run.track[at].tries += 1;
-                        let (outcome, logs, key) = schedule::run_here(ws, pool, &unit, step)?;
+                        let (outcome, logs, key) = schedule::run_here(ws, chain, &unit, step)?;
                         land(
                             ws,
-                            pool,
+                            chain,
                             &mut run,
                             &mut plan,
                             &mut owners,
@@ -334,7 +334,7 @@ pub fn go(
             break;
         }
         if let Ok(incoming) = fleet.rx.recv_timeout(next_wake(&run, tick)) {
-            fleet.hear(ws, pool, &mut run, &mut plan, &mut owners, incoming)?;
+            fleet.hear(ws, chain, &mut run, &mut plan, &mut owners, incoming)?;
         }
     }
     fleet.close();
@@ -478,7 +478,7 @@ fn busy(run: &Run, plan: &Plan, owners: &[usize], now: Instant, wait: Duration) 
 #[allow(clippy::too_many_arguments)]
 fn land(
     ws: &mut Workspace,
-    pool: &Pool,
+    chain: &Chain,
     run: &mut Run,
     plan: &mut Plan,
     owners: &mut Vec<usize>,
@@ -492,7 +492,7 @@ fn land(
             return again(ws, run, plan, owners, at, failure.clone(), key);
         }
     }
-    settled(ws, pool, run, plan, owners, at, outcome, logs)
+    settled(ws, chain, run, plan, owners, at, outcome, logs)
 }
 
 /// A job that ended in a failure which comes back is offered again after the
@@ -528,7 +528,7 @@ fn again(
 #[allow(clippy::too_many_arguments)]
 fn settled(
     ws: &mut Workspace,
-    pool: &Pool,
+    chain: &Chain,
     run: &mut Run,
     plan: &mut Plan,
     owners: &mut Vec<usize>,
@@ -543,7 +543,7 @@ fn settled(
     match outcome {
         Outcome::Next => {
             run.report.ran += 1;
-            relayout(ws, pool, run, plan, owners, owner)?;
+            relayout(ws, chain, run, plan, owners, owner)?;
         }
         Outcome::Fail(failure) if failure.stops_the_run() => {
             run.report.stopped = Some((unit, failure));
@@ -564,7 +564,7 @@ fn settled(
                         .context("a chapter jump starts on a chapter or part")?,
                 },
             };
-            let start = relayout(ws, pool, run, plan, owners, owner)?;
+            let start = relayout(ws, chain, run, plan, owners, owner)?;
             for (at, job) in plan.jobs.iter().enumerate().skip(start) {
                 if owners[at] != owner {
                     break;
@@ -601,7 +601,7 @@ fn settled(
 /// done marks by `(unit, step)` and moving later chapter cursors.
 fn relayout(
     ws: &Workspace,
-    pool: &Pool,
+    chain: &Chain,
     run: &mut Run,
     plan: &mut Plan,
     owners: &mut Vec<usize>,
@@ -622,7 +622,7 @@ fn relayout(
         .map(|(job, _)| job.step)
         .collect();
     let chapter = plan.chapters[owner];
-    let jobs = schedule::chapter_jobs(ws, pool, chapter, owner as u32 + 1, plan.until)?;
+    let jobs = schedule::chapter_jobs(ws, chain, chapter, owner as u32 + 1, plan.until)?;
     let new_len = jobs.len();
     let mut marks: BTreeMap<(Unit, StepId), Track> = plan
         .jobs

@@ -4,8 +4,8 @@ use crate::steps::StepId;
 use crate::testkit::{Answer as HttpAnswer, Rig, Server, MANIFEST};
 use serde_json::json;
 
-fn open_error(rig: &Rig) -> String {
-    crate::runner::schedule::open(rig.root.path(), &rig.root.path().join("origins"), "mybook")
+fn manifest_error(lua: &str) -> String {
+    crate::testkit::load_provider(lua, "http://127.0.0.1:1")
         .unwrap_err()
         .to_string()
 }
@@ -40,33 +40,16 @@ fn a_call_specification_comes_from_the_step_or_the_chain() {
 
 #[test]
 fn a_manifest_this_build_cannot_talk_to_is_refused_at_load() {
-    let rig = Rig::new();
-    rig.provider_at(
-        &MANIFEST.replace("kind = \"http\"", "kind = \"python\""),
-        "http://127.0.0.1:1",
-    );
     assert_eq!(
-        open_error(&rig),
+        manifest_error(&MANIFEST.replace("kind = \"http\"", "kind = \"python\"")),
         "model.lua: this build talks to a provider over http"
     );
-
-    let rig = Rig::new();
-    rig.provider_at(
-        &MANIFEST.replace("wire = \"openai-chat\"", "wire = \"anthropic\""),
-        "http://127.0.0.1:1",
-    );
     assert_eq!(
-        open_error(&rig),
+        manifest_error(&MANIFEST.replace("wire = \"openai-chat\"", "wire = \"anthropic\"")),
         "model.lua: this build speaks openai-chat, not anthropic"
     );
-
-    let rig = Rig::new();
-    rig.provider_at(
-        &MANIFEST.replace("model = \"x/b\"", "model = \"x/zzz\""),
-        "http://127.0.0.1:1",
-    );
     assert_eq!(
-        open_error(&rig),
+        manifest_error(&MANIFEST.replace("model = \"x/b\"", "model = \"x/zzz\"")),
         "model.lua: calls.digest.translate names x/zzz, which is not in models"
     );
 }

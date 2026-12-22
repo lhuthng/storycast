@@ -414,6 +414,43 @@ impl Vm {
         Ok(())
     }
 
+    /// `require` for a script package: `data/...` reads the package's `data/`
+    /// folder, any other name reads its `functions/` folder. Nothing leaves
+    /// the package folder.
+    pub fn confine_package(&self, dir: &Path) -> Result<(), Fault> {
+        let cache: Rc<RefCell<HashMap<String, LuaValue>>> = Rc::new(RefCell::new(HashMap::new()));
+        let dir = dir.to_path_buf();
+        self.lua.globals().set(
+            "require",
+            self.lua.create_function(move |lua, name: String| {
+                if let Some(found) = cache.borrow().get(&name) {
+                    return Ok(found.clone());
+                }
+                let Some(rel) = library(&name) else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "require({name:?}): a library is named like \"data/words\" or \"helpers\""
+                    )));
+                };
+                let root = if name.starts_with("data/") {
+                    dir.join("data")
+                } else {
+                    dir.join("functions")
+                };
+                let path = root.join(rel.strip_prefix("data/").unwrap_or(&rel));
+                let source = std::fs::read_to_string(&path)
+                    .map_err(|e| mlua::Error::RuntimeError(format!("require({name:?}): {e}")))?;
+                let chunk = lua
+                    .load(&source)
+                    .set_name(format!("@{}", path.display()))
+                    .into_function()?;
+                let value: LuaValue = chunk.call(())?;
+                cache.borrow_mut().insert(name, value.clone());
+                Ok(value)
+            })?,
+        )?;
+        Ok(())
+    }
+
     /// An empty table on this VM, for the host calls a function declared.
     pub fn table(&self) -> Result<Table, Fault> {
         Ok(self.lua.create_table()?)

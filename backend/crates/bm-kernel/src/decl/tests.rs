@@ -62,7 +62,6 @@ fn the_rows_follow_the_table_of_the_spec() {
     }
     assert_eq!(reads(StepId::MergeMix), ["Script", "Take", "SoundTake"]);
     assert_eq!(decl(StepId::MergeMix).writes, Some("ChapterAudio"));
-    assert_eq!(decl(StepId::MergeMix).op, Some(KernelOp::MergeMix));
     assert_eq!(decl(StepId::RenderSound).version, 2);
     assert_eq!(decl(StepId::DigestBible).writes, Some("BibleChange"));
     assert!(decl(StepId::DigestBible).all_parts);
@@ -82,19 +81,8 @@ fn the_rows_follow_the_table_of_the_spec() {
 }
 
 #[test]
-fn in_this_build_only_crawl_clean_runs() {
+fn in_this_build_part_writes_and_take_jobs_stay_as_declared() {
     for step in StepId::ALL {
-        let expected = match step {
-            StepId::CrawlClean => Some(KernelOp::Clean),
-            StepId::DigestPrepare => Some(KernelOp::Prepare),
-            StepId::DigestAssemble => Some(KernelOp::Assemble),
-            StepId::RenderCast => Some(KernelOp::RenderCast),
-            StepId::RenderLines => Some(KernelOp::RenderLines),
-            StepId::RenderSound => Some(KernelOp::RenderSound),
-            StepId::MergeMix => Some(KernelOp::MergeMix),
-            _ => None,
-        };
-        assert_eq!(decl(step).op, expected, "{step}");
         let part_writes = matches!(step, StepId::DigestPrepare | StepId::DigestJudge);
         assert_eq!(decl(step).writes_parts, part_writes, "{step}");
         assert_eq!(decl(step).take_job, step == StepId::RenderSpeak, "{step}");

@@ -6,7 +6,7 @@ use anyhow::Result;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-use crate::functions::Pool;
+use crate::chain::Chain;
 use crate::workspace::Workspace;
 
 #[derive(Deserialize)]
@@ -87,7 +87,7 @@ fn max_used(ws: &Workspace) -> Result<u64> {
 /// fills the part mentions.
 pub fn settle(
     ws: &Workspace,
-    pool: &Pool,
+    chain: &Chain,
     chapter: ChapterId,
     draft: &Value,
 ) -> std::result::Result<BibleChange, String> {
@@ -96,7 +96,7 @@ pub fn settle(
     let current = current(ws).map_err(|e| format!("{e:#}"))?;
     let book = ws.tree().map_err(|e| format!("{e:#}"))?;
     let top_by = raw.by.unwrap_or(EditBy::Model);
-    let resolve_norm = |text: &str| normalize(pool, text);
+    let resolve_norm = |text: &str| normalize(chain, text);
     let mut used = max_used(ws).map_err(|e| format!("{e:#}"))?;
     let mut refs: HashMap<String, EntityId> = HashMap::new();
     let mut seen_ids: HashSet<EntityId> = HashSet::new();
@@ -270,6 +270,6 @@ pub fn settle(
     }
     let pending_bible = Bible::replay(&pending, current.version, &book);
     pending_bible.check_names()?;
-    change.mentions = mentions(ws, pool, chapter, &pending_bible)?;
+    change.mentions = mentions(ws, chain, chapter, &pending_bible)?;
     Ok(change)
 }

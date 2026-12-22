@@ -5,11 +5,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use serde_json::Value;
 
 use crate::bible::{active_name, Bible};
+use crate::chain::Chain;
 use crate::contracts::{
     Attribution, Cast, Cue, Event, EventType, Line, PreparedPart, Script, SoundCues, StagedPart,
     Take, TakeSpec,
 };
-use crate::functions::Pool;
 use crate::ids::{EventId, LineId, Speaker, Unit};
 use crate::steps::StepId;
 use crate::workspace::Workspace;
@@ -20,18 +20,18 @@ pub(crate) fn check(
     step: StepId,
     unit: &Unit,
     value: &Value,
-    pool: &Pool,
+    chain: &Chain,
     input: &Value,
 ) -> Result<(), String> {
     match step {
-        StepId::DigestAttribution => check_attribution(ws, unit, value, pool),
-        StepId::DigestStaging => check_staged(ws, unit, value, pool),
-        StepId::DigestSound => check_sound_cues(unit, value, pool, input),
-        StepId::DigestAssemble => check_script(unit, value, input, pool),
-        StepId::RenderCast => check_cast(ws, unit, value, pool, input),
-        StepId::RenderLines => check_take_spec(ws, unit, value, pool, input),
-        StepId::RenderSpeak => check_take(ws, unit, value, pool, input),
-        StepId::MergeMix => crate::mix::check_audio(ws, unit, value, input),
+        StepId::DigestAttribution => check_attribution(ws, unit, value, chain),
+        StepId::DigestStaging => check_staged(ws, unit, value, chain),
+        StepId::DigestSound => check_sound_cues(unit, value, chain, input),
+        StepId::DigestAssemble => check_script(unit, value, input, chain),
+        StepId::RenderCast => check_cast(ws, unit, value, chain, input),
+        StepId::RenderLines => check_take_spec(ws, unit, value, chain, input),
+        StepId::RenderSpeak => check_take(ws, unit, value, chain, input),
+        StepId::MergeMix => crate::mix::check_audio(ws, unit, value, chain, input),
         _ => Ok(()),
     }
 }
@@ -73,7 +73,7 @@ fn check_attribution(
     ws: &Workspace,
     unit: &Unit,
     value: &Value,
-    pool: &Pool,
+    chain: &Chain,
 ) -> Result<(), String> {
     let Unit::Part { id: part } = *unit else {
         return Err("Attribution runs on a part".to_owned());
@@ -113,7 +113,7 @@ fn check_attribution(
     }
     let snapshot = snapshot(ws, part.chapter)?;
     let entity_ids: HashSet<_> = snapshot.entities.iter().map(|e| e.id).collect();
-    let profiles = pool.profiles();
+    let profiles = chain.profiles();
     let mut anonymous: HashMap<u32, &str> = HashMap::new();
     for entry in &attribution.anonymous {
         if entry.n < 1 {
@@ -206,9 +206,9 @@ fn check_attribution(
                 {
                     continue;
                 }
-                let needle = pool.normalize(&name.text).map_err(|e| format!("{e:#}"))?;
+                let needle = chain.normalize(&name.text).map_err(|e| format!("{e:#}"))?;
                 for text in &texts {
-                    let normalized = pool.normalize(text).map_err(|e| format!("{e:#}"))?;
+                    let normalized = chain.normalize(text).map_err(|e| format!("{e:#}"))?;
                     if whole_word(&normalized, &needle) {
                         return Err(
                             "A figure named by a fixed label is an entity, not anonymous."
@@ -222,7 +222,7 @@ fn check_attribution(
     Ok(())
 }
 
-fn check_staged(ws: &Workspace, unit: &Unit, value: &Value, _pool: &Pool) -> Result<(), String> {
+fn check_staged(ws: &Workspace, unit: &Unit, value: &Value, _pool: &Chain) -> Result<(), String> {
     let Unit::Part { id: part } = *unit else {
         return Err("StagedPart runs on a part".to_owned());
     };
@@ -377,16 +377,21 @@ fn check_tokens(line: &Line) -> Result<(), String> {
     Ok(())
 }
 
-fn check_cues(pool: &Pool, cues: &[Cue], lines: &BTreeSet<LineId>) -> Result<(), String> {
+fn check_cues(chain: &Chain, cues: &[Cue], lines: &BTreeSet<LineId>) -> Result<(), String> {
     for (at, cue) in cues.iter().enumerate() {
-        if let Some(why) = pool.sounds().cue_problem(cue, Some(lines)) {
+        if let Some(why) = chain.sounds().cue_problem(cue, Some(lines)) {
             return Err(format!("cue {} {why}", at + 1));
         }
     }
     Ok(())
 }
 
-fn check_sound_cues(unit: &Unit, value: &Value, pool: &Pool, input: &Value) -> Result<(), String> {
+fn check_sound_cues(
+    unit: &Unit,
+    value: &Value,
+    chain: &Chain,
+    input: &Value,
+) -> Result<(), String> {
     let Unit::Chapter { id: chapter } = *unit else {
         return Err("SoundCues runs on a chapter".to_owned());
     };
@@ -405,14 +410,14 @@ fn check_sound_cues(unit: &Unit, value: &Value, pool: &Pool, input: &Value) -> R
         .iter()
         .flat_map(|part| part.lines.iter().map(|line| line.id))
         .collect();
-    check_cues(pool, &cues.cues, &lines)
+    check_cues(chain, &cues.cues, &lines)
 }
 
 fn check_cast(
     ws: &Workspace,
     unit: &Unit,
     value: &Value,
-    pool: &Pool,
+    chain: &Chain,
     input: &Value,
 ) -> Result<(), String> {
     if !matches!(unit, Unit::Book) {
@@ -420,7 +425,7 @@ fn check_cast(
     }
     let cast: Cast =
         serde_json::from_value(value.clone()).map_err(|e| format!("not a Cast: {e}"))?;
-    let Some(engine) = pool.engine() else {
+    let Some(engine) = chain.engine() else {
         return Err("Cast needs an engine".to_owned());
     };
     let mut entities = HashSet::new();
@@ -499,7 +504,7 @@ fn check_cast(
         if slot.profile == "anonymous" {
             continue;
         }
-        if !pool
+        if !chain
             .profiles()
             .iter()
             .any(|profile| profile == &slot.profile)
@@ -536,7 +541,7 @@ fn check_take_spec(
     ws: &Workspace,
     unit: &Unit,
     value: &Value,
-    pool: &Pool,
+    chain: &Chain,
     input: &Value,
 ) -> Result<(), String> {
     let Unit::Take {
@@ -586,7 +591,7 @@ fn check_take_spec(
             }
         }
     }
-    let Some(engine) = pool.engine() else {
+    let Some(engine) = chain.engine() else {
         return Err("TakeSpec needs an engine".to_owned());
     };
     let voice = engine
@@ -672,7 +677,7 @@ fn check_take(
     ws: &Workspace,
     unit: &Unit,
     value: &Value,
-    pool: &Pool,
+    chain: &Chain,
     input: &Value,
 ) -> Result<(), String> {
     let Unit::Take { id } = *unit else {
@@ -694,7 +699,7 @@ fn check_take(
     if !take.duration.is_finite() || take.duration <= 0.0 {
         return Err("Take has a duration above 0".to_owned());
     }
-    let Some(engine) = pool.engine() else {
+    let Some(engine) = chain.engine() else {
         return Err("Take needs an engine".to_owned());
     };
     if !engine.capabilities.format.is_empty() && take.format != engine.capabilities.format {
@@ -728,7 +733,7 @@ fn check_take(
     Ok(())
 }
 
-fn check_script(unit: &Unit, value: &Value, input: &Value, pool: &Pool) -> Result<(), String> {
+fn check_script(unit: &Unit, value: &Value, input: &Value, chain: &Chain) -> Result<(), String> {
     let Unit::Chapter { id: chapter } = *unit else {
         return Err("Script runs on a chapter".to_owned());
     };
@@ -853,6 +858,6 @@ fn check_script(unit: &Unit, value: &Value, input: &Value, pool: &Pool) -> Resul
         }
     }
     let lines: BTreeSet<LineId> = script.lines.iter().map(|line| line.id).collect();
-    check_cues(pool, &script.cues, &lines)?;
+    check_cues(chain, &script.cues, &lines)?;
     Ok(())
 }

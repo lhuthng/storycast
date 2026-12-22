@@ -289,7 +289,7 @@ fn attempts_and_failures_are_kept_per_key() {
             action: crate::failure::Action::Next,
             code: None,
             why: None,
-            by: Some("core:core/gate".to_owned()),
+            by: Some("core/gate".to_owned()),
         })
         .unwrap();
     drop(ledger);
@@ -299,7 +299,7 @@ fn attempts_and_failures_are_kept_per_key() {
     let text = fs::read_to_string(dir.path().join("ledger.jsonl")).unwrap();
     let last = text.lines().last().unwrap();
     assert!(last.contains("\"event\":\"verdict\""), "{last}");
-    assert!(last.contains("\"by\":\"core:core/gate\""), "{last}");
+    assert!(last.contains("\"by\":\"core/gate\""), "{last}");
     assert!(!last.contains("\"code\""), "{last}");
     // A log written before the two fields existed still opens.
     let old = r#"{"seq":1,"time":3,"kind":{"event":"artifact","contract":"Book","version":[1,0],"key":"0000000000000000000000000000000000000000000000000000000000000000","hash":"0000000000000000000000000000000000000000000000000000000000000000","unit":{"unit":"book"},"step":null,"inputs":[],"attempt":0,"status":"accepted"}}"#;

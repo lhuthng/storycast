@@ -5,26 +5,28 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
-use crate::functions::{Point, Pool};
+use crate::chain::Chain;
 use crate::ledger::LogKind;
 use crate::ops::{self, Mode, Op, OpClass, OpResult};
 use crate::runner::schedule;
-use crate::steps::{hooks, StepId};
+use crate::script::Point;
+use crate::steps::StepId;
 
-/// Applies ops to the workspaces under a root, with the origins under a folder.
+/// Applies ops to the workspaces under a root, with the script library under
+/// a folder (`<root>/library` by default).
 #[derive(Debug, Clone)]
 pub struct Inductor {
     root: PathBuf,
-    origins: PathBuf,
+    library: PathBuf,
     listen: Option<crate::fleet::Listen>,
     timing: crate::fleet::Timing,
 }
 
 impl Inductor {
-    pub fn new(root: &Path, origins: &Path) -> Inductor {
+    pub fn new(root: &Path, library: &Path) -> Inductor {
         Inductor {
             root: root.to_path_buf(),
-            origins: origins.to_path_buf(),
+            library: library.to_path_buf(),
             listen: None,
             timing: crate::fleet::Timing::default(),
         }
@@ -63,8 +65,8 @@ impl Inductor {
             Op::Read {
                 query, workspace, ..
             } if query == "functions" => {
-                let (_, pool) = schedule::open(&self.root, &self.origins, workspace)?;
-                Ok(reading("functions", functions(&pool)))
+                let (_, chain) = schedule::open(&self.root, &self.library, workspace)?;
+                Ok(reading("functions", functions(&chain)))
             }
             Op::Read {
                 query,
@@ -77,10 +79,42 @@ impl Inductor {
                     .and_then(Value::as_str)
                     .context("chain needs args.point")?;
                 let point = Point::parse(text).map_err(anyhow::Error::msg)?;
-                let (_, pool) = schedule::open(&self.root, &self.origins, workspace)?;
-                Ok(reading("chain", chain(&pool, &point)))
+                let (_, loaded) = schedule::open(&self.root, &self.library, workspace)?;
+                Ok(reading("chain", chain(&loaded, &point)))
             }
-            other => ops::apply(&self.root, other, dry_run),
+            Op::Read {
+                query,
+                workspace,
+                args,
+                ..
+            } if query == "script_chain" => {
+                let text = args
+                    .get("point")
+                    .and_then(Value::as_str)
+                    .context("chain needs args.point")?;
+                let point = Point::parse(text).map_err(anyhow::Error::msg)?;
+                let ws = crate::workspace::Workspace::open(&self.root, workspace)?;
+                let crawler = ws
+                    .settings()
+                    .get("crawl.crawler")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let recipe = ws.settings().get("scripts").cloned().unwrap_or(Value::Null);
+                let bindings = ws
+                    .settings()
+                    .get("bindings")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let chain = Chain::resolve(
+                    &crate::library::Library::open(&self.library),
+                    ws.dir(),
+                    Some(crawler),
+                    &recipe,
+                    &bindings,
+                )?;
+                Ok(reading("script_chain", script_chain(&chain, &point)))
+            }
+            other => ops::apply_in(&self.root, &self.library, other, dry_run),
         }
     }
 
@@ -93,8 +127,8 @@ impl Inductor {
         until: StepId,
         mode: Mode,
     ) -> Result<OpResult> {
-        let (mut ws, pool) = schedule::open(&self.root, &self.origins, name)?;
-        let plan = schedule::plan(&ws, &pool, first, last, until)?;
+        let (mut ws, chain) = schedule::open(&self.root, &self.library, name)?;
+        let plan = schedule::plan(&ws, &chain, first, last, until)?;
         if mode == Mode::Plan {
             return Ok(OpResult {
                 class: OpClass::Run,
@@ -104,9 +138,9 @@ impl Inductor {
                 output: schedule::output(&plan, None),
             });
         }
-        let report = crate::fleet::go(&mut ws, &pool, &plan, self.listen.as_ref(), &self.timing)?;
+        let report = crate::fleet::go(&mut ws, &chain, &plan, self.listen.as_ref(), &self.timing)?;
         // What the run left, not what it found.
-        let after = schedule::plan(&ws, &pool, first, last, until)?;
+        let after = schedule::plan(&ws, &chain, first, last, until)?;
         let output = schedule::output(&after, Some(&report));
         if report.stopped_by.is_some() {
             ws.ledger_mut().append(LogKind::Op {
@@ -142,28 +176,47 @@ fn reading(query: &str, output: Value) -> OpResult {
     }
 }
 
-/// Every function the workspace can reach, and the origins it comes from.
-fn functions(pool: &Pool) -> Value {
+/// Every script the workspace can reach, and the packages it comes from.
+fn functions(chain: &Chain) -> Value {
     json!({
-        "origins": pool.origins().iter().map(|origin| json!({
-            "kind": origin.kind,
-            "name": origin.name,
+        "packages": chain.packages().iter().map(|source| json!({
+            "name": source.name,
+            "version": source.version,
         })).collect::<Vec<_>>(),
-        "functions": pool.functions().iter().map(|function| json!({
-            "id": function.id,
-            "step": function.step,
-            "hooks": hooks(function.step).iter().filter(|hook| function.parts.has(**hook))
-                .map(|hook| hook.name()).collect::<Vec<_>>(),
-            "scope": function.scope,
+        "scripts": chain.scripts().iter().map(|script| json!({
+            "id": script.id,
+            "step": script.step,
+            "hooks": script.hooks.iter().map(|hook| hook.name()).collect::<Vec<_>>(),
+            "scope": script.scope,
         })).collect::<Vec<_>>(),
     })
 }
 
-/// The functions attached at a point, in the order they run.
-fn chain(pool: &Pool, point: &Point) -> Value {
+/// The new script chain at a point, in the order it runs.
+fn script_chain(chain: &Chain, point: &Point) -> Value {
     json!({
         "point": point.to_string(),
-        "chain": pool.chain(point.step, point.hook).iter().map(|function| json!({
+        "chain": chain.chain(point).iter().map(|entry| {
+            let script = &entry.script;
+            json!({
+                "id": script.id,
+                "order": entry.order,
+                "package": script.package,
+                "version": script.version,
+                "scope": script.scope,
+                "params": script.params,
+                "summary": script.summary,
+                "tags": script.tags,
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+/// The functions attached at a point, in the order they run.
+fn chain(chain: &Chain, point: &Point) -> Value {
+    json!({
+        "point": point.to_string(),
+        "chain": chain.chain_at(point.step, point.hook).iter().map(|function| json!({
             "id": function.id,
             "scope": function.scope,
             "params": function.params,

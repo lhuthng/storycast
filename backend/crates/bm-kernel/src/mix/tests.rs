@@ -1,16 +1,12 @@
 use super::*;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::book::{Book, Node, NodeId, NodeKind};
-use crate::contracts::{Anchor, Cue, CueKind, Line, Script, SoundTake, Take};
+use crate::contracts::{Anchor, Cue, CueKind, CueSheet, Line, Script, SoundTake, Take};
 use crate::ids::{ChapterId, EventId, Speaker, TakeId, Unit};
 use crate::keys::sha256;
-use crate::mix::graph::{cue_slice_graph, loop_copies, mix_graph, music_expr, music_gain_filter};
-use crate::mix::path::output_path;
-use crate::mix::settings::{Before, Duck, Fades, Pauses};
-use crate::mix::timeline::cue_sheet;
-use crate::settings::Settings;
 use crate::store::{BlobKind, BlobRef};
 use crate::testkit::Rig;
 use crate::workspace::Workspace;
@@ -82,71 +78,98 @@ fn make_script(chapter: ChapterId, lines: u32, cues: Vec<Cue>) -> Script {
     }
 }
 
+#[derive(Deserialize)]
+struct TestPlan {
+    total: f64,
+    sheet: CueSheet,
+    speech: Vec<TestSpeech>,
+    cues: Vec<TestCue>,
+    graph: String,
+}
+
+#[derive(Deserialize)]
+struct TestSpeech {
+    start: f64,
+    dur: f64,
+    chain: String,
+}
+
+#[derive(Deserialize)]
+struct TestCue {
+    track: CueKind,
+    start: f64,
+    dur: f64,
+    fade_in: f64,
+    fade_out: f64,
+    graph: String,
+}
+
+fn plan_with(
+    mix: Option<Value>,
+    script: &Script,
+    takes: &[Take],
+    sounds: &[SoundTake],
+) -> TestPlan {
+    let rig = Rig::new();
+    if let Some(mix) = mix {
+        rig.setting("mix", mix);
+    }
+    let (ws, chain) = rig.open();
+    let input = json!({
+        "Script": script,
+        "Takes": takes,
+        "SoundTakes": sounds,
+        "output": "mybook/1 - One.mp3",
+    });
+    let raw = super::plan::raw_plan(&ws, &chain, &input).unwrap();
+    serde_json::from_value(raw).unwrap()
+}
+
+fn end_of(slice: &TestSpeech) -> f64 {
+    slice.start + slice.dur
+}
+
 #[test]
 fn mix_settings_fill_every_missing_or_bad_key_from_the_defaults() {
-    let default = MixSettings::default();
-    assert_eq!(MixSettings::from_json(&json!({})), default);
-    assert_eq!(
-        MixSettings::from_settings(&Settings::defaults()).to_json(),
-        default.to_json(),
-        "the defaults carry the agreed block"
+    let chapter = ChapterId::from_url("https://e.com/1");
+    let l1 = EventId { chapter, n: 1 };
+    let script = make_script(chapter, 1, Vec::new());
+    let takes = vec![speech_take(TakeId::Line { chapter, line: l1 }, 1.25)];
+
+    let default = plan_with(None, &script, &takes, &[]);
+    assert!(default.speech[0].chain.contains("atempo=1.250000"));
+    assert!((default.total - 1.0).abs() < 1e-9);
+
+    let empty = plan_with(Some(json!({})), &script, &takes, &[]);
+    assert_eq!(empty.total, default.total);
+    assert_eq!(empty.speech[0].chain, default.speech[0].chain);
+
+    // A bad speed falls back to 1.25; a good one is kept.
+    let bad = plan_with(
+        Some(json!({
+            "speed": -3,
+            "pauses": { "max_beats_per_chapter": 0 }
+        })),
+        &script,
+        &takes,
+        &[],
     );
-    assert_eq!(MixSettings::from_json(&default.to_json()), default);
+    assert!(bad.speech[0].chain.contains("atempo=1.250000"));
+    assert!((bad.total - 1.0).abs() < 1e-9);
+    let slow = plan_with(Some(json!({ "speed": 0.5 })), &script, &takes, &[]);
+    assert!(slow.speech[0].chain.contains("atempo=0.500000"));
+    assert!((slow.total - 2.5).abs() < 1e-9);
 
-    let given = json!({
-        "levels": { "speech": "loud", "bed": -1.0, "hit": null, "music": 0.2 },
-        "pauses": {
-            "line_gap_s": -0.5,
-            "before": { "bed": -3.0, "hit": 0.4 },
-            "max_beats_per_chapter": 2
-        },
-        "speed": 0,
-        "loudness": -100,
-        "peak_db": 5,
-        "fades": { "voice_s": -2, "bed_in_s": "x", "music_xfade_s": 1.5 },
-        "duck": { "threshold": 5, "ratio": 0.5, "attack_ms": 7.9, "release_ms": -1, "head_key": -1 },
-        "music": { "pause_gain": "x", "ramp_s": 0.2 },
-        "tail_gain": -0.5
-    });
-    let mix = MixSettings::from_json(&given);
-    assert_eq!(mix.levels.speech, 1.0);
-    assert_eq!(mix.levels.bed, 0.0);
-    assert_eq!(mix.levels.hit, 1.0);
-    assert_eq!(mix.levels.music, 0.2);
-    assert_eq!(mix.pauses.line_gap_s, 0.0);
-    assert_eq!(mix.pauses.before.bed, 0.0);
-    assert_eq!(mix.pauses.before.hit, 0.4);
-    assert_eq!(mix.pauses.before.music, 0.0);
-    assert_eq!(mix.pauses.max_beats_per_chapter, 2);
-    assert_eq!(mix.speed, 1.25);
-    assert_eq!(mix.loudness, -100.0);
-    assert_eq!(mix.peak_db, 5.0);
-    assert_eq!(mix.fades.voice_s, 0.0);
-    assert_eq!(mix.fades.bed_in_s, 0.3);
-    assert_eq!(mix.fades.music_xfade_s, 1.5);
-    assert_eq!(mix.fades.bed_end_s, 3.0);
-    assert_eq!(mix.duck.threshold, 5.0);
-    assert_eq!(mix.duck.ratio, 0.5);
-    assert_eq!(mix.duck.attack_ms, 20);
-    assert_eq!(mix.duck.release_ms, 400);
-    assert_eq!(mix.duck.head_key, 0.0);
-    assert_eq!(mix.music.pause_gain, 1.42);
-    assert_eq!(mix.music.ramp_s, 0.2);
-    assert_eq!(mix.tail_gain, 0.0);
-
-    // A negative speed also falls back; a zero beat cap is kept; a non-whole
-    // beat cap is not a whole number and takes the default.
-    let mix = MixSettings::from_json(&json!({
-        "speed": -3,
-        "pauses": { "max_beats_per_chapter": 0 }
-    }));
-    assert_eq!(mix.speed, 1.25);
-    assert_eq!(mix.pauses.max_beats_per_chapter, 0);
-    let mix = MixSettings::from_json(&json!({
-        "pauses": { "max_beats_per_chapter": 2.5 }
-    }));
-    assert_eq!(mix.pauses.max_beats_per_chapter, 1);
-    assert_eq!(MixSettings::from_json(&json!({ "speed": 0.5 })).speed, 0.5);
+    // Negative levels clamp to zero.
+    let script = make_script(chapter, 1, vec![cue(Anchor::Start, CueKind::Bed, None)]);
+    let sounds = vec![sound_take(chapter, 1, 1.0)];
+    let plan = plan_with(
+        Some(json!({ "levels": { "bed": -1.0 }, "speed": 1.0 })),
+        &script,
+        &takes,
+        &sounds,
+    );
+    assert!(plan.cues[0].graph.contains("volume=0.000000"));
 }
 
 #[test]
@@ -173,37 +196,29 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
     // The holds render.sound resolves from the cues onto the takes.
     sounds[0].hold = Some(0.2);
     sounds[1].hold = Some(0.2);
-    let mix = MixSettings {
-        speed: 2.0,
-        pauses: Pauses {
-            before: Before {
-                bed: 1.5,
-                hit: 2.0,
-                ..Before::default()
-            },
-            ..Pauses::default()
-        },
-        ..MixSettings::default()
-    };
-    let plan = super::timeline::plan(&script, &takes, &sounds, &mix).unwrap();
+    let plan = plan_with(
+        Some(json!({
+            "speed": 2.0,
+            "pauses": { "before": { "bed": 1.5, "hit": 2.0 } }
+        })),
+        &script,
+        &takes,
+        &sounds,
+    );
     let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
     let expected = [(0.0, 0.5), (0.65, 1.65), (1.8, 3.3), (4.45, 6.45)];
     assert_eq!(plan.speech.len(), expected.len());
     for (item, (start, end)) in plan.speech.iter().zip(expected) {
         assert!(
-            close(item.start, start) && close(item.end, end),
+            close(item.start, start) && close(end_of(item), end),
             "{}..{}",
             item.start,
-            item.end
+            end_of(item)
         );
     }
-    assert!(close(plan.title_end.unwrap(), 0.5));
-    assert!(close(plan.speech.last().unwrap().end, 6.45));
     // The bed's 1.5 s loses to the hit's 2.0 s: one beat, before line 3.
-    assert_eq!(plan.beats.len(), 1);
-    assert!(close(plan.beats[0].0, 3.3) && close(plan.beats[0].1, 4.45));
-    assert!(close(plan.cues[0].at, 1.65));
-    assert!(close(plan.cues[1].at, 3.3));
+    assert!(close(plan.sheet.cues[0].at, 1.65));
+    assert!(close(plan.sheet.cues[1].at, 3.3));
     assert!(close(plan.total, 6.45));
 
     // With no title the first line starts at 0. Equal pauses go to the
@@ -227,26 +242,19 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
     for take in &mut sounds {
         take.hold = Some(0.1);
     }
-    let mix = MixSettings {
-        pauses: Pauses {
-            before: Before {
-                bed: 0.5,
-                ..Before::default()
-            },
-            ..Pauses::default()
-        },
-        ..MixSettings::default()
-    };
-    let plan = super::timeline::plan(&script, &takes, &sounds, &mix).unwrap();
-    assert_eq!(plan.title_end, None);
+    let plan = plan_with(
+        Some(json!({ "pauses": { "before": { "bed": 0.5 } } })),
+        &script,
+        &takes,
+        &sounds,
+    );
     assert_eq!(plan.speech[0].start, 0.0);
     // Title absent: line 1 has no speech before it, so only line 2 counts,
     // and its 0.5 s beat lands between them.
-    let line2 = (2.0 + 0.3 + 0.5) / mix.speed;
+    let line2 = (2.0 + 0.3 + 0.5) / 1.25;
     assert!((plan.speech[1].start - line2).abs() < 1e-9);
-    assert_eq!(plan.beats.len(), 1);
-    assert!((plan.beats[0].0 - 2.0 / mix.speed).abs() < 1e-9);
-    assert!((plan.beats[0].1 - line2).abs() < 1e-9);
+    assert!((plan.sheet.cues[0].at - 0.0).abs() < 1e-9);
+    assert!((plan.sheet.cues[1].at - 2.0 / 1.25).abs() < 1e-9);
 
     // Two lines after a title: equal pauses pick the earlier line (line 1).
     let chapter = ChapterId::from_url("https://e.com/3");
@@ -269,22 +277,42 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
     for take in &mut sounds {
         take.hold = Some(0.1);
     }
-    let mix = MixSettings {
-        pauses: Pauses {
-            before: Before {
-                bed: 0.5,
-                ..Before::default()
-            },
-            ..Pauses::default()
-        },
-        ..MixSettings::default()
-    };
-    let plan = super::timeline::plan(&script, &takes, &sounds, &mix).unwrap();
-    let speed = mix.speed;
+    let plan = plan_with(
+        Some(json!({ "pauses": { "before": { "bed": 0.5 } } })),
+        &script,
+        &takes,
+        &sounds,
+    );
+    let speed = 1.25;
     // Title ends at 1/speed; line 1 takes gap + beat; line 2 takes the gap only.
     assert!((plan.speech[1].start - (1.0 + 0.8) / speed).abs() < 1e-9);
     assert!((plan.speech[2].start - (1.0 + 0.8 + 1.0 + 0.3) / speed).abs() < 1e-9);
-    assert_eq!(plan.beats.len(), 1);
+    // max_beats_per_chapter = 0 turns the beat off.
+    let no_beats = plan_with(
+        Some(json!({
+            "pauses": {
+                "before": { "bed": 0.5 },
+                "max_beats_per_chapter": 0
+            }
+        })),
+        &script,
+        &takes,
+        &sounds,
+    );
+    assert!((no_beats.speech[1].start - (1.0 + 0.3) / speed).abs() < 1e-9);
+    // A non-whole cap falls back to 1.
+    let bad_cap = plan_with(
+        Some(json!({
+            "pauses": {
+                "before": { "bed": 0.5 },
+                "max_beats_per_chapter": 2.5
+            }
+        })),
+        &script,
+        &takes,
+        &sounds,
+    );
+    assert!((bad_cap.speech[1].start - plan.speech[1].start).abs() < 1e-9);
 }
 
 #[test]
@@ -318,56 +346,56 @@ fn cue_times_follow_their_anchors_and_kinds_and_the_cue_sheet_is_fresh() {
     sounds[0].take.duration = 0.8;
     sounds[3].hold = Some(0.2);
     sounds[7].hold = Some(0.5);
-    let mix = MixSettings::default();
-    let plan = super::timeline::plan(&script, &takes, &sounds, &mix).unwrap();
-    let speed = mix.speed;
+    let plan = plan_with(None, &script, &takes, &sounds);
+    let speed = 1.25;
     let title_end = 0.4 / speed;
     let line1_end = (0.4 + 0.3 + 0.5) / speed;
     let speech_end = (0.4 + 0.3 + 0.5 + 0.3 + 0.6) / speed;
-    assert!((plan.speech.last().unwrap().end - speech_end).abs() < 1e-9);
+    assert!((end_of(&plan.speech[2]) - speech_end).abs() < 1e-9);
 
     let c = &plan.cues;
-    assert_eq!(c[0].at, speech_end, "End hit");
-    assert!((c[0].end - (speech_end + 0.8)).abs() < 1e-9);
-    assert_eq!(c[0].fade_out, mix.fades.hit_tail_s);
-    assert_eq!(c[0].tail_from, None);
-    assert_eq!(c[1].at, 0.0, "Start bed");
-    assert_eq!(c[1].end, speech_end, "runs to the next bed");
-    assert_eq!(c[1].fade_in, mix.fades.bed_in_s);
-    assert_eq!(c[1].fade_out, mix.fades.bed_out_s);
-    assert!((c[2].end - (speech_end + 3.0)).abs() < 1e-9);
-    assert_eq!(c[2].fade_out, mix.fades.bed_end_s);
-    assert!((c[3].at - line1_end).abs() < 1e-9, "hit before line 2");
-    assert!((c[3].end - (line1_end + 0.2)).abs() < 1e-9);
-    assert_eq!(c[3].fade_out, mix.fades.hit_stop_s);
+    assert_eq!(c.len(), 8);
+    assert_eq!(c[0].track, CueKind::Hit);
+    assert!((c[0].start - speech_end).abs() < 1e-9);
+    assert!((c[0].dur - 0.8).abs() < 1e-9);
+    assert_eq!(c[0].fade_in, 0.3);
+    assert_eq!(c[0].fade_out, 1.0);
+    assert_eq!(c[1].track, CueKind::Bed);
+    assert_eq!(c[1].start, 0.0);
+    assert!((c[1].dur - speech_end).abs() < 1e-9);
+    assert_eq!(c[1].fade_in, 0.3);
+    assert_eq!(c[1].fade_out, 0.3);
+    assert!((c[2].start - speech_end).abs() < 1e-9);
+    assert!((c[2].dur - 3.0).abs() < 1e-9);
+    assert_eq!(c[2].fade_out, 3.0);
+    assert!((c[3].start - line1_end).abs() < 1e-9);
+    assert!((c[3].dur - 0.2).abs() < 1e-9);
+    assert_eq!(c[3].fade_out, 3.0);
     // Music runs: Start, before line 1, before line 2 (all adjacent, so the
     // earlier run crosses past the next start), and End with a hold.
-    assert_eq!(c[4].at, 0.0);
-    assert!((c[4].end - title_end).abs() < 1e-9);
-    assert_eq!(c[4].fade_in, mix.fades.music_in_s);
-    assert_eq!(c[4].fade_out, mix.fades.music_xfade_s);
-    assert!((c[4].play_end - (title_end + 2.0)).abs() < 1e-9);
-    assert!((c[5].at - title_end).abs() < 1e-9);
-    assert!((c[5].end - line1_end).abs() < 1e-9);
-    assert_eq!(c[5].fade_in, mix.fades.music_xfade_s);
-    assert_eq!(c[5].fade_out, mix.fades.music_xfade_s);
-    assert!((c[5].play_end - (line1_end + 2.0)).abs() < 1e-9);
-    assert!((c[6].at - line1_end).abs() < 1e-9);
-    assert!((c[6].end - speech_end).abs() < 1e-9);
-    assert_eq!(c[6].fade_in, mix.fades.music_xfade_s);
-    assert_eq!(c[6].fade_out, mix.fades.music_xfade_s);
-    assert!((c[6].play_end - (speech_end + 2.0)).abs() < 1e-9);
-    assert!((c[7].at - speech_end).abs() < 1e-9);
-    assert!((c[7].end - (speech_end + 0.5)).abs() < 1e-9);
-    assert_eq!(c[7].fade_in, mix.fades.music_xfade_s);
-    assert_eq!(c[7].fade_out, mix.fades.music_out_s);
+    assert_eq!(c[4].track, CueKind::Music);
+    assert_eq!(c[4].start, 0.0);
+    assert!((c[4].dur - (title_end + 2.0)).abs() < 1e-9);
+    assert_eq!(c[4].fade_in, 3.0);
+    assert_eq!(c[4].fade_out, 2.0);
+    assert!((c[5].start - title_end).abs() < 1e-9);
+    assert!((c[5].dur - (line1_end + 2.0 - title_end)).abs() < 1e-9);
+    assert_eq!(c[5].fade_in, 2.0);
+    assert_eq!(c[5].fade_out, 2.0);
+    assert!((c[6].start - line1_end).abs() < 1e-9);
+    assert!((c[6].dur - (speech_end + 2.0 - line1_end)).abs() < 1e-9);
+    assert_eq!(c[6].fade_in, 2.0);
+    assert_eq!(c[6].fade_out, 2.0);
+    assert!((c[7].start - speech_end).abs() < 1e-9);
+    assert!((c[7].dur - 0.5).abs() < 1e-9);
+    assert_eq!(c[7].fade_in, 2.0);
+    assert_eq!(c[7].fade_out, 3.0);
     // The crossfade tail of the music runs is inside the total.
-    let widest = c.iter().map(|cue| cue.play_end).fold(speech_end, f64::max);
-    assert!((plan.total - widest.max(speech_end + 3.0)).abs() < 1e-9);
+    assert!((plan.total - (speech_end + 3.0)).abs() < 1e-9);
     let _ = l1;
 
     // The sheet is sorted by time and keeps each cue unchanged.
-    let sheet = cue_sheet(&plan);
+    let sheet = plan.sheet;
     assert_eq!(sheet.chapter, chapter);
     assert_eq!(sheet.cues.len(), script.cues.len());
     let times: Vec<f64> = sheet.cues.iter().map(|timed| timed.at).collect();
@@ -520,8 +548,15 @@ fn a_chapter_output_path_follows_the_template_and_stays_inside_output() {
 
 #[test]
 fn the_mix_graph_ducks_under_the_voice_lifts_music_and_limits_the_peak() {
-    let duck = Duck::default();
-    let graph = mix_graph(Some(2.5), &duck, -16.0, -1.5);
+    let chapter = ChapterId::from_url("https://e.com/1");
+    let l1 = EventId { chapter, n: 1 };
+    let script = make_script(chapter, 1, Vec::new());
+    let takes = vec![
+        speech_take(TakeId::Title { chapter }, 2.5),
+        speech_take(TakeId::Line { chapter, line: l1 }, 1.0),
+    ];
+    let plan = plan_with(Some(json!({ "speed": 1.0 })), &script, &takes, &[]);
+    let graph = &plan.graph;
     assert!(graph.contains("[0:a]asplit=2[vox][keyraw]"), "{graph}");
     assert!(
         graph.contains("[keyraw]volume=volume='if(lt(t,2.500),0.0000,1)':eval=frame[key]"),
@@ -537,93 +572,137 @@ fn the_mix_graph_ducks_under_the_voice_lifts_music_and_limits_the_peak() {
     assert!(graph.ends_with("aformat=sample_rates=48000:channel_layouts=mono[out]"));
 
     // No title, or a headline at full key, keeps the key flat.
-    assert!(mix_graph(None, &duck, -16.0, -1.5).contains("[keyraw]anull[key]"));
-    let open = Duck {
-        head_key: 1.0,
-        ..Duck::default()
-    };
-    assert!(mix_graph(Some(2.5), &open, -16.0, -1.5).contains("[keyraw]anull[key]"));
+    let takes = vec![speech_take(TakeId::Line { chapter, line: l1 }, 1.0)];
+    let no_title = plan_with(Some(json!({ "speed": 1.0 })), &script, &takes, &[]);
+    assert!(no_title.graph.contains("[keyraw]anull[key]"));
+    let takes = vec![
+        speech_take(TakeId::Title { chapter }, 2.5),
+        speech_take(TakeId::Line { chapter, line: l1 }, 1.0),
+    ];
+    let open = plan_with(
+        Some(json!({ "speed": 1.0, "duck": { "head_key": 1.0 } })),
+        &script,
+        &takes,
+        &[],
+    );
+    assert!(open.graph.contains("[keyraw]anull[key]"));
 
     // The music gain lifts inside a beat and returns to base.
-    let filter = music_gain_filter(0.06, 1.42, 0.6, &[(1.0, 2.0)]);
-    assert!(filter.starts_with("volume=volume='"), "{filter}");
-    assert!(filter.ends_with("':eval=frame"), "{filter}");
+    let l2 = EventId { chapter, n: 2 };
+    let script = make_script(
+        chapter,
+        2,
+        vec![
+            cue(Anchor::Before { line: l2 }, CueKind::Bed, None),
+            cue(Anchor::Start, CueKind::Music, None),
+        ],
+    );
+    let takes = vec![
+        speech_take(TakeId::Line { chapter, line: l1 }, 1.0),
+        speech_take(TakeId::Line { chapter, line: l2 }, 1.0),
+    ];
+    let sounds: Vec<SoundTake> = (1..=2).map(|n| sound_take(chapter, n, 1.0)).collect();
+    let plan = plan_with(None, &script, &takes, &sounds);
+    let music = plan
+        .cues
+        .iter()
+        .find(|cue| cue.track == CueKind::Music)
+        .unwrap();
+    assert!(music.graph.contains("volume=volume='"), "{}", music.graph);
+    assert!(music.graph.contains("':eval=frame"), "{}", music.graph);
     assert!(
-        filter.contains(
-            "0.060000 + 0.025200*clip((t-1.000)/0.600,0,1) - 0.025200*clip((t-2.000)/0.600,0,1)"
+        music.graph.contains(
+            "0.060000 + 0.025200*clip((t-0.800)/0.600,0,1) - 0.025200*clip((t-2.240)/0.600,0,1)"
         ),
-        "{filter}"
+        "{}",
+        music.graph
     );
-    assert_eq!(music_gain_filter(0.06, 1.42, 0.6, &[]), "volume=0.060000");
-    assert_eq!(
-        music_gain_filter(0.06, 1.0, 0.6, &[(1.0, 2.0)]),
-        "volume=0.060000"
+    let flat = plan_with(
+        Some(json!({ "music": { "pause_gain": 1.0 } })),
+        &script,
+        &takes,
+        &sounds,
     );
+    let music = flat
+        .cues
+        .iter()
+        .find(|cue| cue.track == CueKind::Music)
+        .unwrap();
+    assert!(
+        music.graph.contains("volume=0.060000,atrim"),
+        "{}",
+        music.graph
+    );
+    assert!(!music.graph.contains("clip("), "{}", music.graph);
 }
 
-#[test]
-fn music_gain_expression_lifts_in_a_beat_and_comes_back() {
-    let expr = music_expr(0.06, 0.06 * 1.42, 0.6, &[(1.0, 2.0), (3.5, 4.25)]);
-    assert_eq!(
-        expr,
-        "0.060000 + 0.025200*clip((t-1.000)/0.600,0,1) - 0.025200*clip((t-2.000)/0.600,0,1) + 0.025200*clip((t-3.500)/0.600,0,1) - 0.025200*clip((t-4.250)/0.600,0,1)"
-    );
-    assert_eq!(music_expr(0.06, 0.06, 0.6, &[(1.0, 2.0)]), "0.060000");
-    assert_eq!(music_expr(0.06, 0.12, 0.0, &[(1.0, 2.0)]), "0.060000");
-    assert_eq!(
-        music_expr(0.5, 0.25, 0.1, &[(2.0, 3.0)]),
-        "0.500000 + -0.250000*clip((t-2.000)/0.100,0,1) - -0.250000*clip((t-3.000)/0.100,0,1)"
-    );
+fn one_cue_plan(
+    kind: CueKind,
+    clip: f64,
+    hold: Option<f64>,
+    looped: bool,
+    speech: f64,
+) -> TestPlan {
+    let chapter = ChapterId::from_url("https://e.com/1");
+    let l1 = EventId { chapter, n: 1 };
+    let script = make_script(chapter, 1, vec![cue(Anchor::Start, kind, hold)]);
+    let takes = vec![speech_take(TakeId::Line { chapter, line: l1 }, speech)];
+    let mut sound = sound_take(chapter, 1, clip);
+    sound.hold = hold;
+    sound.looped = looped;
+    plan_with(Some(json!({ "speed": 1.0 })), &script, &takes, &[sound])
 }
 
 #[test]
 fn a_looped_clip_repeats_with_crossfade_seams_and_a_one_shot_fades_its_end() {
-    assert_eq!(loop_copies(10.0, 4.0, 0.25), Some(3));
-    assert_eq!(loop_copies(4.0, 4.0, 0.25), None);
-    assert_eq!(loop_copies(1.0, 4.0, 0.25), None);
-    assert_eq!(loop_copies(2.0, 0.8, 0.25), Some(3));
-    assert_eq!(loop_copies(10.0, 0.0, 0.25), None);
-
-    let fades = Fades::default();
-    let gain = "volume=0.500000";
-    let looped = cue_slice_graph(CueKind::Bed, 10.0, 4.0, true, gain, &fades);
-    assert!(looped.contains("[0:a]aresample=48000,aformat=sample_rates=48000:channel_layouts=mono,asplit=3[c0][c1][c2]"), "{looped}");
+    let looped = one_cue_plan(CueKind::Bed, 4.0, None, true, 6.0);
+    let graph = &looped.cues[0].graph;
     assert!(
-        looped.contains("[c0][c1]acrossfade=d=0.250:c1=tri:c2=tri[o1]"),
-        "{looped}"
+        graph.contains("[0:a]aresample=48000,aformat=sample_rates=48000:channel_layouts=mono,asplit=3[c0][c1][c2]"),
+        "{graph}"
     );
     assert!(
-        looped.contains("[o1][c2]acrossfade=d=0.250:c1=tri:c2=tri[o2]"),
-        "{looped}"
+        graph.contains("[c0][c1]acrossfade=d=0.250:c1=tri:c2=tri[o1]"),
+        "{graph}"
     );
     assert!(
-        looped.contains("[o2]volume=0.500000,atrim=end=10.000,apad=whole_dur=10.000"),
-        "{looped}"
+        graph.contains("[o1][c2]acrossfade=d=0.250:c1=tri:c2=tri[o2]"),
+        "{graph}"
     );
-    assert!(looped.ends_with("aformat=sample_rates=48000:channel_layouts=mono[out]"));
+    assert!(
+        graph.contains("[o2]volume=0.500000,atrim=end=9.000,apad=whole_dur=9.000"),
+        "{graph}"
+    );
+    assert!(graph.ends_with("aformat=sample_rates=48000:channel_layouts=mono[out]"));
 
     // The seam crossfade is clamped to a quarter of the clip.
-    let short = cue_slice_graph(CueKind::Music, 2.0, 0.8, true, gain, &fades);
-    assert!(short.contains("acrossfade=d=0.200"), "{short}");
+    let short = one_cue_plan(CueKind::Music, 0.8, Some(2.0), true, 1.0);
+    let graph = &short.cues[0].graph;
+    assert!(graph.contains("acrossfade=d=0.200"), "{graph}");
 
     // A one-shot bed or music clip shorter than its window fades its own end.
-    let once = cue_slice_graph(CueKind::Bed, 5.0, 1.5, false, gain, &fades);
-    assert!(!once.contains("asplit"), "{once}");
+    let once = one_cue_plan(CueKind::Bed, 1.5, Some(5.0), false, 1.0);
+    let graph = &once.cues[0].graph;
+    assert!(!graph.contains("asplit"), "{graph}");
     assert!(
-        once.contains("volume=0.500000,areverse,afade=t=in:st=0:d=0.400,areverse"),
-        "{once}"
+        graph.contains("volume=0.500000,areverse,afade=t=in:st=0:d=0.400,areverse"),
+        "{graph}"
     );
     assert!(
-        once.contains("apad=whole_dur=5.000,atrim=end=5.000"),
-        "{once}"
+        graph.contains("apad=whole_dur=5.000,atrim=end=5.000"),
+        "{graph}"
     );
+
     // A clip that already covers the window passes through untouched.
-    let whole = cue_slice_graph(CueKind::Music, 3.0, 6.0, false, gain, &fades);
-    assert!(!whole.contains("areverse"), "{whole}");
-    assert!(whole.contains("volume=0.500000,atrim=end=3.000"), "{whole}");
+    let whole = one_cue_plan(CueKind::Music, 6.0, Some(3.0), false, 1.0);
+    let graph = &whole.cues[0].graph;
+    assert!(!graph.contains("areverse"), "{graph}");
+    assert!(graph.contains("volume=0.060000,atrim=end=3.000"), "{graph}");
+
     // Hits never loop, even when the take says looped.
-    let hit = cue_slice_graph(CueKind::Hit, 2.0, 0.5, true, gain, &fades);
-    assert!(!hit.contains("asplit"), "{hit}");
-    assert!(!hit.contains("areverse"), "{hit}");
-    assert!(hit.contains("volume=0.500000,atrim=end=2.000"), "{hit}");
+    let hit = one_cue_plan(CueKind::Hit, 2.0, None, true, 1.0);
+    let graph = &hit.cues[0].graph;
+    assert!(!graph.contains("asplit"), "{graph}");
+    assert!(!graph.contains("areverse"), "{graph}");
+    assert!(graph.contains("atrim=end=2.000"), "{graph}");
 }

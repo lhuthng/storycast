@@ -10,10 +10,10 @@ use std::rc::Rc;
 
 use mlua::{Table, Value as LuaValue};
 
-use crate::functions::Function;
 use crate::ids::ChapterId;
 use crate::keys::Hash32;
 use crate::lua::{Fault, Vm};
+use crate::script::Script;
 use crate::store::{BlobKind, Store};
 
 #[allow(unused_imports)]
@@ -72,7 +72,7 @@ pub(crate) fn globals(vm: &Vm) -> Result<(), Fault> {
 pub(crate) fn on_ctx(
     vm: &Vm,
     ctx: &Table,
-    function: &Function,
+    function: &Script,
     state: Rc<RefCell<Net>>,
     store: Store,
 ) -> Result<(), Fault> {

@@ -7,7 +7,7 @@ use crate::bible::{Bible, BibleChange, EntityChange, EntityKind, HintChange};
 use crate::book::Book;
 use crate::contracts::{Anonymous, Cast, CastEntry, EditBy, Line, Script, Slot};
 use crate::ids::{ChapterId, EntityId, EventId, LineId, Speaker, Unit};
-use crate::ops::{self, Op, OpClass, Target};
+use crate::ops::{self, Op, OpClass};
 use crate::runner::schedule::{self, State};
 use crate::runner::{Outcome, Runner};
 use crate::steps::StepId;
@@ -293,19 +293,7 @@ fn bm_cast_set_and_recast_move_only_what_the_user_did_not_pin() {
     ws.seed(StepId::RenderCast, &Unit::Book, &old).unwrap();
     drop(ws);
 
-    let root = rig.root.path();
-    let edit = |action: &str, payload: serde_json::Value| {
-        ops::apply(
-            root,
-            &Op::Edit {
-                workspace: "mybook".to_owned(),
-                target: Target::Cast,
-                action: action.to_owned(),
-                payload,
-            },
-            false,
-        )
-    };
+    let edit = |action: &str, payload: serde_json::Value| rig.cast_edit(action, payload);
     let result = edit("set", json!({ "entity": "E-1", "voice": "young-b" })).unwrap();
     assert_eq!(result.output["changed"], json!(true));
     let (ws, _) = rig.open();
@@ -374,4 +362,180 @@ fn show_cast_prints_the_current_cast() {
     .unwrap();
     assert_eq!(result.class, OpClass::Read);
     assert_eq!(result.output, serde_json::to_value(&cast).unwrap());
+}
+
+#[test]
+fn render_cast_gives_each_speaker_a_voice_and_keeps_existing_ones() {
+    let rig = Rig::new();
+    setup(&rig);
+    let chapter = rig.chapter("https://e.com/1", "One", "Hi.");
+    seed_bible(&rig, chapter, &[(1, "woman")]);
+    let script = script(
+        chapter,
+        &[Speaker::Entity { id: EntityId(1) }, Speaker::Narrator],
+    );
+    seed_script(&rig, chapter, &script);
+    let old = Cast {
+        version: 1,
+        engine: "tts".to_owned(),
+        entries: vec![CastEntry {
+            entity: EntityId(1),
+            voice: "young-a".to_owned(),
+            pinned: false,
+        }],
+        slots: Vec::new(),
+    };
+    let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
+    ws.put::<Cast>(&Unit::Book, &old).unwrap();
+    drop(ws);
+
+    let (mut ws, pool) = rig.open();
+    assert_eq!(
+        Runner::new(&mut ws, &pool)
+            .unwrap()
+            .run(StepId::RenderCast, &Unit::Book)
+            .unwrap(),
+        Outcome::Next
+    );
+    let cast = read_cast(&ws);
+    assert_eq!(cast.version, 2);
+    assert_eq!(cast.entries.len(), 1);
+    assert_eq!(cast.entries[0].voice, "young-a");
+    assert!(cast
+        .slots
+        .iter()
+        .any(|slot| slot.profile == "Narrator" && slot.n == 1));
+    let profile: Vec<_> = cast
+        .slots
+        .iter()
+        .filter(|slot| slot.profile == "woman+young")
+        .collect();
+    assert_eq!(profile.len(), 2);
+    assert_ne!(profile[0].voice, profile[1].voice);
+    drop(ws);
+
+    rig.setting("language.target", json!("en-US"));
+    let (mut ws, pool) = rig.open();
+    assert_eq!(
+        Runner::new(&mut ws, &pool)
+            .unwrap()
+            .run(StepId::RenderCast, &Unit::Book)
+            .unwrap(),
+        Outcome::Next
+    );
+    let same = read_cast(&ws);
+    assert_eq!(same.version, cast.version);
+    assert_eq!(same.entries, cast.entries);
+    assert_eq!(same.slots, cast.slots);
+}
+
+#[test]
+fn anonymous_narrator_mode_picks_one_slot_apart_from_the_narrator() {
+    let rig = Rig::new();
+    setup(&rig);
+    rig.setting("casting.anonymous.mode", json!("narrator"));
+    let chapter = rig.chapter("https://e.com/1", "One", "Hi.");
+    seed_bible(&rig, chapter, &[]);
+    let script = script(chapter, &[Speaker::Narrator]);
+    seed_script(&rig, chapter, &script);
+
+    let (mut ws, pool) = rig.open();
+    assert_eq!(
+        Runner::new(&mut ws, &pool)
+            .unwrap()
+            .run(StepId::RenderCast, &Unit::Book)
+            .unwrap(),
+        Outcome::Next
+    );
+    let cast = read_cast(&ws);
+    let narrator = cast
+        .slots
+        .iter()
+        .find(|slot| slot.profile == "Narrator")
+        .unwrap()
+        .voice
+        .clone();
+    let anonymous: Vec<_> = cast
+        .slots
+        .iter()
+        .filter(|slot| slot.profile == "anonymous")
+        .collect();
+    assert_eq!(anonymous.len(), 1);
+    assert_eq!(anonymous[0].n, 1);
+    assert_ne!(anonymous[0].voice, narrator);
+}
+
+#[test]
+fn a_cast_invariant_refuses_an_unknown_or_wrong_language_voice() {
+    let rig = Rig::new();
+    let voices: &[(&str, &[&str], &[&str])] = &[
+        ("narrator", &["narrator"], &[]),
+        ("young-a", &["woman", "young"], &[]),
+    ];
+    rig.engine("http://127.0.0.1:9/tts", voices);
+    rig.adapter_vocab(
+        "en",
+        "return { anonymous = { \"woman+young\" }, normalize = function(t) return t end }",
+    );
+    rig.setting("language.target", json!("en"));
+    let (ws, pool) = rig.open();
+    let unit = Unit::Book;
+    let input = json!({ "Bible": { "entities": [] } });
+    let unknown = Cast {
+        version: 1,
+        engine: "tts".to_owned(),
+        entries: Vec::new(),
+        slots: vec![Slot {
+            profile: "Narrator".to_owned(),
+            n: 1,
+            voice: "nope".to_owned(),
+        }],
+    };
+    let err = crate::invariants::check(
+        &ws,
+        StepId::RenderCast,
+        &unit,
+        &serde_json::to_value(&unknown).unwrap(),
+        &pool,
+        &input,
+    )
+    .unwrap_err();
+    assert!(err.contains("nope"), "{err}");
+
+    let good = Cast {
+        version: 1,
+        engine: "tts".to_owned(),
+        entries: Vec::new(),
+        slots: vec![Slot {
+            profile: "Narrator".to_owned(),
+            n: 1,
+            voice: "narrator".to_owned(),
+        }],
+    };
+    assert!(crate::invariants::check(
+        &ws,
+        StepId::RenderCast,
+        &unit,
+        &serde_json::to_value(&good).unwrap(),
+        &pool,
+        &input,
+    )
+    .is_ok());
+
+    rig.adapter_vocab(
+        "vi",
+        "return { anonymous = { \"woman+young\" }, normalize = function(t) return t end }",
+    );
+    rig.setting("language.target", json!("vi"));
+    let (ws, pool) = rig.open();
+    let err = crate::invariants::check(
+        &ws,
+        StepId::RenderCast,
+        &unit,
+        &serde_json::to_value(&good).unwrap(),
+        &pool,
+        &input,
+    )
+    .unwrap_err();
+    assert!(err.contains("speak"), "{err}");
 }

@@ -394,3 +394,54 @@ fn require_reaches_the_functions_own_folder_only() {
         );
     }
 }
+
+#[test]
+fn package_require_reads_data_and_functions_and_nothing_outside() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    std::fs::create_dir(dir.path().join("functions")).unwrap();
+    std::fs::write(
+        dir.path().join("data").join("words.lua"),
+        "return { one = 1 }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("functions").join("helpers.lua"),
+        "return { two = 2 }",
+    )
+    .unwrap();
+    let vm = vm();
+    vm.confine_package(dir.path()).unwrap();
+    assert_eq!(
+        eval(
+            &vm,
+            "local w = require('data/words') local h = require('helpers') return w.one + h.two"
+        ),
+        json!(3)
+    );
+    // Calling it again comes from the cache, and editing the file changes nothing.
+    std::fs::write(
+        dir.path().join("data").join("words.lua"),
+        "return { one = 9 }",
+    )
+    .unwrap();
+    assert_eq!(eval(&vm, "return require('data/words').one"), json!(1));
+    for (name, why) in [
+        ("data/../secret", "named like"),
+        ("../secret", "named like"),
+        ("/etc/passwd", "named like"),
+        ("", "named like"),
+        ("data/nope", "require(\"data/nope\")"),
+    ] {
+        let err = vm
+            .call(
+                &vm.load("r.lua", &format!("require({name:?})")).unwrap(),
+                vec![],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Fault::Ran(ref m) if m.contains(why)),
+            "{name}: {err}"
+        );
+    }
+}

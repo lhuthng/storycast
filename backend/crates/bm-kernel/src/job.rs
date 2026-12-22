@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 use crate::book::Book;
 use crate::cache::Cache;
+use crate::chain::Chain;
 use crate::decl::decl;
 use crate::failure::{Failure, FailureKind};
-use crate::functions::{lua_files, Pool};
 use crate::ids::{TakeId, Unit};
 use crate::keys::{sha256, Key};
 use crate::ledger::{ArtifactRecord, LogEvent, LogKind, Status};
@@ -59,17 +59,17 @@ pub trait Source {
 #[derive(Debug, Clone)]
 pub struct AtHand {
     home: PathBuf,
-    origins_root: PathBuf,
+    library: PathBuf,
     store: Store,
 }
 
 impl AtHand {
-    /// Keeps the workspace's folder, the origins folder, and a store opened
+    /// Keeps the workspace's folder, the library folder, and a store opened
     /// at the workspace's `store`.
-    pub fn new(ws: &Workspace, origins_root: &Path) -> AtHand {
+    pub fn new(ws: &Workspace, library: &Path) -> AtHand {
         AtHand {
             home: ws.dir().to_path_buf(),
-            origins_root: origins_root.to_path_buf(),
+            library: library.to_path_buf(),
             store: Store::open(&ws.dir().join("store")),
         }
     }
@@ -83,11 +83,11 @@ impl Source for Cache {
 
 impl Source for AtHand {
     fn blob(&self, entry: &Entry) -> Result<Vec<u8>> {
-        let root = self
-            .origins_root
-            .parent()
-            .context("the origins folder has a parent")?;
-        match place(&entry.id, root, &self.home)? {
+        match read_place(&entry.id, &self.library, &self.home)? {
+            Some(path) if path.is_file() => {
+                fs::read(&path).with_context(|| format!("reading {}", path.display()))
+            }
+            Some(_) if entry.id.ends_with("/.keep") => Ok(Vec::new()),
             Some(path) => fs::read(&path).with_context(|| format!("reading {}", path.display())),
             None => self.store.get(entry.kind, &entry.hash),
         }
@@ -96,14 +96,8 @@ impl Source for AtHand {
 
 /// What `step` needs to run on `unit`: the blobs, the key and the ledger
 /// lines it starts from.
-pub fn packet(
-    ws: &Workspace,
-    pool: &Pool,
-    origins_root: &Path,
-    unit: &Unit,
-    step: StepId,
-) -> Result<Packet> {
-    let laid = match lay(ws, pool, unit, step)? {
+pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Result<Packet> {
+    let laid = match lay(ws, chain, unit, step)? {
         Laying::Ready(laid) => laid,
         Laying::Waiting => {
             let missing = decl(step)
@@ -120,48 +114,54 @@ pub fn packet(
     };
     let key = laid.key;
     let mut entries = Vec::new();
-    for origin in pool.origins() {
+    for source in chain.packages() {
         let mut files = Vec::new();
-        if origin.manifest.is_file() {
-            files.push(origin.manifest.clone());
-        }
-        for file in lua_files(&origin.dir)? {
-            files.push(origin.dir.join(file));
-        }
-        if matches!(
-            origin.kind,
-            crate::origins::OriginKind::Model | crate::origins::OriginKind::Adapter
-        ) {
-            let mut extra = Vec::new();
-            lua_under(&origin.dir, &mut extra)?;
-            for path in extra {
-                if !path.starts_with(origin.dir.join("functions")) && !files.contains(&path) {
-                    files.push(path);
-                }
-            }
-        }
-        for root in pool.sounds().roots() {
-            if !root.starts_with(&origin.dir) {
-                continue;
-            }
-            let mut assets = Vec::new();
-            files_under(root, &mut assets)?;
-            files.extend(assets);
+        files_under(&source.dir, &mut files)?;
+        if files.is_empty() {
+            let id = format!(
+                "library/scripts/{}/{}/functions/.keep",
+                source.name, source.version
+            );
+            push_entry(
+                &mut entries,
+                Entry {
+                    kind: BlobKind::Bundle,
+                    id,
+                    hash: sha256(b""),
+                    size: 0,
+                },
+            );
         }
         for path in files {
-            let (prefix, base) = if origin.dir.as_path() == ws.dir() {
-                ("workspace", ws.dir())
-            } else {
-                ("origins", origins_root)
+            let Some(under) = path.strip_prefix(&source.dir).ok() else {
+                continue;
             };
-            let Some(under) = path.strip_prefix(base).ok() else {
-                bail!(
-                    "{} is under neither {} nor the workspace",
-                    path.display(),
-                    origins_root.display()
-                );
+            let id = format!(
+                "library/scripts/{}/{}/{}",
+                source.name,
+                source.version,
+                under.to_string_lossy()
+            );
+            let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            push_entry(
+                &mut entries,
+                Entry {
+                    kind: BlobKind::Bundle,
+                    id,
+                    hash: sha256(&bytes),
+                    size: bytes.len() as u64,
+                },
+            );
+        }
+    }
+    for folder in ["functions", "data"] {
+        let mut files = Vec::new();
+        files_under(&ws.dir().join(folder), &mut files)?;
+        for path in files {
+            let Some(under) = path.strip_prefix(ws.dir()).ok() else {
+                continue;
             };
-            let id = format!("{prefix}/{}", under.to_string_lossy());
+            let id = format!("workspace/{}", under.to_string_lossy());
             let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
             push_entry(
                 &mut entries,
@@ -351,10 +351,10 @@ pub fn execute<S: Source>(packet: &Packet, source: &S) -> Result<(Done, Vec<Carr
         ledger.push('\n');
     }
     fs::write(home.join("ledger.jsonl"), ledger)?;
-    let (mut ws, pool) =
-        schedule::open(temp.path(), &temp.path().join("origins"), &packet.workspace)?;
+    let (mut ws, chain) =
+        schedule::open(temp.path(), &temp.path().join("library"), &packet.workspace)?;
     let (outcome, logs) = {
-        let mut runner = Runner::new(&mut ws, &pool)?;
+        let mut runner = Runner::new(&mut ws, &chain)?;
         let outcome = runner.run(packet.step, &packet.unit)?;
         (outcome, runner.logs_out())
     };
@@ -618,18 +618,6 @@ fn take_unit_of(unit: &Unit, step: StepId, at: &Unit) -> bool {
     }
 }
 
-/// Every `.lua` file under `dir`, sorted, for an engine's voice files.
-fn lua_under(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let mut all = Vec::new();
-    files_under(dir, &mut all)?;
-    for path in all {
-        if path.extension().is_some_and(|ext| ext == "lua") {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
 fn place(id: &str, root: &Path, home: &Path) -> Result<Option<PathBuf>> {
     let bad = || anyhow::anyhow!("{id:?} is not a place a job's file may go");
     if id.starts_with('/')
@@ -642,11 +630,40 @@ fn place(id: &str, root: &Path, home: &Path) -> Result<Option<PathBuf>> {
     if id == "settings" {
         return Ok(Some(home.join("settings.json")));
     }
-    if let Some(rest) = id.strip_prefix("origins/") {
+    if let Some(rest) = id.strip_prefix("library/") {
         if rest.starts_with('/') {
             return Err(bad());
         }
-        return Ok(Some(root.join("origins").join(rest)));
+        return Ok(Some(root.join("library").join(rest)));
+    }
+    if let Some(rest) = id.strip_prefix("workspace/") {
+        if rest.starts_with('/') {
+            return Err(bad());
+        }
+        return Ok(Some(home.join(rest)));
+    }
+    Ok(None)
+}
+
+/// Where a packet blob is read from on the inductor's disk: the library, the
+/// workspace, or its settings file.
+fn read_place(id: &str, library: &Path, home: &Path) -> Result<Option<PathBuf>> {
+    let bad = || anyhow::anyhow!("{id:?} is not a place a job's file may go");
+    if id.starts_with('/')
+        || Path::new(id)
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(bad());
+    }
+    if id == "settings" {
+        return Ok(Some(home.join("settings.json")));
+    }
+    if let Some(rest) = id.strip_prefix("library/") {
+        if rest.starts_with('/') {
+            return Err(bad());
+        }
+        return Ok(Some(library.join(rest)));
     }
     if let Some(rest) = id.strip_prefix("workspace/") {
         if rest.starts_with('/') {

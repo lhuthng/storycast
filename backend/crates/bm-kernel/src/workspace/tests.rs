@@ -267,16 +267,14 @@ fn a_chapter_is_found_by_id_or_by_its_place() {
 }
 
 #[test]
-fn a_new_workspace_names_itself_in_its_functions_manifest() {
+fn a_new_workspace_starts_with_a_functions_folder_and_no_manifest() {
     let root = tempfile::tempdir().unwrap();
     Workspace::create(root.path(), "mybook").unwrap();
-    let text = fs::read_to_string(
-        root.path()
-            .join("workspaces")
-            .join("mybook")
-            .join("functions")
-            .join("manifest.lua"),
-    )
-    .unwrap();
-    assert_eq!(text, "return { name = \"mybook\" }\n");
+    let functions = root
+        .path()
+        .join("workspaces")
+        .join("mybook")
+        .join("functions");
+    assert!(functions.is_dir());
+    assert!(!functions.join("manifest.lua").exists());
 }

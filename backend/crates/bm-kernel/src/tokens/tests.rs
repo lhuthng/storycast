@@ -115,3 +115,37 @@ fn what_lua_cannot_read_is_an_error() {
         assert!(hash(source).is_err());
     }
 }
+
+#[test]
+fn metadata_fields_of_the_returned_table_leave_no_trace() {
+    let plain = r#"return { point = "crawl.clean", summary = "a", tags = { "x", "y" }, pre = function(ctx, input) return input end }"#;
+    let edited = r#"
+-- a new description
+return {
+  point = "crawl.clean",
+  summary = "changed",
+  tags = { "other", "words" },
+  pre = function(ctx, input) return input end
+}
+"#;
+    assert_eq!(
+        hash_stripped(plain, &["summary", "tags"]).unwrap(),
+        hash_stripped(edited, &["summary", "tags"]).unwrap()
+    );
+    assert_ne!(
+        hash_stripped(plain, &[]).unwrap(),
+        hash_stripped(edited, &[]).unwrap()
+    );
+    let code = plain.replace("return input end", "return nil end");
+    assert_ne!(
+        hash_stripped(plain, &["summary", "tags"]).unwrap(),
+        hash_stripped(&code, &["summary", "tags"]).unwrap()
+    );
+    // A summary inside a nested table or a function is code, not metadata.
+    let nested = r#"return { point = "crawl.clean", pre = function(ctx, input) local t = { summary = "inner" } return t end }"#;
+    let nested_edited = nested.replace("inner", "other");
+    assert_ne!(
+        hash_stripped(nested, &["summary", "tags"]).unwrap(),
+        hash_stripped(&nested_edited, &["summary", "tags"]).unwrap()
+    );
+}

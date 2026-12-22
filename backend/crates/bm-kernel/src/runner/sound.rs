@@ -4,14 +4,16 @@
 use std::collections::BTreeSet;
 
 use anyhow::{bail, Result};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::model::{one_call, Asked};
-use super::{asks, Frame, Outcome, Runner, SaidBy, Tried};
+use super::{asks, broke, Frame, Outcome, Runner, SaidBy, Tried};
 use crate::contracts::{shaped, Cue, SoundCues, StagedPart};
 use crate::failure::{Action, Failure, FailureKind};
 use crate::ids::{ChapterId, LineId, Unit};
 use crate::ledger::Status;
+use crate::script::Script;
 use crate::sounds;
 use crate::steps::{jumps, Hook, StepId};
 use crate::workspace::Workspace;
@@ -63,7 +65,7 @@ pub(super) fn digest_step(
         Unit::Chapter { id } => id,
         _ => bail!("{} runs on a chapter", frame.step),
     };
-    if r.pool.provider().is_none() {
+    if r.chain.provider().is_none() {
         bail!("{} has no provider", frame.step);
     }
     let user = user_message(chapter, mapped)?;
@@ -96,7 +98,7 @@ pub(super) fn digest_step(
         .iter()
         .enumerate()
         .filter_map(|(at, cue)| {
-            r.pool
+            r.chain
                 .sounds()
                 .cue_problem(cue, Some(&lines))
                 .map(|why| (at + 1, cue, why))
@@ -134,7 +136,8 @@ pub(super) fn digest_step(
         Ok(value) => value,
         Err(why) => return shape_refusal(r, why, &output),
     };
-    if let Err(why) = crate::invariants::check(r.ws, frame.step, frame.unit, &value, r.pool, mapped)
+    if let Err(why) =
+        crate::invariants::check(r.ws, frame.step, frame.unit, &value, r.chain, mapped)
     {
         r.refuse(frame, "contract.SoundCues", &why, &output)?;
         return Ok(Tried::Again(Some(why)));
@@ -174,12 +177,32 @@ fn failed(frame: &Frame<'_>, code: &str, why: String) -> Failure {
     Failure::new(FailureKind::Permanent, code, why, frame.step, frame.attempt)
 }
 
+#[derive(Deserialize)]
+struct PlannedSound {
+    file: sounds::SoundFile,
+    level: f64,
+    hold: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct PlanError {
+    code: String,
+    why: String,
+}
+
+#[derive(Deserialize)]
+struct ProgramOutput {
+    takes: Option<Vec<PlannedSound>>,
+    error: Option<PlanError>,
+}
+
 /// `render.sound`: picks and verifies one file per cue, runs the take through
 /// `post` and the gate, and keeps every cue's `SoundTake` on its take unit.
 pub(super) fn render_step(
     r: &mut Runner<'_>,
     frame: &Frame<'_>,
     mapped: &Value,
+    program: &Script,
     said: &SaidBy,
 ) -> Result<Tried> {
     let Unit::Chapter { id: chapter } = *frame.unit else {
@@ -194,55 +217,70 @@ pub(super) fn render_step(
         );
         return r.stopped(frame, said, failure);
     }
-    let sound =
-        r.ws.settings()
-            .get("sound")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-    let window = sound
-        .get("variety_window")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(3);
-    let avoid: Vec<String> = sound
-        .get("negative_tags")
-        .and_then(Value::as_array)
-        .map_or_else(Vec::new, |tags| {
-            tags.iter()
-                .filter_map(|tag| tag.as_str().map(str::to_owned))
-                .collect()
-        });
-    let mut recent: Vec<String> = Vec::new();
-    let mut raws: Vec<(Unit, Value)> = Vec::with_capacity(cues.cues.len());
-    for (at, cue) in cues.cues.iter().enumerate() {
-        let position = at + 1;
-        let chosen = r
-            .pool
-            .sounds()
-            .choose(chapter, position, cue, &recent, window, &avoid);
-        let Some((entry, file)) = chosen else {
-            let failure = failed(
+    let entries: Vec<&sounds::SoundEntry> = r.chain.sounds().entries().collect();
+    let extra = json!({ "entries": entries });
+    let raw = match r.call(frame, None, program, vec![mapped.clone(), extra], said) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => {
+            let failure = broke(
                 frame,
-                "unmatched_cue",
-                format!("cue {position} matches no sound"),
+                "program",
+                Some(program),
+                "its program returned nothing",
             );
             return r.stopped(frame, said, failure);
-        };
-        let id = entry.id.clone();
-        let file = file.clone();
-        let level = cue.level.or(entry.level).unwrap_or(1.0);
-        let hold = cue.hold.or(entry.hold);
-        recent.push(id);
-        let take = match r
-            .pool
-            .sounds()
-            .prepare(r.ws.store(), chapter, position, &file)
-        {
-            Ok(mut take) => {
-                take.level = level;
-                take.hold = hold;
-                take
-            }
+        }
+        Err(failure) => return r.stopped(frame, said, failure),
+    };
+    let output: ProgramOutput = match serde_json::from_value(raw) {
+        Ok(output) => output,
+        Err(e) => {
+            let failure = broke(
+                frame,
+                "program",
+                Some(program),
+                format!("its program returned bad output: {e}"),
+            );
+            return r.stopped(frame, said, failure);
+        }
+    };
+    if let Some(error) = output.error {
+        return r.stopped(frame, said, failed(frame, &error.code, error.why));
+    }
+    let Some(planned) = output.takes else {
+        let failure = broke(
+            frame,
+            "program",
+            Some(program),
+            "its program returned no takes",
+        );
+        return r.stopped(frame, said, failure);
+    };
+    if planned.len() != cues.cues.len() {
+        let failure = broke(
+            frame,
+            "program",
+            Some(program),
+            format!(
+                "its program returned {} takes for {} cues",
+                planned.len(),
+                cues.cues.len()
+            ),
+        );
+        return r.stopped(frame, said, failure);
+    }
+    let mut raws: Vec<(Unit, Value)> = Vec::with_capacity(planned.len());
+    for (at, plan) in planned.into_iter().enumerate() {
+        let position = at + 1;
+        let take = match r.chain.sounds().prepare(
+            r.ws.store(),
+            chapter,
+            position,
+            &plan.file,
+            plan.level,
+            plan.hold,
+        ) {
+            Ok(take) => take,
             Err(why) => {
                 let failure = failed(frame, "missing_asset", why);
                 return r.stopped(frame, said, failure);

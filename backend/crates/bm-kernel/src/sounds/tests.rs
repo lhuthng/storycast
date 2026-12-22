@@ -48,7 +48,7 @@ fn chapter() -> ChapterId {
 }
 
 #[test]
-fn the_matcher_drops_negative_tags_takes_the_most_overlap_and_rolls_among_equals() {
+fn the_matcher_drops_negative_tags_and_takes_the_most_overlap() {
     let mut pools = pools(vec![
         entry("forest", CueKind::Bed, &["forest", "day"], &["forest-1"]),
         entry("woods", CueKind::Bed, &["forest", "day"], &["woods-1"]),
@@ -63,7 +63,7 @@ fn the_matcher_drops_negative_tags_takes_the_most_overlap_and_rolls_among_equals
     let one = cue(CueKind::Bed, &["forest", "day"], &[]);
     assert_eq!(
         pools
-            .matches(&one, &[], 0)
+            .matches(&one)
             .iter()
             .map(|e| e.id.as_str())
             .collect::<Vec<_>>(),
@@ -72,7 +72,7 @@ fn the_matcher_drops_negative_tags_takes_the_most_overlap_and_rolls_among_equals
     let only_day = cue(CueKind::Bed, &["day", "rain", "rain"], &[]);
     assert_eq!(
         pools
-            .matches(&only_day, &[], 0)
+            .matches(&only_day)
             .iter()
             .map(|e| e.id.as_str())
             .collect::<Vec<_>>(),
@@ -82,7 +82,7 @@ fn the_matcher_drops_negative_tags_takes_the_most_overlap_and_rolls_among_equals
     let avoid = cue(CueKind::Bed, &["cave", "dark"], &["drip"]);
     assert_eq!(
         pools
-            .matches(&avoid, &[], 0)
+            .matches(&avoid)
             .iter()
             .map(|e| e.id.as_str())
             .collect::<Vec<_>>(),
@@ -92,7 +92,7 @@ fn the_matcher_drops_negative_tags_takes_the_most_overlap_and_rolls_among_equals
     let cold = cue(CueKind::Bed, &["forest", "day", "cold"], &[]);
     assert_eq!(
         pools
-            .matches(&cold, &[], 0)
+            .matches(&cold)
             .iter()
             .map(|e| e.id.as_str())
             .collect::<Vec<_>>(),
@@ -100,81 +100,11 @@ fn the_matcher_drops_negative_tags_takes_the_most_overlap_and_rolls_among_equals
     );
     // No shared tag, or a different kind, resolves nothing.
     assert!(pools
-        .matches(&cue(CueKind::Bed, &["sword"], &[]), &[], 0)
+        .matches(&cue(CueKind::Bed, &["sword"], &[]))
         .is_empty());
     assert!(pools
-        .matches(&cue(CueKind::Hit, &["forest"], &[]), &[], 0)
+        .matches(&cue(CueKind::Hit, &["forest"], &[]))
         .is_empty());
-
-    // A tie rolls by seed; equal calls pick the same entry and file.
-    let a = pools.choose(chapter(), 1, &one, &[], 0, &[]).unwrap();
-    let b = pools.choose(chapter(), 1, &one, &[], 0, &[]).unwrap();
-    assert_eq!(a.0.id, b.0.id);
-    assert_eq!(a.1.hash, b.1.hash);
-    assert!(["forest", "woods"].contains(&a.0.id.as_str()));
-}
-
-#[test]
-fn variety_excludes_recent_sounds_and_relaxes_when_nothing_is_left() {
-    let pool = pools(vec![
-        entry("forest", CueKind::Bed, &["forest"], &["forest-1"]),
-        entry("woods", CueKind::Bed, &["forest"], &["woods-1"]),
-    ]);
-    let one = cue(CueKind::Bed, &["forest"], &[]);
-    // With window 1 and forest just used, only woods remains.
-    let recent = vec!["forest".to_owned()];
-    assert_eq!(
-        pool.matches(&one, &recent, 1)
-            .iter()
-            .map(|e| e.id.as_str())
-            .collect::<Vec<_>>(),
-        ["woods"]
-    );
-    // Only the last window cues exclude: with [forest, woods] and window 1,
-    // woods is recent and forest is allowed again.
-    let old = vec!["forest".to_owned(), "woods".to_owned()];
-    assert_eq!(
-        pool.matches(&one, &old, 1)
-            .iter()
-            .map(|e| e.id.as_str())
-            .collect::<Vec<_>>(),
-        ["forest"]
-    );
-    // With window 2 both are recent, so variety relaxes rather than empty.
-    assert_eq!(pool.matches(&one, &old, 2).len(), 2);
-    // Window 0 does not exclude.
-    assert_eq!(pool.matches(&one, &recent, 0).len(), 2);
-    // A lone sound is not left empty by variety: the rule relaxes.
-    let lone = pools(vec![entry(
-        "forest",
-        CueKind::Bed,
-        &["forest"],
-        &["forest-1"],
-    )]);
-    assert_eq!(
-        lone.matches(&one, &recent, 3)
-            .iter()
-            .map(|e| e.id.as_str())
-            .collect::<Vec<_>>(),
-        ["forest"]
-    );
-}
-
-#[test]
-fn the_pool_seed_depends_on_chapter_position_and_tags() {
-    let base = cue(CueKind::Bed, &["forest", "day"], &[]);
-    let s = seed(chapter(), 1, &base);
-    assert_eq!(s, seed(chapter(), 1, &base));
-    assert_ne!(s, seed(chapter(), 2, &base));
-    assert_ne!(
-        s,
-        seed(ChapterId::from_url("https://example.com/book/2"), 1, &base)
-    );
-    assert_ne!(s, seed(chapter(), 1, &cue(CueKind::Bed, &["forest"], &[])));
-    assert_ne!(
-        s,
-        seed(chapter(), 1, &cue(CueKind::Hit, &["forest", "day"], &[]))
-    );
 }
 
 #[test]
@@ -281,6 +211,8 @@ fn a_pool_entry_is_checked_and_read() {
             chapter(),
             2,
             &with_root.entries().next().unwrap().files[0],
+            1.0,
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -305,7 +237,7 @@ fn a_pool_entry_is_checked_and_read() {
 }
 
 #[test]
-fn packs_load_in_order_merge_by_id_and_report_bad_entries_and_assets() {
+fn packs_load_in_order_and_merge_by_id() {
     let rig = crate::testkit::Rig::new();
     let base_hash = sha256(b"base-forest");
     let base = format!(
@@ -366,44 +298,9 @@ fn packs_load_in_order_merge_by_id_and_report_bad_entries_and_assets() {
     let at = rig
         .root
         .path()
-        .join("origins/packs/extend/assets/files")
+        .join("fixtures/packs/extend/assets/files")
         .join(extend_hash.to_string());
     std::fs::write(&at, b"tampered").unwrap();
     let err = sounds.read_asset(&extend_hash).unwrap_err();
     assert!(err.contains(&extend_hash.to_string()), "{err}");
-
-    // A bad entry names the file and the entry position.
-    let rig = crate::testkit::Rig::new();
-    rig.pack(
-        "bad",
-        &[(
-            "assets/sounds.lua",
-            "return { { id = \"forest\", mode = \"noise\", files = {} } }\n",
-        )],
-    );
-    rig.setting("casting.voice_packs", json!(["bad"]));
-    let err =
-        crate::runner::schedule::open(rig.root.path(), &rig.root.path().join("origins"), "mybook")
-            .unwrap_err();
-    let err = format!("{err:#}");
-    assert!(err.contains("assets/sounds.lua"), "{err}");
-    assert!(err.contains("entry 1"), "{err}");
-    assert!(err.contains("`mode`"), "{err}");
-
-    // A named assets folder that is missing names the manifest.
-    let rig = crate::testkit::Rig::new();
-    let dir = rig.root.path().join("origins/packs/broken");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("manifest.lua"),
-        "return { name = \"broken\", version = \"1.0.0\", assets = \"nope/\", functions = {} }\n",
-    )
-    .unwrap();
-    rig.setting("casting.voice_packs", json!(["broken"]));
-    let err =
-        crate::runner::schedule::open(rig.root.path(), &rig.root.path().join("origins"), "mybook")
-            .unwrap_err();
-    let err = format!("{err:#}");
-    assert!(err.contains("manifest.lua"), "{err}");
-    assert!(err.contains("assets folder"), "{err}");
 }

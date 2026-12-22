@@ -4,14 +4,12 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::failure::{Failure, FailureKind};
 use crate::host::net::is_private;
-use crate::lua::Vm;
-use crate::origins::Origin;
 use crate::steps::StepId;
 
 /// One model provider, as its `model.lua` says (spec §12).
@@ -162,12 +160,6 @@ fn default_max_out() -> u32 {
 }
 
 impl Provider {
-    /// Runs an origin's `model.lua` and reads the provider it returns.
-    pub fn load(origin: &Origin, vm: &Vm) -> Result<Provider> {
-        let json = read_manifest(origin, vm)?;
-        Provider::from_json(json)
-    }
-
     /// Reads a provider manifest that was already loaded as JSON.
     pub fn from_json(json: Value) -> Result<Provider> {
         let provider: Provider = serde_json::from_value(json).map_err(|e| {
@@ -203,18 +195,6 @@ impl Provider {
         }
         spec
     }
-}
-
-/// Runs an origin's `model.lua` and returns its table as JSON.
-pub fn read_manifest(origin: &Origin, vm: &Vm) -> Result<Value> {
-    let at = origin.manifest.display().to_string();
-    let source =
-        std::fs::read_to_string(&origin.manifest).with_context(|| format!("reading {at}"))?;
-    let chunk = vm.load(&at, &source)?;
-    let Some(value) = vm.call(&chunk, vec![])? else {
-        bail!("model.lua: the manifest returns a table");
-    };
-    vm.from_lua(&value).map_err(|e| anyhow!("model.lua: {e}"))
 }
 
 /// One message of a call.

@@ -114,14 +114,9 @@ impl SoundPools {
         KeyBuilder::new().text("SoundPools").field(&bytes).finish()
     }
 
-    /// The entries that answer `cue`, before variety: the cue's kind, no
-    /// negative tag in the way, at least one shared tag, the most shared.
-    pub fn matches<'a>(
-        &'a self,
-        cue: &Cue,
-        recent: &[String],
-        window: usize,
-    ) -> Vec<&'a SoundEntry> {
+    /// The entries that answer `cue`: the cue's kind, no negative tag in the
+    /// way, at least one shared tag, the most shared.
+    pub fn matches<'a>(&'a self, cue: &Cue) -> Vec<&'a SoundEntry> {
         let mut best = 0usize;
         let mut found: Vec<&SoundEntry> = Vec::new();
         for entry in self.entries.values() {
@@ -150,52 +145,7 @@ impl SoundPools {
                 found.push(entry);
             }
         }
-        if window > 0 && !recent.is_empty() {
-            let start = recent.len().saturating_sub(window);
-            let last = &recent[start..];
-            let kept: Vec<&SoundEntry> = found
-                .iter()
-                .copied()
-                .filter(|entry| !last.contains(&entry.id))
-                .collect();
-            if !kept.is_empty() {
-                return kept;
-            }
-        }
         found
-    }
-
-    /// Rolls once among the candidates and once among the chosen entry's
-    /// files, seeded from the chapter, the cue position and its tags. The
-    /// workspace's avoids are added to the cue's negative tags; when they
-    /// leave nothing, they are relaxed before the cue is called unmatched.
-    pub fn choose<'a>(
-        &'a self,
-        chapter: ChapterId,
-        position: usize,
-        cue: &Cue,
-        recent: &[String],
-        window: usize,
-        avoid: &[String],
-    ) -> Option<(&'a SoundEntry, &'a SoundFile)> {
-        let mut avoided = cue.clone();
-        for tag in avoid {
-            if !avoided.negative_tags.contains(tag) {
-                avoided.negative_tags.push(tag.clone());
-            }
-        }
-        let mut candidates = self.matches(&avoided, recent, window);
-        if candidates.is_empty() {
-            candidates = self.matches(cue, recent, window);
-        }
-        if candidates.is_empty() {
-            return None;
-        }
-        let seed = seed(chapter, position, cue);
-        let entry = candidates[(seed % candidates.len() as u64) as usize];
-        let roll = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 33;
-        let file = &entry.files[(roll % entry.files.len() as u64) as usize];
-        Some((entry, file))
     }
 
     /// A cue's problem against the pools and, when given, a chapter's line
@@ -212,7 +162,7 @@ impl SoundPools {
                 return Some(format!("names line {line}, which is not in this chapter"));
             }
         }
-        if self.matches(cue, &[], 0).is_empty() {
+        if self.matches(cue).is_empty() {
             return Some("matches no pool entry".to_owned());
         }
         None
@@ -246,6 +196,8 @@ impl SoundPools {
         chapter: ChapterId,
         position: usize,
         file: &SoundFile,
+        level: f64,
+        hold: Option<f64>,
     ) -> Result<SoundTake, String> {
         let bytes = self.read_asset(&file.hash)?;
         let audio = store
@@ -262,8 +214,8 @@ impl SoundPools {
                 duration: file.duration,
             },
             asset: file.hash,
-            level: 1.0,
-            hold: None,
+            level,
+            hold,
             looped: file.looped,
         })
     }
@@ -289,29 +241,6 @@ pub fn takes_current(ws: &Workspace, chapter: ChapterId, count: usize, key: &Key
     })
 }
 
-/// Seed for one pick: FNV-1a over the chapter, the cue position and its tags.
-pub fn seed(chapter: ChapterId, position: usize, cue: &Cue) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut eat = |s: &str| {
-        for b in s.as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h ^= 0xff;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    eat(&chapter.to_string());
-    eat(&position.to_string());
-    eat(cue_kind_name(cue.kind));
-    for tag in &cue.tags {
-        eat(tag);
-    }
-    for tag in &cue.negative_tags {
-        eat(tag);
-    }
-    h
-}
-
 pub fn cue_kind_name(kind: CueKind) -> &'static str {
     match kind {
         CueKind::Bed => "bed",
@@ -321,6 +250,7 @@ pub fn cue_kind_name(kind: CueKind) -> &'static str {
 }
 
 /// Reads one pool entry from `assets/sounds.lua`.
+#[cfg(test)]
 pub fn parse_entry(index: usize, value: &Value) -> Result<SoundEntry, String> {
     let at = |why: String| format!("entry {index}: {why}");
     let object = value
@@ -391,6 +321,7 @@ pub fn parse_entry(index: usize, value: &Value) -> Result<SoundEntry, String> {
     })
 }
 
+#[cfg(test)]
 fn tag_list(value: Option<&Value>, field: &str) -> Result<Vec<String>, String> {
     match value {
         None => Ok(Vec::new()),
@@ -408,6 +339,7 @@ fn tag_list(value: Option<&Value>, field: &str) -> Result<Vec<String>, String> {
     }
 }
 
+#[cfg(test)]
 fn number_or_none(value: Option<&Value>, field: &str) -> Result<Option<f64>, String> {
     match value {
         None | Some(Value::Null) => Ok(None),

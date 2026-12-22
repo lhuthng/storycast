@@ -35,9 +35,9 @@ fn ready() -> (Rig, Packet, job::AtHand) {
     let id = rig.chapter("https://x/1", "One", "text");
     rig.function("post", POST);
     let (ws, pool) = rig.open();
-    let origins = rig.root.path().join("origins");
-    let packet = job::packet(&ws, &pool, &origins, &unit(id), StepId::CrawlClean).unwrap();
-    let hand = job::AtHand::new(&ws, &origins);
+    let library = rig.root.path().join("library");
+    let packet = job::packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();
+    let hand = job::AtHand::new(&ws, &library);
     (rig, packet, hand)
 }
 
@@ -46,9 +46,9 @@ fn slow() -> (Rig, Packet, job::AtHand) {
     let id = rig.chapter("https://x/1", "One", "text");
     rig.function("slow", SLOW);
     let (ws, pool) = rig.open();
-    let origins = rig.root.path().join("origins");
-    let packet = job::packet(&ws, &pool, &origins, &unit(id), StepId::CrawlClean).unwrap();
-    let hand = job::AtHand::new(&ws, &origins);
+    let library = rig.root.path().join("library");
+    let packet = job::packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();
+    let hand = job::AtHand::new(&ws, &library);
     (rig, packet, hand)
 }
 
@@ -514,9 +514,9 @@ fn the_cache_is_evicted_to_what_the_settings_name() {
     let id = rig.chapter("https://x/1", "One", "text");
     rig.function("post", POST);
     let (ws, pool) = rig.open();
-    let origins = rig.root.path().join("origins");
-    let packet = job::packet(&ws, &pool, &origins, &unit(id), StepId::CrawlClean).unwrap();
-    let hand = job::AtHand::new(&ws, &origins);
+    let library = rig.root.path().join("library");
+    let packet = job::packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();
+    let hand = job::AtHand::new(&ws, &library);
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache::open(dir.path(), u64::MAX);
     let (address, fake) = run_offer(packet, move |entry| hand.blob(entry).unwrap(), 10_000);
