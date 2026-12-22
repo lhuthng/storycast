@@ -149,14 +149,6 @@ local function pick(engine, target, tags, avoid, value)
         end
       end
       if not drop then
-        for _, tag in ipairs(voice.negative_tags or {}) do
-          if contains(tags, tag) then
-            drop = true
-            break
-          end
-        end
-      end
-      if not drop then
         local shared = 0
         for _, tag in ipairs(voice.tags or {}) do
           if contains(tags, tag) then
@@ -206,14 +198,6 @@ local function fits(engine, target, profile, avoid)
     if ok then
       for _, tag in ipairs(voice.tags or {}) do
         if contains(avoid, tag) then
-          ok = false
-          break
-        end
-      end
-    end
-    if ok then
-      for _, tag in ipairs(voice.negative_tags or {}) do
-        if contains(required, tag) then
           ok = false
           break
         end
@@ -465,43 +449,67 @@ return {
       end
     else
       for _, profile in ipairs(seen_profiles) do
-        local count = slots_for(casting, profile)
         local avoid = wished[profile] and wished[profile].avoid or {}
         local fitting = fits(engine, target, profile, avoid)
-        if #fitting < count then
-          error(string.format(
-            "anonymous profile %q needs %d distinct voices and the registry has %d",
-            profile, count, #fitting
-          ))
-        end
-        local existing = {}
-        for _, slot in ipairs(slots) do
-          if slot.profile == profile then
-            existing[slot.n] = true
+        if #fitting == 0 then
+          -- No voice fits the profile: fall back to the Narrator voice.
+          local fallback = nil
+          for _, slot in ipairs(slots) do
+            if slot.profile == "Narrator" then
+              fallback = slot.voice
+              break
+            end
           end
-        end
-        for n = 1, count do
-          if not existing[n] then
-            local used = {}
-            for _, slot in ipairs(slots) do
-              if slot.profile == profile then
-                used[slot.voice] = true
+          if not fallback then
+            local voice = pick(engine, target, { "narrator" }, {}, seed("role:Narrator"))
+            if not voice then
+              error(no_voice(profile))
+            end
+            fallback = voice.id
+          end
+          local kept = {}
+          for _, slot in ipairs(slots) do
+            if slot.profile ~= profile then
+              kept[#kept + 1] = slot
+            end
+          end
+          kept[#kept + 1] = { profile = profile, n = 1, voice = fallback }
+          slots = kept
+        else
+          -- `voices_per_profile` is a ceiling, not a minimum.
+          local count = math.min(slots_for(casting, profile), #fitting)
+          local kept = {}
+          for _, slot in ipairs(slots) do
+            if slot.profile ~= profile or slot.n <= count then
+              kept[#kept + 1] = slot
+            end
+          end
+          slots = kept
+          local existing = {}
+          for _, slot in ipairs(slots) do
+            if slot.profile == profile then
+              existing[slot.n] = true
+            end
+          end
+          for n = 1, count do
+            if not existing[n] then
+              local used = {}
+              for _, slot in ipairs(slots) do
+                if slot.profile == profile then
+                  used[slot.voice] = true
+                end
+              end
+              local free = {}
+              for _, voice in ipairs(fitting) do
+                if not used[voice.id] then
+                  free[#free + 1] = voice
+                end
+              end
+              if #free > 0 then
+                local choice = free[unsigned_mod(seed("slot:" .. profile .. ":" .. tostring(n)), #free) + 1]
+                slots[#slots + 1] = { profile = profile, n = n, voice = choice.id }
               end
             end
-            local free = {}
-            for _, voice in ipairs(fitting) do
-              if not used[voice.id] then
-                free[#free + 1] = voice
-              end
-            end
-            if #free == 0 then
-              error(string.format(
-                "anonymous profile %q has no unused voice for slot %d",
-                profile, n
-              ))
-            end
-            local choice = free[unsigned_mod(seed("slot:" .. profile .. ":" .. tostring(n)), #free) + 1]
-            slots[#slots + 1] = { profile = profile, n = n, voice = choice.id }
           end
         end
       end
