@@ -237,7 +237,7 @@ fn a_pool_entry_is_checked_and_read() {
 }
 
 #[test]
-fn packs_load_in_order_and_merge_by_id() {
+fn packs_load_in_order_merge_by_id_and_report_bad_entries_and_assets() {
     let rig = crate::testkit::Rig::new();
     let base_hash = sha256(b"base-forest");
     let base = format!(
@@ -266,7 +266,7 @@ fn packs_load_in_order_and_merge_by_id() {
             (rain_file.as_str(), "rain"),
         ],
     );
-    rig.setting("casting.voice_packs", json!(["base", "extend"]));
+    rig.setting("sound.packs", json!(["base", "extend"]));
     let (_, pool) = rig.open();
     let sounds = pool.sounds();
     assert_eq!(sounds.len(), 2);
@@ -298,9 +298,51 @@ fn packs_load_in_order_and_merge_by_id() {
     let at = rig
         .root
         .path()
-        .join("fixtures/packs/extend/assets/files")
+        .join("origins/packs/extend/assets/files")
         .join(extend_hash.to_string());
     std::fs::write(&at, b"tampered").unwrap();
     let err = sounds.read_asset(&extend_hash).unwrap_err();
     assert!(err.contains(&extend_hash.to_string()), "{err}");
+
+    // A bad entry names the file and the entry position.
+    let rig = crate::testkit::Rig::new();
+    rig.pack(
+        "bad",
+        &[(
+            "assets/sounds.lua",
+            "return { { id = \"forest\", mode = \"noise\", files = {} } }\n",
+        )],
+    );
+    rig.setting("sound.packs", json!(["bad"]));
+    let library = rig.root.path().join("library");
+    let err = crate::runner::schedule::open(rig.root.path(), &library, "mybook").unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.contains("assets/sounds.lua"), "{err}");
+    assert!(err.contains("entry 1"), "{err}");
+    assert!(err.contains("`mode`"), "{err}");
+
+    // A named assets folder that is missing names the manifest.
+    let rig = crate::testkit::Rig::new();
+    let dir = rig.root.path().join("origins/packs/broken");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("manifest.lua"),
+        "return { name = \"broken\", version = \"1.0.0\", assets = \"nope/\", functions = {} }\n",
+    )
+    .unwrap();
+    rig.setting("sound.packs", json!(["broken"]));
+    let library = rig.root.path().join("library");
+    let err = crate::runner::schedule::open(rig.root.path(), &library, "mybook").unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.contains("manifest.lua"), "{err}");
+    assert!(err.contains("assets folder"), "{err}");
+
+    // A pack named by the setting must have a manifest.
+    let rig = crate::testkit::Rig::new();
+    rig.setting("sound.packs", json!(["missing"]));
+    let library = rig.root.path().join("library");
+    let err = crate::runner::schedule::open(rig.root.path(), &library, "mybook").unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.contains("no pack manifest"), "{err}");
+    assert!(err.contains("missing"), "{err}");
 }

@@ -1,4 +1,8 @@
-# Cloud workers
+# Cloud workers (legacy)
+
+> This describes the removed `bm-inductor` cloud and provisioning path. It was
+> not ported to `bm`; `aws.default.json` and `aws-policy.json` are removed too.
+> Keep this only as reference, not as commands to run.
 
 Provider-neutral launch of disposable workers: AWS and InstaBox today,
 Azure/Oracle later. One `:up`, one smoke test, one capacity plan, one deadline,

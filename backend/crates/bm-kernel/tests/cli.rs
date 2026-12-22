@@ -17,10 +17,20 @@ fn json(out: &Output) -> Value {
 }
 
 #[test]
-fn a_workspace_goes_from_new_to_status_to_settings() {
+fn a_workspace_goes_from_create_to_status_to_settings() {
     let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config.json");
+    std::fs::write(
+        &config,
+        r#"{
+  "book": { "title": "My Book" },
+  "digest": { "progress_chapters": 25 }
+}"#,
+    )
+    .unwrap();
+    let config_arg = config.to_string_lossy().into_owned();
 
-    let out = bm(root.path(), &["ws", "new", "mybook"]);
+    let out = bm(root.path(), &["create", "mybook", "--config", &config_arg]);
     assert!(
         out.status.success(),
         "{}",
@@ -28,9 +38,35 @@ fn a_workspace_goes_from_new_to_status_to_settings() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "mybook");
 
-    let out = bm(root.path(), &["ws", "new", "mybook"]);
+    let out = bm(root.path(), &["create", "mybook", "--config", &config_arg]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
+
+    let missing = root.path().join("missing.json");
+    let out = bm(
+        root.path(),
+        &["create", "other", "--config", &missing.to_string_lossy()],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("reading"));
+
+    let bad = root.path().join("bad.json");
+    std::fs::write(&bad, "{not json").unwrap();
+    let out = bm(
+        root.path(),
+        &["create", "other", "--config", &bad.to_string_lossy()],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not valid JSON"));
+
+    let list = root.path().join("list.json");
+    std::fs::write(&list, "[]").unwrap();
+    let out = bm(
+        root.path(),
+        &["create", "other", "--config", &list.to_string_lossy()],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("JSON object"));
 
     let out = bm(root.path(), &["ws", "ls"]);
     assert!(out.status.success());
@@ -51,7 +87,14 @@ fn a_workspace_goes_from_new_to_status_to_settings() {
         root.path(),
         &["settings", "get", "mybook", "digest.progress_chapters"],
     );
-    assert_eq!(json(&out)["output"], serde_json::json!(10));
+    assert_eq!(json(&out)["output"], serde_json::json!(25));
+    let out = bm(root.path(), &["settings", "get", "mybook", "book.title"]);
+    assert_eq!(json(&out)["output"], serde_json::json!("My Book"));
+    let out = bm(
+        root.path(),
+        &["settings", "get", "mybook", "language.source"],
+    );
+    assert_eq!(json(&out)["output"], serde_json::json!("auto"));
 
     let out = bm(
         root.path(),
@@ -118,7 +161,13 @@ fn box_with_core() -> tempfile::TempDir {
     let clean = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../library/scripts/core/1.0.0/functions/clean.lua");
     std::fs::copy(clean, core.join("clean.lua")).unwrap();
-    bm(root.path(), &["ws", "new", "mybook"]);
+    let config = root.path().join("config.json");
+    std::fs::write(&config, "{}").unwrap();
+    let out = bm(
+        root.path(),
+        &["create", "mybook", "--config", &config.to_string_lossy()],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
     root
 }
 

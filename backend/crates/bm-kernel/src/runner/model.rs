@@ -890,6 +890,24 @@ pub(super) fn one_call(
     }
 }
 
+/// Adds prompt blocks in chain order. A later origin's block with the same
+/// name replaces the earlier block, so an adapter or workspace can change one
+/// rule without copying the core prompt.
+fn merge_blocks(blocks: &mut Vec<Block>, added: impl IntoIterator<Item = Block>) {
+    for block in added {
+        if let Some(slot) = blocks.iter_mut().find(|old| old.name == block.name) {
+            *slot = block;
+        } else {
+            blocks.push(block);
+        }
+    }
+}
+
+fn ordered_blocks(mut blocks: Vec<Block>) -> Vec<Block> {
+    blocks.sort_by_key(|block| block.order);
+    blocks
+}
+
 /// The characters a step's fixed prompt blocks add to each call, plus a
 /// margin: what `fill` of the auto part size leaves out. Built prompt blocks
 /// are not counted here; a step that writes parts has fixed blocks only.
@@ -897,10 +915,10 @@ pub(super) fn fixed_chars(chain: &Chain, step: StepId, provider: Option<&Provide
     let mut blocks = Vec::new();
     for function in chain.chain_at(step, Hook::Prompt) {
         if let Some(Prompt::Fixed(list)) = function.parts.prompt.as_ref() {
-            blocks.extend(list.iter().cloned());
+            merge_blocks(&mut blocks, list.iter().cloned());
         }
     }
-    blocks.sort_by_key(|block| block.order);
+    let blocks = ordered_blocks(blocks);
     let mut paragraphs = Vec::new();
     if provider.is_some_and(|provider| provider.capabilities.json != "none") {
         paragraphs.push("Answer with one JSON value and nothing else.".to_owned());
@@ -910,7 +928,8 @@ pub(super) fn fixed_chars(chain: &Chain, step: StepId, provider: Option<&Provide
 }
 
 /// The system message: the JSON line when the provider decodes JSON, then the
-/// prompt chain's blocks in order, one blank line between.
+/// merged prompt blocks, later origins overriding earlier ones by name, sorted
+/// by order with a blank line between.
 pub(super) fn system_message(
     r: &mut Runner<'_>,
     provider: &Provider,
@@ -921,7 +940,7 @@ pub(super) fn system_message(
     let functions = r.chain.chain_at(frame.step, Hook::Prompt);
     for function in functions {
         match function.parts.prompt.as_ref() {
-            Some(Prompt::Fixed(list)) => blocks.extend(list.iter().cloned()),
+            Some(Prompt::Fixed(list)) => merge_blocks(&mut blocks, list.iter().cloned()),
             Some(Prompt::Built(_)) => {
                 let back = r.call(frame, Some(Hook::Prompt), &function, Vec::new(), said)?;
                 if let Some(value) = back {
@@ -933,13 +952,13 @@ pub(super) fn system_message(
                             format!("its blocks are not a list of name, order and text: {e}"),
                         )
                     })?;
-                    blocks.extend(list);
+                    merge_blocks(&mut blocks, list);
                 }
             }
             None => {}
         }
     }
-    blocks.sort_by_key(|block| block.order);
+    let blocks = ordered_blocks(blocks);
     let mut paragraphs = Vec::new();
     if provider.capabilities.json != "none" {
         paragraphs.push("Answer with one JSON value and nothing else.".to_owned());

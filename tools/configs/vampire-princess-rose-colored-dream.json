@@ -1,0 +1,27 @@
+{
+  "book": { "title": "Vampire Princess Rose-Colored Dream" },
+  "language": { "source": "en", "target": "en-US" },
+  "models": { "engine": "chatterbox", "llm": "gemini" },
+  "crawl": {
+    "crawler": "relibrary",
+    "site": "https://re-library.com/translations/vampire-princess-rose-colored-dream/"
+  },
+  "casting": {
+    "voice_packs": ["e-game", "j-game", "narrator"],
+    "anonymous": { "voices_per_profile": 2 }
+  },
+  "sound": {
+    "packs": [
+      "common",
+      "isekai",
+      "weapons",
+      "arcane",
+      "dark-fantasy",
+      "royal-court",
+      "beastkin",
+      "dungeon",
+      "high-seas",
+      "sacred"
+    ]
+  }
+}

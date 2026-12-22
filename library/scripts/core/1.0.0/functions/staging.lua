@@ -34,7 +34,7 @@ local function prompt(ctx)
 Group consecutive events into lines by speaker.
 Answer with one JSON value: {"lines": [{"sources": ["<event id>", "..."], "mood": ["..."], "tokens": [{"class": "...", "phrase": "...", "start": 0, "end": 4, "reason": "..."}]}], "dropped": [{"event": "<event id>", "reason": "..."}]} and nothing else.
 Each line is spoken by ONE speaker: its sources must be consecutive events with the same speaker, as shown before the colon in the user message. Never mix speakers in one line, including narration with dialogue or thought; put each change of speaker in a new line. Keep the events' text unchanged.
-Mark tokens only for a short special word (one or two words) copied exactly from the line text; leave tokens as [] when there is none. A token's start and end count characters in the line's text; spans do not overlap; say why each dropped event is dropped.
+A token's start and end count characters in the line's text; spans do not overlap; say why each dropped event is dropped.
 ]],
     },
   }

@@ -37,8 +37,8 @@
 --
 --   1. find the book's numeric id from the book URL
 --   2. get a cf_clearance cookie from a real browser for that host
---   3. `bm-inductor check <a chapter url>` — the cookie is read from the active
---      workspace, so this is the command that tells you whether step 2 worked
+--   3. test a chapter URL — the cookie is read from the active workspace, so
+--      this tells you whether step 2 worked
 --
 -- `url_template` is empty and must stay empty: there is nothing to template.
 -- The index `discover` writes is the whole mapping, and it is frozen per range,

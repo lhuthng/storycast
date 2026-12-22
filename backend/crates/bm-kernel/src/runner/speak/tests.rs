@@ -1,8 +1,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-use std::sync::{Arc, Mutex};
-
 use serde_json::{json, Value};
 
 use crate::bible::{Bible, BibleChange, EntityChange, EntityKind, HintChange};
@@ -15,14 +13,14 @@ use crate::runner::schedule::{self, State};
 use crate::runner::{Outcome, Runner};
 use crate::steps::StepId;
 use crate::store::BlobKind;
-use crate::testkit::{unit, Answer, Rig, Server};
+use crate::testkit::{unit, Rig};
 use crate::workspace::Workspace;
 
-const VOICES: &[(&str, &[&str], &[&str])] = &[
-    ("narrator", &["narrator"], &[]),
-    ("young-a", &["woman", "young"], &[]),
-    ("young-b", &["woman", "young"], &[]),
-    ("adult-a", &["man", "adult"], &[]),
+const VOICES: &[(&str, &[&str])] = &[
+    ("narrator", &["narrator"]),
+    ("young-a", &["woman", "young"]),
+    ("young-b", &["woman", "young"]),
+    ("adult-a", &["man", "adult"]),
 ];
 
 const VOCAB: &str = r#"return {
@@ -30,8 +28,8 @@ const VOCAB: &str = r#"return {
   normalize = function(t) return t end,
 }"#;
 
-fn setup(rig: &Rig, base: &str, voices: &[(&str, &[&str], &[&str])]) {
-    rig.engine(base, voices);
+fn setup(rig: &Rig, voices: &[(&str, &[&str])]) {
+    rig.engine(voices);
     rig.adapter_vocab("en", VOCAB);
     rig.setting("language.target", json!("en"));
 }
@@ -101,24 +99,25 @@ fn take_unit(id: TakeId) -> Unit {
     Unit::Take { id }
 }
 
-fn speak_answer(body: &str) -> Vec<Answer> {
-    vec![Answer {
-        path: "/speak",
-        status: 200,
-        headers: Vec::new(),
-        body: body.as_bytes().to_vec(),
-    }]
-}
-
-fn good_answer() -> Vec<Answer> {
-    speak_answer(
-        &json!({
-            "audio": "00ff10",
-            "format": "wav",
-            "duration": 1.0,
-        })
-        .to_string(),
-    )
+fn test_wav(seconds: f64) -> Vec<u8> {
+    let rate = 1000u32;
+    let samples = (seconds * rate as f64).round() as usize;
+    let data_len = samples * 2;
+    let mut out = Vec::with_capacity(44 + data_len);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_len as u32).to_le_bytes());
+    out.resize(44 + data_len, 0);
+    out
 }
 
 fn line_take(chapter: ChapterId, n: u32) -> TakeId {
@@ -157,14 +156,11 @@ fn narrator_cast() -> Cast {
 
 #[test]
 fn render_speak_calls_the_engine_stores_audio_and_keeps_the_take() {
-    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let capture = seen.clone();
-    let server = Server::responding(move |_, request| {
-        capture.lock().unwrap().push(request.clone());
-        good_answer()
-    });
+    let wav = test_wav(1.0);
+    let expected = wav.clone();
     let rig = Rig::new();
-    setup(&rig, &server.base, &[("narrator", &["narrator"], &[])]);
+    setup(&rig, &[("narrator", &["narrator"])]);
+    rig.speak_audio(&wav);
     let chapter = rig.chapter("https://e.com/1", "One", "Hello.");
     let token = Token {
         class: "sound".to_owned(),
@@ -208,21 +204,22 @@ fn render_speak_calls_the_engine_stores_audio_and_keeps_the_take() {
             .unwrap(),
         Outcome::Next
     );
-    assert_eq!(server.hits(), 1);
-    let requests = seen.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    let request = &requests[0];
+    assert_eq!(rig.engine_speaks(), 1);
+    let requests = rig.engine_requests();
+    let speak: Vec<&Value> = requests
+        .iter()
+        .filter(|request| request["op"] == "speak")
+        .collect();
+    assert_eq!(speak.len(), 1);
+    let request = speak[0];
     assert_eq!(request["voice"], "narrator");
     assert_eq!(request["text"], "Hello.");
-    assert_eq!(
-        request["tokens"],
-        serde_json::to_value(vec![token]).unwrap()
-    );
-    assert_eq!(request["controls"], json!({ "moods": ["calm"] }));
+    assert_eq!(request["controls"]["moods"], json!(["calm"]));
     assert!(request["seed"].is_u64());
-    assert_eq!(request["format"], "wav");
-    assert_eq!(request.as_object().unwrap().len(), 6);
-    drop(requests);
+    assert_eq!(request.as_object().unwrap().len(), 5);
+    assert!(request.get("engine").is_none());
+    assert!(request.get("temperature").is_none());
+    assert!(request.get("expression").is_none());
 
     let record = ws.ledger().current("Take", &target).unwrap().clone();
     assert_eq!(record.step, Some(StepId::RenderSpeak));
@@ -232,21 +229,16 @@ fn render_speak_calls_the_engine_stores_audio_and_keeps_the_take() {
     assert_eq!(take.duration, 1.0);
     assert_eq!(take.audio.kind, BlobKind::Audio);
     let bytes = ws.store().get(BlobKind::Audio, &take.audio.hash).unwrap();
-    assert_eq!(bytes, vec![0x00, 0xff, 0x10]);
-    assert_eq!(take.audio.size, 3);
+    assert_eq!(bytes, expected);
+    assert_eq!(take.audio.size, bytes.len() as u64);
 }
 
 #[test]
 fn a_bad_engine_answer_spends_an_ask_and_a_pinned_take_stays_on_reroll() {
-    let server = Server::responding(|hit, _| {
-        if hit == 1 {
-            speak_answer("not json")
-        } else {
-            good_answer()
-        }
-    });
     let rig = Rig::new();
-    setup(&rig, &server.base, &[("narrator", &["narrator"], &[])]);
+    let good = test_wav(1.0);
+    setup(&rig, &[("narrator", &["narrator"])]);
+    rig.speak_takes(&[b"not a wav", &good]);
     let chapter = rig.chapter("https://e.com/1", "One", "Hello.");
     let script = Script {
         chapter,
@@ -282,7 +274,7 @@ fn a_bad_engine_answer_spends_an_ask_and_a_pinned_take_stays_on_reroll() {
             .unwrap(),
         Outcome::Next
     );
-    assert_eq!(server.hits(), 2);
+    assert_eq!(rig.engine_speaks(), 2);
     let take_record = ws.ledger().current("Take", &target).unwrap().clone();
     assert_eq!(take_record.attempt, 2);
     assert!(crate::testkit::kinds(ws.ledger().events())
@@ -326,7 +318,7 @@ fn a_bad_engine_answer_spends_an_ask_and_a_pinned_take_stays_on_reroll() {
             .to_string(),
         hash
     );
-    assert_eq!(server.hits(), 2);
+    assert_eq!(rig.engine_speaks(), 2);
     assert_eq!(
         Runner::new(&mut ws, &pool)
             .unwrap()
@@ -334,7 +326,7 @@ fn a_bad_engine_answer_spends_an_ask_and_a_pinned_take_stays_on_reroll() {
             .unwrap(),
         Outcome::Next
     );
-    assert_eq!(server.hits(), 2);
+    assert_eq!(rig.engine_speaks(), 2);
     assert_eq!(
         Runner::new(&mut ws, &pool)
             .unwrap()
@@ -352,7 +344,7 @@ fn a_bad_engine_answer_spends_an_ask_and_a_pinned_take_stays_on_reroll() {
             .unwrap(),
         Outcome::Next
     );
-    assert_eq!(server.hits(), 2);
+    assert_eq!(rig.engine_speaks(), 2);
     assert_eq!(
         ws.ledger()
             .current("Take", &target)
@@ -387,7 +379,7 @@ fn a_bad_engine_answer_spends_an_ask_and_a_pinned_take_stays_on_reroll() {
         }
         other => panic!("expected pin_mismatch, got {other:?}"),
     }
-    assert_eq!(server.hits(), 2);
+    assert_eq!(rig.engine_speaks(), 2);
     assert_eq!(
         ws.ledger()
             .current("Take", &target)
@@ -401,9 +393,8 @@ fn a_bad_engine_answer_spends_an_ask_and_a_pinned_take_stays_on_reroll() {
 
 #[test]
 fn the_whole_render_runs_from_script_to_takes_and_stays_current() {
-    let server = Server::responding(|_, _| good_answer());
     let rig = Rig::new();
-    setup(&rig, &server.base, VOICES);
+    setup(&rig, VOICES);
     let chapter = rig.chapter("https://e.com/1", "One", "Hello there. Once. Who?");
     seed_bible(&rig, chapter, &[(1, "woman")]);
     let script = Script {
@@ -461,7 +452,7 @@ fn the_whole_render_runs_from_script_to_takes_and_stays_current() {
     assert_eq!(report.stopped, None);
     // render.cast, render.lines, and the title plus three line takes.
     assert_eq!(report.ran, 6);
-    assert_eq!(server.hits(), 4);
+    assert_eq!(rig.engine_speaks(), 4);
 
     let cast: Cast = ws
         .store()
@@ -492,11 +483,11 @@ fn the_whole_render_runs_from_script_to_takes_and_stays_current() {
         assert_eq!(take.audio.kind, BlobKind::Audio);
         assert_eq!(
             ws.store().get(BlobKind::Audio, &take.audio.hash).unwrap(),
-            vec![0x00, 0xff, 0x10]
+            test_wav(1.0)
         );
     }
 
-    let hits = server.hits();
+    let hits = rig.engine_speaks();
     let mut plan = schedule::plan(&ws, &pool, None, None, StepId::RenderSpeak).unwrap();
     assert_eq!(plan.cast.as_ref().unwrap().state, State::Current);
     plan.jobs
@@ -514,5 +505,241 @@ fn the_whole_render_runs_from_script_to_takes_and_stays_current() {
     let again = schedule::go(&mut ws, &pool, &plan).unwrap();
     assert_eq!(again.ran, 0);
     assert!(again.failed.is_empty(), "{:?}", again.failed);
-    assert_eq!(server.hits(), hits);
+    assert_eq!(rig.engine_speaks(), hits);
+}
+
+const VIENEU_RETAG: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../origins/engines/vieneu/functions/retag_sounds.lua"
+));
+
+const CHATTERBOX_MOODS: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../origins/engines/chatterbox/functions/mood_tags.lua"
+));
+
+#[test]
+fn vieneu_engine_function_rewrites_written_sounds_in_speak_requests() {
+    let rig = Rig::new();
+    setup(&rig, &[("narrator", &["narrator"])]);
+    rig.engine_function("retag_sounds", VIENEU_RETAG);
+    let chapter = rig.chapter("https://e.com/1", "One", "Sounds.");
+    let cases = [
+        ("Ha ha ha!", "[cười]"),
+        ("\"Ha ha, khách sáo quá.\"", "\"[cười] khách sáo quá.\""),
+        (
+            "Thật à, ta đúng là kỳ tài ngút trời ha ha...",
+            "Thật à, ta đúng là kỳ tài ngút trời [cười]",
+        ),
+        (
+            "\"A ha ha, đã lâu không gặp.\"",
+            "\"[cười] đã lâu không gặp.\"",
+        ),
+        ("\"Hắc hắc, tới đây!\"", "\"[cười] tới đây!\""),
+        ("Hô hô hô hô.", "[cười]"),
+        ("Haizz, đứa trẻ này...", "[thở dài] đứa trẻ này..."),
+        (
+            "Bành Anh thở dài một tiếng, nói:",
+            "Bành Anh [thở dài] nói:",
+        ),
+        (
+            "Bành Anh thở dài một hơi rồi mới cất lời:",
+            "Bành Anh [thở dài] mới cất lời:",
+        ),
+        (
+            "Bành Anh [thở dài] một tiếng, nói:",
+            "Bành Anh [thở dài] nói:",
+        ),
+        ("Anh ấy thở dài.", "Anh ấy [thở dài]."),
+        (
+            "\"Khụ khụ, thôi không được đâu.\"",
+            "\"[hắng giọng] thôi không được đâu.\"",
+        ),
+        ("[cười] Ha ha ha. Cứ kêu đi!", "[cười] Cứ kêu đi!"),
+        (
+            "[cười] \"Ha ha, khách sáo quá.\"",
+            "[cười] \"khách sáo quá.\"",
+        ),
+        ("[cười] Haizz...", "[cười] Haizz..."),
+        ("He sighs.", "He sighs."),
+        (
+            "mang thêm hai cái ghế ra đây.",
+            "mang thêm hai cái ghế ra đây.",
+        ),
+        ("Aha, ra vậy!", "Aha, ra vậy!"),
+        ("Mọi người hô to.", "Mọi người hô to."),
+        ("cách xưng hô của ngươi.", "cách xưng hô của ngươi."),
+    ];
+    let mut lines = Vec::new();
+    for (at, (text, _)) in cases.iter().enumerate() {
+        let n = at as u32 + 1;
+        lines.push(line(chapter, n, Speaker::Narrator, text, &[], Vec::new()));
+    }
+    let script = Script {
+        chapter,
+        lines,
+        cues: Vec::new(),
+        dropped: Vec::new(),
+        warnings: Vec::new(),
+        anonymous: Vec::new(),
+    };
+    seed_script(&rig, chapter, &script);
+    seed_cast(&rig, &narrator_cast());
+
+    let (mut ws, pool) = rig.open();
+    assert_eq!(
+        Runner::new(&mut ws, &pool)
+            .unwrap()
+            .run(StepId::RenderLines, &unit(chapter))
+            .unwrap(),
+        Outcome::Next
+    );
+    for n in 1..=cases.len() as u32 {
+        let target = take_unit(line_take(chapter, n));
+        assert_eq!(
+            Runner::new(&mut ws, &pool)
+                .unwrap()
+                .run(StepId::RenderSpeak, &target)
+                .unwrap(),
+            Outcome::Next,
+            "line {n}"
+        );
+        let record = ws.ledger().current("TakeSpec", &target).unwrap().clone();
+        let spec: TakeSpec = ws.store().get_json(&record.hash).unwrap();
+        assert_eq!(spec.text, cases[(n - 1) as usize].0, "stored line {n}");
+    }
+    let requests = rig.engine_requests();
+    let speak: Vec<&Value> = requests
+        .iter()
+        .filter(|request| request["op"] == "speak")
+        .collect();
+    assert_eq!(speak.len(), cases.len());
+    for (at, (original, expected)) in cases.iter().enumerate() {
+        let n = at + 1;
+        assert_eq!(speak[at]["text"], *expected, "line {n} from {original:?}");
+    }
+}
+
+#[test]
+fn chatterbox_engine_function_puts_mood_tags_in_request_controls_before_workspace() {
+    let rig = Rig::new();
+    setup(&rig, &[("narrator", &["narrator"])]);
+    rig.engine_function("mood_tags", CHATTERBOX_MOODS);
+    rig.function(
+        "after",
+        r#"return { point = "render.speak.request", request = function(ctx, request)
+  if type(request.controls) == "table" and type(request.controls.expression) == "table" then
+    request.controls.after = table.concat(request.controls.expression, " ")
+  end
+  return request
+end }"#,
+    );
+    let chapter = rig.chapter("https://e.com/1", "One", "Lines.");
+    let cases = [
+        ("angry", Some("[angry]")),
+        ("panicked", Some("[fear]")),
+        ("surprised", Some("[surprised]")),
+        ("shocked", Some("[surprised]")),
+        ("sarcastic", Some("[sarcastic]")),
+        ("ironic", Some("[sarcastic]")),
+        ("smug", Some("[sarcastic]")),
+        ("excited", Some("[happy]")),
+        ("happy", Some("[happy]")),
+        ("grand", Some("[dramatic]")),
+        ("reflective", Some("[narration]")),
+        ("whispering", Some("[whispering]")),
+        ("calm", None),
+        ("sad", None),
+        ("gossipy", None),
+        ("angry, loud", Some("[angry]")),
+    ];
+    let mut lines = Vec::new();
+    for (at, (mood, _)) in cases.iter().enumerate() {
+        let n = at as u32 + 1;
+        lines.push(line(
+            chapter,
+            n,
+            Speaker::Narrator,
+            &format!("Line {n}."),
+            &[mood],
+            Vec::new(),
+        ));
+    }
+    let script = Script {
+        chapter,
+        lines,
+        cues: Vec::new(),
+        dropped: Vec::new(),
+        warnings: Vec::new(),
+        anonymous: Vec::new(),
+    };
+    seed_script(&rig, chapter, &script);
+    seed_cast(&rig, &narrator_cast());
+
+    let (mut ws, chain) = rig.open();
+    let ids: Vec<String> = chain
+        .chain_at(StepId::RenderSpeak, crate::steps::Hook::Request)
+        .iter()
+        .map(|script| script.id.clone())
+        .collect();
+    assert_eq!(ids, ["engine:tts/mood_tags", "workspace/after"]);
+    assert_eq!(
+        Runner::new(&mut ws, &chain)
+            .unwrap()
+            .run(StepId::RenderLines, &unit(chapter))
+            .unwrap(),
+        Outcome::Next
+    );
+    for n in 1..=cases.len() as u32 {
+        let target = take_unit(line_take(chapter, n));
+        assert_eq!(
+            Runner::new(&mut ws, &chain)
+                .unwrap()
+                .run(StepId::RenderSpeak, &target)
+                .unwrap(),
+            Outcome::Next,
+            "line {n}"
+        );
+        let record = ws.ledger().current("TakeSpec", &target).unwrap().clone();
+        let spec: TakeSpec = ws.store().get_json(&record.hash).unwrap();
+        assert_eq!(spec.text, format!("Line {n}."), "TakeSpec text, line {n}");
+        assert_eq!(
+            spec.controls,
+            json!({ "moods": [cases[(n - 1) as usize].0] }),
+            "TakeSpec controls, line {n}"
+        );
+    }
+    let requests = rig.engine_requests();
+    let speak: Vec<&Value> = requests
+        .iter()
+        .filter(|request| request["op"] == "speak")
+        .collect();
+    assert_eq!(speak.len(), cases.len());
+    for (at, (mood, tag)) in cases.iter().enumerate() {
+        let n = at + 1;
+        let request = speak[at];
+        assert_eq!(request["text"], json!(format!("Line {n}.")), "line {n}");
+        assert_eq!(request["controls"]["moods"], json!([mood]));
+        match tag {
+            Some(tag) => {
+                assert_eq!(
+                    request["controls"]["expression"],
+                    json!([tag]),
+                    "mood {mood:?}"
+                );
+                assert_eq!(
+                    request["controls"]["after"],
+                    json!(tag),
+                    "workspace after engine, mood {mood:?}"
+                );
+            }
+            None => {
+                assert!(
+                    request["controls"].get("expression").is_none(),
+                    "mood {mood:?}"
+                );
+                assert!(request["controls"].get("after").is_none(), "mood {mood:?}");
+            }
+        }
+    }
 }

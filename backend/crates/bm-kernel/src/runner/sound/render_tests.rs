@@ -34,7 +34,7 @@ fn render_sound_keeps_each_takes_warnings_on_its_own_record() {
             ),
         ],
     );
-    rig.setting("casting.voice_packs", json!(["sound"]));
+    rig.setting("sound.packs", json!(["sound"]));
     rig.function(
         "warn",
         r#"return {
@@ -129,7 +129,7 @@ fn render_sound_picks_by_tags_and_variety_and_prepares_each_take() {
             ),
         ],
     );
-    rig.setting("casting.voice_packs", json!(["sound"]));
+    rig.setting("sound.packs", json!(["sound"]));
     rig.core();
     let e1 = event(chapter, 1);
     let cues = vec![
@@ -272,7 +272,7 @@ fn render_sound_rolls_the_same_way_for_the_same_chapter_position_and_tags() {
                 ),
             ],
         );
-        rig.setting("casting.voice_packs", json!(["sound"]));
+        rig.setting("sound.packs", json!(["sound"]));
         let chapter = rig.chapter("https://e.com/1", "One", "One.");
         let cues = (1..=16)
             .map(|_| cue(Anchor::Start, CueKind::Bed, &["x"], &[]))
@@ -313,7 +313,7 @@ fn render_sound_refuses_a_missing_or_mismatched_asset_and_an_unmatched_cue() {
             &[("forest-audio", 1.0, None)],
         )],
     );
-    rig.setting("casting.voice_packs", json!(["sound"]));
+    rig.setting("sound.packs", json!(["sound"]));
     seed_cues(
         &rig,
         chapter,
@@ -347,7 +347,7 @@ fn render_sound_refuses_a_missing_or_mismatched_asset_and_an_unmatched_cue() {
         "return {{ {{ id = \"forest\", mode = \"bed\", tags = {{ \"forest\" }}, files = {{ {{ hash = \"{hash}\", duration = 1 }} }} }} }}\n"
     );
     rig.pack("sound", &[("assets/sounds.lua", &lua)]);
-    rig.setting("casting.voice_packs", json!(["sound"]));
+    rig.setting("sound.packs", json!(["sound"]));
     seed_cues(
         &rig,
         chapter,
@@ -385,7 +385,7 @@ fn render_sound_refuses_a_missing_or_mismatched_asset_and_an_unmatched_cue() {
             (&format!("assets/files/{hash}"), "wrong-bytes"),
         ],
     );
-    rig.setting("casting.voice_packs", json!(["sound"]));
+    rig.setting("sound.packs", json!(["sound"]));
     seed_cues(
         &rig,
         chapter,
@@ -441,7 +441,7 @@ fn render_rig() -> (Rig, ChapterId, Vec<Cue>) {
             ),
         ],
     );
-    rig.setting("casting.voice_packs", json!(["sound"]));
+    rig.setting("sound.packs", json!(["sound"]));
     rig.core();
     let cues = vec![
         cue(Anchor::Start, CueKind::Bed, &["forest"], &[]),
@@ -600,7 +600,7 @@ fn render_sound_resolves_cue_then_pool_level_hold_and_loop_onto_the_take() {
             (b_file.as_str(), "b-audio"),
         ],
     );
-    rig.setting("casting.voice_packs", json!(["sound"]));
+    rig.setting("sound.packs", json!(["sound"]));
     let mut c1 = cue(Anchor::Start, CueKind::Bed, &["x"], &[]);
     c1.level = Some(0.5);
     let mut c2 = cue(Anchor::Start, CueKind::Hit, &["y"], &[]);

@@ -18,7 +18,7 @@
 --              "params": { "slug": "nga-thi-nhan-gian-tinh-long-vuong" } },
 --   "url_template": "https://truyencom.com/{slug}/chuong-{n}.html"
 --
--- Then paste that chapter URL into `bm-inductor check` before you trust it.
+-- Test the crawler on a chapter URL before you trust it.
 --
 -- ── The one thing worth copying from this file ──────────────────────────────────
 -- The body is **plain text with no <p> in it at all**. Truyencom separates its

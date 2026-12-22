@@ -222,7 +222,7 @@ pub fn go(
         plan.chapters = chapters;
         plan.jobs = jobs;
     }
-    let source = job::AtHand::new(ws, chain.library_root());
+    let source = job::AtHand::with_origins(ws, chain.library_root(), chain.origins_root());
     let mut fleet = Fleet::open(ws, listen, source)?;
     let wait = listen.map_or(Duration::ZERO, |l| l.wait);
     // Which chapter each job belongs to.
@@ -387,9 +387,21 @@ pub fn stop(root: &Path, workspace: &str) -> Result<String> {
 }
 
 /// Whether a worker with these runtimes can run the step. Every worker runs
-/// the kernel's op steps; a model step needs a runtime a later slice names.
-pub fn can_run(_runtimes: &[String], step: StepId) -> bool {
-    matches!(kind(step), Kind::Op | Kind::Script)
+/// the kernel's op and script steps; a model or driver step needs a matching
+/// runtime.
+pub fn can_run(runtimes: &[String], step: StepId) -> bool {
+    match kind(step) {
+        Kind::Op | Kind::Script => true,
+        Kind::Model => runtimes.iter().any(|runtime| {
+            matches!(
+                runtime.as_str(),
+                "model" | "llm" | "openai-chat" | "http:openai-chat"
+            )
+        }),
+        Kind::Driver => runtimes
+            .iter()
+            .any(|runtime| runtime == "driver" || runtime.starts_with("driver:")),
+    }
 }
 
 fn what(done: &Done) -> Option<(Unit, StepId, Key)> {

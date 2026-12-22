@@ -137,14 +137,14 @@ fn mix_settings_fill_every_missing_or_bad_key_from_the_defaults() {
     let takes = vec![speech_take(TakeId::Line { chapter, line: l1 }, 1.25)];
 
     let default = plan_with(None, &script, &takes, &[]);
-    assert!(default.speech[0].chain.contains("atempo=1.250000"));
-    assert!((default.total - 1.0).abs() < 1e-9);
+    assert!(!default.speech[0].chain.contains("atempo"));
+    assert!((default.total - 1.25).abs() < 1e-9);
 
     let empty = plan_with(Some(json!({})), &script, &takes, &[]);
     assert_eq!(empty.total, default.total);
     assert_eq!(empty.speech[0].chain, default.speech[0].chain);
 
-    // A bad speed falls back to 1.25; a good one is kept.
+    // A bad speed falls back to 1.0; a good one is kept.
     let bad = plan_with(
         Some(json!({
             "speed": -3,
@@ -154,8 +154,8 @@ fn mix_settings_fill_every_missing_or_bad_key_from_the_defaults() {
         &takes,
         &[],
     );
-    assert!(bad.speech[0].chain.contains("atempo=1.250000"));
-    assert!((bad.total - 1.0).abs() < 1e-9);
+    assert!(!bad.speech[0].chain.contains("atempo"));
+    assert!((bad.total - 1.25).abs() < 1e-9);
     let slow = plan_with(Some(json!({ "speed": 0.5 })), &script, &takes, &[]);
     assert!(slow.speech[0].chain.contains("atempo=0.500000"));
     assert!((slow.total - 2.5).abs() < 1e-9);
@@ -251,10 +251,10 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
     assert_eq!(plan.speech[0].start, 0.0);
     // Title absent: line 1 has no speech before it, so only line 2 counts,
     // and its 0.5 s beat lands between them.
-    let line2 = (2.0 + 0.3 + 0.5) / 1.25;
+    let line2 = 2.0 + 0.3 + 0.5;
     assert!((plan.speech[1].start - line2).abs() < 1e-9);
     assert!((plan.sheet.cues[0].at - 0.0).abs() < 1e-9);
-    assert!((plan.sheet.cues[1].at - 2.0 / 1.25).abs() < 1e-9);
+    assert!((plan.sheet.cues[1].at - 2.0).abs() < 1e-9);
 
     // Two lines after a title: equal pauses pick the earlier line (line 1).
     let chapter = ChapterId::from_url("https://e.com/3");
@@ -283,7 +283,7 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
         &takes,
         &sounds,
     );
-    let speed = 1.25;
+    let speed = 1.0;
     // Title ends at 1/speed; line 1 takes gap + beat; line 2 takes the gap only.
     assert!((plan.speech[1].start - (1.0 + 0.8) / speed).abs() < 1e-9);
     assert!((plan.speech[2].start - (1.0 + 0.8 + 1.0 + 0.3) / speed).abs() < 1e-9);
@@ -347,7 +347,7 @@ fn cue_times_follow_their_anchors_and_kinds_and_the_cue_sheet_is_fresh() {
     sounds[3].hold = Some(0.2);
     sounds[7].hold = Some(0.5);
     let plan = plan_with(None, &script, &takes, &sounds);
-    let speed = 1.25;
+    let speed = 1.0;
     let title_end = 0.4 / speed;
     let line1_end = (0.4 + 0.3 + 0.5) / speed;
     let speech_end = (0.4 + 0.3 + 0.5 + 0.3 + 0.6) / speed;
@@ -612,7 +612,7 @@ fn the_mix_graph_ducks_under_the_voice_lifts_music_and_limits_the_peak() {
     assert!(music.graph.contains("':eval=frame"), "{}", music.graph);
     assert!(
         music.graph.contains(
-            "0.060000 + 0.025200*clip((t-0.800)/0.600,0,1) - 0.025200*clip((t-2.240)/0.600,0,1)"
+            "0.060000 + 0.025200*clip((t-1.000)/0.600,0,1) - 0.025200*clip((t-2.800)/0.600,0,1)"
         ),
         "{}",
         music.graph

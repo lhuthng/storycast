@@ -22,7 +22,7 @@ pub struct LoadedPackage {
     pub version: Option<String>,
     pub dir: PathBuf,
     pub hash: Option<Hash32>,
-    pub vm: Vm,
+    pub vm: Rc<Vm>,
     pub scripts: Vec<Rc<Script>>,
 }
 
@@ -44,7 +44,7 @@ pub(crate) fn load_package(
     dir: &Path,
     hash: Option<Hash32>,
 ) -> Result<LoadedPackage> {
-    let vm = Vm::new(Limits::default()).map_err(|e| anyhow!("{name}: {e}"))?;
+    let vm = Rc::new(Vm::new(Limits::default()).map_err(|e| anyhow!("{name}: {e}"))?);
     crate::host::globals(&vm).map_err(|e| anyhow!("{name}: {e}"))?;
     vm.confine_package(dir)
         .map_err(|e| anyhow!("{name}: {e}"))?;

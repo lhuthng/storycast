@@ -255,11 +255,16 @@ local function paragraphs(text)
 end
 
 local function clean(input)
+  local title = join(tidy(cps(decode(input.title or ""))))
+  local body = paragraphs(input.text or "")
+  if title ~= "" and #body > 0 and body[1] == title then
+    table.remove(body, 1)
+  end
   return {
     chapter = input.chapter,
-    title = join(tidy(cps(decode(input.title or "")))),
+    title = title,
     language = join(trim(cps(input.language or ""))),
-    paragraphs = paragraphs(input.text or ""),
+    paragraphs = body,
   }
 end
 

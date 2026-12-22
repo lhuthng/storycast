@@ -119,6 +119,16 @@ pub struct Report {
 /// Opens a workspace and loads its functions: what a run needs before it
 /// offers anything. What does not load names the file or the setting to fix.
 pub fn open(root: &Path, library: &Path, name: &str) -> Result<(Workspace, Chain)> {
+    open_in(root, library, &root.join("origins"), name)
+}
+
+/// Opens a workspace with its model origins under `origins`.
+pub fn open_in(
+    root: &Path,
+    library: &Path,
+    origins: &Path,
+    name: &str,
+) -> Result<(Workspace, Chain)> {
     let ws = Workspace::open(root, name)?;
     let crawler = ws
         .settings()
@@ -132,7 +142,14 @@ pub fn open(root: &Path, library: &Path, name: &str) -> Result<(Workspace, Chain
         .cloned()
         .unwrap_or(Value::Null);
     let library = crate::library::Library::open(library);
-    let chain = Chain::resolve(&library, ws.dir(), Some(crawler), &recipe, &bindings)?;
+    let chain = Chain::resolve_in(
+        &library,
+        origins,
+        ws.dir(),
+        Some(crawler),
+        &recipe,
+        &bindings,
+    )?;
     for hook in hooks(StepId::CrawlClean) {
         for function in chain.chain_at(StepId::CrawlClean, *hook) {
             if function.scope != MapScope::Chapter {
@@ -314,7 +331,7 @@ pub(crate) fn run_here(
     let packet = job::packet(ws, chain, unit, step)?;
     let key = packet.key;
     let (done, blobs) = {
-        let source = job::AtHand::new(ws, chain.library_root());
+        let source = job::AtHand::with_origins(ws, chain.library_root(), chain.origins_root());
         match job::execute(&packet, &source) {
             Ok(found) => found,
             Err(e) => (job::broke(&packet, format!("{e:#}")), Vec::new()),

@@ -55,6 +55,28 @@ fn a_manifest_this_build_cannot_talk_to_is_refused_at_load() {
 }
 
 #[test]
+fn a_provider_is_loaded_from_the_manifest_on_disk() {
+    let rig = Rig::new();
+    rig.provider_at(MANIFEST, "http://127.0.0.1:1");
+    let library = rig.root.path().join("library");
+    let (_, chain) = crate::runner::schedule::open(rig.root.path(), &library, "mybook").unwrap();
+    assert!(!chain.has_fixtures());
+    assert_eq!(chain.provider().unwrap().name, "openrouter");
+}
+
+#[test]
+fn a_named_manifest_that_is_missing_names_the_setting() {
+    let rig = Rig::new();
+    rig.setting("models.llm", json!("missing"));
+    let library = rig.root.path().join("library");
+    let err = crate::runner::schedule::open(rig.root.path(), &library, "mybook")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no provider manifest"), "{err}");
+    assert!(err.contains("missing"), "{err}");
+}
+
+#[test]
 fn a_workspace_that_names_no_provider_loads_with_none() {
     let rig = Rig::new();
     let (_ws, pool) = rig.open();

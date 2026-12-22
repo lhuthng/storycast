@@ -32,13 +32,13 @@ Rules for new code and for refactors. `make test` (`cargo test --workspace` +
   `#[cfg(test)] mod tests;`, opening with `use super::*;`). A test file over
   the cap splits into `foo/tests/<area>.rs` children.
 - Shared fixtures live in the tests root so every child sees them.
-- Manual live-backend checks stay in `bm-core/tests/` (run by hand, not CI).
+- Manual live-backend checks run by hand, not in CI.
 
 ## Imports and visibility
 
 - Children start with `use super::*;` — the parent's own imports transfer.
   `super::` for parent/siblings, `crate::` for other modules, full
-  `bm_core::...` paths cross-crate.
+  `bm_kernel::...` paths cross-crate.
 - Lib crates: private `mod x;` + curated `pub use` at the module root, so no
   public path ever moves. Binary crates: `pub(crate) mod x;`.
 - Items moved into a sibling that the old layout reached privately widen to

@@ -29,7 +29,7 @@ pub(super) fn with_sound(rig: &Rig, server: &Server, packs: &[&str]) {
     rig.adapter_vocab("en", VOCAB);
     rig.setting("language.target", json!("en"));
     if !packs.is_empty() {
-        rig.setting("casting.voice_packs", json!(packs));
+        rig.setting("sound.packs", json!(packs));
     }
     rig.core();
     let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();

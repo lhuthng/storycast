@@ -39,7 +39,7 @@ fn creating_a_workspace_writes_its_layout_and_first_events() {
                 ..
             },
             ..
-        } if action == "ws new"
+        } if action == "create"
     ));
     let names: Vec<&str> = events[1..]
         .iter()
@@ -59,6 +59,56 @@ fn creating_a_workspace_writes_its_layout_and_first_events() {
     assert!(Workspace::list(tempfile::tempdir().unwrap().path())
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn a_workspace_config_is_merged_over_the_defaults() {
+    let root = tempfile::tempdir().unwrap();
+    let config = serde_json::json!({
+        "book": { "title": "My Book" },
+        "language": { "target": "vi-VN" },
+        "digest": { "progress_chapters": 25 },
+        "crawl": {},
+        "custom": { "flag": true },
+    });
+    let ws = Workspace::create_with(root.path(), "mybook", &config).unwrap();
+    assert_eq!(
+        ws.settings().get("book.title"),
+        Some(&serde_json::json!("My Book"))
+    );
+    assert_eq!(
+        ws.settings().get("language.target"),
+        Some(&serde_json::json!("vi-VN"))
+    );
+    assert_eq!(
+        ws.settings().get("language.source"),
+        Some(&serde_json::json!("auto"))
+    );
+    assert_eq!(
+        ws.settings().get("digest.progress_chapters"),
+        Some(&serde_json::json!(25))
+    );
+    assert_eq!(
+        ws.settings().get("crawl.site"),
+        Some(&serde_json::json!(""))
+    );
+    assert_eq!(
+        ws.settings().get("custom.flag"),
+        Some(&serde_json::json!(true))
+    );
+    let events = ws.ledger().events();
+    assert!(matches!(
+        &events[0].kind,
+        LogKind::Op {
+            op: Op::Edit { action, .. },
+            ..
+        } if action == "create"
+    ));
+
+    let err = Workspace::create_with(root.path(), "other", &serde_json::json!([]))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("JSON object"), "{err}");
 }
 
 #[test]

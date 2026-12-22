@@ -7,6 +7,7 @@ use crate::ids::{ChapterId, EventId, PartId, Speaker};
 use crate::ledger::ArtifactRecord;
 use crate::runner::Runner;
 use crate::testkit::{kinds, prose, unit, Answer, Rig, Server, PAGE, POST, PRE, TEXT};
+use serde_json::json;
 
 #[test]
 fn a_packet_holds_the_files_the_settings_the_inputs_and_the_lines_the_job_starts_from() {
@@ -158,6 +159,59 @@ fn a_packet_holds_the_files_the_settings_the_inputs_and_the_lines_the_job_starts
     assert!(packet.events.iter().any(
         |kind| matches!(kind, LogKind::Artifact { record } if record.contract == "CrawlResult")
     ));
+}
+
+#[test]
+fn a_packet_carries_the_adapter_vocabulary_and_bound_pack_assets() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://x/1", "One", "Hello.");
+    rig.adapter_vocab("en", "return { anonymous = {} }\n");
+    rig.setting("language.target", json!("en"));
+    let hash = sha256(b"clip");
+    let lua = format!(
+        "return {{ {{ id = \"forest\", mode = \"bed\", tags = {{ \"forest\" }}, files = {{ {{ hash = \"{hash}\", duration = 1 }} }} }} }}\n"
+    );
+    let asset = format!("assets/files/{hash}");
+    rig.pack(
+        "sound",
+        &[
+            ("assets/sounds.lua", lua.as_str()),
+            (asset.as_str(), "clip"),
+        ],
+    );
+    rig.setting("sound.packs", json!(["sound"]));
+    let clip = sha256(b"voice-clip");
+    let voices = rig.voice_pack(
+        "vi",
+        &format!(
+            "return {{ name = \"vi\", language = \"vi-VN\", voices = {{ {{ id = \"linh\", tags = {{ \"female\" }}, clips = {{ {{ hash = \"{clip}\", format = \"wav\" }} }} }} }} }}\n"
+        ),
+    );
+    std::fs::write(voices.join("clips").join(clip.to_string()), b"voice-clip").unwrap();
+    rig.setting("casting.voice_packs", json!(["vi"]));
+    let library = rig.root.path().join("library");
+    let (ws, chain) = schedule::open(rig.root.path(), &library, "mybook").unwrap();
+    let packet = packet(&ws, &chain, &unit(id), StepId::CrawlClean).unwrap();
+    let ids: Vec<&str> = packet
+        .entries
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    for wanted in [
+        "origins/adapters/en/manifest.lua".to_owned(),
+        "origins/adapters/en/vocab.lua".to_owned(),
+        "origins/voices/vi/manifest.lua".to_owned(),
+        format!("origins/voices/vi/clips/{clip}"),
+        "origins/packs/sound/manifest.lua".to_owned(),
+        "origins/packs/sound/assets/sounds.lua".to_owned(),
+        format!("origins/packs/sound/{asset}"),
+    ] {
+        assert!(ids.contains(&wanted.as_str()), "missing {wanted}");
+    }
+    let source = AtHand::with_origins(&ws, chain.library_root(), chain.origins_root());
+    let (done, blobs) = execute(&packet, &source).unwrap();
+    assert_eq!(done.outcome, Outcome::Next);
+    assert!(!blobs.is_empty());
 }
 
 #[test]

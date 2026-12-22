@@ -67,7 +67,12 @@ fn seed(root: &Path, url: &str, title: &str, text: &str) {
 #[test]
 fn a_job_runs_on_a_worker_through_the_command_line() {
     let root = box_with_core();
-    let out = bm(root.path(), &["ws", "new", "net"]);
+    let config = root.path().join("config.json");
+    std::fs::write(&config, "{}").unwrap();
+    let out = bm(
+        root.path(),
+        &["create", "net", "--config", &config.to_string_lossy()],
+    );
     assert!(
         out.status.success(),
         "{}",

@@ -10,11 +10,11 @@ use crate::steps::StepId;
 use crate::testkit::{unit, Rig};
 use crate::workspace::Workspace;
 
-const VOICES: &[(&str, &[&str], &[&str])] = &[
-    ("narrator", &["narrator"], &[]),
-    ("young-a", &["woman", "young"], &[]),
-    ("young-b", &["woman", "young"], &[]),
-    ("adult-a", &["man", "adult"], &[]),
+const VOICES: &[(&str, &[&str])] = &[
+    ("narrator", &["narrator"]),
+    ("young-a", &["woman", "young"]),
+    ("young-b", &["woman", "young"]),
+    ("adult-a", &["man", "adult"]),
 ];
 
 const VOCAB: &str = r#"return {
@@ -23,7 +23,7 @@ const VOCAB: &str = r#"return {
 }"#;
 
 fn setup(rig: &Rig) {
-    rig.engine("http://127.0.0.1:9/tts", VOICES);
+    rig.engine(VOICES);
     rig.adapter_vocab("en", VOCAB);
     rig.setting("language.target", json!("en"));
 }

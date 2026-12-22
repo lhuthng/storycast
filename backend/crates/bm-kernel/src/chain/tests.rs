@@ -6,6 +6,7 @@ use serde_json::json;
 const PRE: &str =
     r#"return { point = "crawl.clean", pre = function(ctx, input) return input end }"#;
 const GATE: &str = r#"return { point = "crawl.clean.gate", gate = function(ctx, output) return { action = "next" } end }"#;
+const PROMPT: &str = r#"return { point = "digest.bible", prompt = { { name = "how", order = 10, text = "x" } } }"#;
 
 struct Rig {
     root: tempfile::TempDir,
@@ -336,4 +337,102 @@ fn a_script_that_mentions_an_undeclared_host_call_fails_in_the_chain() {
         err.contains("it reaches for ctx.http; declare it with `http = true`"),
         "{err}"
     );
+}
+
+#[test]
+fn an_adapter_vocabulary_is_loaded_from_the_origins_disk() {
+    let rig = crate::testkit::Rig::new();
+    rig.adapter_vocab(
+        "vi",
+        "return { note = \"x\", anonymous = { \"woman+young\" }, normalize = function(text) return text:lower() end }\n",
+    );
+    rig.setting("language.target", json!("vi"));
+    let library = rig.root.path().join("library");
+    let (_, chain) = crate::runner::schedule::open(rig.root.path(), &library, "mybook").unwrap();
+    assert!(!chain.has_fixtures());
+    assert_eq!(chain.vocab()["note"], json!("x"));
+    assert_eq!(chain.profiles(), ["woman+young"]);
+    assert_eq!(chain.normalize("Mai").unwrap(), "mai");
+    assert_eq!(chain.vocab_for_call()["cue"]["bed"]["tags"], json!([]));
+    assert!(chain.vocab_key().is_some());
+}
+
+#[test]
+fn a_bad_or_missing_adapter_origin_is_an_error_naming_its_file() {
+    let rig = crate::testkit::Rig::new();
+    rig.setting("language.target", json!("vi"));
+    let library = rig.root.path().join("library");
+    let err = crate::runner::schedule::open(rig.root.path(), &library, "mybook").unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.contains("no adapter manifest"), "{err}");
+    assert!(err.contains("vi"), "{err}");
+
+    let rig = crate::testkit::Rig::new();
+    rig.adapter_vocab("vi", "return { anonymous = { 1 } }\n");
+    rig.setting("language.target", json!("vi"));
+    let library = rig.root.path().join("library");
+    let err = crate::runner::schedule::open(rig.root.path(), &library, "mybook").unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.contains("vocab.lua"), "{err}");
+    assert!(
+        err.contains("`anonymous` is a list of profile names"),
+        "{err}"
+    );
+
+    let rig = crate::testkit::Rig::new();
+    rig.adapter_vocab("vi", "return { normalize = 1 }\n");
+    rig.setting("language.target", json!("vi"));
+    let library = rig.root.path().join("library");
+    let err = crate::runner::schedule::open(rig.root.path(), &library, "mybook").unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.contains("`normalize` is a function"), "{err}");
+}
+
+#[test]
+fn adapter_scripts_load_by_language_adapter_before_recipe_and_workspace() {
+    let rig = Rig::new();
+    rig.core_script("core", PROMPT);
+    rig.workspace_script("ws", PROMPT);
+    rig.package("p", "1.0.0", &[("p", PROMPT)]);
+    let adapter = rig.root.path().join("origins").join("adapters").join("fantasy");
+    rig.file(
+        &adapter,
+        "manifest.lua",
+        r#"return { name = "fantasy", functions = { "functions/rules.lua" } }"#,
+    );
+    rig.file(&adapter, "functions/rules.lua", PROMPT);
+    rig.file(
+        &rig.workspace(),
+        "settings.json",
+        r#"{"language":{"source":"en","target":"en-US","adapter":"fantasy"}}"#,
+    );
+    let chain = rig.resolve(json!(["p"]), json!({})).unwrap();
+    let at = point("digest.bible.prompt");
+    assert_eq!(
+        ids(&chain, &at),
+        [
+            "core/core",
+            "adapter:fantasy/rules",
+            "p/p",
+            "workspace/ws"
+        ]
+    );
+    assert_eq!(
+        orders(&chain, &at),
+        [None, None, Some(1), None]
+    );
+}
+
+#[test]
+fn an_explicit_adapter_that_is_missing_is_named_in_the_error() {
+    let rig = Rig::new();
+    rig.core_script("core", PROMPT);
+    rig.file(
+        &rig.workspace(),
+        "settings.json",
+        r#"{"language":{"source":"en","target":"en-US","adapter":"fantasy-missing"}}"#,
+    );
+    let err = format!("{:#}", rig.resolve(json!([]), json!({})).unwrap_err());
+    assert!(err.contains("no adapter manifest"), "{err}");
+    assert!(err.contains("fantasy-missing"), "{err}");
 }

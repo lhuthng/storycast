@@ -1,5 +1,10 @@
 # Pack plan — Vampire Princess' Rose-colored Dream
 
+> **Removed pipeline:** this is an authoring plan for the old pack pipeline.
+> The commands below (`bm-inductor`, `bm-core` pack gates, `profile.sh`,
+> `preset-publish.sh`, `add-sound.py`, `add-music.sh`) no longer exist. The
+> plan is kept as reference only.
+
 Source: the Re:Library translation, a prologue, six volumes and an extra, 235
 entries in all. The story is an isekai/MMO reincarnation: a gamer wakes as the
 vampire princess Hiyuki, ruler of the Crimson Demon Empire, with demon generals,
@@ -870,6 +875,11 @@ names the missing pack.
 
 ## Commands
 
+> Asset resolve, profile tooling and the pack scripts are removed with the
+> legacy `bm-inductor` crates. The commands below stay as reference only;
+> `bm` owns workspace creation and the pipeline (`bm --root . create <name> --config <file>`,
+> `bm run <name>`).
+
 ```sh
 # Register a bed or an inject
 tools/add-sound.py --apply dark-fantasy place gothic-throne-hall take1.wav take2.wav \
@@ -933,13 +943,11 @@ workspace adds them to its own `assets/pack.json` and resolves them. The
 prompts are written in `docs/adapters/fantasy-isekai.md`; the preset uses
 `fantasy-isekai-en-US`.
 
-```sh
-./backend/target/debug/bm-inductor workspace new vampire-princess-rose-colored-dream \
-  --profile fantasy-isekai
-# If the binary is not built:
-# cargo run --manifest-path backend/Cargo.toml -p bm-inductor -- \
-#   workspace new vampire-princess-rose-colored-dream --profile fantasy-isekai
+The old `bm-inductor workspace new ... --profile fantasy-isekai` command is
+removed; create the workspace with `bm --root . create <name> --config <file>` and add the
+deps as shown below.
 
+```sh
 python3 - <<'PY'
 import json
 p = 'workspaces/vampire-princess-rose-colored-dream/assets/pack.json'

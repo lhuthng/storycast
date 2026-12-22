@@ -105,11 +105,24 @@ pub struct OpResult {
 /// Runs one op on the workspace it names, under `root/workspaces/`. A dry run
 /// computes the result and writes nothing.
 pub fn apply(root: &Path, op: &Op, dry_run: bool) -> Result<OpResult> {
-    apply_in(root, &root.join("library"), op, dry_run)
+    apply_in(
+        root,
+        &root.join("library"),
+        &root.join("origins"),
+        op,
+        dry_run,
+    )
 }
 
-/// Runs one op with the script library at `library`.
-pub(crate) fn apply_in(root: &Path, library: &Path, op: &Op, dry_run: bool) -> Result<OpResult> {
+/// Runs one op with the script library at `library` and model origins at
+/// `origins`.
+pub(crate) fn apply_in(
+    root: &Path,
+    library: &Path,
+    origins: &Path,
+    op: &Op,
+    dry_run: bool,
+) -> Result<OpResult> {
     let mut ws = Workspace::open(root, op.workspace())?;
     match op {
         Op::Edit {
@@ -163,7 +176,14 @@ pub(crate) fn apply_in(root: &Path, library: &Path, op: &Op, dry_run: bool) -> R
             action,
             payload,
             ..
-        } => cast_edit(&mut ws, op, action, payload, dry_run, root, library),
+        } => cast_edit(
+            &mut ws,
+            op,
+            action,
+            payload,
+            dry_run,
+            (root, library, origins),
+        ),
         Op::Edit {
             target: Target::Settings,
             action,
@@ -262,10 +282,10 @@ fn cast_edit(
     action: &str,
     payload: &Value,
     dry_run: bool,
-    root: &Path,
-    library: &Path,
+    dirs: (&Path, &Path, &Path),
 ) -> Result<OpResult> {
-    let (_, chain) = crate::runner::schedule::open(root, library, ws.name())?;
+    let (root, library, origins) = dirs;
+    let (_, chain) = crate::runner::schedule::open_in(root, library, origins, ws.name())?;
     let engine = chain
         .engine()
         .context("cast edits need an engine in the workspace")?;

@@ -305,7 +305,7 @@ fn digest_sound_invariants_refuse_unknown_tags_unknown_anchors_and_unmatched_cue
     let rig = Rig::new();
     let chapter = rig.chapter("https://e.com/1", "One", "The forest wakes.");
     forest_pool(&rig);
-    rig.setting("casting.voice_packs", json!(["sound"]));
+    rig.setting("sound.packs", json!(["sound"]));
     let e1 = event(chapter, 1);
     let staged = StagedPart {
         part: PartId { chapter, index: 1 },
@@ -496,7 +496,7 @@ fn features_sound_false_skips_the_sound_steps_and_assemble_leaves_cues_empty() {
         vec![line(e1, Speaker::Narrator, "The forest wakes.")],
     );
     rig.setting("features.sound", json!(false));
-    rig.setting("casting.voice_packs", json!(["sound"]));
+    rig.setting("sound.packs", json!(["sound"]));
     let (mut ws, pool) = rig.open();
     for step in [StepId::DigestSound, StepId::RenderSound] {
         let laid = lay(&ws, &pool, &unit(chapter), step).unwrap();

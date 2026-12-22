@@ -16,7 +16,7 @@ use crate::runner::schedule::{self, State};
 use crate::runner::{lay, Laying, Outcome, Runner};
 use crate::steps::StepId;
 use crate::store::{BlobKind, BlobRef};
-use crate::testkit::{unit, Answer, Rig, Server};
+use crate::testkit::{unit, Rig};
 use crate::workspace::Workspace;
 
 fn ffmpeg_ready() -> bool {
@@ -52,10 +52,6 @@ fn wave(duration: f64, freq: f64) -> Vec<u8> {
         out.extend_from_slice(&sample.to_le_bytes());
     }
     out
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn cue(anchor: Anchor, kind: CueKind) -> Cue {
@@ -239,9 +235,9 @@ fn merge_mix_writes_chapter_audio_and_cue_sheet_and_its_output_file() {
     assert_eq!(audio.format, "mp3");
     let bytes = ws.store().get(BlobKind::Audio, &audio.audio.hash).unwrap();
     assert!(!bytes.is_empty());
-    // The planned total: speech 1.5 s pre-tempo / 1.25, then the bed's 3 s
-    // end fade; the hit at the end fits inside it.
-    let planned = (0.4 + 0.3 + 0.5 + 0.3 + 0.6) / 1.25 + 3.0;
+    // The planned total: speech 2.1 s, then the bed's 3 s end fade; the hit
+    // at the end fits inside it.
+    let planned = 0.4 + 0.3 + 0.5 + 0.3 + 0.6 + 3.0;
     assert!(
         (audio.duration - planned).abs() <= 0.25 + 0.02 * planned,
         "{} vs {planned}",
@@ -276,7 +272,7 @@ fn merge_mix_writes_chapter_audio_and_cue_sheet_and_its_output_file() {
     assert_eq!(sheet.cues.len(), 2);
     assert_eq!(sheet.cues[0].at, 0.0);
     assert_eq!(sheet.cues[0].cue.kind, CueKind::Bed);
-    let speech_end = (0.4 + 0.3 + 0.5 + 0.3 + 0.6) / 1.25;
+    let speech_end = 0.4 + 0.3 + 0.5 + 0.3 + 0.6;
     assert!((sheet.cues[1].at - speech_end).abs() < 1e-9);
     assert_eq!(sheet.cues[1].cue.kind, CueKind::Hit);
     assert!(crate::mix::check_cue_sheet(&unit(chapter), &sheet_value, &laid.input).is_ok());
@@ -442,22 +438,9 @@ fn the_whole_pipeline_runs_from_script_to_merge_mix_and_stays_current() {
         return;
     }
     let speech = wave(0.5, 260.0);
-    let speech_hex = hex(&speech);
-    let server = Server::responding(move |_, _| {
-        vec![Answer {
-            path: "/speak",
-            status: 200,
-            headers: Vec::new(),
-            body: serde_json::to_vec(&serde_json::json!({
-                "audio": speech_hex,
-                "format": "wav",
-                "duration": 0.5,
-            }))
-            .unwrap(),
-        }]
-    });
     let rig = Rig::new();
-    rig.engine(&server.base, &[("narrator", &["narrator"], &[])]);
+    rig.engine(&[("narrator", &["narrator"])]);
+    rig.speak_audio(&speech);
     rig.adapter_vocab(
         "en",
         "return { anonymous = {}, normalize = function(t) return t end }\n",
@@ -477,11 +460,11 @@ fn the_whole_pipeline_runs_from_script_to_merge_mix_and_stays_current() {
         "return {{\n  {{ id = \"forest\", mode = \"bed\", tags = {{ \"x\" }}, files = {{ {{ hash = \"{bed_hash}\", duration = 0.6 }} }} }},\n  {{ id = \"sword\", mode = \"hit\", tags = {{ \"x\" }}, files = {{ {{ hash = \"{hit_hash}\", duration = 0.3 }} }} }},\n}}\n"
     );
     rig.pack("sound", &[("assets/sounds.lua", lua.as_str())]);
-    let pack = rig.root.path().join("fixtures/packs/sound/assets/files");
+    let pack = rig.root.path().join("origins/packs/sound/assets/files");
     std::fs::create_dir_all(&pack).unwrap();
     std::fs::write(pack.join(bed_hash.to_string()), &bed).unwrap();
     std::fs::write(pack.join(hit_hash.to_string()), &hit).unwrap();
-    rig.setting("casting.voice_packs", serde_json::json!(["sound"]));
+    rig.setting("sound.packs", serde_json::json!(["sound"]));
     let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
     seed_script(
         &mut ws,
@@ -549,7 +532,7 @@ fn the_whole_pipeline_runs_from_script_to_merge_mix_and_stays_current() {
     // render.cast, render.lines, the title and two line takes, render.sound,
     // and merge.mix.
     assert_eq!(report.ran, 7);
-    assert_eq!(server.hits(), 3);
+    assert_eq!(rig.engine_speaks(), 3);
     let audio: ChapterAudio =
         serde_json::from_value(take_of(&ws, "ChapterAudio", &unit(chapter)).unwrap()).unwrap();
     assert_eq!(audio.format, "mp3");
@@ -566,7 +549,7 @@ fn the_whole_pipeline_runs_from_script_to_merge_mix_and_stays_current() {
         audio.duration
     );
     // The bed's 3 s end fade follows the three 0.5 s takes, gaped at 0.3 s.
-    let speech_end = (0.5 + 0.3 + 0.5 + 0.3 + 0.5) / 1.25;
+    let speech_end = 0.5 + 0.3 + 0.5 + 0.3 + 0.5;
     assert!((sheet.cues[1].at - speech_end).abs() < 1e-9);
     assert!(audio.duration > speech_end);
 
@@ -586,6 +569,6 @@ fn the_whole_pipeline_runs_from_script_to_merge_mix_and_stays_current() {
     let again = schedule::go(&mut ws, &pool, &plan).unwrap();
     assert_eq!(again.ran, 0);
     assert!(again.failed.is_empty(), "{:?}", again.failed);
-    assert_eq!(server.hits(), 3);
+    assert_eq!(rig.engine_speaks(), 3);
     assert_eq!(ws.ledger().events().len(), events);
 }

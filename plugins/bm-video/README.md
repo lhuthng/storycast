@@ -170,7 +170,7 @@ re-renders the chunks that show it.
 plugins/bm-video/target/release/bm-video remote \
   --host 192.168.69.37 --user thang \
   --acts renders/acts.json --slots 2 --worker-jobs 2 \
-  --hold-cmd 'pkill -STOP -f bm-agent' --release-cmd 'pkill -CONT -f bm-agent'
+  --hold-cmd 'pkill -STOP -f "bm worker"' --release-cmd 'pkill -CONT -f "bm worker"'
 ```
 
 One **plan owner** (here) holds the source of truth and spreads the work:
@@ -222,7 +222,7 @@ A box needs: ssh key auth, `rsync`, and a Rust toolchain. The build exports
 
 `--hold-cmd` / `--release-cmd` run on each box before and after the work: that is
 the hook for standing down its normal worker while a plugin-worker has the cores.
-The plugin runs whatever command you name and knows nothing about `bm-agent` —
+The plugin runs whatever command you name and knows nothing about the worker —
 that is what keeps it decoupled.
 
 ## The LAN pool

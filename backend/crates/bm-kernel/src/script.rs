@@ -213,8 +213,7 @@ pub(crate) fn stem(file: &str) -> &str {
         .unwrap_or(file)
 }
 
-/// Converts a Lua value to JSON, leaving functions out. Used by test fixtures.
-#[cfg(test)]
+/// Converts a Lua value to JSON, leaving functions out.
 pub(crate) fn lua_data(value: &LuaValue) -> Result<Option<Value>, Fault> {
     Ok(match value {
         LuaValue::Nil | LuaValue::Function(_) => None,

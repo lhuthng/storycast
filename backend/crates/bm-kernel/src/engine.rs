@@ -1,24 +1,30 @@
-//! A TTS engine: its manifest, its voice registry and the tag matcher for
-//! voices (spec §4, §10, §12).
+//! A TTS engine: its manifest, its driver, and the voice registry. A voice
+//! pack is a model-neutral origin that adds voices to the registry.
 
-use anyhow::{bail, Context, Result};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
 
-use crate::keys::{Key, KeyBuilder};
-use crate::lua::Vm;
-use crate::provider::{Auth, Endpoint, Runtime};
-use crate::workspace::Workspace;
+use crate::keys::{Hash32, Key, KeyBuilder};
+use crate::secrets::Secrets;
 
-/// One voice of the engine's registry.
+pub(crate) mod voice_pack;
+
+/// One voice of the registry: the driver's own, or one of a voice pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Voice {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub languages: Vec<String>,
     pub tags: Vec<String>,
-    pub negative_tags: Vec<String>,
-    pub clips: Vec<crate::keys::Hash32>,
 }
 
 /// The characters a second of a voice holds.
@@ -37,144 +43,455 @@ impl Default for Rate {
     }
 }
 
-/// What the engine says it can do.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EngineCapabilities {
-    pub languages: Vec<String>,
-    pub tokens: Vec<String>,
-    pub moods: Value,
-    pub seed: bool,
-    pub format: String,
-    pub chars_per_second: Rate,
+/// The voice material a driver accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Accepts {
+    #[serde(default)]
+    pub clips: bool,
+    #[serde(default)]
+    pub prompt: bool,
 }
 
-/// One TTS engine, as its `model.lua` says.
-#[derive(Debug, Clone, PartialEq)]
+/// What the driver says it can do.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Describe {
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub tokens: Vec<String>,
+    #[serde(default = "empty_moods")]
+    pub moods: Value,
+    #[serde(default = "yes")]
+    pub seed: bool,
+    #[serde(default = "wav")]
+    pub format: String,
+    #[serde(default)]
+    pub chars_per_second: Rate,
+    #[serde(default)]
+    pub accepts: Accepts,
+}
+
+fn empty_moods() -> Value {
+    json!({})
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn wav() -> String {
+    "wav".to_owned()
+}
+
+/// One clip of a packed voice, by its content hash and format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clip {
+    pub hash: Hash32,
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// The audio material of a packed voice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Material {
+    Clips(Vec<(Clip, Vec<u8>)>),
+    Prompt(String),
+}
+
+impl Material {
+    /// The part of the material that fixes the engine key.
+    pub fn key_json(&self) -> Value {
+        match self {
+            Material::Clips(clips) => json!({
+                "clips": clips.iter().map(|(clip, _)| clip).collect::<Vec<_>>(),
+            }),
+            Material::Prompt(text) => json!({ "prompt": text }),
+        }
+    }
+
+    fn request_json(&self) -> Value {
+        match self {
+            Material::Clips(clips) => json!({
+                "clips": clips
+                    .iter()
+                    .map(|(clip, bytes)| {
+                        let mut item = json!({
+                            "hash": clip.hash,
+                            "format": clip.format,
+                            "audio": base64::engine::general_purpose::STANDARD.encode(bytes),
+                        });
+                        if let Some(text) = &clip.text {
+                            item["text"] = json!(text);
+                        }
+                        item
+                    })
+                    .collect::<Vec<_>>(),
+            }),
+            Material::Prompt(text) => json!({ "prompt": text }),
+        }
+    }
+}
+
+/// The engine manifest's `runtime` table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EngineRuntime {
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+}
+
+/// How a driver call failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverError {
+    /// The process could not be started or did not answer with JSON.
+    Transport(String),
+    /// The driver answered `{"ok": false, ...}`.
+    Refused {
+        code: Option<String>,
+        message: String,
+    },
+}
+
+impl DriverError {
+    pub fn message(&self) -> String {
+        match self {
+            DriverError::Transport(message) => message.clone(),
+            DriverError::Refused { message, .. } => message.clone(),
+        }
+    }
+}
+
+/// One language of the driver protocol: JSON lines on stdin and stdout.
+struct ProcessDriver {
+    command: Vec<String>,
+    cwd: PathBuf,
+    env: Vec<(String, String)>,
+    process: Mutex<Option<Process>>,
+}
+
+struct Process {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl ProcessDriver {
+    fn exchange(&self, request: &Value) -> Result<Value, DriverError> {
+        let op = request.get("op").and_then(Value::as_str).unwrap_or("?");
+        let mut line =
+            serde_json::to_string(request).map_err(|e| DriverError::Transport(e.to_string()))?;
+        line.push('\n');
+        let mut guard = self
+            .process
+            .lock()
+            .map_err(|_| DriverError::Transport("the engine driver lock is poisoned".to_owned()))?;
+        if guard.is_none() {
+            *guard = Some(self.start().map_err(DriverError::Transport)?);
+        }
+        let process = guard.as_mut().expect("a driver process");
+        let result = (|| {
+            process
+                .stdin
+                .write_all(line.as_bytes())
+                .map_err(|e| DriverError::Transport(format!("the engine driver stdin: {e}")))?;
+            process
+                .stdin
+                .flush()
+                .map_err(|e| DriverError::Transport(format!("the engine driver stdin: {e}")))?;
+            let mut answer = String::new();
+            let read = process
+                .stdout
+                .read_line(&mut answer)
+                .map_err(|e| DriverError::Transport(format!("the engine driver stdout: {e}")))?;
+            if read == 0 {
+                return Err(DriverError::Transport(format!(
+                    "the engine driver stopped before answering {op}"
+                )));
+            }
+            let value: Value = serde_json::from_str(&answer).map_err(|e| {
+                DriverError::Transport(format!(
+                    "the engine driver answered {op} with bad JSON: {e}"
+                ))
+            })?;
+            if value.get("ok").and_then(Value::as_bool) == Some(true) {
+                return Ok(value);
+            }
+            Err(DriverError::Refused {
+                code: value.get("code").and_then(Value::as_str).map(str::to_owned),
+                message: value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the engine driver refused the call")
+                    .to_owned(),
+            })
+        })();
+        if result.is_err() {
+            *guard = None;
+        }
+        result
+    }
+
+    fn start(&self) -> Result<Process, String> {
+        let Some(program) = self.command.first().filter(|name| !name.trim().is_empty()) else {
+            return Err("the engine runtime has no command".to_owned());
+        };
+        let mut command = Command::new(program);
+        command
+            .args(&self.command[1..])
+            .current_dir(&self.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        for (name, value) in &self.env {
+            command.env(name, value);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("starting the engine driver {program:?}: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "the engine driver has no stdin".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "the engine driver has no stdout".to_owned())?;
+        Ok(Process {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Prepared {
+    state: Value,
+    ready: bool,
+}
+
+/// One TTS engine, as its `model.lua` says and its driver answers.
+#[derive(Clone)]
 pub struct Engine {
     pub name: String,
-    pub runtime: Runtime,
-    pub endpoint: Option<Endpoint>,
-    pub capabilities: EngineCapabilities,
+    pub runtime: EngineRuntime,
+    pub describe: Describe,
+    /// Every voice a cast may name: the driver's own and the accepted packs'.
     pub voices: Vec<Voice>,
-    pub allow_private: bool,
     /// The manifest as JSON, for `ctx.model` in render steps.
     pub manifest: Value,
+    materials: BTreeMap<String, Material>,
+    prepared: Arc<Mutex<BTreeMap<String, Prepared>>>,
+    driver: Arc<ProcessDriver>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("name", &self.name)
+            .field("voices", &self.voices.len())
+            .finish()
+    }
+}
+
+fn request(op: &str, body: &Value) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("op".to_owned(), Value::String(op.to_owned()));
+    if let Some(map) = body.as_object() {
+        for (key, value) in map {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(object)
 }
 
 impl Engine {
-    /// Whether the JSON of a `model.lua` is an engine, not an LLM provider.
-    pub fn looks_like(json: &Value) -> bool {
-        json.get("voices").is_some()
-    }
-
-    /// Reads an engine manifest and its voice files.
-    pub fn load(json: Value, dir: &Path, vm: &Vm) -> Result<Engine> {
+    /// Reads an engine manifest, starts its driver and asks it to describe
+    /// itself and list its voices.
+    pub fn load(json: Value, dir: &Path, secrets: &Secrets) -> Result<Engine> {
         let object = json
             .as_object()
-            .ok_or_else(|| anyhow::anyhow!("model.lua: the manifest returns a table"))?;
+            .ok_or_else(|| anyhow!("model.lua: the manifest returns a table"))?;
         let name = object
             .get("name")
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
             .context("model.lua: the manifest names itself (`name`)")?
             .to_owned();
-        let runtime: Runtime = serde_json::from_value(
+        let runtime: EngineRuntime = serde_json::from_value(
             object
                 .get("runtime")
                 .cloned()
                 .context("model.lua: an engine names its runtime")?,
         )
-        .map_err(|e| anyhow::anyhow!("model.lua: runtime: {e}"))?;
-        if runtime.kind != "http" {
-            bail!("model.lua: this build talks to an engine over http");
+        .map_err(|e| anyhow!("model.lua: runtime: {e}"))?;
+        if runtime.command.is_empty() || runtime.command[0].trim().is_empty() {
+            bail!("model.lua: runtime.command names the driver program");
         }
-        if runtime.wire != "storycast-tts" {
-            bail!(
-                "model.lua: this build speaks storycast-tts, not {}",
-                runtime.wire
-            );
+        let mut env = Vec::new();
+        for secret in &runtime.secrets {
+            let value = secrets.get(secret).with_context(|| {
+                format!(
+                    "model.lua: the engine wants the secret {secret:?} and the workspace has none"
+                )
+            })?;
+            env.push((secret.clone(), value));
         }
-        let endpoint = match object.get("endpoint") {
-            None | Some(Value::Null) => None,
-            Some(value) => Some(
-                serde_json::from_value::<Endpoint>(value.clone())
-                    .map_err(|e| anyhow::anyhow!("model.lua: endpoint: {e}"))?,
-            ),
-        };
-        let capabilities = parse_capabilities(object.get("capabilities"))?;
-        let files = match object.get("voices") {
-            None => Vec::new(),
-            Some(Value::Array(list)) => {
-                let mut out = Vec::new();
-                for item in list {
-                    let path = item
-                        .as_str()
-                        .filter(|p| !p.is_empty() && crate::sounds::relative_path(p))
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("model.lua: `voices` lists files inside the engine")
-                        })?;
-                    out.push(path.to_owned());
-                }
-                out
-            }
-            Some(_) => bail!("model.lua: `voices` is a list of Lua files"),
-        };
-        let mut voices = Vec::new();
-        for file in files {
-            let path = dir.join(&file);
-            let source = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            let at = path.display().to_string();
-            let chunk = vm.load(&at, &source)?;
-            let value = match vm.call(&chunk, vec![])? {
-                Some(value) => value,
-                None => bail!("{at}: a voice file returns its entries"),
-            };
-            let data = vm
-                .from_lua(&value)
-                .map_err(|e| anyhow::anyhow!("{at}: {e}"))?;
-            let entries: Vec<Value> = match data {
-                Value::Array(list) => list,
-                value @ Value::Object(_) => vec![value],
-                _ => bail!("{at}: a voice file returns a list of entries or one entry"),
-            };
-            for (index, entry) in entries.iter().enumerate() {
-                voices.push(parse_voice(&at, index + 1, entry, &capabilities.languages)?);
-            }
+        let driver = Arc::new(ProcessDriver {
+            command: runtime.command.clone(),
+            cwd: dir.to_path_buf(),
+            env,
+            process: Mutex::new(None),
+        });
+        let described = driver
+            .exchange(&request("describe", &json!({})))
+            .map_err(|e| anyhow!("model.lua: engine {name:?}: describe: {}", e.message()))?;
+        let describe: Describe = serde_json::from_value(described)
+            .map_err(|e| anyhow!("model.lua: engine {name:?}: describe: {e}"))?;
+        if describe.format.trim().is_empty() {
+            bail!("engine {name:?}: describe.format is a name");
         }
+        let rate = describe.chars_per_second;
+        if !(rate.min.is_finite() && rate.max.is_finite() && rate.min > 0.0 && rate.max >= rate.min)
+        {
+            bail!("engine {name:?}: describe.chars_per_second needs 0 < min <= max");
+        }
+        let listed = driver
+            .exchange(&request("voices", &json!({})))
+            .map_err(|e| anyhow!("model.lua: engine {name:?}: voices: {}", e.message()))?;
+        let voices = driver_voices(&listed, &describe)?;
         let mut seen = std::collections::BTreeSet::new();
         for voice in &voices {
             if !seen.insert(voice.id.clone()) {
-                bail!("model.lua: voice {:?} is listed twice", voice.id);
+                bail!("engine {name:?} lists voice {:?} twice", voice.id);
             }
         }
-        voices.sort_by(|a, b| a.id.cmp(&b.id));
-        let allow_private = object
-            .get("allow_private")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         Ok(Engine {
             name,
             runtime,
-            endpoint,
-            capabilities,
+            describe,
             voices,
-            allow_private,
             manifest: json,
+            materials: BTreeMap::new(),
+            prepared: Arc::new(Mutex::new(BTreeMap::new())),
+            driver,
         })
     }
 
-    /// The registry key: the manifest and every voice entry.
+    /// Adds the voices of one voice pack that the driver accepts.
+    pub fn add_voice_pack(&mut self, voices: Vec<(Voice, Material)>) -> Result<()> {
+        for (new_voice, material) in voices {
+            if !self.accepts(&material) {
+                continue;
+            }
+            if self.voices.iter().any(|voice| voice.id == new_voice.id) {
+                bail!("voice {:?} is listed twice", new_voice.id);
+            }
+            self.voices.push(new_voice.clone());
+            self.materials.insert(new_voice.id, material);
+        }
+        self.voices.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(())
+    }
+
+    fn accepts(&self, material: &Material) -> bool {
+        match material {
+            Material::Clips(_) => self.describe.accepts.clips,
+            Material::Prompt(_) => self.describe.accepts.prompt,
+        }
+    }
+
+    /// The registry key: the manifest, the driver's answers and every voice
+    /// with its material.
     pub fn key(&self) -> Key {
+        let materials: BTreeMap<&str, Value> = self
+            .materials
+            .iter()
+            .map(|(id, material)| (id.as_str(), material.key_json()))
+            .collect();
         let bytes = serde_json::to_vec(&json!({
             "manifest": self.manifest,
+            "describe": self.describe,
             "voices": self.voices,
+            "materials": materials,
         }))
         .unwrap_or_default();
-        KeyBuilder::new()
-            .text("EngineVoices")
-            .field(&bytes)
-            .finish()
+        KeyBuilder::new().text("Engine").field(&bytes).finish()
+    }
+
+    /// Sends one op to the driver with the fields of `body`.
+    pub(crate) fn exchange(&self, op: &str, body: &Value) -> Result<Value, DriverError> {
+        self.driver.exchange(&request(op, body))
+    }
+
+    /// Calls the driver's `speak` op with one prepared request.
+    pub fn speak(&self, body: &Value) -> Result<Value, DriverError> {
+        self.exchange("speak", body)
+    }
+
+    /// The driver's state for a packed voice, preparing it first when needed.
+    /// `None` means the driver owns this voice and needs no preparation.
+    pub fn voice_state(&self, voice: &str) -> Result<Option<Value>, DriverError> {
+        let Some(material) = self.materials.get(voice) else {
+            return Ok(None);
+        };
+        let cached = self
+            .prepared
+            .lock()
+            .map_err(|_| DriverError::Transport("the engine state lock is poisoned".to_owned()))?
+            .get(voice)
+            .cloned();
+        if let Some(prepared) = &cached {
+            if prepared.ready {
+                return Ok(Some(prepared.state.clone()));
+            }
+        }
+        let (state, ready) = match cached {
+            None => {
+                let answer = self.exchange(
+                    "prepare",
+                    &json!({ "voice": voice, "material": material.request_json() }),
+                )?;
+                let state = answer.get("state").cloned().unwrap_or(Value::Null);
+                let ready = answer.get("ready").and_then(Value::as_bool).unwrap_or(true);
+                (state, ready)
+            }
+            Some(prepared) => {
+                let answer = self.exchange(
+                    "status",
+                    &json!({ "voice": voice, "state": prepared.state }),
+                )?;
+                let state = answer.get("state").cloned().unwrap_or(prepared.state);
+                let ready = answer.get("ready").and_then(Value::as_bool).unwrap_or(true);
+                (state, ready)
+            }
+        };
+        self.prepared
+            .lock()
+            .map_err(|_| DriverError::Transport("the engine state lock is poisoned".to_owned()))?
+            .insert(
+                voice.to_owned(),
+                Prepared {
+                    state: state.clone(),
+                    ready,
+                },
+            );
+        if ready {
+            Ok(Some(state))
+        } else {
+            Err(DriverError::Refused {
+                code: Some("not_ready".to_owned()),
+                message: format!("the voice {voice:?} is not ready yet"),
+            })
+        }
     }
 
     pub fn voice(&self, id: &str) -> Option<&Voice> {
@@ -189,9 +506,9 @@ impl Engine {
             .collect()
     }
 
-    /// The tag matcher for voices: negative tags drop, a positive wish needs
-    /// at least one shared tag and the most overlap; no positive wish takes
-    /// every eligible voice. Rolls by `seed` after sorting by id.
+    /// The tag matcher for voices: a positive wish needs at least one shared
+    /// tag and the most overlap; no positive wish takes every eligible voice.
+    /// Rolls by `seed` after sorting by id.
     pub fn pick<'a>(
         &'a self,
         target: &str,
@@ -210,9 +527,6 @@ impl Engine {
             let mut best = 0usize;
             for voice in &base {
                 if voice.tags.iter().any(|tag| avoid.contains(tag)) {
-                    continue;
-                }
-                if voice.negative_tags.iter().any(|tag| tags.contains(tag)) {
                     continue;
                 }
                 let shared = voice.tags.iter().filter(|tag| tags.contains(tag)).count();
@@ -243,13 +557,12 @@ impl Engine {
             .filter(|voice| {
                 required.iter().all(|tag| voice.tags.contains(tag))
                     && !voice.tags.iter().any(|tag| avoid.contains(tag))
-                    && !voice.negative_tags.iter().any(|tag| required.contains(tag))
             })
             .collect()
     }
 }
 
-/// The tags a profile name stands for, `woman+young` -> woman, young.
+/// The tags a profile name stands for, `female+young` -> female, young.
 pub fn profile_tags(profile: &str) -> Vec<String> {
     profile
         .split('+')
@@ -273,114 +586,49 @@ pub(crate) fn speaks(voice: &Voice, target: &str) -> bool {
         .any(|language| language == target || base_tag(language) == base_tag(target))
 }
 
-fn parse_capabilities(value: Option<&Value>) -> Result<EngineCapabilities> {
-    let object = match value {
-        Some(Value::Object(object)) => object,
-        None | Some(Value::Null) => {
-            return Ok(EngineCapabilities {
-                languages: Vec::new(),
-                tokens: Vec::new(),
-                moods: json!({}),
-                seed: true,
-                format: "wav".to_owned(),
-                chars_per_second: Rate::default(),
-            })
-        }
-        Some(_) => bail!("model.lua: `capabilities` is a table"),
-    };
-    let list = |key: &str| -> Result<Vec<String>> {
-        match object.get(key) {
-            None | Some(Value::Null) => Ok(Vec::new()),
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|item| {
-                    item.as_str().map(str::to_owned).ok_or_else(|| {
-                        anyhow::anyhow!("model.lua: capabilities.{key} is a list of names")
-                    })
-                })
-                .collect(),
-            Some(_) => bail!("model.lua: capabilities.{key} is a list of names"),
-        }
-    };
-    let languages = list("languages")?;
-    let tokens = list("tokens")?;
-    let moods = object.get("moods").cloned().unwrap_or_else(|| json!({}));
-    let seed = object.get("seed").and_then(Value::as_bool).unwrap_or(true);
-    let format = match object.get("format") {
-        None | Some(Value::Null) => "wav".to_owned(),
-        Some(Value::String(name)) if !name.trim().is_empty() => name.clone(),
-        Some(_) => bail!("model.lua: capabilities.format is a name"),
-    };
-    let rate = match object.get("chars_per_second") {
-        None | Some(Value::Null) => Rate::default(),
-        Some(value) => {
-            let rate: Rate = serde_json::from_value(value.clone())
-                .map_err(|e| anyhow::anyhow!("model.lua: capabilities.chars_per_second: {e}"))?;
-            if !(rate.min.is_finite()
-                && rate.max.is_finite()
-                && rate.min > 0.0
-                && rate.max >= rate.min)
-            {
-                bail!("model.lua: capabilities.chars_per_second needs 0 < min <= max");
-            }
-            rate
-        }
-    };
-    Ok(EngineCapabilities {
-        languages,
-        tokens,
-        moods,
-        seed,
-        format,
-        chars_per_second: rate,
-    })
-}
-
-fn parse_voice(
-    at: &str,
-    index: usize,
-    value: &Value,
-    engine_languages: &[String],
-) -> Result<Voice> {
-    let fail = |why: &str| anyhow::anyhow!("{at}: entry {index}: {why}");
-    let object = value.as_object().ok_or_else(|| fail("not a table"))?;
-    let id = object
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| fail("`id` is a non-empty string"))?
-        .to_owned();
-    let tags = tag_list(object.get("tags")).map_err(|e| fail(&e))?;
-    let negative_tags = tag_list(object.get("negative_tags")).map_err(|e| fail(&e))?;
-    let languages = match object.get("languages") {
-        None | Some(Value::Null) => engine_languages.to_vec(),
-        Some(_) => tag_list(object.get("languages")).map_err(|e| fail(&e))?,
-    };
-    let clips = object
-        .get("clips")
+fn driver_voices(value: &Value, describe: &Describe) -> Result<Vec<Voice>> {
+    let list = value
+        .get("voices")
         .and_then(Value::as_array)
-        .filter(|clips| !clips.is_empty())
-        .ok_or_else(|| fail("`clips` is a non-empty list"))?;
-    let mut hashes = Vec::new();
-    for (k, clip) in clips.iter().enumerate() {
-        let hash = clip
-            .get("hash")
+        .context("engine voices: the answer has a `voices` list")?;
+    let mut voices = Vec::with_capacity(list.len());
+    for (index, item) in list.iter().enumerate() {
+        let at = format!("engine voices entry {}", index + 1);
+        let object = item
+            .as_object()
+            .ok_or_else(|| anyhow!("{at}: not a table"))?;
+        let id = object
+            .get("id")
             .and_then(Value::as_str)
-            .ok_or_else(|| fail(&format!("clip {} has a 64-hex `hash`", k + 1)))?
-            .parse::<crate::keys::Hash32>()
-            .map_err(|e| fail(&format!("clip {}: {e}", k + 1)))?;
-        hashes.push(hash);
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow!("{at}: `id` is a non-empty string"))?
+            .to_owned();
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let tags = tag_list(object.get("tags")).map_err(|e| anyhow!("{at}: {e}"))?;
+        let languages = match object.get("languages") {
+            Some(Value::Array(_)) => {
+                tag_list(object.get("languages")).map_err(|e| anyhow!("{at}: {e}"))?
+            }
+            None | Some(Value::Null) => describe.languages.clone(),
+            Some(_) => return Err(anyhow!("{at}: `languages` is a list of names")),
+        };
+        voices.push(Voice {
+            id,
+            name,
+            languages,
+            tags,
+        });
     }
-    Ok(Voice {
-        id,
-        languages,
-        tags,
-        negative_tags,
-        clips: hashes,
-    })
+    voices.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(voices)
 }
 
-fn tag_list(value: Option<&Value>) -> Result<Vec<String>, String> {
+/// A list of tag names; a missing or empty table is an empty list.
+pub(crate) fn tag_list(value: Option<&Value>) -> Result<Vec<String>, String> {
     match value {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) => {
@@ -393,6 +641,7 @@ fn tag_list(value: Option<&Value>) -> Result<Vec<String>, String> {
             }
             Ok(out)
         }
+        Some(Value::Object(map)) if map.is_empty() => Ok(Vec::new()),
         Some(_) => Err("a list of tag names".to_owned()),
     }
 }
@@ -404,11 +653,6 @@ pub fn voice_key(id: &str, engine: &Key) -> Key {
         .text(id)
         .field(engine.as_bytes())
         .finish()
-}
-
-/// Auth helper: the secret a name holds, for a request.
-pub fn secret(ws: &Workspace, auth: Option<&Auth>) -> Option<String> {
-    auth.and_then(|auth| ws.secrets().get(&auth.secret))
 }
 
 #[cfg(test)]

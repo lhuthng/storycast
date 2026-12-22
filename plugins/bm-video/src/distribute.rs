@@ -61,7 +61,7 @@ impl Remote {
             "-o",
             "ServerAliveCountMax=2",
             // A freshly imaged box presents a host key nobody has seen; refusing
-            // it would make the first run the hardest. Mirrors bm-core's Ssh.
+            // it would make the first run the hardest.
             "-o",
             "StrictHostKeyChecking=no",
             "-o",

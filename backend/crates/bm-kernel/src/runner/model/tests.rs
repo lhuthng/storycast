@@ -327,6 +327,56 @@ fn a_call_is_recorded_and_shown_as_the_model_received_it() {
 }
 
 #[test]
+fn adapter_and_workspace_prompt_blocks_override_core_and_each_other() {
+    let rig = Rig::new();
+    rig.core();
+    let server = Server::start(|_| vec![replying(r#"{"text":"One line.","edits":[]}"#)]);
+    with_provider(&rig, &server);
+    rig.adapter_script(
+        "fantasy",
+        "rules",
+        r#"return {
+  point = "digest.repair",
+  prompt = {
+    { name = "how", order = 10, text = "ADAPTER HOW" },
+    { name = "adapter_note", order = 30, text = "ADAPTER NOTE" },
+  },
+}"#,
+    );
+    rig.setting("language.adapter", json!("fantasy"));
+    rig.setting("language.target", json!("en"));
+    rig.function(
+        "book_prompt",
+        r#"return {
+  point = "digest.repair",
+  prompt = {
+    { name = "how", order = 10, text = "BOOK HOW" },
+    { name = "book_note", order = 20, text = "BOOK NOTE" },
+  },
+}"#,
+    );
+    let id = rig.seed_source("One line.");
+    let (mut ws, pool) = rig.open();
+    let mut runner = Runner::new(&mut ws, &pool).unwrap();
+    assert_eq!(
+        runner.run(StepId::DigestRepair, &unit(id)).unwrap(),
+        Outcome::Next
+    );
+    drop(runner);
+    let call = stored_call(&ws, 1);
+    let system = call["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("BOOK HOW"), "{system}");
+    assert!(system.contains("ADAPTER NOTE"), "{system}");
+    assert!(system.contains("BOOK NOTE"), "{system}");
+    assert!(!system.contains("ADAPTER HOW"), "{system}");
+    assert!(!system.contains("Proofread the text."), "{system}");
+    let how = system.find("BOOK HOW").unwrap();
+    let book = system.find("BOOK NOTE").unwrap();
+    let adapter = system.find("ADAPTER NOTE").unwrap();
+    assert!(how < book && book < adapter, "{system}");
+}
+
+#[test]
 fn a_workspace_with_no_provider_cannot_run_a_model_step() {
     let rig = Rig::new();
     rig.function("repair", REPAIR);

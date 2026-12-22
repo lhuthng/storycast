@@ -19,12 +19,22 @@ struct Cli {
     /// The folder that holds the script library; by default `<root>/library`.
     #[arg(long, global = true)]
     library: Option<PathBuf>,
+    /// The folder that holds model origins; by default `<root>/origins`.
+    #[arg(long, global = true)]
+    origins: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Make a workspace from a JSON config file.
+    Create {
+        name: String,
+        /// A JSON object merged over the workspace's default settings.
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Workspaces.
     Ws {
         #[command(subcommand)]
@@ -166,8 +176,6 @@ enum Bible {
 
 #[derive(Subcommand)]
 enum Ws {
-    /// Make a workspace.
-    New { name: String },
     /// List the workspaces.
     Ls,
 }
@@ -266,13 +274,19 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let root = cli.root;
     let library_path = cli.library.unwrap_or_else(|| root.join("library"));
-    let mut inductor = Inductor::new(&root, &library_path);
+    let origins_path = cli.origins.unwrap_or_else(|| root.join("origins"));
+    let mut inductor = Inductor::new(&root, &library_path).origins(&origins_path);
     let result =
         match cli.command {
-            Command::Ws {
-                command: Ws::New { name },
-            } => {
-                Workspace::create(&root, &name)?;
+            Command::Create { name, config } => {
+                let text = std::fs::read_to_string(&config)
+                    .with_context(|| format!("reading {}", config.display()))?;
+                let value: Value = serde_json::from_str(&text)
+                    .with_context(|| format!("{} is not valid JSON", config.display()))?;
+                if !value.is_object() {
+                    bail!("{} does not hold a JSON object", config.display());
+                }
+                Workspace::create_with(&root, &name, &value)?;
                 println!("{name}");
                 return Ok(());
             }

@@ -1,5 +1,11 @@
 # Fantasy isekai prompts
 
+> **Removed pipeline:** the prompt material below describes the old adapter
+> flow. Adapters now live at `origins/adapters/<name>/manifest.lua` locally
+> and are published to R2. The `bm-inductor` commands, `adapters/` checkout
+> paths and the `profiles/presets.json` preset switch were removed with the
+> old pipeline.
+
 The `fantasy-isekai` preset uses `fantasy-isekai-en-US` and Chatterbox Turbo.
 The adapter is the English prompt layer for the isekai packs: it teaches the
 passes the genre's people, places, status windows and sounds, and keeps the
@@ -182,7 +188,9 @@ reaction woven into narrated prose stays narration.
 
 ## How `digest` uses the files
 
-`bm-inductor digest N --write` runs:
+`bm` runs digest through `bm run <workspace> --until digest.assemble` with the
+core script packages under `library/scripts/`. The legacy adapter material
+below was used by the removed `bm-inductor digest N --write`, which runs:
 
 1. Repair: `repair.txt` and `repair-judge.txt`.
 2. Attribution: `analyze.txt` with the code-side overrides, plus the adapter's
@@ -234,7 +242,7 @@ engine; keep the existing cast map when switching engines. The app's next
 
 ## Preset switch
 
-`profiles/presets.json` has:
+`profiles/presets.json` (now removed) had:
 
 - `fantasy-isekai`: `pack: "isekai"`,
   `pack_deps: ["common", "isekai", "weapons", "arcane"]`,

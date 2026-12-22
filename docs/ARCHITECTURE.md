@@ -1,107 +1,109 @@
 # Architecture
 
 How Storycast turns chapters into audio, and where each piece lives.
-Diagrams: `img/architecture-map.svg` (source: `img/architecture-map.excalidraw`).
 
-## Pipeline
+`bm` (crate `bm-kernel`) is the single entry point of the pipeline. It owns no
+TTS backends: engines, voice packs, sound packs, adapters and providers live
+in a local origins folder, outside git, and are published to R2. Core script
+packages (`core`, `storya`) are tracked; extra packages such as `relibrary`
+stay local and are published to R2. `tools/setup-origins.py` builds the local
+origins tree and `tools/publish-origins.sh` uploads it. The old
+`bm-core` / `bm-proto` / `bm-inductor` / `bm-agent` crates and the `bm-tts`
+sidecar are removed.
 
-One chapter moves through four stages, each a ledger task per chapter
-(`crawl:N`, `digest:N`, `render:N…`, `merge:N`):
+## Kernel pipeline
 
+A workspace holds one book under `<root>/workspaces/<name>/`: `settings.json`,
+`ledger.jsonl`, a content-addressed `store/`, and its own `functions/`.
+`bm create <name> --config <file>` makes one: it merges the file's JSON object
+over the default settings and writes the first ledger event, `create`.
+
+One chapter moves through steps in four stages (`crawl`, `digest`, `render`,
+`merge`). The kernel plans jobs from the ledger and store, and runs them in
+place or leases them to workers:
+
+```mermaid
+flowchart LR
+    site["Book site or text"] --> crawl["crawl"]
+    crawl --> source["SourceText"]
+    source --> digest["digest"]
+    digest --> script["Script, Bible and Cast"]
+    script --> render["render: cast, lines, speak, sound"]
+    origins["origins: engines, voices, packs, adapters"] -.-> render
+    render --> takes["Takes and sound takes"]
+    takes --> merge["merge.mix"]
+    merge --> audio["ChapterAudio (MP3) and CueSheet"]
 ```
-site ──crawl──▶ data/chapters/chNN.txt ──digest──▶ data/script/NN.json
-                                                        │
-bible.json ◀── merge characters ── analyzer (LLM) ──────┘
-                                                        ▼
-                                              render (TTS sidecars)
-                                                        │
-pools (effects/injects/music) ── assemble ──────────────┘
-                                                        ▼
-                                              output/Ch.N - Title.mp3 + cues
-```
 
-- **Crawl** (`bm-inductor crawl`, scripts in `crawlers/known/`): fetch + clean.
-  Refused fast when a page has no sentences — a crawl that cannot be staged is
-  an error at the boundary, not three stages downstream.
-- **Digest** (`bm-inductor digest N --write`): one analyzer call per chapter —
-  attribution, staging, the chapter-wide sound pass — plus deterministic gates
-  (sound cues, non-verbal tags). Writes the script and merges the bible delta.
-- **Render**: segments are spoken through engine sidecars (VieNeu over HTTP on
-  `:8818`), one cached wav per line per voice. Voices resolve through the cast.
-- **Merge**: cached segments + ducked beds + hits + music → final MP3 and cue
-  sidecar. A merge whose cues went stale requeues itself.
+- **Crawl**: `crawl.discover`, `crawl.fetch`, `crawl.extract`, `crawl.clean`.
+  Crawler script packages live in `library/scripts/`.
+- **Digest**: model steps (`digest.translate`, `digest.repair`,
+  `digest.judge`, `digest.bible`, `digest.attribution`, `digest.staging`,
+  `digest.sound`) and op steps (`digest.prepare`, `digest.assemble`).
+- **Render**: `render.cast`, `render.lines`, `render.speak` (driver call to the
+  TTS engine), `render.sound`.
+- **Merge**: `merge.mix` mixes speech takes, beds, hits and music into the
+  chapter MP3 and cue sheet.
 
-Ground truth is files: reconcile marks crawl done iff the chapter txt exists,
-digest done iff the script exists, merge done iff the MP3 and fresh cues exist.
-Deleting a script is a valid invalidation — the scheduler redigests it.
+## Scripts and origins
+
+- **Scripts**: `bm` loads core, crawler, recipe packages, engine and adapter
+  functions, and workspace functions into a chain per point. Script packages
+  live under `<library>/scripts/<package>/<version>/`. Engine and adapter
+  `functions/*.lua` attach before workspace scripts.
+- **Origins**: the default folder is `<root>/origins`; pass `--origins <dir>`
+  to change it. Settings hold names and choices only:
+  - `settings.models.engine` names an engine package at
+    `<origins>/engines/<name>/model.lua`.
+  - `settings.models.llm` names an LLM provider at
+    `<origins>/engines/<name>/model.lua`.
+  - `settings.language.adapter` (or `language.target`) names an adapter at
+    `<origins>/adapters/<name>/manifest.lua`.
+  - `settings.casting.voice_packs` names voice packs at
+    `<origins>/voices/<name>/manifest.lua`.
+  - `settings.sound.packs` names sound packs at
+    `<origins>/packs/<name>/manifest.lua`.
+- **Workers**: `bm worker` joins an inductor. Every worker runs op and script
+  steps; model and driver steps are offered only to workers whose `--runtime`
+  matches (`model` / `llm` / `openai-chat`, or `driver` / `driver:<name>`).
+  Job packets carry library packages, workspace files, settings and origin
+  files.
+
+## Speech
+
+An engine is a tiny `model.lua` naming its driver
+(`runtime = { command = {...}, secrets = {...} }`) plus the driver and optional
+weights in the same folder. An engine may also carry `functions/*.lua` hooks.
+Chatterbox maps a line's mood to `controls.expression`; VieNeu rewrites
+written laughs, sighs and throat-clears as tags in the request text. The
+driver speaks one JSON-lines protocol on stdin/stdout: `describe`, `voices`,
+`prepare`, `status` and `speak`. The kernel knows no model names and has no
+per-model switches; `controls` and `seed` pass through from the take.
+
+A voice pack is model-neutral: a language, tags, and clips or a prompt for
+voices the driver does not own. The cast registry merges the driver's own
+voices with the pack voices the driver's `describe` accepts. Packed voices are
+prepared once before their first `speak`.
+
+Tags are `female`, `male`, `narrator` and `system`, plus age and mood tags.
+`voices_per_profile` is a ceiling; with no fitting voice, anonymous speakers
+fall back to the Narrator voice.
+
 
 ## Sound
 
-Three pools in `assets/` (authored per-pack under `assets/_extends/<dep>/`):
+Sound packs live under `<origins>/packs/<name>/`, named by
+`settings.sound.packs`. A pack's manifest names its `assets/` folder, which
+holds `sounds.lua` and the clips under `files/` by hash. Entries match by tags;
+a cue picks a clip by tags and variety, and the take records level, hold and
+loop behaviour for the mix.
 
-| Pool | Layer | Examples |
-| --- | --- | --- |
-| `effect-pool.json` + `effects/` | Bed under a whole scene | `rain`, `market-crowd`, `storm` |
-| `inject-pool.json` + `injects/` | One-shot on a beat | `door-knock`, `sword-slash`, `gulp` |
-| `music-pool.json` + `music/` | Mood track | `war-drums`, `sorrow`, `mischief` |
+## Retired and pending
 
-Entries match by **tags**, never by name: the script names tags, the picker
-rolls once for the sound and again among its takes (two takes minimum per
-sound). `mode` (`hit`/`overlap`/`trail`), `hold`, `level` and `looped` say how a
-clip behaves in the mix. `tag-aliases.json` maps model words to pool tags;
-`scene-map.json` holds rules, palettes and reverbs. Levels are gains over known
-sources: places at −26 LUFS (under the voice), moments at −20 (in front).
-
-## Packs
-
-A pack is a dependency tree of art, released per piece:
-
-- Author one dependency at a time under `assets/_extends/<name>/`. Never
-  hand-edit the resolved live `assets/` tree — the next `asset resolve`
-  overwrites it.
-- `assets/pack.json` names deps weakest-first (`common`, `weapons`, `magic`);
-  pools merge whole-entry-by-key, rules concatenate yours-first.
-- A release is a `tar.zst` + manifest cut by `tools/profile.sh pack <name>
-  --version <V>` and published by `tools/preset-publish.sh` to the R2 bucket
-  (`preset/sounds/<name>/<V>/…`, `latest.json` moved, never overwritten).
-  `assets/_extends.json` records what the live tree was built on; packing
-  behind a moved dep needs `--force`, on purpose.
-
-Voice packs work the same shape in the other direction: a pack's working copy
-under `.bm/packs/voices/<name>/<version>/` declares tagged slots beside one
-clone per slot, and install pairs slots to clones as `<pack>/unnamed-N` ids
-that casts carry forever. Both the copy and the installed pack come from R2;
-nothing reads the checkout's `voices/` tree.
-
-## Casting
-
-Characters get voices by tag compatibility: at least one shared tag between the
-character (bible `tags`, else words from `voice_hint`) and the pool sample, and
-no conflicting pair (`young`↔`old`, `child`↔`adult`, `strong`↔`weak`). Among
-compatible voices, least-used and not-already-in-the-chapter wins. Gender does
-not conflict — a voice may serve any character it shares a tag with.
-
-## Profiles and workspaces
-
-A **profile** is a pack × adapter × engine triple (`profiles/presets.json`,
-e.g. `xianxia-vi`). `.bm/profile` is the binding: one name/hash/version per
-piece, and runners gate on it. Settings carry `packs_release` (R2 base URL) plus
-the analyzer, volumes and chapter range.
-
-A **workspace** (`workspaces/<book>/`) is one book: `settings.json`,
-`data/chapters/`, `data/script/`, `data/audio/` segment caches, `bible.json`,
-`cast-*.json`, `output/` finals and `ledger.json` (tasks + machine state).
-Without `pack_deps` a workspace shares the checkout's live pack.
-
-## Cluster
-
-`bm-inductor serve` runs the control API + scheduler (`:8901`); `make tui`
-attaches the dashboard. Workers (LAN or AWS) beat in, take offered tasks, and
-return artifacts. Operator surgery goes through `POST /api/op`
-(`retry-task` with `stage`+`chapter`+`force` requeues a digest and clears its
-downstream rows — the supported way to invalidate a chapter). Dispatch starts
-held: a restart never resumes handing out work until told to go.
-
-Engines (`engines/`, git-ignored checkouts + pins) and adapters (`adapters/`,
-prompts + crawlers per language) are the two swappable halves around the core:
-new language, new adapter; new voice backend, new engine.
+- `bm-core`, `bm-proto`, `bm-inductor`, `bm-agent` and `bm-tts` are removed,
+  along with the vendored engine runtimes and their parity tools.
+- Pending: anonymous profiles move from adapters into workspace settings;
+  text normalization moves into core by language; engine and provider secrets
+  live in the secrets store.
+- Legacy `crawlers/` site scripts, `docs/cloud.md` and older pack/adapter notes
+  describe removed paths and stay only as reference.

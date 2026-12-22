@@ -34,6 +34,23 @@ fn cleaned(text: &str) -> Vec<String> {
     clean_result("T", "en", text).paragraphs
 }
 
+#[test]
+fn a_first_paragraph_that_repeats_the_title_is_dropped() {
+    assert_eq!(
+        clean_result(
+            "Prologue 1 – The Return",
+            "en",
+            "Prologue 1 – The Return\n\nOn that day."
+        )
+        .paragraphs,
+        ["On that day."]
+    );
+    assert_eq!(
+        clean_result("Prologue 1", "en", "Prologue 2\n\nBody.").paragraphs,
+        ["Prologue 2", "Body."]
+    );
+}
+
 fn result(title: &str, language: &str, text: &str) -> SourceText {
     clean_result(title, language, text)
 }

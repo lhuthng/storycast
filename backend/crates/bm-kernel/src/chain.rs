@@ -1,5 +1,5 @@
-//! Recipe order and the chain at every point: core first, then the crawler and
-//! recipe packages by order, then the workspace's own scripts.
+//! Origin order and the chain at every point: core first, then the crawler,
+//! adapters, recipe packages by order, then the workspace's own scripts.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use mlua::Value as LuaValue;
 use serde_json::{Map, Value};
 
-use crate::keys::{impl_hash, sha256, Hash32, Key};
+use crate::keys::{impl_hash, sha256, Hash32, Key, KeyBuilder};
 use crate::library::{self, Library, LoadedPackage};
 use crate::lua::Vm;
 use crate::provider::Provider;
@@ -28,21 +28,22 @@ pub struct PackageSource {
 /// Every script a workspace can reach, attached to its points in run order.
 pub struct Chain {
     library_root: PathBuf,
+    origins_root: PathBuf,
     packages: Vec<PackageSource>,
     scripts: Vec<Rc<Script>>,
     points: BTreeMap<Point, Vec<Entry>>,
     programs: BTreeMap<StepId, Rc<Script>>,
     /// A package set `allow_private = true`.
     allow_private: bool,
-    /// Kept so the scripts' functions stay valid.
-    _vms: Vec<Vm>,
+    /// Each package's VM, named, so the scripts' functions stay valid.
+    vms: Vec<(String, Option<String>, Rc<Vm>)>,
     // Direct fixtures, filled in tests; production leaves these empty.
     provider: Option<Provider>,
     engine: Option<crate::engine::Engine>,
     engine_key: Option<Key>,
     vocab: Value,
     profiles: Vec<String>,
-    normalize: Option<(Vm, mlua::Function)>,
+    normalize: Option<(Rc<Vm>, mlua::Function)>,
     vocab_key: Option<Key>,
     sounds: SoundPools,
     fixtures: bool,
@@ -75,14 +76,28 @@ impl Chain {
         recipe: &Value,
         bindings: &Value,
     ) -> Result<Chain> {
+        let origins = default_origins(library, workspace_dir);
+        Chain::resolve_in(library, &origins, workspace_dir, crawler, recipe, bindings)
+    }
+
+    /// Builds the chain with model origins read from `origins`.
+    pub fn resolve_in(
+        library: &Library,
+        origins: &Path,
+        workspace_dir: &Path,
+        crawler: Option<&str>,
+        recipe: &Value,
+        bindings: &Value,
+    ) -> Result<Chain> {
         let mut chain = Chain {
             library_root: library.root().to_path_buf(),
+            origins_root: origins.to_path_buf(),
             packages: Vec::new(),
             scripts: Vec::new(),
             points: BTreeMap::new(),
             programs: BTreeMap::new(),
             allow_private: false,
-            _vms: Vec::new(),
+            vms: Vec::new(),
             provider: None,
             engine: None,
             engine_key: None,
@@ -93,6 +108,7 @@ impl Chain {
             sounds: SoundPools::default(),
             fixtures: false,
         };
+        let settings = workspace_settings(workspace_dir)?;
         let core = library.load("core", None).context("loading core scripts")?;
         chain.take(&core, None);
         let core_name = core.name.clone();
@@ -101,7 +117,7 @@ impl Chain {
             version: core.version.clone().unwrap_or_default(),
             dir: core.dir.clone(),
         });
-        chain._vms.push(core.vm);
+        chain.register_vm(&core.name, core.version.as_deref(), core.vm);
         if let Some(name) = crawler.filter(|name| !name.is_empty()) {
             let package = library
                 .load(name, None)
@@ -112,8 +128,9 @@ impl Chain {
                 version: package.version.clone().unwrap_or_default(),
                 dir: package.dir.clone(),
             });
-            chain._vms.push(package.vm);
+            chain.register_vm(&package.name, package.version.as_deref(), package.vm);
         }
+        chain.load_adapters(origins, &settings)?;
         for (order, _, package) in picks(library, recipe)? {
             chain.take(&package, Some(order));
             chain.packages.push(PackageSource {
@@ -121,16 +138,175 @@ impl Chain {
                 version: package.version.clone().unwrap_or_default(),
                 dir: package.dir.clone(),
             });
-            chain._vms.push(package.vm);
+            chain.register_vm(&package.name, package.version.as_deref(), package.vm);
         }
+        chain.load_models(origins, &settings, workspace_dir)?;
         let workspace = library::load::load_package("workspace", None, workspace_dir, None)
             .with_context(|| {
                 format!("loading workspace scripts from {}", workspace_dir.display())
             })?;
         chain.take(&workspace, None);
-        chain._vms.push(workspace.vm);
+        chain.register_vm(&workspace.name, workspace.version.as_deref(), workspace.vm);
         chain.bind(bindings)?;
+        chain.load_packs(origins, &settings)?;
         Ok(chain)
+    }
+
+    /// Loads the provider, the engine and its accepted voice packs.
+    fn load_models(
+        &mut self,
+        origins: &Path,
+        settings: &crate::settings::Settings,
+        workspace_dir: &Path,
+    ) -> Result<()> {
+        if let Some(origin) = crate::origins::provider(origins, settings)? {
+            let vm = Vm::new(crate::lua::Limits::default())?;
+            crate::host::globals(&vm)?;
+            let json = crate::provider::read_manifest(&origin.manifest, &vm)?;
+            self.provider = Some(Provider::from_json(json)?);
+        }
+        if let Some(origin) = crate::origins::engine(origins, settings)? {
+            let package = self.load_origin("engine", &origin)?;
+            let json = crate::provider::read_manifest(&origin.manifest, &package.vm)?;
+            let secrets = crate::secrets::Secrets::open(workspace_dir)?;
+            let mut engine = crate::engine::Engine::load(json, &origin.dir, &secrets)?;
+            for pack in crate::origins::voice_packs(origins, settings)? {
+                let vm = Vm::new(crate::lua::Limits::default())?;
+                crate::host::globals(&vm)?;
+                let voices = crate::engine::voice_pack::load(&pack.dir, &pack.manifest, &vm)?;
+                engine.add_voice_pack(voices)?;
+            }
+            self.engine_key = Some(engine.key());
+            self.engine = Some(engine);
+        }
+        Ok(())
+    }
+
+    /// Loads every adapter the language settings name: its functions first,
+    /// in origin order, then its vocabulary and normalization.
+    fn load_adapters(
+        &mut self,
+        origins: &Path,
+        settings: &crate::settings::Settings,
+    ) -> Result<()> {
+        for origin in crate::origins::adapters(origins, settings)? {
+            let package = self.load_origin("adapter", &origin)?;
+            read_manifest_table(&origin.manifest, &package.vm)?;
+            let path = origin.dir.join("vocab.lua");
+            if path.is_file() {
+                let at = path.display().to_string();
+                let source =
+                    std::fs::read_to_string(&path).with_context(|| format!("reading {at}"))?;
+                let chunk = package.vm.load(&at, &source)?;
+                let Some(LuaValue::Table(module)) = package.vm.call(&chunk, vec![])? else {
+                    bail!("{at}: vocab.lua returns a table");
+                };
+                let data = crate::script::lua_data(&LuaValue::Table(module.clone()))
+                    .map_err(|e| anyhow!("{at}: {e}"))?
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                let mut profiles = Vec::new();
+                match crate::script::get(&module, "anonymous")
+                    .map_err(|e| anyhow!("{at}: {e}"))?
+                {
+                    None => {}
+                    Some(LuaValue::Table(list)) => {
+                        for item in list.sequence_values::<LuaValue>() {
+                            match item.map_err(|e| anyhow!("{at}: {e}"))? {
+                                LuaValue::String(name) if !name.to_string_lossy().is_empty() => {
+                                    profiles.push(name.to_string_lossy())
+                                }
+                                _ => bail!("{at}: `anonymous` is a list of profile names"),
+                            }
+                        }
+                    }
+                    Some(_) => bail!("{at}: `anonymous` is a list of profile names"),
+                }
+                let normalize = match crate::script::get(&module, "normalize")
+                    .map_err(|e| anyhow!("{at}: {e}"))?
+                {
+                    None => None,
+                    Some(LuaValue::Function(f)) => Some(f),
+                    Some(_) => bail!("{at}: `normalize` is a function"),
+                };
+                let data_hash = sha256(&serde_json::to_vec(&data)?);
+                let code = crate::tokens::hash(&source).map_err(anyhow::Error::msg)?;
+                let key = KeyBuilder::new()
+                    .text("AdapterVocabulary")
+                    .text(&origin.name)
+                    .field(data_hash.as_bytes())
+                    .field(code.as_bytes())
+                    .finish();
+                self.vocab = data;
+                self.profiles = profiles;
+                self.vocab_key = Some(key);
+                self.normalize = normalize.map(|f| (Rc::clone(&package.vm), f));
+            }
+        }
+        Ok(())
+    }
+
+    fn load_origin(
+        &mut self,
+        kind: &str,
+        origin: &crate::origins::Origin,
+    ) -> Result<LoadedPackage> {
+        let package_name = format!("{kind}:{}", origin.name);
+        let package = library::load::load_package(&package_name, None, &origin.dir, None)
+            .with_context(|| format!("loading {kind} scripts from {}", origin.dir.display()))?;
+        self.take(&package, None);
+        self.register_vm(
+            &package.name,
+            package.version.as_deref(),
+            Rc::clone(&package.vm),
+        );
+        Ok(package)
+    }
+
+    fn register_vm(&mut self, package: &str, version: Option<&str>, vm: Rc<Vm>) {
+        self.vms
+            .push((package.to_owned(), version.map(str::to_owned), vm));
+    }
+
+    /// Loads every bound pack's sound pool and asset root.
+    fn load_packs(&mut self, origins: &Path, settings: &crate::settings::Settings) -> Result<()> {
+        for origin in crate::origins::packs(origins, settings)? {
+            let vm = Vm::new(crate::lua::Limits::default())?;
+            crate::host::globals(&vm)?;
+            let manifest = read_manifest_table(&origin.manifest, &vm)?;
+            let root = match manifest.get("assets") {
+                None | Some(Value::Null) => {
+                    let dir = origin.dir.join("assets");
+                    dir.is_dir().then_some(dir)
+                }
+                Some(Value::String(folder))
+                    if !folder.is_empty() && crate::sounds::relative_path(folder) =>
+                {
+                    let dir = origin.dir.join(folder);
+                    if !dir.is_dir() {
+                        bail!(
+                            "{}: the assets folder {} is not there",
+                            origin.manifest.display(),
+                            dir.display()
+                        );
+                    }
+                    Some(dir)
+                }
+                Some(_) => bail!(
+                    "{}: `assets` names a folder inside the pack",
+                    origin.manifest.display()
+                ),
+            };
+            if let Some(root) = root {
+                let path = root.join("sounds.lua");
+                self.sounds.add_root(root);
+                if path.is_file() {
+                    for entry in load_sound_entries(&path, &vm)? {
+                        self.sounds.add(entry);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn take(&mut self, package: &LoadedPackage, order: Option<i64>) {
@@ -190,20 +366,18 @@ impl Chain {
 
     /// The VM a script runs on: the one its package shares.
     pub fn vm(&self, script: &Script) -> &Vm {
-        let find = |version: &Option<String>| {
-            self._vms_version(script.package.as_str(), version.as_deref())
-        };
-        find(&script.version).expect("a script's package has a VM")
-    }
-
-    fn _vms_version(&self, package: &str, version: Option<&str>) -> Option<&Vm> {
-        if package == "workspace" {
-            return self._vms.last();
-        }
-        let at = self.packages.iter().position(|source| {
-            source.name == package && version.map(|want| want == source.version).unwrap_or(true)
-        })?;
-        self._vms.get(at)
+        self.vms
+            .iter()
+            .rev()
+            .find(|(package, version, _)| {
+                package == &script.package
+                    && script
+                        .version
+                        .as_deref()
+                        .is_none_or(|want| version.as_deref() == Some(want))
+            })
+            .map(|(_, _, vm)| vm.as_ref())
+            .expect("a script's package has a VM")
     }
 
     /// Whether a script package allows private addresses.
@@ -214,6 +388,11 @@ impl Chain {
     /// The library folder the chain's packages come from.
     pub fn library_root(&self) -> &Path {
         &self.library_root
+    }
+
+    /// The folder the workspace's model origins were read from.
+    pub fn origins_root(&self) -> &Path {
+        &self.origins_root
     }
 
     /// The library packages the chain uses: core, crawler and recipe packages.
@@ -318,18 +497,11 @@ impl Chain {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_engine(&mut self, engine: crate::engine::Engine) {
-        self.engine_key = Some(engine.key());
-        self.engine = Some(engine);
-        self.fixtures = true;
-    }
-
-    #[cfg(test)]
     pub(crate) fn set_vocab(
         &mut self,
         vocab: Value,
         profiles: Vec<String>,
-        normalize: Option<(Vm, mlua::Function)>,
+        normalize: Option<(Rc<Vm>, mlua::Function)>,
         key: Key,
     ) {
         self.vocab = vocab;
@@ -400,6 +572,76 @@ impl Chain {
             }
         }
         Ok(())
+    }
+}
+
+fn read_manifest_table(path: &Path, vm: &Vm) -> Result<Value> {
+    let at = path.display().to_string();
+    let source = std::fs::read_to_string(path).with_context(|| format!("reading {at}"))?;
+    let chunk = vm.load(&at, &source)?;
+    let Some(value) = vm.call(&chunk, vec![])? else {
+        bail!("{at}: the manifest returns a table");
+    };
+    let json = vm
+        .object_from_lua(&value)
+        .map_err(|e| anyhow!("{at}: {e}"))?;
+    if !json.is_object() {
+        bail!("{at}: the manifest returns a table");
+    }
+    Ok(json)
+}
+
+fn load_sound_entries(path: &Path, vm: &Vm) -> Result<Vec<crate::sounds::SoundEntry>> {
+    let at = path.display().to_string();
+    let source = std::fs::read_to_string(path).with_context(|| format!("reading {at}"))?;
+    let chunk = vm.load(&at, &source)?;
+    let Some(value) = vm.call(&chunk, vec![])? else {
+        bail!("{at}: sounds.lua returns a list of entries");
+    };
+    let json = vm.from_lua(&value).map_err(|e| anyhow!("{at}: {e}"))?;
+    let list = json
+        .as_array()
+        .ok_or_else(|| anyhow!("{at}: sounds.lua returns a list of entries"))?;
+    let mut entries = Vec::with_capacity(list.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, item) in list.iter().enumerate() {
+        let entry =
+            crate::sounds::parse_entry(index + 1, item).map_err(|e| anyhow!("{at}: {e}"))?;
+        if !seen.insert(entry.id.clone()) {
+            bail!("{at}: entry {}: id {:?} is repeated", index + 1, entry.id);
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+fn default_origins(library: &Library, workspace_dir: &Path) -> PathBuf {
+    let mut at = workspace_dir;
+    while let Some(parent) = at.parent() {
+        if at.file_name().and_then(|name| name.to_str()) == Some("workspaces") {
+            return parent.join("origins");
+        }
+        at = parent;
+    }
+    library
+        .root()
+        .parent()
+        .map(|root| root.join("origins"))
+        .unwrap_or_else(|| library.root().join("origins"))
+}
+
+fn workspace_settings(workspace_dir: &Path) -> Result<crate::settings::Settings> {
+    let path = workspace_dir.join("settings.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let value = serde_json::from_slice(&bytes)
+                .with_context(|| format!("reading {}", path.display()))?;
+            crate::settings::Settings::from_json(value)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(crate::settings::Settings::defaults())
+        }
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
 

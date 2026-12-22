@@ -1,5 +1,9 @@
 # isekai music — track sheet
 
+> **Removed pipeline:** the old pack helpers named below (`tools/add-music.sh`,
+> `bm-inductor`, `bm-core` pack gates) no longer exist. This sheet is kept as
+> reference only.
+
 The 28 score tracks for the `isekai` score pack, one file per key in
 `assets/_extends/isekai/music/`. Keys and tags match
 `assets/_extends/isekai/music-pool.json`; `done` tracks the work.
@@ -37,9 +41,9 @@ fast) and adds the anime orchestral colour.
      [h][t]acrossfade=d=4:c1=tri:c2=tri" -t 110 loop.wav
   ```
 
-- **Normalize and register.** Create `assets/_extends/isekai/music/` first if it
-  is missing. Then run `tools/add-music.sh`; it applies the music house spec
-  (−23 LUFS, 96k mp3, mono 48 kHz) and adds the file to the pool:
+- **Normalize and register.** The old `tools/add-music.sh` helper is removed
+  with the legacy pack tooling. It applied the music house spec (−23 LUFS,
+  96k mp3, mono 48 kHz) and added the file to the pool:
 
   ```sh
   tools/add-music.sh --pool assets/_extends/isekai/music-pool.json \
@@ -50,13 +54,8 @@ fast) and adds the anime orchestral colour.
   The normalizer leaves an existing destination file alone, so delete
   `assets/_extends/isekai/music/<key>-1.mp3` before adding a new take.
 
-- **Verify.** After all 28 files land, resolve the workspace assets and run the
-  pack gates. The `isekai` pending music list should be gone:
-
-  ```sh
-  ./backend/target/debug/bm-inductor --root . asset resolve
-  cargo test --manifest-path backend/Cargo.toml -p bm-core --test pack_gates -- --nocapture
-  ```
+- **Verify.** After all 28 files land, the old flow resolved workspace assets
+  and ran the pack gates. Both commands are removed with the legacy crates.
 
 ## Tracks
 

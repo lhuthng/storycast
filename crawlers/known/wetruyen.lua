@@ -20,7 +20,7 @@
 --              "params": { "slug": "yeu-than-ky" } },
 --   "url_template": "https://wetruyen.com/{slug}/chuong-{n}.html"
 --
--- Then paste that chapter URL into `bm-inductor check` before you trust it.
+-- Test the crawler on a chapter URL before you trust it.
 --
 -- The one thing to know before copying this file elsewhere: a missing chapter
 -- is a 404, and a 404 is the end of the book — `none`, never `blocked`, so a

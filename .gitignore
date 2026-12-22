@@ -4,46 +4,18 @@ output/
 __pycache__/
 *.pyc
 
-# Live profile tree (assets/ + prompts/), workspaces, and the profile download
-# cache: machine-local state. Shipped profiles live as GitHub releases
-# (`tools/profile.sh fetch <name>`); only the fixture in backend/fixtures/ is
-# tracked, so the suite never needs the network.
-#
-# The crawlers are no longer under `assets/` and no longer an adapter's: they are
-# the **global** `crawlers/` tree (tracked), which every workspace selects from —
-# see the `crawlers/` block below.
-/assets/*
+# Machine-local trees: assets, prompts, workspaces, profiles, origins and
+# adapters. Published bundles live on R2; local copies stay untracked.
+/assets/
 /prompts/
 /workspaces/
-/profiles/*
-# The preset file is configuration, not a bundle: it is what
-# `workspace new --profile` reads, and a clone without it cannot create the
-# books the presets name (see docs/ARCHITECTURE.md §Profiles and workspaces).
-!/profiles/presets.json
-# A pack's rename history is the one thing under `profiles/` that is *not*
-# derived: `profiles/pack/<name>.tar.zst` is rebuilt from `assets/` at will, but
-# which moods were renamed, and to what, cannot be recovered from the tree that
-# resulted. Losing it means every workspace that installs the next release
-# keeps the old names and refuses its chapters. So the directory is opened, its
-# contents are ignored again, and only the history is let through.
-!/profiles/pack/
-/profiles/pack/*
-!/profiles/pack/*.migrations.json
+/profiles/
+/origins/
 
 # Language adapters: `adapters/<name>/` is a language's own home — its
-# analyze/script prompts. Machine-local for the same reason the live `prompts/`
-# tree is: the text is the artifact, shipped as a release bundle, and cutting a
-# release is where a prompt edit becomes visible. The suite builds its own stubs
-# under backend/fixtures/, so nothing here is needed to test.
+# analyze/script prompts. Machine-local; the suite builds its own stubs.
 #
 # Adapters ship **no crawlers** — those are the global `crawlers/` tree below.
-#
-# The whole tree is ignored, `jnovel-en-US/` included. It used to be let through
-# by a block of negations, which read as if the adapter were tracked — but a
-# negation cannot un-ignore a path that is already in the index, so six
-# `vi-VN/crawl/templates/` scripts stayed tracked under a rule that said they
-# should not be. Ignored and untracked together now, so the tree means the same
-# thing on disk as it does in the index.
 /adapters/
 
 # Global crawlers: `crawlers/` is **tracked** — the known-site scripts
@@ -54,29 +26,18 @@ __pycache__/
 # could not crawl at all until somebody fetched something, and would say nothing
 # about why. Nothing under `crawlers/` is ignored.
 
-# Inductor state, run logs
+# Runtime state, caches and logs
 .bm/
 *.log
 .venv/
 
-# Working documents: audits, proposals, plans, notes. They describe a moment in
-# the code's life rather than the code itself, and are regenerated on demand —
-# so they live in one ignored directory instead of being pattern-matched by
-# name, which would risk catching a document that should be tracked. None of
-# them is a build input.
-/.docs/
-
-# Personal voice data. `voices.default.json` (the shipped catalogue) IS tracked;
-# these three are the machine-local half — the clones enrolled on this machine,
-# the sample pool tagged from their filenames, and the reference clips both are
-# built from. A fresh clone simply has no clones, which is a valid state
-# (see `enrolled_voices` / `ensure_voices`).
+# Personal voice data: enrolled voices, the sample pool and reference clips.
+# Machine-local; a fresh clone has none.
 /voices.json
 /voice-pool.json
 /refs/
 
-# Worker display name, drawn once at startup and kept (`bm-agent`).
-# Machine-local like voices.json: two boxes may honestly draw the same name.
+# Legacy worker display name file; unused.
 /worker.alias
 
 # OS noise
@@ -89,25 +50,6 @@ backend/target/
 # Release staging: what the `Stage the binaries` step of .github/workflows
 # collects before it archives. Only ever produced by running those steps.
 backend/dist/
-
-# The sea-g2p phoneme dictionary: 60 MB, and byte-identical to upstream at the
-# pinned commit (hash in backend/vendor/sea-g2p/VENDORED.md). It is a runtime
-# artifact the bake step fetches, not source — committing it would put 60 MB of
-# binary in every clone for a file that is verifiable by hash instead.
-/backend/vendor/sea-g2p/python/
-
-# The engine trees. `engines/<name>/` holds each engine's own files — its
-# `models/` weights (the dictionary included), its `bm-tts` binary, its runtime
-# library, and the reference/audition clips — about a gigabyte live, all of it
-# fetched or built rather than authored. This replaces the flat `/models/` at
-# the root, which was the same thing with the engine's name nowhere in a path.
-/engines/
-
-
-# Operator scratch: assistant memory and session notes. Machine-local,
-# never tracked.
-.workbuddy-ai/
-session-*.md
 
 /tmp
 
@@ -124,8 +66,7 @@ session-*.md
 /renders/*.fcproj
 /renders/*.script.jsonl
 
-# The shared script/audio/engine/voice library lives outside the repo.
-# Only the shipped core and storya script packages are tracked here.
+# Script packages outside core and storya are published to R2 and stay local.
 /library/*
 !/library/scripts
 /library/scripts/*

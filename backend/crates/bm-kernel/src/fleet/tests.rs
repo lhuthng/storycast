@@ -8,6 +8,24 @@ use crate::worker::Worker;
 use serde_json::json;
 use std::net::TcpListener;
 
+#[test]
+fn worker_runtimes_decide_model_and_driver_steps() {
+    assert!(can_run(&[], StepId::CrawlClean));
+    assert!(can_run(&[], StepId::CrawlDiscover));
+    assert!(!can_run(&[], StepId::DigestRepair));
+    assert!(!can_run(&[], StepId::RenderSpeak));
+    assert!(can_run(&["model".to_owned()], StepId::DigestRepair));
+    assert!(can_run(
+        &["openai-chat".to_owned()],
+        StepId::DigestTranslate
+    ));
+    assert!(!can_run(&["model".to_owned()], StepId::RenderSpeak));
+    assert!(can_run(&["driver".to_owned()], StepId::RenderSpeak));
+    assert!(can_run(&["driver:tts".to_owned()], StepId::RenderSpeak));
+    assert!(!can_run(&["tts".to_owned()], StepId::RenderSpeak));
+    assert!(!can_run(&["driver".to_owned()], StepId::DigestRepair));
+}
+
 fn fast() -> Timing {
     // Long enough that a busy machine's scheduling does not look like silence.
     Timing {

@@ -2,14 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, ToSocketAddrs};
+use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::failure::{Failure, FailureKind};
 use crate::host::net::is_private;
+use crate::lua::Vm;
 use crate::steps::StepId;
 
 /// One model provider, as its `model.lua` says (spec §12).
@@ -195,6 +197,17 @@ impl Provider {
         }
         spec
     }
+}
+
+/// Runs an origin's `model.lua` and returns its table as JSON.
+pub fn read_manifest(path: &Path, vm: &Vm) -> Result<Value> {
+    let at = path.display().to_string();
+    let source = std::fs::read_to_string(path).with_context(|| format!("reading {at}"))?;
+    let chunk = vm.load(&at, &source)?;
+    let Some(value) = vm.call(&chunk, vec![])? else {
+        bail!("model.lua: the manifest returns a table");
+    };
+    vm.from_lua(&value).map_err(|e| anyhow!("model.lua: {e}"))
 }
 
 /// One message of a call.

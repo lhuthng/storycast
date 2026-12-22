@@ -18,6 +18,7 @@ use crate::steps::StepId;
 pub struct Inductor {
     root: PathBuf,
     library: PathBuf,
+    origins: PathBuf,
     listen: Option<crate::fleet::Listen>,
     timing: crate::fleet::Timing,
 }
@@ -27,9 +28,16 @@ impl Inductor {
         Inductor {
             root: root.to_path_buf(),
             library: library.to_path_buf(),
+            origins: root.join("origins"),
             listen: None,
             timing: crate::fleet::Timing::default(),
         }
+    }
+
+    /// The folder that holds model origins (`<root>/origins` by default).
+    pub fn origins(mut self, origins: &Path) -> Inductor {
+        self.origins = origins.to_path_buf();
+        self
     }
 
     /// Makes a run listen for workers.
@@ -65,7 +73,8 @@ impl Inductor {
             Op::Read {
                 query, workspace, ..
             } if query == "functions" => {
-                let (_, chain) = schedule::open(&self.root, &self.library, workspace)?;
+                let (_, chain) =
+                    schedule::open_in(&self.root, &self.library, &self.origins, workspace)?;
                 Ok(reading("functions", functions(&chain)))
             }
             Op::Read {
@@ -79,7 +88,8 @@ impl Inductor {
                     .and_then(Value::as_str)
                     .context("chain needs args.point")?;
                 let point = Point::parse(text).map_err(anyhow::Error::msg)?;
-                let (_, loaded) = schedule::open(&self.root, &self.library, workspace)?;
+                let (_, loaded) =
+                    schedule::open_in(&self.root, &self.library, &self.origins, workspace)?;
                 Ok(reading("chain", chain(&loaded, &point)))
             }
             Op::Read {
@@ -105,8 +115,9 @@ impl Inductor {
                     .get("bindings")
                     .cloned()
                     .unwrap_or(Value::Null);
-                let chain = Chain::resolve(
+                let chain = Chain::resolve_in(
                     &crate::library::Library::open(&self.library),
+                    &self.origins,
                     ws.dir(),
                     Some(crawler),
                     &recipe,
@@ -114,7 +125,7 @@ impl Inductor {
                 )?;
                 Ok(reading("script_chain", script_chain(&chain, &point)))
             }
-            other => ops::apply_in(&self.root, &self.library, other, dry_run),
+            other => ops::apply_in(&self.root, &self.library, &self.origins, other, dry_run),
         }
     }
 
@@ -127,7 +138,7 @@ impl Inductor {
         until: StepId,
         mode: Mode,
     ) -> Result<OpResult> {
-        let (mut ws, chain) = schedule::open(&self.root, &self.library, name)?;
+        let (mut ws, chain) = schedule::open_in(&self.root, &self.library, &self.origins, name)?;
         let plan = schedule::plan(&ws, &chain, first, last, until)?;
         if mode == Mode::Plan {
             return Ok(OpResult {

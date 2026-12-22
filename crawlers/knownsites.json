@@ -1,5 +1,5 @@
 {
-  "_note": "Which crawler belongs to which website — the global list, so pasting a URL can say 'we know this one'. `script` is relative to this directory (`crawlers/`), so `known/storya.lua` is `crawlers/known/storya.lua`; an empty `script` is a site we know about but have no crawler for (the caveat says what blocked it). `language` is not trivia: the voices and the G2P are Vietnamese, so an English chapter is silently mispronounced until someone reads this field. This registry is deliberately not exhaustive and not auto-updating — it is the set this project has actually verified, and a missing site is a site nobody has written down yet. Embedded at compile time (see bm-core's crawl/known.rs), so a script named here that is not on disk is a test failure rather than a crawl that quietly runs without selectors.",
+  "_note": "Which crawler belongs to which website — the global list, so pasting a URL can say 'we know this one'. `script` is relative to this directory (`crawlers/`), so `known/storya.lua` is `crawlers/known/storya.lua`; an empty `script` is a site we know about but have no crawler for (the caveat says what blocked it). `language` is not trivia: the voices and the G2P are Vietnamese, so an English chapter is silently mispronounced until someone reads this field. This registry is deliberately not exhaustive and not auto-updating — it is the set this project has actually verified, and a missing site is a site nobody has written down yet.",
   "version": 1,
   "sites": [
     {
@@ -76,7 +76,7 @@
       "max_seconds": 0,
       "shape": "The old `truyenfull.vn` now redirects to `truyenfull.live`.",
       "language": "Vietnamese",
-      "caveat": "Answers 200 with a Cloudflare interstitial rather than a 403 — the one shape that reads as success. `bm-inductor check` is what tells the two apart."
+      "caveat": "Answers 200 with a Cloudflare interstitial rather than a 403 — the one shape that reads as success. Test a chapter URL to tell the two apart."
     },
     {
       "host": "lightnovel.vn",

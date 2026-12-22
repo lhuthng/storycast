@@ -1,7 +1,7 @@
 //! A workspace: one book's directory, its settings, its record and its store.
 
 use anyhow::{bail, Context, Result};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -43,10 +43,19 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// Makes a workspace named `name` under `root/workspaces/`. The first
-    /// ledger event is the `ws new` itself.
+    /// Makes a workspace named `name` under `root/workspaces/` with the
+    /// default settings. The first ledger event is the `create` itself.
     pub fn create(root: &Path, name: &str) -> Result<Workspace> {
+        Workspace::create_with(root, name, &serde_json::json!({}))
+    }
+
+    /// Makes a workspace named `name` and merges `config` over the default
+    /// settings under `root/workspaces/`.
+    pub fn create_with(root: &Path, name: &str, config: &Value) -> Result<Workspace> {
         check_name(name)?;
+        let config = config
+            .as_object()
+            .context("the workspace config is a JSON object")?;
         let final_path = path(root, name);
         if final_path.exists() {
             bail!("{} already exists", final_path.display());
@@ -57,9 +66,9 @@ impl Workspace {
                 .context("a workspace path has a parent")?,
         )?;
         // Built beside its final place and moved there at the end, so a failed
-        // `ws new` leaves no half-made workspace behind.
+        // create leaves no half-made workspace behind.
         let staging = final_path.with_file_name(format!(".{name}.new-{}", std::process::id()));
-        if let Err(e) = Self::make(&staging, name) {
+        if let Err(e) = Self::make(&staging, name, config) {
             let _ = fs::remove_dir_all(&staging);
             bail!("making {name}: {e:#}");
         }
@@ -69,10 +78,11 @@ impl Workspace {
         Workspace::open(root, name)
     }
 
-    fn make(at: &Path, name: &str) -> Result<Workspace> {
+    fn make(at: &Path, name: &str, config: &Map<String, Value>) -> Result<Workspace> {
         fs::create_dir_all(at.join("functions"))?;
         let mut settings = Settings::defaults();
         settings.set("book.title", Value::String(name.to_owned()))?;
+        overlay(&mut settings, "", config)?;
         let text = serde_json::to_string_pretty(&settings.to_json())?;
         fs::write(at.join("settings.json"), text)?;
         let mut ledger = Ledger::open(&at.join("ledger.jsonl"))?;
@@ -81,8 +91,8 @@ impl Workspace {
             op: Op::Edit {
                 workspace: name.to_owned(),
                 target: Target::Settings,
-                action: "ws new".to_owned(),
-                payload: serde_json::json!({ "name": name }),
+                action: "create".to_owned(),
+                payload: serde_json::json!({ "name": name, "config": Value::Object(config.clone()) }),
             },
             result: serde_json::json!({ "ok": true }),
         })?;
@@ -279,6 +289,25 @@ impl Workspace {
             )
         })
     }
+}
+
+fn overlay(settings: &mut Settings, prefix: &str, config: &Map<String, Value>) -> Result<()> {
+    for (key, value) in config {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match value {
+            Value::Object(child) if settings.get(&path).is_some_and(Value::is_object) => {
+                overlay(settings, &path, child)?;
+            }
+            _ => {
+                settings.set(&path, value.clone())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn path(root: &Path, name: &str) -> PathBuf {

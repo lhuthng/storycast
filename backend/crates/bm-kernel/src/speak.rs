@@ -1,13 +1,12 @@
 //! `render.speak`: one driver call to the TTS engine, and the take it makes
 //! (spec §4, §6, §12, §22).
 
-use std::time::Duration;
-
 use anyhow::{bail, Result};
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::contracts::{shaped, Take, TakeSpec};
-use crate::engine::{secret, Engine};
+use crate::engine::{DriverError, Engine};
 use crate::failure::{Action, Failure, FailureKind};
 use crate::ids::Unit;
 use crate::ledger::Status;
@@ -77,159 +76,125 @@ fn failed(kind: FailureKind, code: &str, why: String) -> Failure {
     Failure::new(kind, code, why, StepId::RenderSpeak, 1)
 }
 
-fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) || !text.as_bytes().iter().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+fn driver_failure(error: DriverError) -> Failure {
+    match error {
+        DriverError::Transport(message) => failed(FailureKind::Transport, "driver", message),
+        DriverError::Refused { code, message } => {
+            let kind = match code.as_deref() {
+                Some("rate_limited") => FailureKind::Rate,
+                Some("auth") | Some("bad_request") | Some("bad_material") => FailureKind::Config,
+                Some("content") | Some("bad_audio") => FailureKind::Content,
+                _ => FailureKind::Transport,
+            };
+            let code = code.unwrap_or_else(|| "engine".to_owned());
+            failed(kind, &code, message)
+        }
     }
-    let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks(2) {
-        let hi = (pair[0] as char).to_digit(16)?;
-        let lo = (pair[1] as char).to_digit(16)?;
-        out.push((hi * 16 + lo) as u8);
-    }
-    Some(out)
 }
 
-/// Calls the engine's `/speak` endpoint with one mapped request.
-pub fn call(
-    ws: &Workspace,
-    engine: &Engine,
-    request: &Value,
-    fallback_format: &str,
-) -> Result<Synthesized, Failure> {
-    let endpoint = engine.endpoint.as_ref().ok_or_else(|| {
-        failed(
-            FailureKind::Config,
-            "no_endpoint",
-            "the engine has no endpoint".to_owned(),
-        )
-    })?;
-    let url = format!("{}/speak", endpoint.base.trim_end_matches('/'));
-    crate::provider::check_address(&url, engine.allow_private, StepId::RenderSpeak)?;
-    let token = secret(ws, endpoint.auth.as_ref());
-    if endpoint.auth.is_some() && token.is_none() {
-        let name = endpoint
-            .auth
-            .as_ref()
-            .map(|a| a.secret.as_str())
-            .unwrap_or("");
-        return Err(failed(
-            FailureKind::Config,
-            "no_secret",
-            format!("the engine wants the secret {name:?} and the workspace has none"),
-        ));
+fn wav_duration(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
     }
-    let client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| failed(FailureKind::Config, "client", format!("{e}")))?;
-    let mut post = client
-        .post(&url)
-        .header("content-type", "application/json")
-        .json(request);
-    if let Some(token) = token {
-        post = post.header("authorization", format!("Bearer {token}"));
+    let mut at = 12usize;
+    let mut channels = 0u16;
+    let mut rate = 0u32;
+    let mut bits = 0u16;
+    let mut data_len = None;
+    while at + 8 <= bytes.len() {
+        let id = &bytes[at..at + 4];
+        let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().ok()?) as usize;
+        let body = at + 8;
+        if id == b"fmt " {
+            if size < 16 || body + 16 > bytes.len() {
+                return None;
+            }
+            channels = u16::from_le_bytes([bytes[body + 2], bytes[body + 3]]);
+            rate = u32::from_le_bytes(bytes[body + 4..body + 8].try_into().ok()?);
+            bits = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
+        } else if id == b"data" {
+            data_len = Some(size.min(bytes.len().saturating_sub(body)));
+            if rate != 0 {
+                break;
+            }
+        }
+        at = body.checked_add(size)?.checked_add(size % 2)?;
     }
-    let response = post.send().map_err(|e| {
-        if e.is_timeout() {
-            failed(FailureKind::Timeout, "timeout", format!("{url}: {e}"))
-        } else {
-            failed(FailureKind::Transport, "connect", format!("{url}: {e}"))
-        }
-    })?;
-    let status = response.status().as_u16();
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.trim().parse::<u64>().ok());
-    let text = response.text().map_err(|e| {
-        let (kind, code) = if e.is_timeout() {
-            (FailureKind::Timeout, "timeout")
-        } else {
-            (FailureKind::Transport, "read")
-        };
-        failed(kind, code, format!("{url}: {e}"))
-    })?;
-    match status {
-        200 => {}
-        429 => {
-            let mut failure = failed(
-                FailureKind::Rate,
-                "rate_limited",
-                format!("the engine's rate limit: HTTP {status} from {url}"),
-            );
-            failure.retry_after = retry_after;
-            return Err(failure);
-        }
-        401 | 403 => {
-            return Err(failed(
-                FailureKind::Config,
-                "auth",
-                format!("the engine refused the key: HTTP {status} from {url}"),
-            ))
-        }
-        500..=599 => {
-            return Err(failed(
-                FailureKind::Transport,
-                "server_error",
-                format!("the engine failed: HTTP {status} from {url}"),
-            ))
-        }
-        _ => {
-            return Err(failed(
+    let data_len = data_len?;
+    let frame = (channels as u64).checked_mul((bits as u64) / 8)?;
+    if rate == 0 || frame == 0 {
+        return None;
+    }
+    let duration = data_len as f64 / (rate as f64 * frame as f64);
+    (duration.is_finite() && duration > 0.0).then_some(duration)
+}
+
+/// Calls the driver's `speak` op for one mapped request.
+pub fn call(engine: &Engine, request: &Value) -> Result<Synthesized, Failure> {
+    let voice = request
+        .get("voice")
+        .and_then(Value::as_str)
+        .filter(|voice| !voice.trim().is_empty())
+        .ok_or_else(|| {
+            failed(
                 FailureKind::Config,
                 "bad_request",
-                format!("the engine refused the call: HTTP {status} from {url}: {text}"),
-            ))
-        }
+                "the request has no voice".to_owned(),
+            )
+        })?;
+    let text = request.get("text").and_then(Value::as_str).ok_or_else(|| {
+        failed(
+            FailureKind::Config,
+            "bad_request",
+            "the request has no text".to_owned(),
+        )
+    })?;
+    let mut body = json!({
+        "voice": voice,
+        "text": text,
+        "controls": request.get("controls").cloned().unwrap_or_else(|| json!({})),
+    });
+    if let Some(seed) = request.get("seed") {
+        body["seed"] = seed.clone();
     }
-    let value: Value = serde_json::from_str(&text).map_err(|_| {
-        failed(
-            FailureKind::Content,
-            "no_answer",
-            "the engine's answer was not JSON".to_owned(),
-        )
-    })?;
-    let audio = value.get("audio").and_then(Value::as_str).ok_or_else(|| {
-        failed(
-            FailureKind::Content,
-            "no_audio",
-            "the answer has no audio".to_owned(),
-        )
-    })?;
-    let bytes = hex_decode(audio)
-        .filter(|bytes| !bytes.is_empty())
+    if let Some(state) = engine.voice_state(voice).map_err(driver_failure)? {
+        body["state"] = state;
+    }
+    let response = engine.speak(&body).map_err(driver_failure)?;
+    let audio = response
+        .get("audio")
+        .and_then(Value::as_str)
         .ok_or_else(|| {
             failed(
                 FailureKind::Content,
                 "bad_audio",
-                "the audio is not hex bytes".to_owned(),
+                "the engine's answer has no audio".to_owned(),
             )
         })?;
-    let duration = value
-        .get("duration")
-        .and_then(Value::as_f64)
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .ok_or_else(|| {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(audio)
+        .map_err(|e| {
             failed(
                 FailureKind::Content,
-                "bad_duration",
-                "the duration is above 0".to_owned(),
+                "bad_audio",
+                format!("the engine's audio is not base64: {e}"),
             )
         })?;
-    let format = match value.get("format").and_then(Value::as_str) {
-        Some(format) if !format.trim().is_empty() => format.to_owned(),
-        Some(_) => {
-            return Err(failed(
+    let format = response
+        .get("format")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(&engine.describe.format)
+        .to_owned();
+    let duration = match response.get("duration").and_then(Value::as_f64) {
+        Some(duration) if duration.is_finite() && duration > 0.0 => duration,
+        _ => wav_duration(&bytes).ok_or_else(|| {
+            failed(
                 FailureKind::Content,
-                "bad_format",
-                "the format is a name".to_owned(),
-            ))
-        }
-        None => fallback_format.to_owned(),
+                "bad_audio",
+                "the engine's answer is not audio with a positive duration".to_owned(),
+            )
+        })?,
     };
     Ok(Synthesized {
         bytes,
@@ -279,13 +244,13 @@ pub(super) fn step(
         "tokens": spec.tokens,
         "controls": spec.controls,
         "seed": crate::runner::seed(frame.key),
-        "format": engine.capabilities.format,
+        "format": engine.describe.format,
     });
     let request = match r.maps(frame, Hook::Request, defaults, said) {
         Ok(value) => value,
         Err(failure) => return r.stopped(frame, said, failure),
     };
-    let found = match call(r.ws, &engine, &request, &engine.capabilities.format) {
+    let found = match call(&engine, &request) {
         Ok(found) => found,
         Err(failure) if failure.kind == FailureKind::Content => {
             let feedback = format!("The engine did not return audio: {}", failure.why);

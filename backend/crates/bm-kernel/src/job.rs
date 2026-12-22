@@ -60,6 +60,7 @@ pub trait Source {
 pub struct AtHand {
     home: PathBuf,
     library: PathBuf,
+    origins: PathBuf,
     store: Store,
 }
 
@@ -67,9 +68,21 @@ impl AtHand {
     /// Keeps the workspace's folder, the library folder, and a store opened
     /// at the workspace's `store`.
     pub fn new(ws: &Workspace, library: &Path) -> AtHand {
+        let origins = ws
+            .root()
+            .ok()
+            .and_then(|home| home.parent().and_then(Path::parent))
+            .map(|root| root.join("origins"))
+            .unwrap_or_else(|| PathBuf::from("origins"));
+        AtHand::with_origins(ws, library, &origins)
+    }
+
+    /// Keeps the model origins folder too, for a root that sets it elsewhere.
+    pub fn with_origins(ws: &Workspace, library: &Path, origins: &Path) -> AtHand {
         AtHand {
             home: ws.dir().to_path_buf(),
             library: library.to_path_buf(),
+            origins: origins.to_path_buf(),
             store: Store::open(&ws.dir().join("store")),
         }
     }
@@ -83,7 +96,7 @@ impl Source for Cache {
 
 impl Source for AtHand {
     fn blob(&self, entry: &Entry) -> Result<Vec<u8>> {
-        match read_place(&entry.id, &self.library, &self.home)? {
+        match read_place(&entry.id, &self.library, &self.origins, &self.home)? {
             Some(path) if path.is_file() => {
                 fs::read(&path).with_context(|| format!("reading {}", path.display()))
             }
@@ -154,6 +167,7 @@ pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Resul
             );
         }
     }
+    origins::add(ws, chain, &mut entries)?;
     for folder in ["functions", "data"] {
         let mut files = Vec::new();
         files_under(&ws.dir().join(folder), &mut files)?;
@@ -636,6 +650,12 @@ fn place(id: &str, root: &Path, home: &Path) -> Result<Option<PathBuf>> {
         }
         return Ok(Some(root.join("library").join(rest)));
     }
+    if let Some(rest) = id.strip_prefix("origins/") {
+        if rest.starts_with('/') {
+            return Err(bad());
+        }
+        return Ok(Some(root.join("origins").join(rest)));
+    }
     if let Some(rest) = id.strip_prefix("workspace/") {
         if rest.starts_with('/') {
             return Err(bad());
@@ -646,8 +666,8 @@ fn place(id: &str, root: &Path, home: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Where a packet blob is read from on the inductor's disk: the library, the
-/// workspace, or its settings file.
-fn read_place(id: &str, library: &Path, home: &Path) -> Result<Option<PathBuf>> {
+/// workspace, its origins or its settings file.
+fn read_place(id: &str, library: &Path, origins: &Path, home: &Path) -> Result<Option<PathBuf>> {
     let bad = || anyhow::anyhow!("{id:?} is not a place a job's file may go");
     if id.starts_with('/')
         || Path::new(id)
@@ -664,6 +684,12 @@ fn read_place(id: &str, library: &Path, home: &Path) -> Result<Option<PathBuf>> 
             return Err(bad());
         }
         return Ok(Some(library.join(rest)));
+    }
+    if let Some(rest) = id.strip_prefix("origins/") {
+        if rest.starts_with('/') {
+            return Err(bad());
+        }
+        return Ok(Some(origins.join(rest)));
     }
     if let Some(rest) = id.strip_prefix("workspace/") {
         if rest.starts_with('/') {
@@ -761,6 +787,8 @@ fn files_under(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     }
     Ok(())
 }
+
+mod origins;
 
 #[cfg(test)]
 mod tests;

@@ -109,7 +109,7 @@ local function prompt(ctx)
       name = "how",
       order = 10,
       text = [[
-Attribute every event in this part to a speaker.
+Attribute every event in this part to a speaker. Name every event once in "speakers", including narration and thoughts, and list thought event ids in "thoughts" too.
 Answer with one JSON value: {"anonymous": [{"key": "a", "profile": "woman+young"}], "speakers": [{"event": "<event id>", "as": "E-3"}], "thoughts": ["<event id>"]} and nothing else.
 "as" is "Narrator", "System", an entity id from the listed entities, "anon:<key>" for an entry in anonymous, or "new:<name>" when the text names a speaker the bible lacks.
 Narration is Narrator; dialogue and thoughts are never Narrator; a figure called by a fixed label is an entity, never anonymous.

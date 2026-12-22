@@ -459,6 +459,11 @@ fn check_cast(
         .get("language.target")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let narrator = cast
+        .slots
+        .iter()
+        .find(|slot| slot.profile == "Narrator")
+        .map(|slot| slot.voice.as_str());
     for entry in &cast.entries {
         if !entities.insert(entry.entity) {
             return Err(format!("two entries for entity {}", entry.entity));
@@ -516,7 +521,8 @@ fn check_cast(
         }
         let required = crate::engine::profile_tags(&slot.profile);
         if !required.iter().all(|tag| voice.tags.contains(tag))
-            || voice.negative_tags.iter().any(|tag| required.contains(tag))
+            && Some(slot.voice.as_str()) != narrator
+            && !engine.fits(target, &slot.profile, &[]).is_empty()
         {
             return Err(format!(
                 "slot voice {:?} does not fit profile {:?}",
@@ -702,7 +708,7 @@ fn check_take(
     let Some(engine) = chain.engine() else {
         return Err("Take needs an engine".to_owned());
     };
-    if !engine.capabilities.format.is_empty() && take.format != engine.capabilities.format {
+    if !engine.describe.format.is_empty() && take.format != engine.describe.format {
         return Err(format!(
             "Take format {:?} is not the engine's format",
             take.format
@@ -721,7 +727,7 @@ fn check_take(
         Err(_) => return Err("Take.audio is not in the store".to_owned()),
     }
     let chars = spec.text.chars().count().max(1) as f64;
-    let rate = engine.capabilities.chars_per_second;
+    let rate = engine.describe.chars_per_second;
     let low = chars / rate.max.max(1.0) * 0.9;
     let high = chars / rate.min.max(1.0) * 1.1;
     if take.duration < low || take.duration > high {

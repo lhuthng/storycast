@@ -17,7 +17,7 @@ impl Settings {
                 "output_template": "{book}/{volume}/{ordinal} - {title}",
                 "announce_title": true
             },
-            "language": { "source": "auto", "target": "" },
+            "language": { "source": "auto", "target": "", "adapter": "" },
             "models": { "engine": "", "llm": "" },
             "context": { "window": "auto", "reserve_out": "auto", "reserve_reasoning": "auto" },
             "digest": { "part_chars": "auto", "progress_chapters": 10 },
@@ -28,7 +28,7 @@ impl Settings {
                 "anonymous": { "mode": "combo", "voices_per_profile": 2, "back_render": false }
             },
             "takes": { "salts": {}, "pinned": {} },
-            "sound": { "negative_tags": [], "variety_window": 3 },
+            "sound": { "packs": [], "negative_tags": [], "variety_window": 3 },
             "features": { "sound": true, "judge": false },
             "budget": {
                 "asks": [
@@ -52,7 +52,7 @@ impl Settings {
                     "before": { "bed": 1.5, "hit": 0.0, "music": 0.0 },
                     "max_beats_per_chapter": 1
                 },
-                "speed": 1.25,
+                "speed": 1.0,
                 "loudness": -16,
                 "peak_db": -1.5,
                 "fades": {

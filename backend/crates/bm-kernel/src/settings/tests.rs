@@ -54,7 +54,7 @@ fn the_defaults_hold_every_section_with_its_values() {
                 "before": { "bed": 1.5, "hit": 0.0, "music": 0.0 },
                 "max_beats_per_chapter": 1
             },
-            "speed": 1.25,
+            "speed": 1.0,
             "loudness": -16,
             "peak_db": -1.5,
             "fades": {

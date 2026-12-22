@@ -1,10 +1,11 @@
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::book::{Book, Node, NodeId, NodeKind};
 use crate::chain::Chain;
 use crate::contracts::{CrawlResult, SourceText};
-use crate::engine::Engine;
 use crate::ids::{ChapterId, Unit};
 use crate::ledger::{LogEvent, LogKind};
 use crate::lua::{Limits, Vm};
@@ -337,12 +338,9 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-type EngineFixture = (String, Vec<(String, Vec<String>, Vec<String>)>);
-
 /// A root with the core script package and a workspace named `mybook`.
 pub(crate) struct Rig {
     pub(crate) root: tempfile::TempDir,
-    engine: RefCell<Option<EngineFixture>>,
     provider: RefCell<Option<(String, String)>>,
     vocab: RefCell<Option<(String, String)>>,
     packs: RefCell<Vec<String>>,
@@ -378,7 +376,6 @@ impl Rig {
         Workspace::create(root.path(), "mybook").unwrap();
         Rig {
             root,
-            engine: RefCell::new(None),
             provider: RefCell::new(None),
             vocab: RefCell::new(None),
             packs: RefCell::new(Vec::new()),
@@ -397,9 +394,18 @@ impl Rig {
         copy(&shipped("core"), &core);
     }
 
-    /// Saves a pack's files under the rig's fixtures for the sound pool.
+    /// Ships a pack origin with `assets = "assets/"`, its files written
+    /// relative to the pack folder (`assets/sounds.lua`, `assets/files/<hash>`).
     pub(crate) fn pack(&self, name: &str, files: &[(&str, &str)]) {
-        let dir = self.root.path().join("fixtures").join("packs").join(name);
+        let dir = self.root.path().join("origins").join("packs").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.lua"),
+            format!(
+                "return {{ name = {name:?}, version = \"1.0.0\", assets = \"assets/\", functions = {{}} }}\n"
+            ),
+        )
+        .unwrap();
         for (path, source) in files {
             let at = dir.join(path);
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
@@ -408,8 +414,38 @@ impl Rig {
         self.packs.borrow_mut().push(name.to_owned());
     }
 
-    /// Supplies an adapter vocabulary for `language`.
+    /// Ships one prompt or map function in an adapter origin.
+    pub(crate) fn adapter_script(&self, adapter: &str, name: &str, source: &str) {
+        let dir = self
+            .root
+            .path()
+            .join("origins")
+            .join("adapters")
+            .join(adapter);
+        std::fs::create_dir_all(dir.join("functions")).unwrap();
+        std::fs::write(
+            dir.join("manifest.lua"),
+            format!("return {{ name = {adapter:?} }}\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("functions").join(format!("{name}.lua")), source).unwrap();
+    }
+
+    /// Ships an adapter origin for `language` with its vocabulary file.
     pub(crate) fn adapter_vocab(&self, language: &str, lua: &str) {
+        let dir = self
+            .root
+            .path()
+            .join("origins")
+            .join("adapters")
+            .join(language);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.lua"),
+            format!("return {{ name = {language:?}, functions = {{}} }}\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("vocab.lua"), lua).unwrap();
         *self.vocab.borrow_mut() = Some((language.to_owned(), lua.to_owned()));
     }
 
@@ -502,25 +538,172 @@ impl Rig {
     /// Supplies a provider named `test` whose `model.lua` is `lua` with
     /// `__BASE__` replaced by `base`, and names it in the settings.
     pub(crate) fn provider_at(&self, lua: &str, base: &str) {
+        let dir = self
+            .root
+            .path()
+            .join("origins")
+            .join("engines")
+            .join("test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.lua"), lua.replace("__BASE__", base)).unwrap();
         *self.provider.borrow_mut() = Some((lua.to_owned(), base.to_owned()));
         self.setting("models.llm", json!("test"));
     }
 
-    /// Supplies a TTS engine named `tts` at `base`, with one voice file of
-    /// `(id, tags, negative tags)` entries, and names it in the settings.
-    pub(crate) fn engine(&self, base: &str, voices: &[(&str, &[&str], &[&str])]) {
-        let owned = voices
+    /// Supplies a TTS engine named `tts` with a shell driver that answers the
+    /// protocol with `voices` (each an `(id, tags)` pair), and names it in the
+    /// settings. The driver records every request in `requests.jsonl`.
+    pub(crate) fn engine(&self, voices: &[(&str, &[&str])]) {
+        self.engine_accepts(voices, true, true);
+    }
+
+    /// Like `engine`, with the voice materials the driver accepts.
+    pub(crate) fn engine_accepts(&self, voices: &[(&str, &[&str])], clips: bool, prompt: bool) {
+        let dir = self.root.path().join("origins").join("engines").join("tts");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let voices_json: Vec<Value> = voices
             .iter()
-            .map(|(id, tags, negative)| {
-                (
-                    (*id).to_owned(),
-                    tags.iter().map(|tag| (*tag).to_owned()).collect(),
-                    negative.iter().map(|tag| (*tag).to_owned()).collect(),
-                )
+            .map(|(id, tags)| {
+                json!({
+                    "id": id,
+                    "languages": ["en"],
+                    "tags": tags,
+                })
             })
             .collect();
-        *self.engine.borrow_mut() = Some((base.to_owned(), owned));
+        let describe = json!({
+            "ok": true,
+            "languages": ["en"],
+            "tokens": ["laugh"],
+            "moods": {},
+            "seed": true,
+            "format": "wav",
+            "chars_per_second": { "min": 1, "max": 1000 },
+            "accepts": { "clips": clips, "prompt": prompt },
+        });
+        std::fs::write(dir.join("describe.json"), format!("{describe}\n")).unwrap();
+        let listed = json!({ "ok": true, "voices": voices_json });
+        std::fs::write(dir.join("voices.json"), format!("{listed}\n")).unwrap();
+        std::fs::write(
+            dir.join("prepare.json"),
+            "{\"ok\":true,\"state\":{\"id\":\"prepared\"},\"ready\":true}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("status.json"),
+            "{\"ok\":true,\"state\":{\"id\":\"prepared\"},\"ready\":true}\n",
+        )
+        .unwrap();
+        self.speak_audio(&fixture_wav(1.0));
+        let script = r#"#!/bin/sh
+DIR=$(dirname "$0")
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$DIR/requests.jsonl"
+  op=$(printf '%s' "$line" | sed -n 's/.*"op":"\([^"]*\)".*/\1/p')
+  case "$op" in
+    describe) cat "$DIR/describe.json" ;;
+    voices) cat "$DIR/voices.json" ;;
+    prepare) cat "$DIR/prepare.json" ;;
+    status) cat "$DIR/status.json" ;;
+    speak)
+      count=$(cat "$DIR/speak_count" 2>/dev/null || echo 0)
+      count=$((count + 1))
+      printf '%s' "$count" > "$DIR/speak_count"
+      f="$DIR/speak_$count.json"
+      if [ ! -f "$f" ]; then f="$DIR/speak_last.json"; fi
+      cat "$f"
+      ;;
+    *) printf '{"ok":false,"error":"unknown op"}\n' ;;
+  esac
+done
+"#;
+        std::fs::write(dir.join("driver.sh"), script).unwrap();
+        std::fs::write(
+            dir.join("model.lua"),
+            "return {\n  name = \"tts\",\n  runtime = { command = { \"/bin/sh\", \"driver.sh\" } },\n}\n",
+        )
+        .unwrap();
         self.setting("models.engine", json!("tts"));
+    }
+
+    fn engine_dir(&self) -> std::path::PathBuf {
+        self.root.path().join("origins").join("engines").join("tts")
+    }
+
+    /// Ships one function in the `tts` engine origin.
+    pub(crate) fn engine_function(&self, name: &str, source: &str) {
+        let dir = self.engine_dir().join("functions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.lua")), source).unwrap();
+    }
+
+    fn speech_reply(audio: &[u8]) -> String {
+        json!({
+            "ok": true,
+            "audio": base64::engine::general_purpose::STANDARD.encode(audio),
+            "format": "wav",
+        })
+        .to_string()
+            + "\n"
+    }
+
+    /// Makes every `speak` answer this audio.
+    pub(crate) fn speak_audio(&self, audio: &[u8]) {
+        std::fs::write(
+            self.engine_dir().join("speak_last.json"),
+            Rig::speech_reply(audio),
+        )
+        .unwrap();
+    }
+
+    /// Makes the next `speak` answers these audios, then the last one again.
+    pub(crate) fn speak_takes(&self, audios: &[&[u8]]) {
+        let dir = self.engine_dir();
+        for name in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = name.file_name().to_string_lossy().to_string();
+            if name.starts_with("speak_") && name != "speak_last.json" {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+        }
+        let _ = std::fs::remove_file(dir.join("speak_count"));
+        for (at, audio) in audios.iter().enumerate() {
+            std::fs::write(
+                dir.join(format!("speak_{}.json", at + 1)),
+                Rig::speech_reply(audio),
+            )
+            .unwrap();
+        }
+        if let Some(last) = audios.last() {
+            self.speak_audio(last);
+        }
+    }
+
+    /// Every request the engine driver answered, in order.
+    pub(crate) fn engine_requests(&self) -> Vec<Value> {
+        let path = self.engine_dir().join("requests.jsonl");
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    /// How many `speak` requests the engine driver answered.
+    pub(crate) fn engine_speaks(&self) -> usize {
+        self.engine_requests()
+            .iter()
+            .filter(|request| request["op"] == "speak")
+            .count()
+    }
+
+    /// Ships a voice pack origin; returns its folder so a test can add clips.
+    pub(crate) fn voice_pack(&self, name: &str, source: &str) -> std::path::PathBuf {
+        let dir = self.root.path().join("origins").join("voices").join(name);
+        std::fs::create_dir_all(dir.join("clips")).unwrap();
+        std::fs::write(dir.join("manifest.lua"), source).unwrap();
+        dir
     }
 
     /// Ships a crawler named `tiny` whose files are written under the package,
@@ -577,55 +760,11 @@ impl Rig {
         (ws, chain)
     }
 
-    /// Passes the rig's engine, provider, vocabulary and sound fixtures
-    /// straight into the chain, with no loader on disk.
+    /// Passes the rig's provider, vocabulary and sound fixtures into the
+    /// chain, over the origins it loaded from disk.
     fn inject(&self, chain: &mut Chain) {
         if let Some((lua, base)) = self.provider.borrow().as_ref() {
             chain.set_provider(load_provider(lua, base).unwrap());
-        }
-        if let Some((base, voices)) = self.engine.borrow().as_ref() {
-            let dir = self.root.path().join("fixtures").join("engine");
-            let vm = Vm::new(Limits::default()).unwrap();
-            crate::host::globals(&vm).unwrap();
-            std::fs::create_dir_all(dir.join("voices")).unwrap();
-            let list = |tags: &[String]| {
-                tags.iter()
-                    .map(|tag| format!("{tag:?}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let mut entries = String::new();
-            for (id, tags, negative) in voices {
-                entries.push_str(&format!(
-                    "  {{ id = {id:?}, languages = {{ \"en\" }}, tags = {{ {} }}, negative_tags = {{ {} }}, clips = {{ {{ hash = {:?} }} }} }},\n",
-                    list(tags),
-                    list(negative),
-                    "a".repeat(64)
-                ));
-            }
-            std::fs::write(
-                dir.join("voices").join("all.lua"),
-                format!("return {{\n{entries}}}\n"),
-            )
-            .unwrap();
-            let source = format!(
-                r#"return {{
-  name = "tts",
-  runtime = {{ kind = "http", wire = "storycast-tts" }},
-  endpoint = {{ base = {base:?} }},
-  capabilities = {{ languages = {{ "en" }}, tokens = {{ "laugh" }},
-    moods = {{ mode = "none" }}, seed = true, format = "wav",
-    chars_per_second = {{ min = 1, max = 1000 }} }},
-  voices = {{ "voices/all.lua" }},
-  allow_private = true,
-}}
-"#
-            );
-            let chunk = vm.load("model.lua", &source).unwrap();
-            let value = vm.call(&chunk, vec![]).unwrap().unwrap();
-            let json = vm.from_lua(&value).unwrap();
-            let engine = Engine::load(json, &dir, &vm).unwrap();
-            chain.set_engine(engine);
         }
         if let Some((language, source)) = self.vocab.borrow().as_ref() {
             let vm = Vm::new(Limits::default()).unwrap();
@@ -657,13 +796,13 @@ impl Rig {
                 .field(data_hash.as_bytes())
                 .field(code.as_bytes())
                 .finish();
-            chain.set_vocab(data, profiles, normalize.map(|f| (vm, f)), key);
+            chain.set_vocab(data, profiles, normalize.map(|f| (Rc::new(vm), f)), key);
         }
         let packs = self.packs.borrow().clone();
         if !packs.is_empty() {
             let mut pools = crate::sounds::SoundPools::default();
             for name in packs {
-                let dir = self.root.path().join("fixtures").join("packs").join(name);
+                let dir = self.root.path().join("origins").join("packs").join(name);
                 let root = dir.join("assets");
                 let path = root.join("sounds.lua");
                 if !root.is_dir() {
@@ -720,6 +859,28 @@ impl Rig {
         let (ws, _) = self.open();
         ws.ledger().events().to_vec()
     }
+}
+
+/// A silent WAV of `seconds`, as the engine fixture speaks it.
+pub(crate) fn fixture_wav(seconds: f64) -> Vec<u8> {
+    let rate = 1000u32;
+    let samples = (seconds * rate as f64).round() as usize;
+    let data_len = samples * 2;
+    let mut out = Vec::with_capacity(44 + data_len);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_len as u32).to_le_bytes());
+    out.resize(44 + data_len, 0);
+    out
 }
 
 /// A chain with the repository's core package and an empty workspace.

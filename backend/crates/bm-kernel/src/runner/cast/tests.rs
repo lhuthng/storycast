@@ -14,13 +14,13 @@ use crate::steps::StepId;
 use crate::testkit::{unit, Rig};
 use crate::workspace::Workspace;
 
-const VOICES: &[(&str, &[&str], &[&str])] = &[
-    ("narrator", &["narrator"], &[]),
-    ("young-a", &["woman", "young"], &[]),
-    ("young-b", &["woman", "young"], &[]),
-    ("young-c", &["woman", "young"], &[]),
-    ("adult-a", &["man", "adult"], &[]),
-    ("adult-b", &["man", "adult"], &[]),
+const VOICES: &[(&str, &[&str])] = &[
+    ("narrator", &["narrator"]),
+    ("young-a", &["woman", "young"]),
+    ("young-b", &["woman", "young"]),
+    ("young-c", &["woman", "young"]),
+    ("adult-a", &["man", "adult"]),
+    ("adult-b", &["man", "adult"]),
 ];
 
 const VOCAB: &str = r#"return {
@@ -29,7 +29,7 @@ const VOCAB: &str = r#"return {
 }"#;
 
 fn setup(rig: &Rig) {
-    rig.engine("http://127.0.0.1:9/tts", VOICES);
+    rig.engine(VOICES);
     rig.adapter_vocab("en", VOCAB);
     rig.setting("language.target", json!("en"));
 }
@@ -168,6 +168,58 @@ fn render_cast_runs_when_scripts_exist_and_keeps_a_pinned_entry() {
         .collect();
     assert_eq!(profile.len(), 2);
     assert_ne!(profile[0].voice, profile[1].voice);
+}
+
+#[test]
+fn voices_per_profile_is_a_ceiling_and_no_fitting_voice_falls_back_to_narrator() {
+    let rig = Rig::new();
+    setup(&rig);
+    rig.setting("casting.anonymous.voices_per_profile", json!(9));
+    rig.adapter_vocab(
+        "en",
+        "return { anonymous = { \"woman+young\", \"robot\" }, normalize = function(t) return t end }",
+    );
+    let chapter = rig.chapter("https://e.com/1", "One", "Hi.");
+    seed_bible(&rig, chapter, &[]);
+    let mut script = script(
+        chapter,
+        &[Speaker::Narrator, Speaker::Anonymous { chapter, n: 1 }],
+    );
+    script.anonymous.push(Anonymous {
+        n: 2,
+        profile: "robot".to_owned(),
+    });
+    seed_script(&rig, chapter, &script);
+
+    let (mut ws, pool) = rig.open();
+    assert_eq!(
+        Runner::new(&mut ws, &pool)
+            .unwrap()
+            .run(StepId::RenderCast, &Unit::Book)
+            .unwrap(),
+        Outcome::Next
+    );
+    let cast = read_cast(&ws);
+    let young: Vec<&Slot> = cast
+        .slots
+        .iter()
+        .filter(|slot| slot.profile == "woman+young")
+        .collect();
+    assert_eq!(young.len(), 3);
+    let narrator = cast
+        .slots
+        .iter()
+        .find(|slot| slot.profile == "Narrator")
+        .unwrap()
+        .voice
+        .clone();
+    let robot: Vec<&Slot> = cast
+        .slots
+        .iter()
+        .filter(|slot| slot.profile == "robot")
+        .collect();
+    assert_eq!(robot.len(), 1);
+    assert_eq!(robot[0].voice, narrator);
 }
 
 #[test]
@@ -414,6 +466,7 @@ fn render_cast_gives_each_speaker_a_voice_and_keeps_existing_ones() {
     assert_ne!(profile[0].voice, profile[1].voice);
     drop(ws);
 
+    rig.adapter_vocab("en-US", VOCAB);
     rig.setting("language.target", json!("en-US"));
     let (mut ws, pool) = rig.open();
     assert_eq!(
@@ -468,11 +521,11 @@ fn anonymous_narrator_mode_picks_one_slot_apart_from_the_narrator() {
 #[test]
 fn a_cast_invariant_refuses_an_unknown_or_wrong_language_voice() {
     let rig = Rig::new();
-    let voices: &[(&str, &[&str], &[&str])] = &[
-        ("narrator", &["narrator"], &[]),
-        ("young-a", &["woman", "young"], &[]),
+    let voices: &[(&str, &[&str])] = &[
+        ("narrator", &["narrator"]),
+        ("young-a", &["woman", "young"]),
     ];
-    rig.engine("http://127.0.0.1:9/tts", voices);
+    rig.engine(voices);
     rig.adapter_vocab(
         "en",
         "return { anonymous = { \"woman+young\" }, normalize = function(t) return t end }",

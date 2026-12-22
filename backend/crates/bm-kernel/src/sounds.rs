@@ -250,8 +250,7 @@ pub fn cue_kind_name(kind: CueKind) -> &'static str {
 }
 
 /// Reads one pool entry from `assets/sounds.lua`.
-#[cfg(test)]
-pub fn parse_entry(index: usize, value: &Value) -> Result<SoundEntry, String> {
+pub(crate) fn parse_entry(index: usize, value: &Value) -> Result<SoundEntry, String> {
     let at = |why: String| format!("entry {index}: {why}");
     let object = value
         .as_object()
@@ -321,7 +320,6 @@ pub fn parse_entry(index: usize, value: &Value) -> Result<SoundEntry, String> {
     })
 }
 
-#[cfg(test)]
 fn tag_list(value: Option<&Value>, field: &str) -> Result<Vec<String>, String> {
     match value {
         None => Ok(Vec::new()),
@@ -339,7 +337,6 @@ fn tag_list(value: Option<&Value>, field: &str) -> Result<Vec<String>, String> {
     }
 }
 
-#[cfg(test)]
 fn number_or_none(value: Option<&Value>, field: &str) -> Result<Option<f64>, String> {
     match value {
         None | Some(Value::Null) => Ok(None),

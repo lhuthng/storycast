@@ -6,7 +6,7 @@ local DEFAULTS = {
   line_gap_s = 0.3,
   before = { bed = 1.5, hit = 0.0, music = 0.0 },
   max_beats = 1,
-  speed = 1.25,
+  speed = 1.0,
   loudness = -16.0,
   peak_db = -1.5,
   fades = {

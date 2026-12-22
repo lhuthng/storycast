@@ -16,67 +16,125 @@ one language.
 
 Prerequisites: Rust, ffmpeg, sox. Python 3 is used only by maintainer scripts under `tools/`; the app itself is pure Rust.
 
+`bm` is the single entry point. Build it and make a workspace from a JSON
+config file:
+
 ```bash
 git clone lhuthng/storycast.git && cd storycast
-make build && make tui
+make bm
+cat > mybook.json <<'JSON'
+{
+  "book": { "title": "My Book" },
+  "language": { "source": "vi", "target": "vi-VN" }
+}
+JSON
+./backend/target/debug/bm --root . create mybook --config mybook.json
 ```
 
-Press **`L`** in the dashboard and paste an LLM provider key. Then:
+The config file is a JSON object merged over the default workspace settings.
+The first ledger event is the `create` itself. Settings hold names and choices
+only.
+
+Point the workspace at its models. Engines and packs live outside the
+repository, under `origins/` (or `--origins <dir>`; the default is
+`<root>/origins`). An engine is a tiny manifest plus a driver:
+
+```lua
+-- origins/engines/my-engine/model.lua
+return {
+  name = "my-engine",
+  runtime = { command = { "python3", "runtime/driver.py" }, secrets = { "ENGINE_KEY" } },
+}
+```
+
+The driver speaks one JSON-lines protocol on stdin/stdout (`describe`,
+`voices`, `prepare`, `status`, `speak`). Voice packs are model-neutral and go
+under `origins/voices/<name>/`; sound packs go under `origins/packs/<name>/`.
+Adapters go under `origins/adapters/<name>/`. There are no hardcoded TTS
+backends in the repository.
+
+Local origins, adapters and extra script packages stay out of git. Published
+bundles live on R2: `tools/setup-origins.py` builds the local `origins/` tree
+from local engine trees and archives, and `tools/publish-origins.sh` uploads
+them.
 
 ```bash
-./backend/target/debug/bm-inductor --root . workspace new mybook --profile xianxia-vi
-make serve   # control API + scheduler on :8901; the TUI from `make tui` drives it
+./backend/target/debug/bm --root . settings set mybook models.engine '"my-engine"'
+./backend/target/debug/bm --root . settings set mybook models.llm '"openrouter"'
 ```
 
-Useful commands (all take `--root .` from the checkout):
+Run the pipeline, or look first:
+
+```bash
+./backend/target/debug/bm --root . run mybook --plan
+./backend/target/debug/bm --root . run mybook --until merge.mix
+```
+
+Useful `bm` commands (all take `--root .` from the checkout):
 
 | Command | What it does |
 | --- | --- |
-| `bm-inductor check <url>` | Probe whether a site will serve chapters at all |
-| `bm-inductor crawl` | Fetch chapters into `data/chapters/` |
-| `bm-inductor digest <N> --write` | Digest one chapter through the analyzer, write `data/script/NN.json` |
-| `bm-inductor asset resolve` | Fold pack dependencies into the live `assets/` tree |
-| `bm-inductor retag --dry-run` | Preview rewriting interjections into engine tags |
+| `bm create <name> --config <file>` / `bm ws ls` | Make a workspace from a JSON config file, or list workspaces |
+| `bm status <name>` | Show a workspace |
+| `bm settings get\|set <name> <path> [value]` | Read or change a setting |
+| `bm run <name> [--until STEP] [--first N] [--last N]` | Run the pipeline |
+| `bm run <name> --plan` | Show what would run |
+| `bm show <name> <chapter> <contract>` | Show an artifact of a chapter |
+| `bm fn ls <name>` / `bm fn chain <name> <point>` | Show the scripts a workspace can reach |
+| `bm worker --at <host:port> --secret-file <file>` | Join an inductor; add `--runtime` for model or driver work |
 | `make test` | `cargo test --workspace` + `clippy --all-targets -- -D warnings` |
 
 ## How a chapter flows
 
-`crawl` → `digest` → `render` → `merge`, tracked as ledger tasks per chapter:
+Four stages move one chapter through a ledger and content store per workspace:
 
-1. **Crawl** — site-specific scripts under `crawlers/known/` fetch chapter text.
-2. **Digest** — the analyzer (LLM) attributes speakers, stages scenes, places
-   sound cues, and merges character state into `data/bible.json`. Output is the
-   script: `workspaces/<book>/data/script/NN.json`.
-3. **Render** — TTS sidecars speak each segment; voices come from installed
-   voice packs, matched to characters by tags.
-4. **Merge** — segments plus beds, hits and music are mixed into the final MP3.
+```mermaid
+flowchart LR
+    site["Book site or text"] --> crawl["crawl"]
+    crawl --> source["SourceText"]
+    source --> digest["digest"]
+    digest --> script["Script, Bible and Cast"]
+    script --> render["render: cast, lines, speak, sound"]
+    origins["origins: engines, voices, packs, adapters"] -.-> render
+    render --> takes["Takes and sound takes"]
+    takes --> merge["merge.mix"]
+    merge --> audio["ChapterAudio (MP3) and CueSheet"]
+```
 
-Sound is three pools: **effects** (beds under scenes), **injects** (one-shots on
-beats), **music** (mood tracks). Missing a cue because a pack lacks the sound is
-a redigest, not an edit — see `docs/tools/`.
+1. **Crawl** — a crawler script package discovers, fetches and cleans chapters.
+2. **Digest** — model steps prepare, attribute, stage, place sounds, and build
+   the chapter script and bible.
+3. **Render** — `render.cast`, `render.lines` and `render.speak` turn the script
+   into takes through the engine driver; `render.sound` prepares sound takes.
+4. **Merge** — takes, beds, hits and music are mixed into the chapter MP3 and
+   cue sheet.
 
-## Packs and releases
+Scripts live in `library/scripts/` as packages. `core` and `storya` are
+tracked; other packages stay local and are published to R2. Each workspace
+also has its own `functions/`. Engine and adapter origins attach their
+`functions/` before workspace scripts.
 
-Art ships as versioned bundles from an R2 bucket, never in git:
+## Retired pipeline
 
-- Sound packs compose: `assets/_extends/<dep>/` authors one dependency,
-  `asset resolve` folds them into the live `assets/` tree.
-- `tools/profile.sh pack <name> --version <V>` cuts a release into
-  `profiles/pack/`; `tools/preset-publish.sh sounds <name> <V> <bundle>`
-  uploads it and moves `latest.json`.
+The old pipeline crates (`bm-core`, `bm-proto`, `bm-inductor`, `bm-agent`), the
+`bm-tts` sidecar and its vendored runtimes, the `preset-manager` admin UI, the
+old pack/sound/release tools and their parity scripts, and the old config files
+(`aws.default.json`, `aws-policy.json`, `llm.default.json`,
+`voices.default.json`, `profiles/presets.json`) are removed.
+
+The old dashboard, scheduler, cloud and provisioning commands were not ported.
+`docs/cloud.md` and the older pack and adapter notes describe removed paths
+and stay only as reference.
 
 ## Layout
 
 | Path | What lives there |
 | --- | --- |
-| `backend/crates/` | `bm-core` (pipeline), `bm-inductor` (scheduler/TUI), `bm-tts`, `bm-proto` |
-| `tools/` | Sound and release scripts, each with a guide in `docs/tools/` |
-| `assets/_extends/` | Authored sound packs (`common`, `weapons`, `magic`, `craft`, …) |
-| `profiles/` | Cut releases + `presets.json` (pack × adapter × engine triples) |
-| `workspaces/` | One directory per book: settings, scripts, audio, ledger |
-| `voices/` | Clone takes + `presets/` voice packs |
-| `adapters/` | Per-language prompts and crawlers |
-| `docs/` | This architecture file's sibling: `ARCHITECTURE.md` + tool guides |
+| `backend/crates/bm-kernel` | `bm`: contracts, scripts, engine driver client, pipeline |
+| `library/scripts/` | Core script packages (`core`, `storya`); other packages stay local and are published to R2 |
+| `origins/` | Local origins (not tracked, published to R2): engines, voice packs, sound packs, adapters, providers |
+| `tools/` | Setup and publish helpers for origins, plus workspace configs |
+| `workspaces/` | One directory per book: settings, ledger, store, audio |
+| `docs/` | `ARCHITECTURE.md` and notes on old paths |
 
-`docs/ARCHITECTURE.md` is the map of how the pieces fit. Everything else that
-used to be in `docs/` was either stale or moved next to the tool it describes.
+`docs/ARCHITECTURE.md` is the map of how the pieces fit.

@@ -405,7 +405,8 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
             .and_then(|value| value.get("language"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        if target.is_empty() || target == language {
+        if target.is_empty() || crate::engine::base_tag(target) == crate::engine::base_tag(language)
+        {
             return Ok(Laying::Skipped(
                 "the source and the target language are the same",
             ));
