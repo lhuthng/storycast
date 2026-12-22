@@ -344,6 +344,37 @@ fn mentions_match_whole_words_after_the_adapters_normalization() {
 }
 
 #[test]
+fn progress_refs_resolve_new_keys_from_the_same_change() {
+    let rig = Rig::new();
+    let one = rig.chapter("https://e.com/1", "One", "Dịch Phong.");
+    let (ws, pool) = rig.open();
+    let draft = serde_json::json!({
+        "entities": [{
+            "ref": "new:dich_phong", "kind": "character",
+            "names": [{ "text": "Dịch Phong", "kind": "real" }]
+        }, {
+            "ref": "new:binh_giang", "kind": "place",
+            "names": [{ "text": "Bình Giang thành", "kind": "real" }]
+        }],
+        "progress": {
+            "summary": "Dịch Phong ở Bình Giang thành.",
+            "present": ["new:dich_phong"],
+            "place": "new:binh_giang"
+        }
+    });
+    let change = settle(&ws, &pool, one, &draft).unwrap();
+    let progress = change.progress.unwrap();
+    assert_eq!(progress.present, [EntityId(1)]);
+    assert_eq!(progress.place, Some(EntityId(2)));
+    let bad = serde_json::json!({
+        "entities": [],
+        "progress": { "summary": "x", "present": ["new:missing"], "place": null }
+    });
+    let err = settle(&ws, &pool, one, &bad).unwrap_err();
+    assert!(err.contains("unknown ref"), "{err}");
+}
+
+#[test]
 fn bible_show_prints_the_current_bible_and_one_chapter() {
     let rig = Rig::new();
     let one = rig.chapter("https://e.com/1", "One", "Mai Lan.");

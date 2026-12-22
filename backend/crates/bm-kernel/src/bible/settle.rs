@@ -25,9 +25,9 @@ struct RawChange {
 struct RawProgress {
     summary: String,
     #[serde(default)]
-    present: Vec<EntityId>,
+    present: Vec<String>,
     #[serde(default)]
-    place: Option<EntityId>,
+    place: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -251,15 +251,41 @@ pub fn settle(
             return Err("confirmed: A name you confirmed stays.".to_owned());
         }
     }
+    let resolve_ref = |text: &str| -> std::result::Result<EntityId, String> {
+        if let Some(key) = text.strip_prefix("new:") {
+            return refs
+                .get(key)
+                .copied()
+                .ok_or_else(|| format!("progress names an unknown ref {text:?}"));
+        }
+        let id = text
+            .parse::<EntityId>()
+            .map_err(|_| format!("a progress ref is \"E-n\" or \"new:<key>\", not {text:?}"))?;
+        if current.entities.iter().any(|entity| entity.id == id) {
+            Ok(id)
+        } else {
+            Err(format!("unknown entity id {id}"))
+        }
+    };
+    let progress = raw
+        .progress
+        .map(|progress| -> std::result::Result<ProgressChange, String> {
+            Ok(ProgressChange {
+                summary: progress.summary,
+                present: progress
+                    .present
+                    .iter()
+                    .map(|text| resolve_ref(text))
+                    .collect::<std::result::Result<_, _>>()?,
+                place: progress.place.as_deref().map(resolve_ref).transpose()?,
+            })
+        })
+        .transpose()?;
     let mut change = BibleChange {
         chapter,
         entities,
         glossary,
-        progress: raw.progress.map(|progress| ProgressChange {
-            summary: progress.summary,
-            present: progress.present,
-            place: progress.place,
-        }),
+        progress,
         mentions: Vec::new(),
     };
     let mut pending = live_changes(ws, &book).map_err(|e| format!("{e:#}"))?;
