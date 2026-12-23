@@ -36,6 +36,8 @@ pub struct Worker {
     heartbeat: Duration,
     /// The cache cap in bytes when a job's settings name none; `None` is no cap.
     cache_cap: Option<u64>,
+    /// The SHA-256 hex fingerprint of the inductor's TLS certificate.
+    tls_pin: String,
 }
 
 enum Flow {
@@ -55,7 +57,14 @@ impl Worker {
             runtimes,
             heartbeat: Duration::from_secs(10),
             cache_cap: None,
+            tls_pin: String::new(),
         }
+    }
+
+    /// Pins the inductor's TLS certificate by its 64-hex SHA-256 fingerprint.
+    pub fn pin(mut self, pin: &str) -> Worker {
+        self.tls_pin = pin.trim().to_owned();
+        self
     }
 
     /// Says it is alive every `every`, unless the inductor asks for less often.
@@ -72,17 +81,16 @@ impl Worker {
 
     /// Joins and serves until the connection ends. What happens is written to `log`.
     pub fn serve(&self, log: &mut impl Write) -> Result<Ended> {
-        let stream = match TcpStream::connect(&self.at) {
+        let tcp = match TcpStream::connect(&self.at) {
             Ok(stream) => stream,
             Err(e) => return Ok(Ended::Lost(e.to_string())),
         };
-        if let Err(e) = stream.set_nodelay(true) {
+        if let Err(e) = tcp.set_nodelay(true) {
             return Ok(Ended::Lost(e.to_string()));
         }
-        let mut reader = stream;
-        let mut writer = match reader.try_clone() {
-            Ok(writer) => writer,
-            Err(e) => return Ok(Ended::Lost(e.to_string())),
+        let mut stream = match crate::tls::connect(tcp, &self.tls_pin) {
+            Ok(stream) => stream,
+            Err(e) => return Ok(Ended::Lost(format!("{e:#}"))),
         };
         let hello = Message::Hello {
             name: self.name.clone(),
@@ -90,11 +98,11 @@ impl Worker {
             interface: INTERFACE,
             runtimes: self.runtimes.clone(),
         };
-        if let Err(e) = protocol::send(&mut writer, &hello) {
+        if let Err(e) = protocol::send(&mut stream, &hello) {
             return Ok(Ended::Lost(e.to_string()));
         }
         let mut heartbeat = self.heartbeat;
-        match protocol::receive(&mut reader) {
+        match protocol::receive(&mut stream) {
             Ok(Message::Welcome { heartbeat_ms, .. }) => {
                 heartbeat = heartbeat.min(Duration::from_millis(heartbeat_ms));
             }
@@ -105,7 +113,7 @@ impl Worker {
         writeln!(log, "joined as {} at {}", self.name, self.at)?;
         log.flush()?;
         loop {
-            let frame = match wire::read_frame(&mut reader) {
+            let frame = match wire::read_frame(&mut stream) {
                 Ok(frame) => frame,
                 Err(e) => return Ok(Ended::Lost(e.to_string())),
             };
@@ -128,7 +136,7 @@ impl Worker {
                     events,
                 } => {
                     let flow = (|| -> Result<Flow> {
-                        let entries = match wire::read_frame(&mut reader)? {
+                        let entries = match wire::read_frame(&mut stream)? {
                             Frame::Need(entries) => entries,
                             frame => {
                                 return Ok(Flow::End(Ended::Lost(format!(
@@ -145,21 +153,25 @@ impl Worker {
                             entries,
                         };
                         let mut wanted = Vec::new();
+                        let mut wanted_hashes = std::collections::BTreeSet::new();
                         for entry in &packet.entries {
-                            if !self.cache.holds(entry.kind, &entry.hash)? {
+                            if !self.cache.holds(entry.kind, &entry.hash)?
+                                && wanted_hashes.insert(entry.hash)
+                            {
                                 wanted.push(entry.id.clone());
                             }
                         }
                         let mut synced = 0u64;
                         if wanted.is_empty() {
-                            protocol::send(&mut writer, &Message::Accepted)?;
+                            protocol::send(&mut stream, &Message::Accepted)?;
                         } else {
-                            wire::write_want(&mut writer, &wanted)?;
+                            wire::write_want(&mut stream, &wanted)?;
+                            stream.flush()?;
                             loop {
-                                match wire::read_frame(&mut reader)? {
+                                match wire::read_frame(&mut stream)? {
                                     Frame::End => break,
                                     Frame::Blob(entry) => {
-                                        let mut bytes = wire::blob_bytes(&mut reader, &entry);
+                                        let mut bytes = wire::blob_bytes(&mut stream, &entry);
                                         self.cache.take(
                                             entry.kind,
                                             &entry.hash,
@@ -193,7 +205,7 @@ impl Worker {
                                 let now = Instant::now();
                                 if now >= next {
                                     if let Err(e) = protocol::send(
-                                        &mut writer,
+                                        &mut stream,
                                         &Message::Beat { job: Some(job) },
                                     ) {
                                         beat_error = Some(e);
@@ -214,7 +226,7 @@ impl Worker {
                             Ok(Err(why)) => {
                                 let why = format!("{why:#}");
                                 protocol::send(
-                                    &mut writer,
+                                    &mut stream,
                                     &Message::Error {
                                         job,
                                         why: why.clone(),
@@ -227,7 +239,7 @@ impl Worker {
                             Err(_) => {
                                 let why = "the job panicked".to_owned();
                                 protocol::send(
-                                    &mut writer,
+                                    &mut stream,
                                     &Message::Error {
                                         job,
                                         why: why.clone(),
@@ -243,7 +255,7 @@ impl Worker {
                         let blobs: Vec<Entry> =
                             carried.iter().map(|(entry, _)| entry.clone()).collect();
                         protocol::send(
-                            &mut writer,
+                            &mut stream,
                             &Message::Done {
                                 job,
                                 done: done.clone(),
@@ -251,10 +263,11 @@ impl Worker {
                             },
                         )?;
                         for (entry, bytes) in &carried {
-                            wire::write_blob(&mut writer, entry)?;
-                            writer.write_all(bytes)?;
+                            wire::write_blob(&mut stream, entry)?;
+                            stream.write_all(bytes)?;
                         }
-                        wire::write_end(&mut writer)?;
+                        wire::write_end(&mut stream)?;
+                        stream.flush()?;
                         writeln!(
                             log,
                             "job {job} {} on {}: {}",

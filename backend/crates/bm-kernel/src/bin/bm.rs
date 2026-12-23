@@ -121,6 +121,9 @@ enum Command {
         /// A file that holds the join secret.
         #[arg(long)]
         secret_file: Option<PathBuf>,
+        /// The inductor's TLS certificate SHA-256 fingerprint (defaults to `<root>/inductor.json`).
+        #[arg(long)]
+        pin: Option<String>,
         /// Where this worker keeps blobs; by default `<root>/cache`.
         #[arg(long)]
         cache: Option<PathBuf>,
@@ -638,6 +641,7 @@ fn main() -> Result<()> {
                 name,
                 secret,
                 secret_file,
+                pin,
                 cache,
                 runtime,
                 once,
@@ -653,10 +657,23 @@ fn main() -> Result<()> {
                         None => bail!("a worker needs --secret or --secret-file"),
                     },
                 };
+                let pin = match pin {
+                    Some(pin) => pin,
+                    None => {
+                        let path = root.join("inductor.json");
+                        let text = std::fs::read_to_string(&path)
+                            .with_context(|| format!("a worker needs --pin (or {} with tls_pin)", path.display()))?;
+                        let info: Value = serde_json::from_str(&text)?;
+                        info.get("tls_pin")
+                            .and_then(Value::as_str)
+                            .context("inductor.json names a tls_pin")?
+                            .to_owned()
+                    }
+                };
                 let cache_dir = cache.unwrap_or_else(|| root.join("cache"));
                 std::fs::create_dir_all(&cache_dir)?;
                 let cache = Cache::open(&cache_dir, u64::MAX);
-                let worker = Worker::new(&at, &name, &secret, cache, runtime);
+                let worker = Worker::new(&at, &name, &secret, cache, runtime).pin(&pin);
                 loop {
                     match worker.serve(&mut std::io::stdout().lock())? {
                         Ended::Refused(why) => {

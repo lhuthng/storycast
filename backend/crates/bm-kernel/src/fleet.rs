@@ -95,8 +95,25 @@ enum Incoming {
     Stop {
         id: usize,
         workspace: String,
+        secret: String,
         reply: Sender<()>,
     },
+}
+
+/// Writes outbound plaintext frames to a connection's TLS thread.
+struct Outbound(Sender<Vec<u8>>);
+
+impl Write for Outbound {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .send(buf.to_vec())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "connection closed"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A worker that joined. The run is the only writer to `stream`.
@@ -104,7 +121,7 @@ struct Remote {
     id: usize,
     name: String,
     runtimes: Vec<String>,
-    stream: TcpStream,
+    stream: Outbound,
     /// When it last said anything.
     beat: Instant,
     /// It lost a lease by falling silent: offered nothing until it beats.
@@ -164,7 +181,8 @@ struct Fleet {
     /// Connections that said hello.
     remotes: Vec<Remote>,
     /// Connections that did not say hello yet, or came to stop a run.
-    streams: BTreeMap<usize, TcpStream>,
+    streams: BTreeMap<usize, (Outbound, TcpStream)>,
+    tls: Option<Arc<rustls::ServerConfig>>,
     lease: Option<Lease>,
     boxes: Boxes,
     /// The join secret checked at hello.
@@ -357,9 +375,17 @@ fn next_wake(run: &Run, tick: Duration) -> Duration {
         .min(tick)
 }
 
-/// Tells the run that listens under `root` to stop scheduling `workspace`.
-/// Answers the workspace it stopped.
+/// Tells the run that listens under `root` to stop scheduling `workspace`,
+/// using the join secret in `<root>/join-secret`.
 pub fn stop(root: &Path, workspace: &str) -> Result<String> {
+    let secret_path = root.join("join-secret");
+    let secret = fs::read_to_string(&secret_path)
+        .with_context(|| format!("reading join secret at {}", secret_path.display()))?;
+    stop_with_secret(root, workspace, secret.trim())
+}
+
+/// Tells the run that listens under `root` to stop scheduling `workspace`.
+pub fn stop_with_secret(root: &Path, workspace: &str, secret: &str) -> Result<String> {
     let path = root.join("inductor.json");
     let text = fs::read_to_string(&path)
         .with_context(|| format!("no inductor is listening under {}", root.display()))?;
@@ -368,16 +394,23 @@ pub fn stop(root: &Path, workspace: &str) -> Result<String> {
         .get("address")
         .and_then(Value::as_str)
         .context("inductor.json names an address")?;
+    let pin = info
+        .get("tls_pin")
+        .and_then(Value::as_str)
+        .context("inductor.json names a tls_pin")?;
     let address = match address.strip_prefix("0.0.0.0:") {
         Some(rest) => format!("127.0.0.1:{rest}"),
         None => address.to_owned(),
     };
-    let mut stream = TcpStream::connect(&address)
+    let tcp = TcpStream::connect(&address)
         .with_context(|| format!("connecting to the inductor at {address}"))?;
+    let _ = tcp.set_nodelay(true);
+    let mut stream = crate::tls::connect(tcp, pin)?;
     protocol::send(
         &mut stream,
         &Message::Stop {
             workspace: workspace.to_owned(),
+            secret: secret.to_owned(),
         },
     )?;
     match protocol::receive(&mut stream)? {

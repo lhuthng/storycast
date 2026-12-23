@@ -47,7 +47,11 @@ impl Fleet {
                     .expect("the lease's remote is connected");
                 let source = &self.source;
                 (|| {
+                    let mut sent_hashes = BTreeSet::new();
                     for entry in entries.iter().filter(|entry| want.contains(&entry.id)) {
+                        if !sent_hashes.insert(entry.hash) {
+                            continue;
+                        }
                         wire::write_blob(&mut remote.stream, entry)?;
                         let bytes = source
                             .blob(entry)
@@ -413,20 +417,21 @@ impl Fleet {
     }
 
     pub(super) fn close(&mut self) {
-        for remote in &mut self.remotes {
+        for mut remote in self.remotes.drain(..) {
             let _ = protocol::send(
                 &mut remote.stream,
                 &Message::Bye {
                     why: "the run is over".to_owned(),
                 },
             );
-            let _ = remote.stream.shutdown(Shutdown::Both);
+            // Dropping the sender triggers pump_out to flush Bye + TLS close_notify.
+            drop(remote.stream);
         }
-        self.remotes.clear();
         // A connection that never said hello, or one that came to stop the
         // run, has a reader thread blocked on it.
-        for stream in self.streams.values() {
-            let _ = stream.shutdown(Shutdown::Both);
+        for (stream, raw) in self.streams.values() {
+            let _ = stream;
+            let _ = raw.shutdown(Shutdown::Both);
         }
         self.streams.clear();
         if let Some((flag, handle)) = self.listening.take() {

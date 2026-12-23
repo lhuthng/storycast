@@ -3,7 +3,6 @@
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{Read, Write};
 
 use crate::hex;
@@ -68,6 +67,8 @@ pub enum Message {
     /// Stop scheduling one workspace's run.
     Stop {
         workspace: String,
+        #[serde(default)]
+        secret: String,
     },
     /// The stop was taken.
     Stopped {
@@ -89,16 +90,10 @@ pub fn receive(from: &mut impl Read) -> Result<Message> {
     }
 }
 
-/// A fresh join secret: 32 bytes from the operating system's randomness, in hex.
-#[allow(clippy::manual_hash_one)]
+/// A fresh join secret: 32 bytes from the operating system's CSPRNG, in hex.
 pub fn new_secret() -> String {
-    let random = std::collections::hash_map::RandomState::new();
-    let mut bytes = Vec::with_capacity(32);
-    for salt in 0u64..4 {
-        let mut hasher = random.build_hasher();
-        salt.hash(&mut hasher);
-        bytes.extend_from_slice(&hasher.finish().to_le_bytes());
-    }
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).expect("OS CSPRNG unavailable");
     hex::encode(&bytes)
 }
 

@@ -61,6 +61,7 @@ fn a_message_round_trips_through_a_frame() {
         },
         Message::Stop {
             workspace: "mybook".to_owned(),
+            secret: "s3".to_owned(),
         },
         Message::Stopped {
             workspace: "mybook".to_owned(),

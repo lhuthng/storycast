@@ -46,13 +46,16 @@ fn listening(wait: Duration) -> Listen {
     }
 }
 
-fn wait_address(root: &Path) -> String {
+fn wait_address_and_pin(root: &Path) -> (String, String) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(text) = std::fs::read_to_string(root.join("inductor.json")) {
             if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                if let Some(address) = value.get("address").and_then(Value::as_str) {
-                    return address.to_owned();
+                if let (Some(address), Some(pin)) = (
+                    value.get("address").and_then(Value::as_str),
+                    value.get("tls_pin").and_then(Value::as_str),
+                ) {
+                    return (address.to_owned(), pin.to_owned());
                 }
             }
         }
@@ -65,10 +68,11 @@ fn real_worker(root: &Path, name: &str, heartbeat: Duration) -> thread::JoinHand
     let root = root.to_path_buf();
     let name = name.to_owned();
     thread::spawn(move || {
-        let address = wait_address(&root);
+        let (address, pin) = wait_address_and_pin(&root);
         let cache = Cache::open(&root.join("cache"), u64::MAX);
-        let worker =
-            Worker::new(&address, &name, "s3", cache, vec!["op".to_owned()]).heartbeat(heartbeat);
+        let worker = Worker::new(&address, &name, "s3", cache, vec!["op".to_owned()])
+            .pin(&pin)
+            .heartbeat(heartbeat);
         let _ = worker.serve(&mut Vec::new());
     })
 }
@@ -98,8 +102,9 @@ enum Act {
 fn taker(root: &Path, act: Act) -> thread::JoinHandle<()> {
     let root = root.to_path_buf();
     thread::spawn(move || {
-        let address = wait_address(&root);
-        let mut stream = TcpStream::connect(&address).unwrap();
+        let (address, pin) = wait_address_and_pin(&root);
+        let tcp = TcpStream::connect(&address).unwrap();
+        let mut stream = crate::tls::connect(tcp, &pin).unwrap();
         protocol::send(
             &mut stream,
             &Message::Hello {
@@ -126,12 +131,9 @@ fn taker(root: &Path, act: Act) -> thread::JoinHandle<()> {
         match act {
             Act::Silent => while wire::read_frame(&mut stream).is_ok() {},
             Act::Beating => {
-                let mut reader = stream.try_clone().unwrap();
-                let reading = thread::spawn(move || while wire::read_frame(&mut reader).is_ok() {});
                 while protocol::send(&mut stream, &Message::Beat { job: Some(job) }).is_ok() {
                     thread::sleep(Duration::from_millis(20));
                 }
-                let _ = reading.join();
             }
         }
     })
@@ -245,15 +247,17 @@ fn a_result_from_a_worker_that_holds_no_lease_is_refused() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, _) = listener.accept().unwrap();
+    let (out_tx, _out_rx) = mpsc::channel();
     fleet.remotes.push(Remote {
         id: 1,
         name: "ghost".to_owned(),
         runtimes: vec!["op".to_owned()],
-        stream: server,
+        stream: Outbound(out_tx),
         beat: Instant::now(),
         quiet: false,
         taken: 0,
     });
+    drop(server);
     drop(client);
     let mut owners = vec![0usize; plan.jobs.len()];
     let mut run = Run {
@@ -325,8 +329,9 @@ fn a_worker_with_another_interface_or_secret_is_refused_and_nothing_is_offered()
     let make = |interface: u32, secret: &'static str| -> thread::JoinHandle<()> {
         let root = rig.root.path().to_path_buf();
         thread::spawn(move || {
-            let address = wait_address(&root);
-            let mut stream = TcpStream::connect(&address).unwrap();
+            let (address, pin) = wait_address_and_pin(&root);
+            let tcp = TcpStream::connect(&address).unwrap();
+            let mut stream = crate::tls::connect(tcp, &pin).unwrap();
             protocol::send(
                 &mut stream,
                 &Message::Hello {
@@ -417,7 +422,7 @@ fn a_stop_during_the_wait_for_a_worker_ends_the_run_at_once() {
     let root = rig.root.path().to_path_buf();
     let stopper = thread::spawn(move || {
         until(&root.join("inductor.json"), "address");
-        stop(&root, "mybook").unwrap()
+        stop_with_secret(&root, "mybook", "s3").unwrap()
     });
     let report = go(&mut ws, &pool, &plan, Some(&listen), &fast()).unwrap();
     let stopped = stopper.join().unwrap();
@@ -440,7 +445,7 @@ fn a_stop_offers_nothing_more_and_leaves_the_job_in_flight_to_land() {
     let root = rig.root.path().to_path_buf();
     let stopper = thread::spawn(move || {
         until(&root.join("boxes.jsonl"), "taken");
-        stop(&root, "mybook").unwrap()
+        stop_with_secret(&root, "mybook", "s3").unwrap()
     });
     let report = go(&mut ws, &pool, &plan, Some(&listen), &fast()).unwrap();
     let stopped = stopper.join().unwrap();

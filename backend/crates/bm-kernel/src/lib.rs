@@ -38,6 +38,7 @@ mod steps;
 mod store;
 #[cfg(test)]
 mod testkit;
+mod tls;
 mod tokens;
 mod wire;
 mod worker;

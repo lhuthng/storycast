@@ -16,18 +16,34 @@ use crate::steps::StepId;
 use crate::testkit::{unit, Rig, POST, SLOW};
 use crate::wire::*;
 
-/// Listens on a free port, runs `talk` with the one connection it accepts,
-/// and returns what `talk` returns.
+type TlsServerStream = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
+
+/// Listens on a free port with a fresh TLS 1.3 identity, runs `talk` with the
+/// one connection it accepts, and returns `(address, handle)`.
 fn inductor<T: Send + 'static>(
-    talk: impl FnOnce(&mut TcpStream) -> T + Send + 'static,
+    talk: impl FnOnce(&mut TlsServerStream) -> T + Send + 'static,
 ) -> (String, thread::JoinHandle<T>) {
+    let id = crate::tls::Identity::generate().unwrap();
+    let cfg = crate::tls::server_config(&id).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let address = format!(
+        "127.0.0.1:{}#{}",
+        listener.local_addr().unwrap().port(),
+        id.fingerprint
+    );
     let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let (tcp, _) = listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(cfg).unwrap();
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        let _ = stream.flush();
         talk(&mut stream)
     });
     (address, handle)
+}
+
+fn worker_at(address: &str, name: &str, secret: &str, cache: Cache, runtimes: Vec<String>) -> Worker {
+    let (addr, pin) = address.split_once('#').expect("address#pin");
+    Worker::new(addr, name, secret, cache, runtimes).pin(pin)
 }
 
 fn ready() -> (Rig, Packet, job::AtHand) {
@@ -173,7 +189,7 @@ fn a_join_names_the_worker_its_secret_its_interface_and_its_runtimes() {
         .unwrap();
     });
     let mut log = Vec::new();
-    let worker = Worker::new(&address, "lan", "s3", cache, vec!["op".to_owned()]);
+    let worker = worker_at(&address, "lan", "s3", cache, vec!["op".to_owned()]);
     assert_eq!(
         worker.serve(&mut log).unwrap(),
         Ended::Bye("over".to_owned())
@@ -198,7 +214,7 @@ fn a_refused_join_ends_the_worker_with_the_reason() {
         .unwrap();
     });
     let mut log = Vec::new();
-    let worker = Worker::new(&address, "lan", "s3", cache, vec!["op".to_owned()]);
+    let worker = worker_at(&address, "lan", "s3", cache, vec!["op".to_owned()]);
     assert_eq!(
         worker.serve(&mut log).unwrap(),
         Ended::Refused("wrong join secret".to_owned())
@@ -303,7 +319,7 @@ fn an_offer_is_answered_with_what_the_cache_lacks_and_the_result_comes_back() {
         .unwrap();
     });
     let mut log = Vec::new();
-    let worker = Worker::new(&address, "lan", "s3", cache, vec!["op".to_owned()]);
+    let worker = worker_at(&address, "lan", "s3", cache, vec!["op".to_owned()]);
     assert_eq!(
         worker.serve(&mut log).unwrap(),
         Ended::Bye("over".to_owned())
@@ -378,7 +394,7 @@ fn a_worker_that_holds_everything_answers_accepted_and_runs_the_job() {
         .unwrap();
     });
     let mut log = Vec::new();
-    let worker = Worker::new(&address, "lan", "s3", cache, vec!["op".to_owned()]);
+    let worker = worker_at(&address, "lan", "s3", cache, vec!["op".to_owned()]);
     assert_eq!(
         worker.serve(&mut log).unwrap(),
         Ended::Bye("over".to_owned())
@@ -438,7 +454,7 @@ fn a_blob_that_arrives_broken_ends_the_connection() {
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     });
     let mut log = Vec::new();
-    let worker = Worker::new(&address, "lan", "s3", cache, vec!["op".to_owned()]);
+    let worker = worker_at(&address, "lan", "s3", cache, vec!["op".to_owned()]);
     match worker.serve(&mut log).unwrap() {
         Ended::Lost(text) => assert!(text.contains("a blob arrived as"), "{text}"),
         other => panic!("expected lost, got {other:?}"),
@@ -453,7 +469,7 @@ fn a_worker_beats_while_a_job_runs() {
     let cache = Cache::open(dir.path(), u64::MAX);
     let (address, fake) = run_offer(packet, move |entry| hand.blob(entry).unwrap(), 10_000);
     let mut log = Vec::new();
-    let worker = Worker::new(&address, "lan", "s3", cache, vec!["op".to_owned()])
+    let worker = worker_at(&address, "lan", "s3", cache, vec!["op".to_owned()])
         .heartbeat(Duration::from_millis(20));
     assert_eq!(
         worker.serve(&mut log).unwrap(),
@@ -490,7 +506,7 @@ fn a_job_that_broke_is_an_error_not_a_done() {
         10_000,
     );
     let mut log = Vec::new();
-    let worker = Worker::new(&address, "lan", "s3", cache, vec!["op".to_owned()]);
+    let worker = worker_at(&address, "lan", "s3", cache, vec!["op".to_owned()]);
     assert_eq!(
         worker.serve(&mut log).unwrap(),
         Ended::Bye("over".to_owned())
@@ -521,7 +537,7 @@ fn the_cache_is_evicted_to_what_the_settings_name() {
     let cache = Cache::open(dir.path(), u64::MAX);
     let (address, fake) = run_offer(packet, move |entry| hand.blob(entry).unwrap(), 10_000);
     let mut log = Vec::new();
-    let worker = Worker::new(&address, "lan", "s3", cache, vec!["op".to_owned()]);
+    let worker = worker_at(&address, "lan", "s3", cache, vec!["op".to_owned()]);
     assert_eq!(
         worker.serve(&mut log).unwrap(),
         Ended::Bye("over".to_owned())
@@ -534,7 +550,7 @@ fn the_cache_is_evicted_to_what_the_settings_name() {
     let cache = Cache::open(dir.path(), u64::MAX);
     let (address, fake) = run_offer(packet, move |entry| hand.blob(entry).unwrap(), 10_000);
     let mut log = Vec::new();
-    let worker = Worker::new(&address, "lan", "s3", cache, vec!["op".to_owned()]);
+    let worker = worker_at(&address, "lan", "s3", cache, vec!["op".to_owned()]);
     assert_eq!(
         worker.serve(&mut log).unwrap(),
         Ended::Bye("over".to_owned())
@@ -550,7 +566,7 @@ fn a_heartbeat_the_inductor_asks_for_wins_when_it_is_shorter() {
     let cache = Cache::open(dir.path(), u64::MAX);
     let (address, fake) = run_offer(packet, move |entry| hand.blob(entry).unwrap(), 20);
     let mut log = Vec::new();
-    let worker = Worker::new(&address, "lan", "s3", cache, vec!["op".to_owned()])
+    let worker = worker_at(&address, "lan", "s3", cache, vec!["op".to_owned()])
         .heartbeat(Duration::from_secs(10));
     assert_eq!(
         worker.serve(&mut log).unwrap(),

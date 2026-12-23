@@ -9,6 +9,10 @@ description = "Kernel of the remade pipeline: contracts, ids, keys, store, ledge
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+getrandom = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 base64 = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }

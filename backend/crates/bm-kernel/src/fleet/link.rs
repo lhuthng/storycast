@@ -17,6 +17,7 @@ impl Fleet {
             listening: None,
             remotes: Vec::new(),
             streams: BTreeMap::new(),
+            tls: None,
             lease: None,
             boxes,
             secret: listen.map_or_else(String::new, |listen| listen.secret.clone()),
@@ -25,6 +26,9 @@ impl Fleet {
             inductor_file: None,
         };
         if let Some(listen) = listen {
+            let identity = crate::tls::Identity::generate()?;
+            let tls_cfg = crate::tls::server_config(&identity)?;
+            fleet.tls = Some(tls_cfg);
             let listener = TcpListener::bind(&listen.address)
                 .with_context(|| format!("listening on {}", listen.address))?;
             listener.set_nonblocking(true)?;
@@ -34,6 +38,7 @@ impl Fleet {
                 &path,
                 serde_json::to_string_pretty(&json!({
                     "address": bound,
+                    "tls_pin": identity.fingerprint,
                     "pid": std::process::id(),
                 }))?,
             )?;
@@ -74,10 +79,26 @@ impl Fleet {
     ) -> Result<()> {
         match incoming {
             Incoming::Connection { id, stream } => {
-                let from = stream.try_clone()?;
-                self.streams.insert(id, stream);
+                let Some(tls_cfg) = self.tls.clone() else {
+                    return Ok(());
+                };
+                let raw = stream.try_clone()?;
+                let (out_tx, out_rx) = mpsc::channel();
+                self.streams.insert(id, (Outbound(out_tx), raw));
                 let tx = self.tx.clone();
-                thread::spawn(move || read_side(id, from, tx));
+                thread::spawn(move || {
+                    let link = match crate::tls::ServerLink::new(tls_cfg, stream, out_rx) {
+                        Ok(link) => link,
+                        Err(e) => {
+                            let _ = tx.send(Incoming::Gone {
+                                id,
+                                why: e.to_string(),
+                            });
+                            return;
+                        }
+                    };
+                    read_side(id, link, tx);
+                });
                 Ok(())
             }
             Incoming::Hello { id, hello } => self.hello(run, id, hello),
@@ -94,15 +115,24 @@ impl Fleet {
             Incoming::Stop {
                 id,
                 workspace,
+                secret,
                 reply,
             } => {
-                if workspace == ws.name() {
-                    run.stop = true;
-                    let _ = reply.send(());
-                }
-                if let Some(mut stream) = self.streams.remove(&id) {
+                if let Some((mut stream, _raw)) = self.streams.remove(&id) {
+                    if !protocol::secret_matches(&secret, &self.secret) {
+                        let _ = protocol::send(
+                            &mut stream,
+                            &Message::Refused {
+                                why: "wrong join secret".to_owned(),
+                            },
+                        );
+                        return Ok(());
+                    }
+                    if workspace == ws.name() {
+                        run.stop = true;
+                        let _ = reply.send(());
+                    }
                     let _ = protocol::send(&mut stream, &Message::Stopped { workspace });
-                    let _ = stream.shutdown(Shutdown::Both);
                 }
                 Ok(())
             }
@@ -119,7 +149,7 @@ impl Fleet {
         else {
             return Ok(());
         };
-        let Some(mut stream) = self.streams.remove(&id) else {
+        let Some((mut stream, _raw)) = self.streams.remove(&id) else {
             return Ok(());
         };
         let who = if name.is_empty() {
@@ -140,7 +170,6 @@ impl Fleet {
         };
         if let Some(why) = why {
             let _ = protocol::send(&mut stream, &Message::Refused { why: why.clone() });
-            let _ = stream.shutdown(Shutdown::Both);
             self.boxes.note(&who, "refused", json!({ "why": why }))?;
             return Ok(());
         }
@@ -174,8 +203,7 @@ impl Fleet {
     }
 }
 
-fn read_side(id: usize, from: TcpStream, tx: Sender<Incoming>) {
-    let mut reader = from;
+fn read_side(id: usize, mut reader: crate::tls::ServerLink, tx: Sender<Incoming>) {
     let message = match protocol::receive(&mut reader) {
         Ok(message) => message,
         Err(e) => {
@@ -192,18 +220,20 @@ fn read_side(id: usize, from: TcpStream, tx: Sender<Incoming>) {
                 return;
             }
         }
-        Message::Stop { workspace } => {
+        Message::Stop { workspace, secret } => {
             let (reply, _answer) = mpsc::channel();
             if tx
                 .send(Incoming::Stop {
                     id,
                     workspace,
+                    secret,
                     reply,
                 })
                 .is_err()
             {
                 return;
             }
+            let _ = reader.pump_out();
             loop {
                 match wire::read_frame(&mut reader) {
                     Ok(_) => {}
