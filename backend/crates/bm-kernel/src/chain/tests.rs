@@ -1,6 +1,7 @@
 use super::*;
 use crate::library::Library;
 use crate::script::Point;
+use crate::steps::Scope;
 use serde_json::json;
 
 const PRE: &str =
@@ -286,6 +287,49 @@ fn bindings_disable_and_replace_by_id() {
         };
         assert!(err.contains(why), "{bindings}: {err}");
     }
+}
+
+#[test]
+fn a_script_restores_a_jump_the_defaults_dropped() {
+    let rig = Rig::new();
+    let chain = rig.resolve(json!([]), json!({})).unwrap();
+    let staging = chain.jumps(StepId::DigestStaging);
+    assert!(staging.iter().any(|j| j.to == StepId::DigestAttribution));
+    assert!(staging.iter().all(|j| j.to != StepId::DigestRepair));
+    assert!(chain
+        .jumps(StepId::DigestAttribution)
+        .iter()
+        .all(|j| j.to != StepId::DigestRepair));
+
+    rig.workspace_script(
+        "staging",
+        r#"return {
+  point = "digest.staging",
+  gate = function() return { action = "jump", to = "digest.repair" } end,
+  jumps = { { to = "digest.repair", scope = "part" } },
+}"#,
+    );
+    let err = format!("{:#}", rig.resolve(json!([]), json!({})).unwrap_err());
+    assert!(err.contains("cannot use scope \"part\""), "{err}");
+
+    rig.workspace_script(
+        "staging",
+        r#"return {
+  point = "digest.staging",
+  gate = function() return { action = "jump", to = "digest.repair" } end,
+  jumps = { { to = "digest.repair", scope = "chapter" } },
+}"#,
+    );
+    let chain = rig.resolve(json!([]), json!({})).unwrap();
+    let staging = chain.jumps(StepId::DigestStaging);
+    let added = staging
+        .iter()
+        .find(|j| j.to == StepId::DigestRepair)
+        .unwrap();
+    assert_eq!(added.from, StepId::DigestStaging);
+    assert_eq!(added.scope, Scope::Chapter);
+    assert_eq!(added.times, 1);
+    assert!(staging.iter().any(|j| j.to == StepId::DigestAttribution));
 }
 
 #[test]

@@ -275,28 +275,25 @@ pub fn next(step: StepId) -> Option<StepId> {
 /// The default jumps a step's gate may ask for; scripts may extend or override
 /// these when `Chain::resolve` builds the workspace jump graph.
 pub fn jumps(from: StepId) -> &'static [Jump] {
-    const STAGING: [Jump; 1] = [Jump {
-        from: StepId::DigestStaging,
-        to: StepId::DigestAttribution,
-        scope: Scope::Part,
-        times: 1,
-    }];
-    const ATTRIBUTION: [Jump; 1] = [Jump {
-        from: StepId::DigestAttribution,
-        to: StepId::DigestBible,
-        scope: Scope::Chapter,
-        times: 1,
-    }];
-    const JUDGE: [Jump; 1] = [Jump {
-        from: StepId::DigestJudge,
-        to: StepId::DigestRepair,
-        scope: Scope::Chapter,
-        times: 1,
-    }];
     match from {
-        StepId::DigestStaging => &STAGING,
-        StepId::DigestAttribution => &ATTRIBUTION,
-        StepId::DigestJudge => &JUDGE,
+        StepId::DigestStaging => &[Jump {
+            from: StepId::DigestStaging,
+            to: StepId::DigestAttribution,
+            scope: Scope::Part,
+            times: 1,
+        }],
+        StepId::DigestAttribution => &[Jump {
+            from: StepId::DigestAttribution,
+            to: StepId::DigestBible,
+            scope: Scope::Chapter,
+            times: 1,
+        }],
+        StepId::DigestJudge => &[Jump {
+            from: StepId::DigestJudge,
+            to: StepId::DigestRepair,
+            scope: Scope::Chapter,
+            times: 1,
+        }],
         _ => &[],
     }
 }

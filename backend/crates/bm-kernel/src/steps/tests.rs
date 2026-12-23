@@ -93,7 +93,10 @@ fn the_jump_table_is_the_one_in_the_spec() {
     assert_eq!(attribution.len(), 1);
     assert_eq!(attribution[0].to, StepId::DigestBible);
     assert_eq!(attribution[0].scope, Scope::Chapter);
-    assert_eq!(jumps(StepId::DigestJudge)[0].to, StepId::DigestRepair);
+    let judge = jumps(StepId::DigestJudge);
+    assert_eq!(judge.len(), 1);
+    assert_eq!(judge[0].to, StepId::DigestRepair);
+    assert_eq!(judge[0].scope, Scope::Chapter);
     for step in StepId::ALL {
         for jump in jumps(step) {
             assert_eq!(jump.from, step);

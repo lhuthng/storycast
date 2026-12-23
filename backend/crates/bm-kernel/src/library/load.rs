@@ -262,6 +262,9 @@ fn read_jumps(file: &str, module: &mlua::Table, from: StepId) -> Result<Vec<Jump
             Some("part") => Scope::Part,
             Some(other) => bail!("{file}: jump scope is \"chapter\" or \"part\", not {other:?}"),
         };
+        if scope == Scope::Part && !crate::decl::decl(to).part_job {
+            bail!("{file}: jump to {to} cannot use scope \"part\" because {to} runs on a chapter");
+        }
         let times = match get(&entry, "times").map_err(|e| anyhow!("{file}: {e}"))? {
             None => 1,
             Some(LuaValue::Integer(n)) if n >= 1 => n as u32,
