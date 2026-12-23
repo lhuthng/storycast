@@ -227,6 +227,7 @@ fn a_context_carries_the_call_and_takes_what_the_functions_say() {
         vocab: &json!(null),
         settings: &json!({ "language": { "target": "vi-VN" } }),
         feedback: &["shorter".to_owned()],
+        jumps: &Value::Array(Vec::new()),
         seed: 7,
     };
     let make = vm

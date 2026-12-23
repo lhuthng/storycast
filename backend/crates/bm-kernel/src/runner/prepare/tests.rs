@@ -100,6 +100,7 @@ fn lua_call(
                 vocab: &Value::Null,
                 settings,
                 feedback: &[],
+                jumps: &Value::Array(Vec::new()),
                 seed: 1,
             },
             &said,

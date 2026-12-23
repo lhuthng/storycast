@@ -13,7 +13,7 @@ use crate::lua::{Limits, Vm};
 use crate::script::{
     blocks, get, lua_files, reaches, stem, text, MapScope, Parts, Point, Prompt, Script, HOOKS,
 };
-use crate::steps::{hooks, kind, Hook, Kind, StepId};
+use crate::steps::{hooks, kind, Hook, Jump, Kind, Scope, StepId};
 use crate::tokens;
 
 /// One package loaded, its VM kept alive for its functions.
@@ -215,6 +215,7 @@ fn describe(
         }
         Some(_) => bail!("{file}: tags is a list of words"),
     };
+    let jumps = read_jumps(file, module, step)?;
     let code =
         tokens::hash_stripped(source, &["summary", "tags"]).map_err(|e| anyhow!("{file}: {e}"))?;
     Ok(Script {
@@ -234,7 +235,44 @@ fn describe(
         http,
         store,
         allow_private,
+        jumps,
         code,
         parts,
     })
+}
+
+fn read_jumps(file: &str, module: &mlua::Table, from: StepId) -> Result<Vec<Jump>> {
+    let Some(value) = get(module, "jumps").map_err(|e| anyhow!("{file}: {e}"))? else {
+        return Ok(Vec::new());
+    };
+    let LuaValue::Table(list) = value else {
+        bail!("{file}: jumps is a list of tables");
+    };
+    let mut out = Vec::new();
+    for item in list.sequence_values::<LuaValue>() {
+        let LuaValue::Table(entry) = item.map_err(|e| anyhow!("{file}: {e}"))? else {
+            bail!("{file}: each jump is a table with `to`, optional `scope`, and optional `times`");
+        };
+        let to_text = text(&entry, "to").ok_or_else(|| anyhow!("{file}: jump needs `to`"))?;
+        let to: StepId = to_text
+            .parse()
+            .map_err(|e: String| anyhow!("{file}: jump target: {e}"))?;
+        let scope = match text(&entry, "scope").as_deref() {
+            None | Some("chapter") => Scope::Chapter,
+            Some("part") => Scope::Part,
+            Some(other) => bail!("{file}: jump scope is \"chapter\" or \"part\", not {other:?}"),
+        };
+        let times = match get(&entry, "times").map_err(|e| anyhow!("{file}: {e}"))? {
+            None => 1,
+            Some(LuaValue::Integer(n)) if n >= 1 => n as u32,
+            Some(_) => bail!("{file}: jump `times` is a positive integer"),
+        };
+        out.push(Jump {
+            from,
+            to,
+            scope,
+            times,
+        });
+    }
+    Ok(out)
 }

@@ -105,6 +105,7 @@ fn run_program(ws: &Workspace, chain: &Chain, input: &Value) -> Result<Value, St
                 vocab: &vocab,
                 settings: &settings,
                 feedback: &[],
+                jumps: &Value::Array(Vec::new()),
                 seed: 0,
             },
             &said,

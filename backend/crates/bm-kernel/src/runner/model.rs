@@ -19,7 +19,7 @@ use crate::parts;
 use crate::provider::{self, CallSpec, Message, Provider};
 use crate::script::{Block, Prompt};
 use crate::settings::Settings;
-use crate::steps::{jumps, Hook, StepId};
+use crate::steps::{Hook, StepId};
 use crate::store::BlobKind;
 
 /// How one part ended.
@@ -471,9 +471,12 @@ fn part(
                 attempt += 1;
             }
             Action::Jump => {
-                let jump = jumps(frame.step)
+                let jump = r
+                    .chain
+                    .jumps(frame.step)
                     .iter()
                     .find(|jump| Some(jump.to) == verdict.to)
+                    .copied()
                     .expect("a jump the gate checked");
                 record_call(
                     r,
@@ -841,9 +844,12 @@ pub(super) fn one_call(
             Ok(Asked::Again(verdict.feedback))
         }
         Action::Jump => {
-            let jump = jumps(frame.step)
+            let jump = r
+                .chain
+                .jumps(frame.step)
                 .iter()
                 .find(|jump| Some(jump.to) == verdict.to)
+                .copied()
                 .expect("a jump the gate checked");
             record_call(
                 r,

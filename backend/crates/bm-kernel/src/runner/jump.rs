@@ -15,7 +15,9 @@ impl Runner<'_> {
         to: StepId,
         feedback: Option<String>,
     ) -> Result<Outcome> {
-        let jump = jumps(frame.step)
+        let jump = self
+            .chain
+            .jumps(frame.step)
             .iter()
             .find(|jump| jump.to == to)
             .copied()

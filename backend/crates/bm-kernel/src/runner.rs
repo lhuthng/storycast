@@ -43,7 +43,7 @@ use crate::keys::{Hash32, Key};
 use crate::ledger::{ArtifactRecord, LogKind, Status};
 use crate::lua::{Context as Call, Fault, Said};
 use crate::script::{MapScope, Script};
-use crate::steps::{jumps, Hook, Scope, StepId};
+use crate::steps::{Hook, Scope, StepId};
 use crate::workspace::Workspace;
 
 /// How a step ended on a unit.
@@ -404,9 +404,12 @@ impl<'a> Runner<'a> {
             }
             Action::Jump => {
                 // The gate let it past only for a jump the table holds.
-                let jump = jumps(frame.step)
+                let jump = self
+                    .chain
+                    .jumps(frame.step)
                     .iter()
                     .find(|jump| Some(jump.to) == verdict.to)
+                    .copied()
                     .expect("a jump the gate checked");
                 self.keep(frame, Status::Rejected, &output, warnings)?;
                 let outcome = self.resolve_jump(frame, jump.to, verdict.feedback)?;
@@ -498,7 +501,9 @@ impl<'a> Runner<'a> {
                 })?,
             };
             if verdict.action == Action::Jump
-                && !jumps(frame.step)
+                && !self
+                    .chain
+                    .jumps(frame.step)
                     .iter()
                     .any(|jump| Some(jump.to) == verdict.to)
             {
@@ -577,6 +582,19 @@ impl<'a> Runner<'a> {
         } else {
             &self.model
         };
+        let jumps_value = Value::Array(
+            self.chain
+                .jumps(frame.step)
+                .iter()
+                .map(|jump| {
+                    json!({
+                        "to": jump.to.name(),
+                        "scope": jump.scope,
+                        "times": jump.times,
+                    })
+                })
+                .collect(),
+        );
         let ctx = Call {
             stage: frame.step.stage().name(),
             step: frame.step.name(),
@@ -592,6 +610,7 @@ impl<'a> Runner<'a> {
             vocab: &vocab,
             settings: &settings,
             feedback: frame.feedback,
+            jumps: &jumps_value,
             seed: seed(frame.key),
         };
         let broke_ = |fault: Fault| broke(frame, name(hook), Some(function), fault);

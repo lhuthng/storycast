@@ -362,6 +362,7 @@ fn assemble_keeps_part_order_text_and_dropped_events() {
                 vocab: &Value::Null,
                 settings: &Value::Null,
                 feedback: &[],
+                jumps: &Value::Array(Vec::new()),
                 seed: 1,
             },
             &said,

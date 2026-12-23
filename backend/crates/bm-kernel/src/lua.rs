@@ -96,6 +96,8 @@ pub struct Context<'a> {
     pub vocab: &'a Value,
     pub settings: &'a Value,
     pub feedback: &'a [String],
+    /// Allowed jump targets for the current step, resolved on `Chain`.
+    pub jumps: &'a Value,
     /// The first eight bytes of the artifact key.
     pub seed: u64,
 }
@@ -328,6 +330,7 @@ impl Vm {
         ctx.set("vocab", self.to_lua(c.vocab)?)?;
         ctx.set("settings", self.to_lua(c.settings)?)?;
         ctx.set("feedback", self.to_lua(&json!(c.feedback))?)?;
+        ctx.set("jumps", self.to_lua(c.jumps)?)?;
         let logs = said.clone();
         ctx.set(
             "log",

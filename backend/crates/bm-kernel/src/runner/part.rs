@@ -10,7 +10,7 @@ use crate::failure::{Action, Failure, FailureKind};
 use crate::ids::{Speaker, Unit};
 use crate::ledger::Status;
 use crate::provider::{self, Message};
-use crate::steps::{jumps, Hook, StepId};
+use crate::steps::{Hook, StepId};
 
 fn kind_name(kind: EventType) -> &'static str {
     match kind {
@@ -264,9 +264,12 @@ pub(super) fn step(
             Ok(Tried::Again(verdict.feedback))
         }
         Action::Jump => {
-            let jump = jumps(frame.step)
+            let jump = r
+                .chain
+                .jumps(frame.step)
                 .iter()
                 .find(|jump| Some(jump.to) == verdict.to)
+                .copied()
                 .expect("a jump the gate checked");
             record_call(
                 r,

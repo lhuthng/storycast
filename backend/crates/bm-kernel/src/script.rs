@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::keys::Hash32;
 use crate::lua::Fault;
-use crate::steps::{Hook, StepId};
+use crate::steps::{Hook, Jump, StepId};
 use crate::tokens::{self, Lexeme};
 
 pub(crate) const HOOKS: [Hook; 6] = [
@@ -149,6 +149,8 @@ pub struct Script {
     pub store: bool,
     /// The module lets a crawler or provider reach private addresses.
     pub allow_private: bool,
+    /// Jumps this script declares for its step's gate.
+    pub jumps: Vec<Jump>,
     pub code: Hash32,
     pub parts: Parts,
 }

@@ -886,6 +886,7 @@ fn call_hook(
                 vocab,
                 settings: &Value::Null,
                 feedback: &[],
+                jumps: &Value::Array(Vec::new()),
                 seed: 1,
             },
             &said,

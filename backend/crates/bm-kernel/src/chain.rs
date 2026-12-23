@@ -15,7 +15,7 @@ use crate::lua::Vm;
 use crate::provider::Provider;
 use crate::script::{Point, Script, HOOKS};
 use crate::sounds::SoundPools;
-use crate::steps::{Hook, StepId};
+use crate::steps::{Hook, Jump, StepId};
 
 /// One library package a chain uses, so a job packet can carry its files.
 #[derive(Debug, Clone)]
@@ -33,6 +33,8 @@ pub struct Chain {
     scripts: Vec<Rc<Script>>,
     points: BTreeMap<Point, Vec<Entry>>,
     programs: BTreeMap<StepId, Rc<Script>>,
+    jumps: BTreeMap<StepId, Vec<Jump>>,
+    bible_unlock: StepId,
     /// A package set `allow_private = true`.
     allow_private: bool,
     /// Each package's VM, named, so the scripts' functions stay valid.
@@ -96,6 +98,8 @@ impl Chain {
             scripts: Vec::new(),
             points: BTreeMap::new(),
             programs: BTreeMap::new(),
+            jumps: BTreeMap::new(),
+            bible_unlock: StepId::DigestBible,
             allow_private: false,
             vms: Vec::new(),
             provider: None,
@@ -148,6 +152,7 @@ impl Chain {
         chain.take(&workspace, None);
         chain.register_vm(&workspace.name, workspace.version.as_deref(), workspace.vm);
         chain.bind(bindings)?;
+        chain.resolve_jumps();
         chain.load_packs(origins, &settings)?;
         Ok(chain)
     }
@@ -379,6 +384,59 @@ impl Chain {
             })
             .map(|(_, _, vm)| vm.as_ref())
             .expect("a script's package has a VM")
+    }
+
+    fn resolve_jumps(&mut self) {
+        let mut map: BTreeMap<StepId, Vec<Jump>> = BTreeMap::new();
+        for step in StepId::ALL {
+            let defaults = crate::steps::jumps(step);
+            if !defaults.is_empty() {
+                map.insert(step, defaults.to_vec());
+            }
+        }
+        for script in &self.scripts {
+            for jump in &script.jumps {
+                let list = map.entry(jump.from).or_default();
+                if let Some(existing) = list.iter_mut().find(|j| j.to == jump.to) {
+                    *existing = *jump;
+                } else {
+                    list.push(*jump);
+                }
+            }
+        }
+        // Compute the furthest step in reading order that can transitively jump
+        // back to DigestBible, using only the resolved workspace graph.
+        let mut reachable = std::collections::BTreeSet::new();
+        reachable.insert(StepId::DigestBible);
+        loop {
+            let mut added = false;
+            for (from, list) in &map {
+                if list.iter().any(|jump| reachable.contains(&jump.to))
+                    && reachable.insert(*from)
+                {
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        self.bible_unlock = StepId::ALL
+            .into_iter()
+            .rev()
+            .find(|step| reachable.contains(step))
+            .unwrap_or(StepId::DigestBible);
+        self.jumps = map;
+    }
+
+    /// Allowed jump targets for `from`, built once from core defaults and scripts.
+    pub fn jumps(&self, from: StepId) -> &[Jump] {
+        self.jumps.get(&from).map_or(&[], Vec::as_slice)
+    }
+
+    /// The furthest step that can transitively jump back to `digest.bible`.
+    pub fn bible_unlock(&self) -> StepId {
+        self.bible_unlock
     }
 
     /// Whether a script package allows private addresses.

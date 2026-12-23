@@ -12,7 +12,7 @@ use crate::failure::{Action, Failure, FailureKind};
 use crate::ids::Unit;
 use crate::parts;
 use crate::script::Script;
-use crate::steps::{jumps, Hook};
+use crate::steps::Hook;
 
 /// Runs `digest.prepare` part by part: the op gives each part its raw events,
 /// then the `post` and `gate` chains run on the part.
@@ -119,9 +119,12 @@ pub(super) fn step(
                     attempt += 1;
                 }
                 Action::Jump => {
-                    let jump = jumps(frame.step)
+                    let jump = r
+                        .chain
+                        .jumps(frame.step)
                         .iter()
                         .find(|jump| Some(jump.to) == verdict.to)
+                        .copied()
                         .expect("a jump the gate checked");
                     let outcome = r.resolve_jump(frame, jump.to, verdict.feedback)?;
                     return Ok(Tried::Done(outcome));

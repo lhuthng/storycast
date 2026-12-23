@@ -15,7 +15,7 @@ use crate::ids::{ChapterId, LineId, Unit};
 use crate::ledger::Status;
 use crate::script::Script;
 use crate::sounds;
-use crate::steps::{jumps, Hook, StepId};
+use crate::steps::{Hook, StepId};
 use crate::workspace::Workspace;
 
 fn cue_label(index: usize, cue: &Cue) -> String {
@@ -323,9 +323,12 @@ pub(super) fn render_step(
                 return Ok(Tried::Again(verdict.feedback));
             }
             Action::Jump => {
-                let jump = jumps(frame.step)
+                let jump = r
+                    .chain
+                    .jumps(frame.step)
                     .iter()
                     .find(|jump| Some(jump.to) == verdict.to)
+                    .copied()
                     .expect("a jump the gate checked");
                 r.keep_at(frame, unit, Status::Rejected, &output, warnings)?;
                 r.take_logs(frame, said);
