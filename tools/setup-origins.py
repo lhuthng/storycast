@@ -701,33 +701,6 @@ def setup_adapters():
         (folder / "vocab.lua").write_text(source, encoding="utf-8")
 
 
-def setup_provider():
-    providers = {
-        "openrouter": """return {
-  name = "openrouter",
-  runtime = { kind = "http", wire = "openai-chat" },
-  endpoint = { base = "https://openrouter.ai/api/v1", auth = { secret = "OPENROUTER_API_KEY" } },
-  models = { "poolside/laguna-s-2.1:free" },
-  capabilities = { json = "schema", context = 131072, reasoning = { max = 8000, default = 0 } },
-  policy = { timeout = 120, transport_retries = 3, backoff = { 2, 30 }, breaker = { fails = 5, skip = 300 } },
-}
-""",
-        "gemini": """return {
-  name = "gemini",
-  runtime = { kind = "http", wire = "openai-chat" },
-  endpoint = { base = "https://generativelanguage.googleapis.com/v1beta/openai", auth = { secret = "GEMINI_API_KEY" } },
-  models = { "gemini-3.5-flash-lite" },
-  capabilities = { json = "schema", context = 131072, reasoning = { max = 8000, default = 0 } },
-  policy = { timeout = 120, transport_retries = 3, backoff = { 2, 30 }, breaker = { fails = 5, skip = 300 } },
-}
-""",
-    }
-    for name, manifest in providers.items():
-        folder = ORIGINS / "engines" / name
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "model.lua").write_text(manifest, encoding="utf-8")
-
-
 def tag_counts():
     counts = {}
     for engine in ("vieneu", "chatterbox"):
@@ -758,9 +731,7 @@ def main():
     for line in setup_sound_packs():
         print(line)
     setup_adapters()
-    setup_provider()
     print("adapters: vi-VN, en-US")
-    print("providers: openrouter, gemini")
 
 
 if __name__ == "__main__":

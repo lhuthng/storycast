@@ -3,7 +3,7 @@
 How Storycast turns chapters into audio, and where each piece lives.
 
 `bm` (crate `bm-kernel`) is the single entry point of the pipeline. It owns no
-TTS backends: engines, voice packs, sound packs, adapters and providers live
+TTS backends: engines, voice packs, sound packs and adapters live
 in a local origins folder, outside git, and are published to R2. Core script
 packages (`core`, `storya`) are tracked; extra packages such as `relibrary`
 stay local and are published to R2. `tools/setup-origins.py` builds the local
@@ -43,7 +43,8 @@ flowchart LR
 - **Render**: `render.cast`, `render.lines`, `render.speak` (driver call to the
   TTS engine), `render.sound`.
 - **Merge**: `merge.mix` mixes speech takes, beds, hits and music into the
-  chapter MP3 and cue sheet.
+  chapter MP3 and cue sheet. A shared or workspace script at
+  `merge.mix.effect` can return an FFmpeg filter for each line.
 
 ## Scripts and origins
 
@@ -55,10 +56,16 @@ flowchart LR
   to change it. Settings hold names and choices only:
   - `settings.models.engine` names an engine package at
     `<origins>/engines/<name>/model.lua`.
-  - `settings.models.llm` names an LLM provider at
-    `<origins>/engines/<name>/model.lua`.
-  - `settings.language.adapter` (or `language.target`) names an adapter at
-    `<origins>/adapters/<name>/manifest.lua`.
+  - `settings.models.llm` names an LLM provider in `<root>/.bm/llm.json`.
+    Each entry holds `kind`, `base_url`, `api_key` and `model`; the setting
+    selects the entry by name. The file is the only LLM provider setting.
+  - `settings.language.adapter` (or `language.target`) names one adapter or
+    a list of adapters at `<origins>/adapters/<name>/manifest.lua`. The
+    `vi-VN` and `en-US` adapters hold language vocabulary and normalization.
+    The optional `system-vi-VN` and `system-en-US` adapters hold the reusable
+    `Hệ thống` and `System` special-character prompts; a workspace adds one
+    only when its story needs it. A genre adapter such as
+    `fantasy-isekai-en-US` can be listed after `en-US`.
   - `settings.casting.voice_packs` names voice packs at
     `<origins>/voices/<name>/manifest.lua`.
   - `settings.sound.packs` names sound packs at
@@ -86,6 +93,13 @@ voices with the pack voices the driver's `describe` accepts. Packed voices are
 prepared once before their first `speak`.
 
 Tags are `female`, `male`, `narrator` and `system`, plus age and mood tags.
+Core reserves only the Narrator role. A special character (a system voice, an
+oracle, an in-story announcer) is a normal Bible entity. The optional
+`system-vi-VN` and `system-en-US` prompt adapters define `Hệ thống` and
+`System` as such entities with `voice = "system"`; a workspace or adapter
+prompt can define other special characters the same way. The Bible creates the entity,
+attribution names its entity id, and cast picks a voice from the hint tags.
+The kernel and core scripts have no reserved special-character speaker.
 `voices_per_profile` is a ceiling; with no fitting voice, anonymous speakers
 fall back to the Narrator voice.
 

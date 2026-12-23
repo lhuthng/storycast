@@ -159,15 +159,16 @@ impl Chain {
         settings: &crate::settings::Settings,
         workspace_dir: &Path,
     ) -> Result<()> {
-        if let Some(origin) = crate::origins::provider(origins, settings)? {
-            let vm = Vm::new(crate::lua::Limits::default())?;
-            crate::host::globals(&vm)?;
-            let json = crate::provider::read_manifest(&origin.manifest, &vm)?;
-            self.provider = Some(Provider::from_json(json)?);
+        let root = workspace_dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(workspace_dir);
+        if let Some(provider) = crate::provider::from_llm_file(root, settings)? {
+            self.provider = Some(provider);
         }
         if let Some(origin) = crate::origins::engine(origins, settings)? {
             let package = self.load_origin("engine", &origin)?;
-            let json = crate::provider::read_manifest(&origin.manifest, &package.vm)?;
+            let json = read_manifest_table(&origin.manifest, &package.vm)?;
             let secrets = crate::secrets::Secrets::open(workspace_dir)?;
             let mut engine = crate::engine::Engine::load(json, &origin.dir, &secrets)?;
             for pack in crate::origins::voice_packs(origins, settings)? {
@@ -488,12 +489,6 @@ impl Chain {
     /// Whether tests passed provider, engine, vocabulary or sounds directly.
     pub fn has_fixtures(&self) -> bool {
         self.fixtures
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_provider(&mut self, provider: Provider) {
-        self.provider = Some(provider);
-        self.fixtures = true;
     }
 
     #[cfg(test)]

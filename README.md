@@ -47,11 +47,19 @@ return {
 }
 ```
 
+LLM providers live in `<root>/.bm/llm.json` under `providers`, each with
+`kind`, `base_url`, `api_key` and `model`. The workspace setting `models.llm`
+selects one provider by name. That file is the only LLM provider setting.
+
 The driver speaks one JSON-lines protocol on stdin/stdout (`describe`,
 `voices`, `prepare`, `status`, `speak`). Voice packs are model-neutral and go
 under `origins/voices/<name>/`; sound packs go under `origins/packs/<name>/`.
-Adapters go under `origins/adapters/<name>/`. There are no hardcoded TTS
-backends in the repository.
+Adapters go under `origins/adapters/<name>/`. The `vi-VN` and `en-US`
+adapters hold language vocabulary; optional `system-vi-VN` and `system-en-US`
+adapters hold reusable prompts for the `Hệ thống` and `System` special
+characters. `language.adapter` can list more than one adapter and loads only
+the ones a workspace names. There are no hardcoded TTS backends in the
+repository.
 
 Local origins, adapters and extra script packages stay out of git. Published
 bundles live on R2: `tools/setup-origins.py` builds the local `origins/` tree
@@ -112,7 +120,9 @@ flowchart LR
 Scripts live in `library/scripts/` as packages. `core` and `storya` are
 tracked; other packages stay local and are published to R2. Each workspace
 also has its own `functions/`. Engine and adapter origins attach their
-`functions/` before workspace scripts.
+`functions/` before workspace scripts. A special character is not hardcoded:
+a workspace or adapter prompt defines it as a Bible entity with a `voice` hint,
+and cast picks a voice from the hint tags.
 
 ## Retired pipeline
 
@@ -132,7 +142,7 @@ and stay only as reference.
 | --- | --- |
 | `backend/crates/bm-kernel` | `bm`: contracts, scripts, engine driver client, pipeline |
 | `library/scripts/` | Core script packages (`core`, `storya`); other packages stay local and are published to R2 |
-| `origins/` | Local origins (not tracked, published to R2): engines, voice packs, sound packs, adapters, providers |
+| `origins/` | Local origins (not tracked, published to R2): engines, voice packs, sound packs, adapters |
 | `tools/` | Setup and publish helpers for origins, plus workspace configs |
 | `workspaces/` | One directory per book: settings, ledger, store, audio |
 | `docs/` | `ARCHITECTURE.md` and notes on old paths |

@@ -24,6 +24,6 @@ for dir in "$ROOT"/origins/packs/*; do
   publish packs "$(basename "$dir")" "$dir"
 done
 publish scripts relibrary "$ROOT/library/scripts/relibrary"
-for name in openrouter gemini vieneu chatterbox; do
+for name in vieneu chatterbox; do
   publish engines "$name" "$ROOT/origins/engines/$name"
 done

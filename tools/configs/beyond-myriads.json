@@ -1,7 +1,7 @@
 {
   "book": { "title": "Người Trên Vạn Người" },
   "language": { "source": "vi", "target": "vi-VN" },
-  "models": { "engine": "vieneu", "llm": "gemini" },
+  "models": { "engine": "vieneu", "llm": "google" },
   "crawl": {
     "crawler": "storya",
     "site": "https://storya.click/truyen/nguoi-tren-van-nguoi/"

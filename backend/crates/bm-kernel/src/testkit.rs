@@ -9,7 +9,6 @@ use crate::contracts::{CrawlResult, SourceText};
 use crate::ids::{ChapterId, Unit};
 use crate::ledger::{LogEvent, LogKind};
 use crate::lua::{Limits, Vm};
-use crate::provider::Provider;
 use crate::runner::schedule::{self, Plan, Report};
 use crate::steps::StepId;
 use crate::workspace::Workspace;
@@ -132,24 +131,6 @@ return {
     return { chapter = ctx.step.id, url = ctx.input.pages[1].url, title = "Tiny",
              text = table.concat(parts, "\n"), language = "vi" }
   end,
-}
-"#;
-
-/// The spec's provider example (§12), with a test base and private access.
-pub(crate) const MANIFEST: &str = r#"return {
-  name = "openrouter",
-  runtime = { kind = "http", wire = "openai-chat" },
-  endpoint = { base = "__BASE__", auth = { secret = "openrouter" } },
-  models = { "x/a", "x/b" },
-  capabilities = { json = "schema", context = 200000,
-                   reasoning = { max = 8000, default = 0 } },
-  limits = { rpm = 60, tpm = 200000, concurrency = 4 },
-  cost = { ["in"] = 0.3, out = 1.2 },
-  policy = { timeout = 120, transport_retries = 3, backoff = { 2, 30 },
-             breaker = { fails = 5, skip = 300 } },
-  calls = { ["digest.translate"] = { model = "x/b", temperature = 0.2,
-                                      max_out = 4096, reasoning = 0 } },
-  allow_private = true,
 }
 "#;
 
@@ -341,7 +322,6 @@ fn reason(status: u16) -> &'static str {
 /// A root with the core script package and a workspace named `mybook`.
 pub(crate) struct Rig {
     pub(crate) root: tempfile::TempDir,
-    provider: RefCell<Option<(String, String)>>,
     vocab: RefCell<Option<(String, String)>>,
     packs: RefCell<Vec<String>>,
 }
@@ -376,7 +356,6 @@ impl Rig {
         Workspace::create(root.path(), "mybook").unwrap();
         Rig {
             root,
-            provider: RefCell::new(None),
             vocab: RefCell::new(None),
             packs: RefCell::new(Vec::new()),
         }
@@ -535,18 +514,22 @@ impl Rig {
         ws.set_settings(settings).unwrap();
     }
 
-    /// Supplies a provider named `test` whose `model.lua` is `lua` with
-    /// `__BASE__` replaced by `base`, and names it in the settings.
-    pub(crate) fn provider_at(&self, lua: &str, base: &str) {
-        let dir = self
-            .root
-            .path()
-            .join("origins")
-            .join("engines")
-            .join("test");
+    /// Supplies a provider named `test` in `.bm/llm.json`, and names it in
+    /// the settings.
+    pub(crate) fn provider_at(&self, base: &str) {
+        let dir = self.root.path().join(".bm");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("model.lua"), lua.replace("__BASE__", base)).unwrap();
-        *self.provider.borrow_mut() = Some((lua.to_owned(), base.to_owned()));
+        let llm = json!({
+            "providers": {
+                "test": {
+                    "kind": "openai",
+                    "base_url": base,
+                    "api_key": "sk-test",
+                    "model": "x/a",
+                }
+            }
+        });
+        std::fs::write(dir.join("llm.json"), format!("{llm}\n")).unwrap();
         self.setting("models.llm", json!("test"));
     }
 
@@ -760,12 +743,9 @@ done
         (ws, chain)
     }
 
-    /// Passes the rig's provider, vocabulary and sound fixtures into the
-    /// chain, over the origins it loaded from disk.
+    /// Passes the rig's vocabulary and sound fixtures into the chain, over
+    /// the origins it loaded from disk.
     fn inject(&self, chain: &mut Chain) {
-        if let Some((lua, base)) = self.provider.borrow().as_ref() {
-            chain.set_provider(load_provider(lua, base).unwrap());
-        }
         if let Some((language, source)) = self.vocab.borrow().as_ref() {
             let vm = Vm::new(Limits::default()).unwrap();
             crate::host::globals(&vm).unwrap();
@@ -897,17 +877,6 @@ pub(crate) fn core_chain() -> Chain {
     std::fs::create_dir_all(workspace.join("functions")).unwrap();
     let library = crate::library::Library::open(&root.path().join("library"));
     Chain::resolve(&library, &workspace, None, &json!([]), &json!({})).unwrap()
-}
-
-/// Parses a provider manifest the way the test fixtures supply it.
-pub(crate) fn load_provider(lua: &str, base: &str) -> anyhow::Result<Provider> {
-    let vm = Vm::new(Limits::default()).unwrap();
-    crate::host::globals(&vm).unwrap();
-    let source = lua.replace("__BASE__", base);
-    let chunk = vm.load("model.lua", &source).unwrap();
-    let value = vm.call(&chunk, vec![]).unwrap().unwrap();
-    let json = vm.from_lua(&value).unwrap();
-    Provider::from_json(json)
 }
 
 fn allow_private(source: &str) -> String {

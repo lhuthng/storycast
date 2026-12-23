@@ -1,4 +1,4 @@
-//! Origins: the engine, provider, voice-pack and sound-pack folders a
+//! Origins: the engine, adapter, voice-pack and sound-pack folders a
 //! workspace's settings name.
 
 use std::collections::BTreeSet;
@@ -29,21 +29,9 @@ pub fn engine(origins: &Path, settings: &Settings) -> Result<Option<Origin>> {
     )
 }
 
-/// The provider origin named by `models.llm`, if any.
-pub fn provider(origins: &Path, settings: &Settings) -> Result<Option<Origin>> {
-    single(
-        origins,
-        settings,
-        "models.llm",
-        "engines",
-        "model.lua",
-        "provider",
-    )
-}
-
 /// The adapter origins: `language.adapter` when it names one, otherwise
-/// `language.target`. A genre adapter such as `fantasy-isekai-en-US` can keep
-/// the language tag `en-US` while adding its own prompt functions.
+/// `language.target`. A prompt adapter such as `system-en-US` or a genre
+/// adapter such as `fantasy-isekai-en-US` adds its own prompt functions.
 pub fn adapters(origins: &Path, settings: &Settings) -> Result<Vec<Origin>> {
     let explicit = names(settings, "language.adapter")?;
     let setting = if explicit.is_empty() {

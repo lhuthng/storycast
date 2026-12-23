@@ -7,7 +7,6 @@ pub(super) fn add(ws: &Workspace, chain: &Chain, entries: &mut Vec<Entry>) -> Re
     let settings = ws.settings();
     let engines: Vec<(String, PathBuf)> = crate::origins::engine(origins, settings)?
         .into_iter()
-        .chain(crate::origins::provider(origins, settings)?)
         .map(|origin| (origin.name, origin.dir))
         .collect();
     let adapters: Vec<(String, PathBuf)> = crate::origins::adapters(origins, settings)?

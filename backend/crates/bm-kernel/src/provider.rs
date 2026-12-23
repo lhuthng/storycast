@@ -1,20 +1,20 @@
-//! One model provider, as its `model.lua` says (spec §12).
+//! One model provider, as `.bm/llm.json` says (spec §12).
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::failure::{Failure, FailureKind};
 use crate::host::net::is_private;
-use crate::lua::Vm;
+use crate::settings::Settings;
 use crate::steps::StepId;
 
-/// One model provider, as its `model.lua` says (spec §12).
+/// One model provider, as `.bm/llm.json` says (spec §12).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Provider {
     pub name: String,
@@ -32,6 +32,9 @@ pub struct Provider {
     pub calls: BTreeMap<String, CallSpec>,
     #[serde(default)]
     pub allow_private: bool,
+    /// The key `.bm/llm.json` holds for this provider, kept out of `ctx.model`.
+    #[serde(skip)]
+    pub api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -162,33 +165,6 @@ fn default_max_out() -> u32 {
 }
 
 impl Provider {
-    /// Reads a provider manifest that was already loaded as JSON.
-    pub fn from_json(json: Value) -> Result<Provider> {
-        let provider: Provider = serde_json::from_value(json).map_err(|e| {
-            anyhow!(
-                "model.lua: {}",
-                e.to_string().lines().collect::<Vec<_>>().join(" ")
-            )
-        })?;
-        if provider.runtime.kind != "http" {
-            bail!("model.lua: this build talks to a provider over http");
-        }
-        if provider.runtime.wire != "openai-chat" {
-            bail!(
-                "model.lua: this build speaks openai-chat, not {}",
-                provider.runtime.wire
-            );
-        }
-        for (step, call) in &provider.calls {
-            if let Some(model) = &call.model {
-                if !provider.models.contains(model) {
-                    bail!("model.lua: calls.{step} names {model}, which is not in models");
-                }
-            }
-        }
-        Ok(provider)
-    }
-
     /// What a step calls with: its entry in `calls`, over the chain's first model.
     pub fn spec(&self, step: StepId) -> CallSpec {
         let mut spec = self.calls.get(step.name()).cloned().unwrap_or_default();
@@ -199,15 +175,147 @@ impl Provider {
     }
 }
 
-/// Runs an origin's `model.lua` and returns its table as JSON.
-pub fn read_manifest(path: &Path, vm: &Vm) -> Result<Value> {
-    let at = path.display().to_string();
-    let source = std::fs::read_to_string(path).with_context(|| format!("reading {at}"))?;
-    let chunk = vm.load(&at, &source)?;
-    let Some(value) = vm.call(&chunk, vec![])? else {
-        bail!("model.lua: the manifest returns a table");
+/// The provider that `.bm/llm.json` holds under the name `models.llm` names.
+/// Returns `None` when `models.llm` names no provider.
+pub fn from_llm_file(root: &Path, settings: &Settings) -> Result<Option<Provider>> {
+    let Some(id) = settings
+        .get("models.llm")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(None);
     };
-    vm.from_lua(&value).map_err(|e| anyhow!("model.lua: {e}"))
+    let path = root.join(".bm").join("llm.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("no LLM provider {id:?}: {} does not exist", path.display());
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let file: LlmFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let Some(entry) = file.providers.get(id) else {
+        bail!("no LLM provider {id:?} in {}", path.display());
+    };
+    let model = entry.model.trim();
+    let base = entry.base_url.trim().trim_end_matches('/');
+    if model.is_empty() || base.is_empty() {
+        bail!(
+            "{}: provider {id:?} needs a base_url and a model",
+            path.display()
+        );
+    }
+    let base = match entry.kind.trim() {
+        "gemini" if !base.ends_with("/openai") => format!("{base}/v1beta/openai"),
+        "ollama" if !base.ends_with("/v1") => format!("{base}/v1"),
+        _ => base.to_owned(),
+    };
+    let mut key = entry.api_key.trim().to_owned();
+    if key.is_empty() {
+        let env_name = entry.api_key_env.trim();
+        if !env_name.is_empty() {
+            key = std::env::var(env_name).unwrap_or_default().trim().to_owned();
+        }
+    }
+    let endpoint = Endpoint {
+        base: base.clone(),
+        auth: (!key.is_empty()).then(|| Auth {
+            secret: "llm.json".to_owned(),
+        }),
+    };
+    let allow_private = base.contains("localhost") || base.contains("127.0.0.1");
+    let mut calls = BTreeMap::new();
+    for (step, max_out) in [
+        ("digest.translate", 32768u32),
+        ("digest.repair", 16384),
+        ("digest.judge", 16384),
+        ("digest.bible", 16384),
+        ("digest.attribution", 16384),
+        ("digest.staging", 16384),
+        ("digest.sound", 16384),
+    ] {
+        calls.insert(
+            step.to_owned(),
+            CallSpec {
+                max_out,
+                ..CallSpec::default()
+            },
+        );
+    }
+    Ok(Some(Provider {
+        name: id.to_owned(),
+        runtime: Runtime {
+            kind: "http".to_owned(),
+            wire: "openai-chat".to_owned(),
+        },
+        endpoint,
+        models: vec![model.to_owned()],
+        capabilities: Capabilities {
+            json: "none".to_owned(),
+            context: 131_072,
+            reasoning: Reasoning {
+                max: 8000,
+                default: 0,
+            },
+        },
+        limits: Limits::default(),
+        cost: Cost::default(),
+        policy: Policy::default(),
+        calls,
+        allow_private,
+        api_key: (!key.is_empty()).then_some(key),
+    }))
+}
+
+/// Serializes only the active `models.llm` provider entry from `.bm/llm.json`,
+/// so unrelated provider credentials never leave the inductor.
+pub(crate) fn active_llm_json(root: &Path, settings: &Settings) -> Result<Option<Vec<u8>>> {
+    let Some(id) = settings
+        .get("models.llm")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(None);
+    };
+    let path = root.join(".bm").join("llm.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let doc: Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let Some(entry) = doc.get("providers").and_then(|p| p.get(id)).cloned() else {
+        return Ok(None);
+    };
+    let mut providers = serde_json::Map::new();
+    providers.insert(id.to_owned(), entry);
+    Ok(Some(serde_json::to_vec(&serde_json::json!({
+        "providers": providers,
+    }))?))
+}
+
+#[derive(Deserialize)]
+struct LlmFile {
+    #[serde(default)]
+    providers: BTreeMap<String, LlmEntry>,
+}
+
+#[derive(Deserialize)]
+struct LlmEntry {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    api_key_env: String,
+    #[serde(default)]
+    model: String,
 }
 
 /// One message of a call.
@@ -287,7 +395,7 @@ pub fn call(
         .build()
         .map_err(|e| Failure::new(FailureKind::Config, "client", format!("{e}"), blame, 0))?;
     let mut last = None;
-    for model in order {
+    for model in &order {
         match try_model(
             &client, &url, provider, secret, spec, blame, messages, schema, model,
         ) {
@@ -362,9 +470,7 @@ pub(crate) fn check_address(url: &str, allow_private: bool, blame: StepId) -> Re
         return Err(Failure::new(
             FailureKind::Config,
             "private_address",
-            format!(
-                "{url:?} is a private, loopback or link-local address; the provider's manifest may say allow_private = true"
-            ),
+            format!("{url:?} is a private, loopback or link-local address"),
             blame,
             0,
         ));
@@ -454,6 +560,11 @@ fn try_model(
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
         .and_then(|text| text.trim().parse::<u64>().ok());
+    let request_id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let text = match response.text() {
         Ok(text) => text,
         Err(e) => {
@@ -507,6 +618,16 @@ fn try_model(
                     blame,
                     0,
                 ),
+                false,
+            ));
+        }
+        400 if text.contains("request_rejected") => {
+            let mut why = http_why(status, url, &text, "the provider rejected the request");
+            if let Some(id) = &request_id {
+                why.push_str(&format!(" (request {id})"));
+            }
+            return Err((
+                Failure::new(FailureKind::Permanent, "rejected", why, blame, 0),
                 false,
             ));
         }

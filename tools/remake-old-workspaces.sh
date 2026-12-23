@@ -25,9 +25,4 @@ for name in beyond-myriads vampire-princess-rose-colored-dream; do
     echo "backed up $name -> $backup/$name"
   fi
   "$BM" --root "$ROOT" create "$name" --config "$ROOT/tools/configs/$name.json"
-  for key in OPENROUTER_API_KEY GEMINI_API_KEY; do
-    if [ -n "${!key:-}" ]; then
-      printf '%s\n' "${!key}" | "$BM" --root "$ROOT" secret set "$name" "$key"
-    fi
-  done
 done

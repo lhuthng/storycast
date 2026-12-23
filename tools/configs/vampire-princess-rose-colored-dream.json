@@ -1,7 +1,7 @@
 {
   "book": { "title": "Vampire Princess Rose-Colored Dream" },
   "language": { "source": "en", "target": "en-US" },
-  "models": { "engine": "chatterbox", "llm": "gemini" },
+  "models": { "engine": "chatterbox", "llm": "google" },
   "crawl": {
     "crawler": "relibrary",
     "site": "https://re-library.com/translations/vampire-princess-rose-colored-dream/"

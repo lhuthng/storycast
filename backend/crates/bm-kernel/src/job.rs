@@ -62,6 +62,7 @@ pub struct AtHand {
     library: PathBuf,
     origins: PathBuf,
     store: Store,
+    llm_bytes: Option<Vec<u8>>,
 }
 
 impl AtHand {
@@ -79,11 +80,16 @@ impl AtHand {
 
     /// Keeps the model origins folder too, for a root that sets it elsewhere.
     pub fn with_origins(ws: &Workspace, library: &Path, origins: &Path) -> AtHand {
+        let llm_bytes = ws
+            .root()
+            .ok()
+            .and_then(|root| crate::provider::active_llm_json(root, ws.settings()).ok().flatten());
         AtHand {
             home: ws.dir().to_path_buf(),
             library: library.to_path_buf(),
             origins: origins.to_path_buf(),
             store: Store::open(&ws.dir().join("store")),
+            llm_bytes,
         }
     }
 }
@@ -96,6 +102,12 @@ impl Source for Cache {
 
 impl Source for AtHand {
     fn blob(&self, entry: &Entry) -> Result<Vec<u8>> {
+        if entry.id == "llm" {
+            if let Some(bytes) = &self.llm_bytes {
+                return Ok(bytes.clone());
+            }
+            bail!("no active LLM provider bytes for this job");
+        }
         match read_place(&entry.id, &self.library, &self.origins, &self.home)? {
             Some(path) if path.is_file() => {
                 fs::read(&path).with_context(|| format!("reading {}", path.display()))
@@ -168,6 +180,21 @@ pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Resul
         }
     }
     origins::add(ws, chain, &mut entries)?;
+    if crate::steps::kind(step) == crate::steps::Kind::Model {
+        if let Ok(root) = ws.root() {
+            if let Some(bytes) = crate::provider::active_llm_json(root, ws.settings())? {
+                push_entry(
+                    &mut entries,
+                    Entry {
+                        kind: BlobKind::Text,
+                        id: "llm".to_owned(),
+                        hash: sha256(&bytes),
+                        size: bytes.len() as u64,
+                    },
+                );
+            }
+        }
+    }
     for folder in ["functions", "data"] {
         let mut files = Vec::new();
         files_under(&ws.dir().join(folder), &mut files)?;
@@ -644,6 +671,9 @@ fn place(id: &str, root: &Path, home: &Path) -> Result<Option<PathBuf>> {
     if id == "settings" {
         return Ok(Some(home.join("settings.json")));
     }
+    if id == "llm" {
+        return Ok(Some(root.join(".bm").join("llm.json")));
+    }
     if let Some(rest) = id.strip_prefix("library/") {
         if rest.starts_with('/') {
             return Err(bad());
@@ -678,6 +708,13 @@ fn read_place(id: &str, library: &Path, origins: &Path, home: &Path) -> Result<O
     }
     if id == "settings" {
         return Ok(Some(home.join("settings.json")));
+    }
+    if id == "llm" {
+        let root = home
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(home);
+        return Ok(Some(root.join(".bm").join("llm.json")));
     }
     if let Some(rest) = id.strip_prefix("library/") {
         if rest.starts_with('/') {
