@@ -13,7 +13,7 @@ use crate::keys::Hash32;
 use crate::store::{BlobKind, BlobRef, Store};
 
 /// Blobs under one root, in the store's layout, kept under `cap` bytes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Cache {
     store: Store,
     cap: u64,

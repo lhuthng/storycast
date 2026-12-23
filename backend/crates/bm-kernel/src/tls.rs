@@ -88,6 +88,106 @@ pub fn connect(tcp: TcpStream, pin: &str) -> Result<StreamOwned<ClientConnection
     Ok(stream)
 }
 
+/// Wraps a client TLS 1.3 connection driven by one thread with an outbound queue
+/// so concurrent job threads can send beats/results while offers keep arriving.
+pub struct ClientLink {
+    conn: ClientConnection,
+    tcp: TcpStream,
+    plain: VecDeque<u8>,
+    rx: mpsc::Receiver<Vec<u8>>,
+}
+
+impl ClientLink {
+    pub fn connect(tcp: TcpStream, pin: &str, rx: mpsc::Receiver<Vec<u8>>) -> Result<ClientLink> {
+        let config = client_config(pin)?;
+        let server_name = ServerName::try_from("bm-inductor").expect("static server name");
+        tcp.set_read_timeout(Some(Duration::from_millis(20)))?;
+        let conn = ClientConnection::new(config, server_name).context("starting TLS client")?;
+        Ok(ClientLink {
+            conn,
+            tcp,
+            plain: VecDeque::new(),
+            rx,
+        })
+    }
+
+    pub fn pump_out(&mut self) -> io::Result<bool> {
+        let mut closed = false;
+        loop {
+            match self.rx.try_recv() {
+                Ok(chunk) => {
+                    let mut rest = chunk.as_slice();
+                    while !rest.is_empty() {
+                        let written = self.conn.writer().write(rest)?;
+                        rest = &rest[written..];
+                        while self.conn.wants_write() {
+                            self.conn.write_tls(&mut self.tcp)?;
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if closed {
+            self.conn.send_close_notify();
+        }
+        while self.conn.wants_write() {
+            self.conn.write_tls(&mut self.tcp)?;
+        }
+        Ok(closed)
+    }
+}
+
+impl Read for ClientLink {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if !self.plain.is_empty() {
+                let n = buf.len().min(self.plain.len());
+                for slot in &mut buf[..n] {
+                    *slot = self.plain.pop_front().expect("checked non-empty");
+                }
+                return Ok(n);
+            }
+            if self.pump_out()? {
+                return Ok(0);
+            }
+            match self.conn.read_tls(&mut self.tcp) {
+                Ok(0) => return Ok(0),
+                Ok(_) => {
+                    self.conn
+                        .process_new_packets()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    let mut tmp = [0u8; 16 * 1024];
+                    loop {
+                        match self.conn.reader().read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => self.plain.extend(&tmp[..n]),
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if self.pump_out()? && self.plain.is_empty() {
+                        return Ok(0);
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 /// Wraps a server TLS 1.3 connection driven by one thread with an outbound queue
 /// so reads never block writes and partial frames cannot lose bytes on timeout.
 pub struct ServerLink {
