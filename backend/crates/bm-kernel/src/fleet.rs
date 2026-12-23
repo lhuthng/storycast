@@ -585,11 +585,15 @@ fn settled(
     run.track[at].done = true;
     run.report.logs.extend(logs);
     let unit = plan.jobs[at].unit;
+    let step = plan.jobs[at].step;
     let owner = owners[at];
     match outcome {
         Outcome::Next => {
             run.report.ran += 1;
             relayout(ws, chain, run, plan, owners, owner)?;
+            if step == StepId::DigestBible && owner + 1 < run.chapters.len() {
+                relayout(ws, chain, run, plan, owners, owner + 1)?;
+            }
         }
         Outcome::Fail(failure) if failure.stops_the_run() => {
             run.report.stopped = Some((unit, failure));

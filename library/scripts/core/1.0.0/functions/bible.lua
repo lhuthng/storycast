@@ -43,8 +43,23 @@ local function prompt(ctx)
   if #(bible.progress or {}) > 0 then
     lines[#lines + 1] = "Recent progress:"
     for _, entry in ipairs(bible.progress) do
-      lines[#lines + 1] = "- " .. entry.chapter .. ": " .. entry.summary
+      local detail = "- " .. entry.chapter .. ": " .. entry.summary
+      local extras = {}
+      if entry.place and entry.place ~= "" then
+        extras[#extras + 1] = "place=" .. entry.place
+      end
+      if entry.present and #entry.present > 0 then
+        extras[#extras + 1] = "present=" .. table.concat(entry.present, ", ")
+      end
+      if #extras > 0 then
+        detail = detail .. " (" .. table.concat(extras, "; ") .. ")"
+      end
+      lines[#lines + 1] = detail
     end
+  end
+  local excerpt = ctx.input.previous_excerpt or ""
+  if excerpt ~= "" then
+    lines[#lines + 1] = "Previous chapter ending:\n" .. excerpt
   end
   local holes = ctx.input.missing or {}
   if #holes > 0 then

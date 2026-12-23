@@ -149,7 +149,22 @@ fn digest_bible_asks_once_with_the_parts_the_previous_bible_and_the_holes() {
         2,
         &[("the innkeeper nods.", EventType::Narration)],
     );
-    fail_before_bible(&rig, one);
+    {
+        let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
+        let ch1 = BibleChange {
+            chapter: one,
+            entities: Vec::new(),
+            glossary: Vec::new(),
+            progress: Some(ProgressChange {
+                summary: "Mai Lan waited at the inn.".to_owned(),
+                present: Vec::new(),
+                place: None,
+            }),
+            mentions: Vec::new(),
+        };
+        ws.seed(StepId::DigestBible, &unit(one), &ch1).unwrap();
+        crate::bible::absorb(&mut ws, &ch1).unwrap();
+    }
     let (mut ws, pool) = rig.open();
     let mut runner = Runner::new(&mut ws, &pool).unwrap();
     assert_eq!(
@@ -178,8 +193,7 @@ fn digest_bible_asks_once_with_the_parts_the_previous_bible_and_the_holes() {
     assert_eq!(calls[0].1, 0);
     let blob: Value = ws.store().get_json(&calls[0].2).unwrap();
     let system = blob["messages"][0]["content"].as_str().unwrap();
-    assert!(system.contains("Not processed"), "{system}");
-    assert!(system.contains(&one.to_string()), "{system}");
+    assert!(system.contains("Mai Lan waited at the inn."), "{system}");
     let user = blob["messages"][1]["content"].as_str().unwrap();
     assert!(user.contains("Mai Lan comes in."), "{user}");
     assert!(user.contains("the innkeeper nods."), "{user}");
@@ -194,7 +208,7 @@ fn digest_bible_asks_once_with_the_parts_the_previous_bible_and_the_holes() {
     assert_eq!(change.mentions[1].part.index, 2);
     assert_eq!(change.mentions[1].entities, [EntityId(2)]);
     let bible: Bible = crate::bible::current(&ws).unwrap();
-    assert_eq!(bible.version, 1);
+    assert_eq!(bible.version, 2);
     assert_eq!(bible.entities.len(), 2);
     let before = ws.ledger().events().len();
     let mut runner = Runner::new(&mut ws, &pool).unwrap();
@@ -232,28 +246,12 @@ fn bible_goes_on_past_a_chapter_stopped_before_it_and_names_the_hole() {
     plan.jobs.retain(|job| job.step == StepId::DigestBible);
     let report = schedule::go(&mut ws, &pool, &plan).unwrap();
     assert_eq!(report.failed.len(), 0);
-    assert_eq!(report.ran, 1);
-    assert_eq!(server.hits(), 1);
-    let calls: Vec<_> = ws
-        .ledger()
-        .events()
-        .iter()
-        .filter_map(|event| match &event.kind {
-            LogKind::Call {
-                unit: at,
-                step,
-                call,
-                ..
-            } if *step == StepId::DigestBible => Some((*at, *call)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].0, unit(two));
-    let blob: Value = ws.store().get_json(&calls[0].1).unwrap();
-    let system = blob["messages"][0]["content"].as_str().unwrap();
-    assert!(system.contains("Not processed"), "{system}");
-    assert!(system.contains(&one.to_string()), "{system}");
+    assert_eq!(report.ran, 0);
+    assert_eq!(server.hits(), 0);
+    assert!(matches!(
+        lay(&ws, &pool, &unit(two), StepId::DigestBible).unwrap(),
+        Laying::Waiting
+    ));
 }
 
 #[test]
@@ -290,6 +288,14 @@ fn a_filled_hole_rekeys_the_later_chapters_whose_prompt_would_now_differ() {
     };
     {
         let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
+        let ch1 = with_progress(chapters[0], "One.");
+        ws.seed(StepId::DigestBible, &unit(chapters[0]), &ch1)
+            .unwrap();
+        crate::bible::absorb(&mut ws, &ch1).unwrap();
+        let ch2 = with_progress(chapters[1], "Two.");
+        ws.seed(StepId::DigestBible, &unit(chapters[1]), &ch2)
+            .unwrap();
+        crate::bible::absorb(&mut ws, &ch2).unwrap();
         let change = with_progress(chapters[2], "Three.");
         ws.seed(StepId::DigestBible, &unit(chapters[2]), &change)
             .unwrap();
@@ -299,7 +305,7 @@ fn a_filled_hole_rekeys_the_later_chapters_whose_prompt_would_now_differ() {
     let before4 = key(chapters[3]);
     {
         let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
-        let change = with_progress(chapters[1], "Two.");
+        let change = with_progress(chapters[1], "Two updated.");
         ws.seed(StepId::DigestBible, &unit(chapters[1]), &change)
             .unwrap();
         crate::bible::absorb(&mut ws, &change).unwrap();
@@ -464,6 +470,7 @@ fn the_core_function_of_bible_loads() {
         vocab: &Value::Null,
         settings: &Value::Null,
         feedback: &[],
+        jumps: &Value::Array(Vec::new()),
         seed: 1,
     };
     let ctx = vm.context(&call, &said).unwrap();

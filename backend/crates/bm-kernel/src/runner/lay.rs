@@ -258,17 +258,28 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
                 missing.push(id.to_string());
             }
         }
+        if !missing.is_empty() {
+            return Ok(Laying::Waiting);
+        }
+        let previous_excerpt = match previous {
+            Some(prev) => tail_excerpt(ws, prev, 600)?,
+            None => String::new(),
+        };
         let slice_value = serde_json::to_value(&slice)?;
         let missing_value = json!(missing);
+        let excerpt_value = json!(previous_excerpt);
         fields.insert("Bible".to_owned(), slice_value.clone());
         artifacts.insert("Bible".to_owned(), slice_value.clone());
         fields.insert("missing".to_owned(), missing_value.clone());
         artifacts.insert("missing".to_owned(), missing_value.clone());
+        fields.insert("previous_excerpt".to_owned(), excerpt_value.clone());
+        artifacts.insert("previous_excerpt".to_owned(), excerpt_value);
         let mut keyed = slice.clone();
         keyed.version = 0;
         let canonical = json!({
             "Bible": keyed,
             "missing": missing,
+            "previous_excerpt": previous_excerpt,
             "progress_chapters": window,
         });
         keys.push(Key::from(sha256(&serde_json::to_vec(&canonical)?)));
@@ -545,4 +556,21 @@ fn sound_on(ws: &Workspace) -> bool {
         .get("features.sound")
         .and_then(Value::as_bool)
         .unwrap_or(true)
+}
+
+/// The last `max_chars` characters of a chapter's `ChapterText` paragraphs.
+fn tail_excerpt(ws: &Workspace, chapter: ChapterId, max_chars: usize) -> Result<String> {
+    let Some(record) = ws
+        .ledger()
+        .current("ChapterText", &Unit::Chapter { id: chapter })
+    else {
+        return Ok(String::new());
+    };
+    let text: crate::contracts::ChapterText = ws.store().get_json(&record.hash)?;
+    let joined = text.paragraphs.join("\n");
+    let count = joined.chars().count();
+    if count <= max_chars {
+        return Ok(joined);
+    }
+    Ok(joined.chars().skip(count - max_chars).collect())
 }
