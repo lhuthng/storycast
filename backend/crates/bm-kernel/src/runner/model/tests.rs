@@ -5,7 +5,7 @@ use crate::ops::Op;
 use crate::runner::schedule::{self, State};
 use crate::runner::{lay, Laying};
 use crate::testkit::{
-    unit, Answer, Rig, Server, MANIFEST, REPAIR, RETRY_ONCE, SERVER_ANSWER, TRANSLATE,
+    unit, Answer, Rig, Server, REPAIR, RETRY_ONCE, SERVER_ANSWER, TRANSLATE,
 };
 use crate::workspace::Workspace;
 
@@ -20,7 +20,7 @@ fn replying(content: &str) -> Answer {
 }
 
 fn with_provider(rig: &Rig, server: &Server) {
-    rig.provider_at(MANIFEST, &format!("{}/v1", server.base));
+    rig.provider_at(&format!("{}/v1", server.base));
     for language in ["en", "vi"] {
         let adapter = rig
             .root
@@ -300,8 +300,8 @@ fn a_call_is_recorded_and_shown_as_the_model_received_it() {
     assert_eq!(messages[0]["role"], "system");
     let system = messages[0]["content"].as_str().unwrap();
     assert!(
-        system.starts_with("Answer with one JSON value and nothing else."),
-        "{system}"
+        !system.contains("Answer with one JSON value and nothing else."),
+        "a provider with json = none gets no JSON line: {system}"
     );
     assert!(
         system.contains("Translate to the target language."),

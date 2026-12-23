@@ -41,7 +41,6 @@ fn ids_round_trip_through_json() {
     let speakers = [
         Speaker::Entity { id: EntityId(3) },
         Speaker::Narrator,
-        Speaker::System,
         Speaker::Anonymous { chapter, n: 1 },
         Speaker::Unnumbered { n: 1 },
     ];
@@ -50,7 +49,7 @@ fn ids_round_trip_through_json() {
         serde_json::json!({ "kind": "entity", "id": "E-3" })
     );
     assert_eq!(
-        serde_json::to_value(speakers[3]).unwrap(),
+        serde_json::to_value(speakers[2]).unwrap(),
         serde_json::json!({ "kind": "anonymous", "chapter": chapter.to_string(), "n": 1 })
     );
     let text = serde_json::to_string(&speakers).unwrap();

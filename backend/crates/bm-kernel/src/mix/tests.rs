@@ -706,3 +706,35 @@ fn a_looped_clip_repeats_with_crossfade_seams_and_a_one_shot_fades_its_end() {
     assert!(!graph.contains("areverse"), "{graph}");
     assert!(graph.contains("atrim=end=2.000"), "{graph}");
 }
+
+#[test]
+fn line_effects_land_in_each_line_filter_chain_before_padding() {
+    let chapter = ChapterId::from_url("https://e.com/1");
+    let l1 = EventId { chapter, n: 1 };
+    let l2 = EventId { chapter, n: 2 };
+    let script = make_script(chapter, 2, Vec::new());
+    let takes = vec![
+        speech_take(TakeId::Line { chapter, line: l1 }, 1.0),
+        speech_take(TakeId::Line { chapter, line: l2 }, 1.0),
+    ];
+    let rig = Rig::new();
+    let (ws, chain) = rig.open();
+    let input = json!({
+        "Script": script,
+        "Takes": takes,
+        "SoundTakes": [],
+        "Effects": {
+            l1.to_string(): "volume=0.8,highpass=f=80",
+            l2.to_string(): "aecho=0.8:0.7:12:0.15",
+        },
+        "output": "mybook/1 - One.mp3",
+    });
+    let plan: TestPlan = serde_json::from_value(super::plan::raw_plan(&ws, &chain, &input).unwrap()).unwrap();
+    assert!(plan.speech[0]
+        .chain
+        .contains("volume=0.8,highpass=f=80,apad=whole_dur=1.000000"));
+    assert!(plan.speech[1]
+        .chain
+        .contains("aecho=0.8:0.7:12:0.15,apad=whole_dur=1.000000"));
+    assert!(!plan.speech[0].chain.contains("aecho"));
+}

@@ -25,6 +25,10 @@ fn there_are_eighteen_steps_and_their_names_round_trip() {
 fn every_step_has_the_kind_and_hooks_of_the_spec() {
     assert_eq!(kind(StepId::CrawlFetch), Kind::Script);
     assert_eq!(kind(StepId::MergeMix), Kind::Op);
+    assert_eq!(
+        hooks(StepId::MergeMix),
+        &[Hook::Pre, Hook::Effect, Hook::Post, Hook::Gate]
+    );
     assert_eq!(kind(StepId::RenderSpeak), Kind::Driver);
     assert_eq!(kind(StepId::DigestBible), Kind::Model);
     assert_eq!(hooks(StepId::CrawlFetch), &[Hook::Post, Hook::Gate]);

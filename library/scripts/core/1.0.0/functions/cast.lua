@@ -210,18 +210,14 @@ local function fits(engine, target, profile, avoid)
   return out
 end
 
-local function roles_of(script)
-  local narrator = false
-  local system = false
+local function has_narrator(script)
   for _, line in ipairs(script.lines or {}) do
     local speaker = line.speaker or {}
     if speaker.kind == "narrator" then
-      narrator = true
-    elseif speaker.kind == "system" then
-      system = true
+      return true
     end
   end
-  return narrator, system
+  return false
 end
 
 local function copy_entry(entry)
@@ -344,15 +340,10 @@ return {
 
     local speakers = {}
     local narrator = announce_title and #scripts > 0
-    local system = false
     local seen_profiles = {}
     for _, script in ipairs(scripts) do
-      local has_narrator, has_system = roles_of(script)
-      if has_narrator then
+      if has_narrator(script) then
         narrator = true
-      end
-      if has_system then
-        system = true
       end
       for _, line in ipairs(script.lines or {}) do
         local speaker = line.speaker or {}
@@ -389,9 +380,6 @@ return {
     end
     if narrator then
       ensure_role(slots, "Narrator", "narrator", wished, engine, target)
-    end
-    if system then
-      ensure_role(slots, "System", "system", wished, engine, target)
     end
 
     local how = mode(casting)

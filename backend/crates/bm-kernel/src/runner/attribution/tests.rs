@@ -12,7 +12,7 @@ use crate::runner::schedule;
 use crate::runner::{lay, Laying, Outcome, Runner};
 use crate::steps::Scope;
 use crate::steps::StepId;
-use crate::testkit::{unit, Answer, Rig, Server, MANIFEST, SERVER_ANSWER};
+use crate::testkit::{unit, Answer, Rig, Server, SERVER_ANSWER};
 use crate::workspace::Workspace;
 use serde_json::{json, Value};
 
@@ -82,7 +82,7 @@ fn replying(content: &str) -> Answer {
 }
 
 fn with_provider(rig: &Rig, server: &Server, core: bool) {
-    rig.provider_at(MANIFEST, &format!("{}/v1", server.base));
+    rig.provider_at(&format!("{}/v1", server.base));
     rig.adapter_vocab("vi", VOCAB);
     rig.setting("language.target", json!("vi"));
     if core {
@@ -833,4 +833,70 @@ fn the_jump_feedback_reaches_the_bible_call_and_reruns_attribution() {
                 && record.unit == part(chapter, 1)
                 && record.status == Status::Rejected
     )));
+}
+
+#[test]
+fn attribution_includes_system_voice_entities_without_a_mention() {
+    let rig = Rig::new();
+    let server = Server::responding(|_, _| {
+        let chapter = ChapterId::from_url("https://e.com/1");
+        let answer = json!({
+            "part": format!("{chapter}#p1"),
+            "speakers": [{
+                "event": event(chapter, 1).to_string(),
+                "speaker": { "kind": "entity", "id": "E-2" },
+            }],
+            "roster": ["E-2"],
+            "anonymous": [],
+            "thoughts": [],
+        });
+        vec![replying(&answer.to_string())]
+    });
+    with_provider(&rig, &server, false);
+    rig.function("attribution", PROBE_ATTRIBUTION);
+    let chapter = rig.chapter("https://e.com/1", "One", "Status readout.");
+    seed_part(&rig, chapter, 1, 1, &[("Race: Vampire", EventType::Dialogue)]);
+    let mut system = entity(2, &[("System", NameKind::Real)]);
+    system.hints = vec![HintChange {
+        field: "voice".to_owned(),
+        values: vec!["system".to_owned()],
+        avoid: Vec::new(),
+    }];
+    let mut other = entity(3, &[("Other", NameKind::Real)]);
+    other.hints = vec![HintChange {
+        field: "voice".to_owned(),
+        values: vec!["soft".to_owned()],
+        avoid: Vec::new(),
+    }];
+    add_change(
+        &rig,
+        &change(
+            chapter,
+            vec![entity(1, &[("Mai Lan", NameKind::Real)]), system, other],
+        ),
+    );
+    let (mut ws, pool) = rig.open();
+    let mut runner = Runner::new(&mut ws, &pool).unwrap();
+    assert_eq!(
+        runner
+            .run(StepId::DigestAttribution, &part(chapter, 1))
+            .unwrap(),
+        Outcome::Next
+    );
+    drop(runner);
+    let call: Value = ws
+        .ledger()
+        .events()
+        .iter()
+        .find_map(|log| match &log.kind {
+            LogKind::Call { step, call, .. } if *step == StepId::DigestAttribution => {
+                Some(ws.store().get_json(call).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let system_message = call["messages"][0]["content"].as_str().unwrap();
+    assert!(system_message.contains("E-2 [character] System"), "{system_message}");
+    assert!(system_message.contains("hint:voice=system"), "{system_message}");
+    assert!(system_message.contains("Full: E-1,E-2,E-3"), "{system_message}");
 }

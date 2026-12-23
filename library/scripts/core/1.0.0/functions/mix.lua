@@ -328,6 +328,7 @@ return {
     end
     local lines = script.lines or {}
     local script_cues = script.cues or {}
+    local effects = type(input.Effects) == "table" and input.Effects or {}
 
     local title_present = takes[1] ~= nil and takes[1].id == chapter .. "#title"
     local expected = {}
@@ -626,6 +627,10 @@ return {
       local chain = "aresample=48000,aformat=sample_rates=48000:channel_layouts=mono"
       if math.abs(speed - 1.0) > 1e-9 then
         chain = chain .. string.format(",atempo=%.6f", speed)
+      end
+      local effect = effects[tostring(item.take.id)]
+      if type(effect) == "string" and effect ~= "" then
+        chain = chain .. "," .. effect
       end
       chain = chain .. string.format(
         ",apad=whole_dur=%.6f,atrim=end=%.6f,asetpts=PTS-STARTPTS", len, len

@@ -156,6 +156,7 @@ pub enum Hook {
     Pre,
     Prompt,
     Request,
+    Effect,
     Post,
     Gate,
 }
@@ -166,6 +167,7 @@ impl Hook {
             Hook::Pre => "pre",
             Hook::Prompt => "prompt",
             Hook::Request => "request",
+            Hook::Effect => "effect",
             Hook::Post => "post",
             Hook::Gate => "gate",
         }
@@ -230,6 +232,9 @@ pub fn kind(step: StepId) -> Kind {
 
 /// The hooks a step uses, in the order they run.
 pub fn hooks(step: StepId) -> &'static [Hook] {
+    if step == StepId::MergeMix {
+        return &[Hook::Pre, Hook::Effect, Hook::Post, Hook::Gate];
+    }
     match kind(step) {
         Kind::Model => &[
             Hook::Pre,

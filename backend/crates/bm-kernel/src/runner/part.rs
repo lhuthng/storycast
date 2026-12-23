@@ -17,7 +17,6 @@ fn kind_name(kind: EventType) -> &'static str {
         EventType::Narration => "narration",
         EventType::Dialogue => "dialogue",
         EventType::Thought => "thought",
-        EventType::System => "system",
     }
 }
 
@@ -25,7 +24,6 @@ fn who(speaker: &Speaker, attribution: &Attribution) -> String {
     match speaker {
         Speaker::Entity { id } => id.to_string(),
         Speaker::Narrator => "Narrator".to_owned(),
-        Speaker::System => "System".to_owned(),
         Speaker::Unnumbered { n } => attribution
             .anonymous
             .iter()
@@ -127,11 +125,13 @@ pub(super) fn step(
     if let Some(reasoning) = request.get("reasoning").and_then(Value::as_u64) {
         spec.reasoning = reasoning.min(u32::MAX as u64) as u32;
     }
-    let secret = provider
-        .endpoint
-        .auth
-        .as_ref()
-        .and_then(|auth| r.ws.secrets().get(&auth.secret));
+    let secret = provider.api_key.clone().or_else(|| {
+        provider
+            .endpoint
+            .auth
+            .as_ref()
+            .and_then(|auth| r.ws.secrets().get(&auth.secret))
+    });
     let answer = match provider::call(
         &provider,
         secret.as_deref(),
@@ -166,10 +166,7 @@ pub(super) fn step(
         }
         Err(failure) => return r.stopped(frame, said, failure),
     };
-    let raw = match provider.capabilities.json.as_str() {
-        "none" => Value::String(answer.text.clone()),
-        _ => answer.json.clone(),
-    };
+    let raw = answer.json.clone();
     let cost = answer.tokens_in as f64 / 1_000_000.0 * provider.cost.r#in
         + answer.tokens_out as f64 / 1_000_000.0 * provider.cost.out;
     let blob = call_blob(&answer.model, &spec, &messages)?;

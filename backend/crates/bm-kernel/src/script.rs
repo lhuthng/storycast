@@ -14,10 +14,11 @@ use crate::lua::Fault;
 use crate::steps::{Hook, StepId};
 use crate::tokens::{self, Lexeme};
 
-pub(crate) const HOOKS: [Hook; 5] = [
+pub(crate) const HOOKS: [Hook; 6] = [
     Hook::Pre,
     Hook::Prompt,
     Hook::Request,
+    Hook::Effect,
     Hook::Post,
     Hook::Gate,
 ];
@@ -42,6 +43,7 @@ impl Point {
             "pre" => Hook::Pre,
             "prompt" => Hook::Prompt,
             "request" => Hook::Request,
+            "effect" => Hook::Effect,
             "post" => Hook::Post,
             "gate" => Hook::Gate,
             other => return Err(format!("{text:?}: there is no {other:?} hook")),
@@ -104,6 +106,7 @@ pub struct Parts {
     pub pre: Option<mlua::Function>,
     pub prompt: Option<Prompt>,
     pub request: Option<mlua::Function>,
+    pub effect: Option<mlua::Function>,
     pub post: Option<mlua::Function>,
     pub gate: Option<mlua::Function>,
 }
@@ -114,6 +117,7 @@ impl Parts {
             Hook::Pre => self.pre.is_some(),
             Hook::Prompt => self.prompt.is_some(),
             Hook::Request => self.request.is_some(),
+            Hook::Effect => self.effect.is_some(),
             Hook::Post => self.post.is_some(),
             Hook::Gate => self.gate.is_some(),
         }

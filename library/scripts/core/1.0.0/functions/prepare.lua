@@ -65,7 +65,7 @@ local function opener(cs, at)
   elseif ch == 0x2018 then
     return 0x2019, "thought"
   elseif ch == 0xAB then
-    return 0xBB, "system"
+    return 0xBB, "dialogue"
   elseif ch == 39 then
     local prev = cs[at - 1] and cs[at - 1].cp
     local starts = (prev == nil or not is_alnum(prev))

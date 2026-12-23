@@ -84,7 +84,7 @@ fn base_cast(entries: Vec<CastEntry>, slots: Vec<Slot>) -> Cast {
 fn render_lines_writes_a_title_take_and_one_spec_per_line_with_cast_voices() {
     let rig = Rig::new();
     setup(&rig);
-    let chapter = rig.chapter("https://e.com/1", "One", "Once. Hi. System. Who?");
+    let chapter = rig.chapter("https://e.com/1", "One", "Once. Hi. Status. Who?");
     let token = Token {
         class: "sound".to_owned(),
         phrase: "ring".to_owned(),
@@ -111,7 +111,14 @@ fn render_lines_writes_a_title_take_and_one_spec_per_line_with_cast_voices() {
                 &[],
                 Vec::new(),
             ),
-            line(chapter, 3, Speaker::System, "System.", &[], Vec::new()),
+            line(
+                chapter,
+                3,
+                Speaker::Entity { id: EntityId(2) },
+                "Status.",
+                &[],
+                Vec::new(),
+            ),
             line(
                 chapter,
                 4,
@@ -133,21 +140,23 @@ fn render_lines_writes_a_title_take_and_one_spec_per_line_with_cast_voices() {
     seed_cast(
         &rig,
         &base_cast(
-            vec![CastEntry {
-                entity: EntityId(1),
-                voice: "young-b".to_owned(),
-                pinned: false,
-            }],
+            vec![
+                CastEntry {
+                    entity: EntityId(1),
+                    voice: "young-b".to_owned(),
+                    pinned: false,
+                },
+                CastEntry {
+                    entity: EntityId(2),
+                    voice: "adult-a".to_owned(),
+                    pinned: false,
+                },
+            ],
             vec![
                 Slot {
                     profile: "Narrator".to_owned(),
                     n: 1,
                     voice: "narrator".to_owned(),
-                },
-                Slot {
-                    profile: "System".to_owned(),
-                    n: 1,
-                    voice: "adult-a".to_owned(),
                 },
                 Slot {
                     profile: "woman+young".to_owned(),
@@ -190,7 +199,13 @@ fn render_lines_writes_a_title_take_and_one_spec_per_line_with_cast_voices() {
             "Hi.",
             false,
         ),
-        (3, Speaker::System, "adult-a", "System.", false),
+        (
+            3,
+            Speaker::Entity { id: EntityId(2) },
+            "adult-a",
+            "Status.",
+            false,
+        ),
         (
             4,
             Speaker::Anonymous { chapter, n: 1 },

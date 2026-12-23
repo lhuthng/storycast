@@ -200,9 +200,10 @@ pub struct Judgment {
 #[serde(rename_all = "lowercase")]
 pub enum EventType {
     Narration,
+    // Old artifacts named this kind "system".
+    #[serde(alias = "system")]
     Dialogue,
     Thought,
-    System,
 }
 
 /// One event of a prepared part.

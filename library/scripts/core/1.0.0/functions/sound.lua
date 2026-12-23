@@ -57,10 +57,13 @@ local function prompt(ctx)
       name = "how",
       order = 10,
       text = [[
-Choose the chapter's sound cues: music under a stretch, beds that open a place, and hits at a seam.
+Choose the chapter's sound cues: music under a stretch, beds that open a place, and hit effects at the line where a sound happens.
 Answer with one JSON value: {"cues": [{"anchor": "start" | "end" | "before:<line id>", "kind": "bed" | "hit" | "music", "tags": ["..."], "negative_tags": ["..."], "hold": 0.5, "level": 0.8}]} and nothing else.
 Use only tags from the lists below; omit hold and level unless they matter.
 Each cue's anchor is "start", "end", or "before:<line id>" naming a line id from the staged lines.
+Hits are the chapter's sound effects. Put a hit at "before:<line id>" when the line stages a concrete sound: a knock, a door or lid opening or shutting, footsteps, a fall, a crash, a blade, an impact, an object moving, magic, or a pop-up appearing.
+Use one or two tags that name the sound itself. Do not add unrelated scene tags to a hit.
+Do not skip a staged sound. A quiet conversation needs no hits, but a line that stages a sound needs a hit.
 ]],
     },
     {

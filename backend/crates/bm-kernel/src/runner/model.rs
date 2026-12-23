@@ -319,11 +319,13 @@ fn part(
         if let Some(reasoning) = request.get("reasoning").and_then(Value::as_u64) {
             spec.reasoning = reasoning.min(u32::MAX as u64) as u32;
         }
-        let secret = provider
-            .endpoint
-            .auth
-            .as_ref()
-            .and_then(|auth| r.ws.secrets().get(&auth.secret));
+        let secret = provider.api_key.clone().or_else(|| {
+            provider
+                .endpoint
+                .auth
+                .as_ref()
+                .and_then(|auth| r.ws.secrets().get(&auth.secret))
+        });
         let answer = match provider::call(
             provider,
             secret.as_deref(),
@@ -361,10 +363,7 @@ fn part(
             }
             Err(failure) => return Ok(Parted::Fail(failure)),
         };
-        let raw = match provider.capabilities.json.as_str() {
-            "none" => Value::String(answer.text.clone()),
-            _ => answer.json.clone(),
-        };
+        let raw = answer.json.clone();
         let cost = answer.tokens_in as f64 / 1_000_000.0 * provider.cost.r#in
             + answer.tokens_out as f64 / 1_000_000.0 * provider.cost.out;
         let blob = call_blob(&answer.model, &spec, &messages)?;
@@ -720,11 +719,13 @@ pub(super) fn one_call(
     if let Some(reasoning) = request.get("reasoning").and_then(Value::as_u64) {
         spec.reasoning = reasoning.min(u32::MAX as u64) as u32;
     }
-    let secret = provider
-        .endpoint
-        .auth
-        .as_ref()
-        .and_then(|auth| r.ws.secrets().get(&auth.secret));
+    let secret = provider.api_key.clone().or_else(|| {
+        provider
+            .endpoint
+            .auth
+            .as_ref()
+            .and_then(|auth| r.ws.secrets().get(&auth.secret))
+    });
     let answer = match provider::call(
         &provider,
         secret.as_deref(),
@@ -759,10 +760,7 @@ pub(super) fn one_call(
         }
         Err(failure) => return stopped(r, frame, said, failure),
     };
-    let raw = match provider.capabilities.json.as_str() {
-        "none" => Value::String(answer.text.clone()),
-        _ => answer.json.clone(),
-    };
+    let raw = answer.json.clone();
     let cost = answer.tokens_in as f64 / 1_000_000.0 * provider.cost.r#in
         + answer.tokens_out as f64 / 1_000_000.0 * provider.cost.out;
     let blob = call_blob(&answer.model, &spec, &messages)?;

@@ -14,7 +14,6 @@ fn kind_name(kind: EventType) -> &'static str {
         EventType::Narration => "narration",
         EventType::Dialogue => "dialogue",
         EventType::Thought => "thought",
-        EventType::System => "system",
     }
 }
 

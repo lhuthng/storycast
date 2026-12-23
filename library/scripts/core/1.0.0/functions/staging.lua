@@ -7,8 +7,6 @@ local function key(speaker)
     return "entity:" .. tostring(speaker.id)
   elseif speaker.kind == "narrator" then
     return "narrator"
-  elseif speaker.kind == "system" then
-    return "system"
   elseif speaker.kind == "unnumbered" then
     return "unnumbered:" .. tostring(speaker.n)
   elseif speaker.kind == "anonymous" then
@@ -32,9 +30,11 @@ local function prompt(ctx)
       order = 10,
       text = [[
 Group consecutive events into lines by speaker.
-Answer with one JSON value: {"lines": [{"sources": ["<event id>", "..."], "mood": ["..."], "tokens": [{"class": "...", "phrase": "...", "start": 0, "end": 4, "reason": "..."}]}], "dropped": [{"event": "<event id>", "reason": "..."}]} and nothing else.
+Answer with one JSON value: {"lines": [{"sources": ["<event id>", "..."]}], "dropped": [{"event": "<event id>", "reason": "..."}]} and nothing else.
 Each line is spoken by ONE speaker: its sources must be consecutive events with the same speaker, as shown before the colon in the user message. Never mix speakers in one line, including narration with dialogue or thought; put each change of speaker in a new line. Keep the events' text unchanged.
-A token's start and end count characters in the line's text; spans do not overlap; say why each dropped event is dropped.
+Each line may also have "mood": ["..."], and "tokens": [{"class": "...", "phrase": "...", "start": 0, "end": 4, "reason": "..."}]. Omit either field when you do not need it.
+Include a token only when you are sure of its exact span. A token's phrase must equal the line's text from start to end; start counts characters from 0 and end is exclusive. Spans must not overlap. If you are not sure, omit tokens or use [].
+Say why each dropped event is dropped.
 ]],
     },
   }
@@ -213,27 +213,44 @@ local function gate(ctx, output)
       }
     end
   end
-  for _, line in ipairs(output.lines or {}) do
+  for at, line in ipairs(output.lines or {}) do
     local text_chars = chars(line.text)
     local spans = {}
-    for _, token in ipairs(line.tokens or {}) do
+    for ti, token in ipairs(line.tokens or {}) do
       local start = token.start
       local stop = token["end"]
-      local ok = type(start) == "number" and type(stop) == "number"
+      local whole = type(start) == "number" and type(stop) == "number"
         and start % 1 == 0 and stop % 1 == 0
-        and start >= 0 and stop > start and stop <= #text_chars
-      if ok then
+      local in_range = whole and start >= 0 and stop > start and stop <= #text_chars
+      local actual = nil
+      if in_range then
         local phrase = {}
-        for at = start + 1, stop do
-          phrase[#phrase + 1] = text_chars[at]
+        for pos = start + 1, stop do
+          phrase[#phrase + 1] = text_chars[pos]
         end
-        ok = table.concat(phrase) == token.phrase
+        actual = table.concat(phrase)
       end
-      if not ok then
+      if not in_range then
         return {
           action = "retry",
           code = "bad_tokens",
-          feedback = "Each token is its phrase at start..end in the line; spans do not overlap.",
+          feedback = "Line " .. tostring(at) .. " (" .. tostring(line.id) .. ", "
+            .. tostring(#text_chars) .. " characters): token " .. tostring(ti)
+            .. " has start=" .. tostring(start) .. " and end=" .. tostring(stop)
+            .. ". Use whole character offsets with 0 <= start < end <= "
+            .. tostring(#text_chars) .. ", or omit tokens.",
+          why = "a token span is not inside the line",
+        }
+      end
+      if actual ~= token.phrase then
+        return {
+          action = "retry",
+          code = "bad_tokens",
+          feedback = "Line " .. tostring(at) .. " (" .. tostring(line.id) .. ", "
+            .. tostring(#text_chars) .. " characters): token " .. tostring(ti)
+            .. " says phrase \"" .. tostring(token.phrase) .. "\" at " .. tostring(start)
+            .. ".." .. tostring(stop) .. ", but that span is \"" .. actual
+            .. "\". Set phrase to the exact span text, or omit tokens.",
           why = "a token phrase is not at its span in the line",
         }
       end
@@ -242,12 +259,15 @@ local function gate(ctx, output)
           return {
             action = "retry",
             code = "bad_tokens",
-            feedback = "Each token is its phrase at start..end in the line; spans do not overlap.",
+            feedback = "Line " .. tostring(at) .. " (" .. tostring(line.id) .. "): token "
+              .. tostring(ti) .. " at " .. tostring(start) .. ".." .. tostring(stop)
+              .. " overlaps token " .. tostring(other[3]) .. " at " .. tostring(other[1])
+              .. ".." .. tostring(other[2]) .. ". Keep spans disjoint, or omit tokens.",
             why = "two token spans overlap",
           }
         end
       end
-      spans[#spans + 1] = { start, stop }
+      spans[#spans + 1] = { start, stop, ti }
     end
   end
   return { action = "next" }

@@ -133,7 +133,9 @@ pub struct StateChange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HintChange {
     pub field: String,
+    #[serde(default)]
     pub values: Vec<String>,
+    #[serde(default)]
     pub avoid: Vec<String>,
 }
 

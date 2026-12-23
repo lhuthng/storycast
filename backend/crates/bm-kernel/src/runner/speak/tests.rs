@@ -660,7 +660,7 @@ end }"#,
             chapter,
             n,
             Speaker::Narrator,
-            &format!("Line {n}."),
+            &format!("Line {}.", "a".repeat(n as usize)),
             &[mood],
             Vec::new(),
         ));
@@ -702,7 +702,11 @@ end }"#,
         );
         let record = ws.ledger().current("TakeSpec", &target).unwrap().clone();
         let spec: TakeSpec = ws.store().get_json(&record.hash).unwrap();
-        assert_eq!(spec.text, format!("Line {n}."), "TakeSpec text, line {n}");
+        assert_eq!(
+            spec.text,
+            format!("Line {}.", "a".repeat(n as usize)),
+            "TakeSpec text, line {n}"
+        );
         assert_eq!(
             spec.controls,
             json!({ "moods": [cases[(n - 1) as usize].0] }),
@@ -718,7 +722,11 @@ end }"#,
     for (at, (mood, tag)) in cases.iter().enumerate() {
         let n = at + 1;
         let request = speak[at];
-        assert_eq!(request["text"], json!(format!("Line {n}.")), "line {n}");
+        assert_eq!(
+            request["text"],
+            json!(format!("Line {}.", "a".repeat(n))),
+            "line {n}"
+        );
         assert_eq!(request["controls"]["moods"], json!([mood]));
         match tag {
             Some(tag) => {

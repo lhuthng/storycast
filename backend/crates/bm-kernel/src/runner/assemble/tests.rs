@@ -10,7 +10,7 @@ use crate::lua::{Context as Call, Said};
 use crate::runner::schedule::{self, State};
 use crate::runner::{lay, Laying, Outcome, Runner};
 use crate::steps::StepId;
-use crate::testkit::{unit, Answer, Rig, Server, MANIFEST, SERVER_ANSWER};
+use crate::testkit::{unit, Answer, Rig, Server, SERVER_ANSWER};
 use crate::workspace::Workspace;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -32,7 +32,7 @@ fn replying(content: &str) -> Answer {
 }
 
 fn with_provider(rig: &Rig, server: &Server) {
-    rig.provider_at(MANIFEST, &format!("{}/v1", server.base));
+    rig.provider_at(&format!("{}/v1", server.base));
     rig.adapter_vocab("en", VOCAB);
     rig.setting("language.target", json!("en"));
     rig.core();
@@ -636,8 +636,6 @@ fn attribution_answer(user: &str) -> Value {
     for (id, kind, text) in parse_events(user) {
         let as_ = if kind == "narration" {
             "Narrator".to_owned()
-        } else if kind == "system" {
-            "System".to_owned()
         } else if text.contains("Mai Lan") {
             "E-1".to_owned()
         } else {

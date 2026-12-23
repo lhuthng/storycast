@@ -865,6 +865,7 @@ fn part(function: &Script, hook: Option<Hook>) -> &LuaFunction {
     match hook {
         Some(Hook::Pre) => function.parts.pre.as_ref(),
         Some(Hook::Request) => function.parts.request.as_ref(),
+        Some(Hook::Effect) => function.parts.effect.as_ref(),
         Some(Hook::Post) => function.parts.post.as_ref(),
         Some(Hook::Gate) => function.parts.gate.as_ref(),
         Some(Hook::Prompt) => match &function.parts.prompt {

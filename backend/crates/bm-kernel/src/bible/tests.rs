@@ -63,6 +63,73 @@ fn bible_changes_replay_in_reading_order_and_state_is_dated() {
 }
 
 #[test]
+fn repeating_the_same_glossary_term_keeps_its_original_chapter() {
+    let rig = Rig::new();
+    let one = rig.chapter("https://e.com/1", "One", "Mana.");
+    let two = rig.chapter("https://e.com/2", "Two", "Mana again.");
+    let (mut ws, pool) = rig.open();
+    let raw = serde_json::json!({
+        "entities": [],
+        "glossary": [{ "term": "Mana", "say_as": "mana", "note": "power" }],
+        "progress": progress("One.")
+    });
+    let change = settle(&ws, &pool, one, &raw).unwrap();
+    add_change(&mut ws, &change);
+    let raw = serde_json::json!({
+        "entities": [],
+        "glossary": [{ "term": "Mana", "say_as": "mana", "note": "magic power" }],
+        "progress": progress("Two.")
+    });
+    let change = settle(&ws, &pool, two, &raw).unwrap();
+    add_change(&mut ws, &change);
+    let full = current(&ws).unwrap();
+    let entry = full.glossary.iter().find(|entry| entry.term == "Mana").unwrap();
+    assert_eq!(entry.since, one);
+    assert_eq!(entry.note, "power");
+    let book: Book = ws.tree().unwrap();
+    let at_one = full.as_of(&book, Some(one));
+    assert!(at_one.glossary.iter().any(|entry| entry.term == "Mana"));
+}
+
+#[test]
+fn later_model_hints_keep_the_earlier_hint_for_the_earlier_chapter() {
+    let rig = Rig::new();
+    let one = rig.chapter("https://e.com/1", "One", "Mai Lan.");
+    let two = rig.chapter("https://e.com/2", "Two", "Mai Lan speaks.");
+    let (mut ws, pool) = rig.open();
+    let raw = serde_json::json!({
+        "entities": [{
+            "ref": "new:mai", "kind": "character",
+            "names": [{ "text": "Mai Lan", "kind": "real" }],
+            "hints": [{ "field": "voice", "values": ["female"], "avoid": [] }]
+        }],
+        "progress": progress("One.")
+    });
+    let change = settle(&ws, &pool, one, &raw).unwrap();
+    add_change(&mut ws, &change);
+    let raw = serde_json::json!({
+        "entities": [{
+            "ref": "E-1", "kind": "character",
+            "hints": [{ "field": "voice", "values": ["girl"], "avoid": [] }]
+        }],
+        "progress": progress("Two.")
+    });
+    let change = settle(&ws, &pool, two, &raw).unwrap();
+    add_change(&mut ws, &change);
+    let full = current(&ws).unwrap();
+    let hint = full.entities[0]
+        .hints
+        .iter()
+        .find(|hint| hint.field == "voice")
+        .unwrap();
+    assert_eq!(hint.since, one);
+    assert_eq!(hint.values, ["female"]);
+    let book: Book = ws.tree().unwrap();
+    let at_one = full.as_of(&book, Some(one));
+    assert_eq!(at_one.entities[0].hints[0].values, ["female"]);
+}
+
+#[test]
 fn a_real_name_becomes_primary_and_a_you_name_is_kept() {
     let rig = Rig::new();
     let one = rig.chapter("https://e.com/1", "One", "Mai Lan.");

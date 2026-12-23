@@ -275,7 +275,7 @@ fn apply(
             let entity = &mut bible.entities[index];
             if let Some(existing) = entity.hints.iter().position(|hint| hint.field == hc.field) {
                 let hint = &entity.hints[existing];
-                if ec.by == EditBy::Model && (hint.confirmed || hint.by == EditBy::You) {
+                if ec.by == EditBy::Model && (hint.since != chapter || hint.confirmed || hint.by == EditBy::You) {
                     continue;
                 }
                 entity.hints.remove(existing);
@@ -298,6 +298,14 @@ fn apply(
         }
     }
     for gc in &change.glossary {
+        if let Some(existing) = bible.glossary.iter().find(|entry| entry.term == gc.term) {
+            if existing.since != chapter && gc.by == EditBy::Model {
+                continue;
+            }
+            if existing.say_as == gc.say_as && existing.note == gc.note {
+                continue;
+            }
+        }
         bible.glossary.retain(|entry| entry.term != gc.term);
         bible.glossary.push(Glossary {
             term: gc.term.clone(),

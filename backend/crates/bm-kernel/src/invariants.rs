@@ -27,7 +27,7 @@ pub(crate) fn check(
         StepId::DigestAttribution => check_attribution(ws, unit, value, chain),
         StepId::DigestStaging => check_staged(ws, unit, value, chain),
         StepId::DigestSound => check_sound_cues(unit, value, chain, input),
-        StepId::DigestAssemble => check_script(unit, value, input, chain),
+        StepId::DigestAssemble => check_script(ws, unit, value, input, chain),
         StepId::RenderCast => check_cast(ws, unit, value, chain, input),
         StepId::RenderLines => check_take_spec(ws, unit, value, chain, input),
         StepId::RenderSpeak => check_take(ws, unit, value, chain, input),
@@ -111,6 +111,15 @@ fn check_attribution(
             ));
         }
     }
+    let mut thoughts = HashSet::new();
+    for id in &attribution.thoughts {
+        if !event_ids.contains(id) {
+            return Err(format!("thought {id} is not an event of this part"));
+        }
+        if !thoughts.insert(*id) {
+            return Err(format!("thought {id} is repeated"));
+        }
+    }
     let snapshot = snapshot(ws, part.chapter)?;
     let entity_ids: HashSet<_> = snapshot.entities.iter().map(|e| e.id).collect();
     let profiles = chain.profiles();
@@ -137,7 +146,7 @@ fn check_attribution(
                     return Err(format!("speaker {id} is not in the bible"));
                 }
             }
-            Speaker::Narrator | Speaker::System => {}
+            Speaker::Narrator => {}
             Speaker::Anonymous { .. } => {
                 return Err("Attribution speakers are not Anonymous".to_owned());
             }
@@ -148,7 +157,7 @@ fn check_attribution(
                 used_anonymous.insert(n);
             }
         }
-        check_role(events[&call.event], call.speaker)?;
+        check_role(events[&call.event], call.speaker, thoughts.contains(&call.event))?;
     }
     for entry in &attribution.anonymous {
         if !used_anonymous.contains(&entry.n) {
@@ -165,15 +174,6 @@ fn check_attribution(
     }
     if attribution.roster != roster {
         return Err("roster is not the distinct entity ids in first-appearance order".to_owned());
-    }
-    let mut thoughts = HashSet::new();
-    for id in &attribution.thoughts {
-        if !event_ids.contains(id) {
-            return Err(format!("thought {id} is not an event of this part"));
-        }
-        if !thoughts.insert(*id) {
-            return Err(format!("thought {id} is repeated"));
-        }
     }
     let book = ws.tree().map_err(|e| format!("{e:#}"))?;
     for (at, event) in part_value.events.iter().enumerate() {
@@ -290,7 +290,7 @@ fn check_staged(ws: &Workspace, unit: &Unit, value: &Value, _pool: &Chain) -> Re
                     return Err(format!("anonymous speaker {n} has no anonymous entry"));
                 }
             }
-            check_role(event, line.speaker)?;
+            check_role(event, line.speaker, attribution.thoughts.contains(source))?;
         }
         if matches!(line.speaker, Speaker::Anonymous { .. }) {
             return Err(format!("line {} has an Anonymous speaker", line.id));
@@ -331,17 +331,17 @@ fn check_staged(ws: &Workspace, unit: &Unit, value: &Value, _pool: &Chain) -> Re
     Ok(())
 }
 
-fn check_role(event: &Event, speaker: Speaker) -> Result<(), String> {
+fn check_role(event: &Event, speaker: Speaker, is_thought: bool) -> Result<(), String> {
     let source = event.id;
+    if is_thought && matches!(speaker, Speaker::Narrator) {
+        return Err(format!("dialogue or thought event {source} is Narrator"));
+    }
     match event.kind {
-        EventType::Narration if !matches!(speaker, Speaker::Narrator) => {
+        EventType::Narration if !is_thought && !matches!(speaker, Speaker::Narrator) => {
             Err(format!("narration event {source} is not Narrator"))
         }
         EventType::Dialogue | EventType::Thought if matches!(speaker, Speaker::Narrator) => {
             Err(format!("dialogue or thought event {source} is Narrator"))
-        }
-        EventType::System if !matches!(speaker, Speaker::System) => {
-            Err(format!("system event {source} is not System"))
         }
         _ => Ok(()),
     }
@@ -499,8 +499,7 @@ fn check_cast(
                 slot.voice
             ));
         }
-        let reserved = slot.profile == "Narrator" || slot.profile == "System";
-        if reserved {
+        if slot.profile == "Narrator" {
             if slot.n != 1 {
                 return Err(format!("reserved slot {} has n = 1", slot.profile));
             }
@@ -584,11 +583,6 @@ fn check_take_spec(
         Speaker::Narrator => {
             if !cast_voice(&|profile, _| profile == "Narrator") {
                 return Err("TakeSpec voice is not the cast's Narrator voice".to_owned());
-            }
-        }
-        Speaker::System => {
-            if !cast_voice(&|profile, _| profile == "System") {
-                return Err("TakeSpec voice is not the cast's System voice".to_owned());
             }
         }
         Speaker::Anonymous { .. } | Speaker::Unnumbered { .. } => {
@@ -739,7 +733,13 @@ fn check_take(
     Ok(())
 }
 
-fn check_script(unit: &Unit, value: &Value, input: &Value, chain: &Chain) -> Result<(), String> {
+fn check_script(
+    ws: &Workspace,
+    unit: &Unit,
+    value: &Value,
+    input: &Value,
+    chain: &Chain,
+) -> Result<(), String> {
     let Unit::Chapter { id: chapter } = *unit else {
         return Err("Script runs on a chapter".to_owned());
     };
@@ -766,6 +766,15 @@ fn check_script(unit: &Unit, value: &Value, input: &Value, chain: &Chain) -> Res
             events.insert(event.id, (part_at, at, event.clone()));
         }
     }
+    let mut thought_ids: HashSet<EventId> = HashSet::new();
+    for part in &parts {
+        let part_unit = Unit::Part { id: part.id };
+        if let Some(record) = ws.ledger().current("Attribution", &part_unit) {
+            if let Ok(attribution) = ws.store().get_json::<Attribution>(&record.hash) {
+                thought_ids.extend(attribution.thoughts);
+            }
+        }
+    }
     let mut seen: HashMap<EventId, u32> = HashMap::new();
     let mut last: Option<(usize, usize)> = None;
     let mut anonymous: HashSet<u32> = HashSet::new();
@@ -775,7 +784,7 @@ fn check_script(unit: &Unit, value: &Value, input: &Value, chain: &Chain) -> Res
             return Err(format!("line {} has no sources", line.id));
         }
         match line.speaker {
-            Speaker::Entity { .. } | Speaker::Narrator | Speaker::System => {}
+            Speaker::Entity { .. } | Speaker::Narrator => {}
             Speaker::Anonymous { chapter: c, n } => {
                 if c != script.chapter {
                     return Err(format!(
@@ -820,7 +829,7 @@ fn check_script(unit: &Unit, value: &Value, input: &Value, chain: &Chain) -> Res
             end = Some(*at_event);
             *seen.entry(*source).or_default() += 1;
             text.push_str(&event.text);
-            check_role(event, line.speaker)?;
+            check_role(event, line.speaker, thought_ids.contains(source))?;
         }
         if line.id != line.sources[0] {
             return Err(format!(

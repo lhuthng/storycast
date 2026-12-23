@@ -36,7 +36,8 @@ struct RawEntity {
     reference: Option<String>,
     #[serde(default)]
     id: Option<String>,
-    kind: EntityKind,
+    #[serde(default)]
+    kind: Option<EntityKind>,
     #[serde(default)]
     names: Vec<NameChange>,
     #[serde(default)]
@@ -164,6 +165,10 @@ pub fn settle(
             return Err(format!("entity {id} appears twice in one change"));
         }
         let existing = current.entities.iter().find(|entity| entity.id == id);
+        let kind = re
+            .kind
+            .or_else(|| existing.map(|entity| entity.kind))
+            .ok_or_else(|| format!("new entity {id} needs a kind"))?;
         let mut old_you_norm = None;
         if by == EditBy::Model {
             if let Some(existing) = existing {
@@ -224,7 +229,7 @@ pub fn settle(
         };
         entities.push(EntityChange {
             id,
-            kind: re.kind,
+            kind,
             names,
             state: re.state,
             hints: re.hints,

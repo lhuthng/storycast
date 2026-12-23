@@ -7,7 +7,7 @@ use crate::contracts::{
 };
 use crate::ids::{ChapterId, EventId, PartId, Speaker};
 use crate::keys::sha256;
-use crate::testkit::{unit, Answer, Rig, Server, MANIFEST, SERVER_ANSWER};
+use crate::testkit::{unit, Answer, Rig, Server, SERVER_ANSWER};
 
 const VOCAB: &str = r#"return {
   anonymous = { "woman+young", "man+adult" },
@@ -25,7 +25,7 @@ pub(super) fn replying(content: &str) -> Answer {
 }
 
 pub(super) fn with_sound(rig: &Rig, server: &Server, packs: &[&str]) {
-    rig.provider_at(MANIFEST, &format!("{}/v1", server.base));
+    rig.provider_at(&format!("{}/v1", server.base));
     rig.adapter_vocab("en", VOCAB);
     rig.setting("language.target", json!("en"));
     if !packs.is_empty() {

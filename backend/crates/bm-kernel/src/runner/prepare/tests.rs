@@ -12,7 +12,7 @@ use crate::runner::schedule::{self, State};
 use crate::runner::Outcome;
 use crate::script::Prompt;
 use crate::steps::{Hook, StepId};
-use crate::testkit::{unit, Answer, Rig, Server, MANIFEST, REPAIR, SERVER_ANSWER, TRANSLATE};
+use crate::testkit::{unit, Answer, Rig, Server, REPAIR, SERVER_ANSWER, TRANSLATE};
 use crate::workspace::Workspace;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -42,7 +42,7 @@ fn replying(content: &str) -> Answer {
 }
 
 fn with_provider(rig: &Rig, server: &Server) {
-    rig.provider_at(MANIFEST, &format!("{}/v1", server.base));
+    rig.provider_at(&format!("{}/v1", server.base));
     for language in ["en", "vi"] {
         let adapter = rig
             .root
@@ -632,4 +632,31 @@ fn the_core_functions_of_text_prep_load() {
         &[json!({ "accepted": true, "findings": [] })],
     );
     assert_eq!(accepted["action"], "next");
+}
+
+#[test]
+fn guillemet_events_are_dialogue_without_a_special_speaker_kind() {
+    let text = "Anh nói: «Chào.»";
+    let rig = Rig::new();
+    rig.setting("digest.part_chars", json!(100));
+    let id = seed_text(&rig, text);
+    let (mut ws, pool) = rig.open();
+    let mut runner = Runner::new(&mut ws, &pool).unwrap();
+    assert_eq!(
+        runner.run(StepId::DigestPrepare, &unit(id)).unwrap(),
+        Outcome::Next
+    );
+    drop(runner);
+    let part: PreparedPart = ws
+        .get(
+            &Unit::Part {
+                id: PartId { chapter: id, index: 1 },
+            },
+            Some(StepId::DigestPrepare),
+        )
+        .unwrap()
+        .unwrap();
+    let kinds: Vec<_> = part.events.iter().map(|event| event.kind).collect();
+    assert_eq!(kinds, [EventType::Narration, EventType::Dialogue]);
+    assert_eq!(part.events[1].text, " «Chào.»");
 }

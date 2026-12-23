@@ -572,3 +572,35 @@ fn the_whole_pipeline_runs_from_script_to_merge_mix_and_stays_current() {
     assert_eq!(rig.engine_speaks(), 3);
     assert_eq!(ws.ledger().events().len(), events);
 }
+
+#[test]
+fn merge_mix_effect_hook_sets_a_line_filter_from_a_shared_script() {
+    if !ffmpeg_ready() {
+        return;
+    }
+    let (rig, chapter) = merge_rig();
+    rig.function(
+        "line_effect",
+        r#"
+return {
+  point = "merge.mix.effect",
+  effect = function(ctx, line)
+    ctx.log("effect " .. line.id .. " " .. tostring(line.duration))
+    if line.text == "Goodbye." then
+      return "volume=0.5"
+    end
+  end,
+}
+"#,
+    );
+    let (mut ws, pool) = rig.open();
+    let (outcome, logs, _) =
+        schedule::run_here(&mut ws, &pool, &unit(chapter), StepId::MergeMix).unwrap();
+    assert_eq!(outcome, Outcome::Next);
+    let expected = format!("effect {chapter}:2 0.6");
+    assert!(logs.iter().any(|line| line.ends_with(&expected)), "{logs:?}");
+    assert!(ws
+        .ledger()
+        .current("ChapterAudio", &unit(chapter))
+        .is_some());
+}

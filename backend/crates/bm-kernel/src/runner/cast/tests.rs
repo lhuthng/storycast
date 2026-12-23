@@ -118,7 +118,7 @@ fn render_cast_runs_when_scripts_exist_and_keeps_a_pinned_entry() {
         &[
             Speaker::Entity { id: EntityId(1) },
             Speaker::Narrator,
-            Speaker::System,
+            Speaker::Narrator,
             Speaker::Anonymous { chapter, n: 1 },
         ],
     );
@@ -159,7 +159,6 @@ fn render_cast_runs_when_scripts_exist_and_keeps_a_pinned_entry() {
             .unwrap_or_else(|| panic!("no {profile} slot"))
     };
     assert_eq!(role("Narrator").voice, "narrator");
-    assert_eq!(role("System").n, 1);
     let profile: Vec<_> = cast
         .slots
         .iter()
@@ -591,4 +590,41 @@ fn a_cast_invariant_refuses_an_unknown_or_wrong_language_voice() {
     )
     .unwrap_err();
     assert!(err.contains("speak"), "{err}");
+}
+
+#[test]
+fn a_prompt_defined_special_character_takes_its_voice_from_the_entity_hint() {
+    let rig = Rig::new();
+    let voices: &[(&str, &[&str])] = &[
+        ("narrator", &["narrator"]),
+        ("system-voice", &["system"]),
+        ("young-a", &["woman", "young"]),
+    ];
+    rig.engine(voices);
+    rig.adapter_vocab("en", VOCAB);
+    rig.setting("language.target", json!("en"));
+    let chapter = rig.chapter("https://e.com/1", "One", "Hi.");
+    seed_bible(&rig, chapter, &[(1, "system")]);
+    let script = script(
+        chapter,
+        &[Speaker::Entity { id: EntityId(1) }, Speaker::Narrator],
+    );
+    seed_script(&rig, chapter, &script);
+
+    let (mut ws, pool) = rig.open();
+    assert_eq!(
+        Runner::new(&mut ws, &pool)
+            .unwrap()
+            .run(StepId::RenderCast, &Unit::Book)
+            .unwrap(),
+        Outcome::Next
+    );
+    let cast = read_cast(&ws);
+    assert_eq!(cast.entries.len(), 1);
+    assert_eq!(cast.entries[0].entity, EntityId(1));
+    assert_eq!(cast.entries[0].voice, "system-voice");
+    assert!(cast
+        .slots
+        .iter()
+        .any(|slot| slot.profile == "Narrator" && slot.voice == "narrator"));
 }

@@ -109,6 +109,7 @@ fn describe(
         pre: None,
         prompt: None,
         request: None,
+        effect: None,
         post: None,
         gate: None,
     };
@@ -137,13 +138,14 @@ fn describe(
                     _ => bail!("{file}: prompt is a table of blocks or a function"),
                 });
             }
-            Hook::Pre | Hook::Request | Hook::Post | Hook::Gate => {
+            Hook::Pre | Hook::Request | Hook::Effect | Hook::Post | Hook::Gate => {
                 let LuaValue::Function(f) = value else {
                     bail!("{file}: the {hook} part is a function");
                 };
                 match hook {
                     Hook::Pre => parts.pre = Some(f),
                     Hook::Request => parts.request = Some(f),
+                    Hook::Effect => parts.effect = Some(f),
                     Hook::Post => parts.post = Some(f),
                     Hook::Gate => parts.gate = Some(f),
                     Hook::Prompt => unreachable!(),
@@ -162,7 +164,7 @@ fn describe(
         parts.program = Some(f);
     }
     if present.is_empty() && parts.program.is_none() {
-        bail!("{file}: the module holds no part; one of pre, prompt, request, post or gate");
+        bail!("{file}: the module holds no part; one of pre, prompt, request, effect, post or gate");
     }
     let flag = |name: &str| -> Result<bool> {
         match get(module, name).map_err(|e| anyhow!("{file}: {e}"))? {

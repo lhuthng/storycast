@@ -51,12 +51,6 @@ local function voice_for(chapter, script, cast, speaker, ranks, mode)
       error("no voice in the cast for speaker Narrator")
     end
     return voice
-  elseif kind == "system" then
-    local voice = role_voice(cast, "System")
-    if not voice then
-      error("no voice in the cast for speaker System")
-    end
-    return voice
   elseif kind == "unnumbered" then
     error("speaker anonymous " .. tostring(speaker.n) .. " is not numbered")
   elseif kind == "anonymous" then

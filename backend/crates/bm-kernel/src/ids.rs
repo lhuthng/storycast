@@ -247,15 +247,16 @@ impl From<EntityId> for String {
     }
 }
 
-/// Who says a line. A script holds only the first four shapes; `Unnumbered`
+/// Who says a line. A script holds only the first three shapes; `Unnumbered`
 /// appears in attribution and staging before `digest.assemble` numbers it,
 /// and its `n` counts inside its own part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Speaker {
     Entity { id: EntityId },
+    // Old artifacts carried a reserved `system` speaker.
+    #[serde(alias = "system")]
     Narrator,
-    System,
     Anonymous { chapter: ChapterId, n: u32 },
     Unnumbered { n: u32 },
 }

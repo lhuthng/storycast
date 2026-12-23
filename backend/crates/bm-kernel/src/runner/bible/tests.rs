@@ -12,7 +12,7 @@ use crate::runner::schedule::{self, State};
 use crate::runner::{lay, Laying, Runner};
 use crate::script::Prompt;
 use crate::steps::StepId;
-use crate::testkit::{unit, Answer, Rig, Server, MANIFEST, SERVER_ANSWER};
+use crate::testkit::{unit, Answer, Rig, Server, SERVER_ANSWER};
 use crate::workspace::Workspace;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -59,7 +59,7 @@ fn replying(content: &str) -> Answer {
 }
 
 fn with_provider(rig: &Rig, server: &Server) {
-    rig.provider_at(MANIFEST, &format!("{}/v1", server.base));
+    rig.provider_at(&format!("{}/v1", server.base));
     let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
     ws.secrets_mut().set("openrouter", "sk-test").unwrap();
 }
@@ -449,7 +449,7 @@ fn the_core_function_of_bible_loads() {
     });
     let said = Rc::new(RefCell::new(Said::default()));
     let vm = pool.vm(bible.as_ref());
-    let ctx = LuaContext {
+    let call = LuaContext {
         stage: "digest",
         step: "digest.bible",
         scope: "chapter",
@@ -466,7 +466,7 @@ fn the_core_function_of_bible_loads() {
         feedback: &[],
         seed: 1,
     };
-    let ctx = vm.context(&ctx, &said).unwrap();
+    let ctx = vm.context(&call, &said).unwrap();
     let back = vm.call(prompt, vec![ctx]).unwrap().unwrap();
     let blocks = vm.from_lua(&back).unwrap();
     let text: String = blocks
@@ -482,4 +482,20 @@ fn the_core_function_of_bible_loads() {
     );
     assert!(text.contains("Not processed: chapter-one"), "{text}");
     assert!(!text.contains("Mai Lan"), "{text}");
+    assert!(text.contains("\"place\": null"), "{text}");
+    assert!(text.contains("not the string \"null\""), "{text}");
+    let Some(post) = &bible.parts.post else {
+        unreachable!();
+    };
+    let ctx = vm.context(&call, &said).unwrap();
+    let raw = vm
+        .to_lua(&json!({
+            "entities": [],
+            "glossary": [],
+            "progress": { "summary": "Something happened.", "present": [], "place": "null" },
+        }))
+        .unwrap();
+    let back = vm.call(post, vec![ctx, raw]).unwrap().unwrap();
+    let output = vm.from_lua(&back).unwrap();
+    assert!(output["progress"]["place"].is_null(), "{output}");
 }

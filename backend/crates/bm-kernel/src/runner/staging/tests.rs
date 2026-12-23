@@ -16,7 +16,7 @@ use crate::runner::schedule;
 use crate::runner::{Outcome, Runner};
 use crate::script::Prompt;
 use crate::steps::{Hook, Scope, StepId};
-use crate::testkit::{unit, Answer, Rig, Server, MANIFEST, SERVER_ANSWER};
+use crate::testkit::{unit, Answer, Rig, Server, SERVER_ANSWER};
 use crate::workspace::Workspace;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -83,7 +83,7 @@ fn replying(content: &str) -> Answer {
 }
 
 fn with_provider(rig: &Rig, server: &Server, core: bool) {
-    rig.provider_at(MANIFEST, &format!("{}/v1", server.base));
+    rig.provider_at(&format!("{}/v1", server.base));
     rig.adapter_vocab("vi", VOCAB);
     rig.setting("language.target", json!("vi"));
     if core {
@@ -961,6 +961,10 @@ fn the_core_functions_of_attribution_and_staging_load() {
         text.contains("Anonymous profiles: woman+young, man+adult."),
         "{text}"
     );
+    assert!(
+        text.contains("Every event needs one legal speaker"),
+        "{text}"
+    );
     let raw = json!({
         "anonymous": [],
         "speakers": [{ "event": e2.to_string(), "as": "new:the old man" }],
@@ -1028,6 +1032,8 @@ fn the_core_functions_of_attribution_and_staging_load() {
         text.contains("Group consecutive events into lines by speaker."),
         "{text}"
     );
+    assert!(text.contains("Omit either field when you do not need it."), "{text}");
+    assert!(text.contains("omit tokens or use []"), "{text}");
     let staging_input = json!({
         "PreparedPart": {
             "id": id.to_string(),
@@ -1081,4 +1087,82 @@ fn the_core_functions_of_attribution_and_staging_load() {
     assert!(feedback.contains(&id.to_string()), "{feedback}");
     assert!(feedback.contains(&e1.to_string()), "{feedback}");
     assert!(feedback.contains(&e2.to_string()), "{feedback}");
+
+    let bad_speakers = json!({
+        "part": id.to_string(),
+        "speakers": [
+            { "event": e1.to_string(), "speaker": { "kind": "narrator" } },
+            { "event": e2.to_string(), "speaker": { "kind": "narrator" } },
+        ],
+        "roster": [],
+        "anonymous": [],
+        "thoughts": [],
+    });
+    let verdict = call_hook(
+        &pool,
+        attribution,
+        Hook::Gate,
+        &attribution_input,
+        &empty_book,
+        &vocab,
+        &[bad_speakers],
+    );
+    assert_eq!(verdict["code"], "speaker_rule");
+    let feedback = verdict["feedback"].as_str().unwrap();
+    assert!(feedback.contains(&e2.to_string()), "{feedback}");
+    assert!(feedback.contains("dialogue as narrator"), "{feedback}");
+    assert!(feedback.contains("The old man speaks."), "{feedback}");
+    assert!(feedback.contains("Legal answer:"), "{feedback}");
+
+    let token_staging_input = json!({
+        "PreparedPart": {
+            "id": id.to_string(),
+            "start": 0,
+            "end": 6,
+            "events": [
+                { "id": e1.to_string(), "kind": "dialogue", "text": "Hello." },
+            ],
+        },
+        "Attribution": {
+            "part": id.to_string(),
+            "speakers": [
+                { "event": e1.to_string(), "speaker": { "kind": "entity", "id": "E-1" } },
+            ],
+            "roster": ["E-1"],
+            "anonymous": [],
+            "thoughts": [],
+        },
+    });
+    let raw = json!({
+        "lines": [{
+            "sources": [e1.to_string()],
+            "tokens": [{ "class": "sfx", "phrase": "Hi", "start": 0, "end": 2, "reason": "test" }],
+        }],
+        "dropped": [],
+    });
+    let output = call_hook(
+        &pool,
+        staging,
+        Hook::Post,
+        &token_staging_input,
+        &empty_book,
+        &json!(null),
+        &[raw],
+    );
+    let verdict = call_hook(
+        &pool,
+        staging,
+        Hook::Gate,
+        &token_staging_input,
+        &empty_book,
+        &json!(null),
+        &[output],
+    );
+    assert_eq!(verdict["code"], "bad_tokens");
+    let feedback = verdict["feedback"].as_str().unwrap();
+    assert!(feedback.contains("Line 1"), "{feedback}");
+    assert!(feedback.contains(&e1.to_string()), "{feedback}");
+    assert!(feedback.contains("6 characters"), "{feedback}");
+    assert!(feedback.contains("that span is \"He\""), "{feedback}");
+    assert!(feedback.contains("omit tokens"), "{feedback}");
 }

@@ -56,8 +56,9 @@ local function prompt(ctx)
       order = 10,
       text = ([[
 Read this chapter for names, state, hints, glossary and progress.
-Answer with one JSON value: {"entities": [{"ref": "E-1 or new:<key>", "kind": "character|place|thing", "names": [{"text": "...", "kind": "real|alias|title|description"}], "state": [{"field": "...", "value": "..."}], "hints": [{"field": "...", "values": ["..."], "avoid": ["..."]}]}], "glossary": [{"term": "...", "say_as": "...", "note": "..."}], "progress": {"summary": "...", "present": ["<ref>"], "place": "<ref> or null"}} and nothing else.
-Use an existing entity's ref (E-n), or new:<key> for one this chapter adds, in entities and in progress; use null for place when no entity is the place.
+Answer with one JSON value: {"entities": [{"ref": "E-1 or new:<key>", "kind": "character|place|thing", "names": [{"text": "...", "kind": "real|alias|title|description"}], "state": [{"field": "...", "value": "..."}], "hints": [{"field": "...", "values": ["..."], "avoid": ["..."]}]}], "glossary": [{"term": "...", "say_as": "...", "note": "..."}], "progress": {"summary": "...", "present": ["<ref>"], "place": null}} and nothing else.
+Use an existing entity's ref (E-n), or new:<key> for one this chapter adds, in entities and in progress. Set progress.place to that ref when an entity is the place; use JSON null, not the string "null", when no entity is the place.
+Glossary lists known terms; add a glossary entry only for a new term, not one already listed.
 ]]):gsub("%s+$", ""),
     },
     {
@@ -93,10 +94,14 @@ return {
     end
     local progress = nil
     if raw.progress ~= nil then
+      local place = raw.progress.place
+      if place == "null" or place == "" then
+        place = nil
+      end
       progress = {
         summary = raw.progress.summary,
         present = raw.progress.present or {},
-        place = raw.progress.place,
+        place = place,
       }
     end
     return { entities = entities, glossary = glossary, progress = progress }

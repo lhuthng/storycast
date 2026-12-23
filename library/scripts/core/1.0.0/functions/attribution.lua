@@ -110,10 +110,11 @@ local function prompt(ctx)
       order = 10,
       text = [[
 Attribute every event in this part to a speaker. Name every event once in "speakers", including narration and thoughts, and list thought event ids in "thoughts" too.
+An event whose prepared kind is narration can still be an inner thought: when the text is direct inner speech, list its id in "thoughts" and give it the thinker's speaker (never Narrator). Otherwise a narration event is Narrator.
 Answer with one JSON value: {"anonymous": [{"key": "a", "profile": "woman+young"}], "speakers": [{"event": "<event id>", "as": "E-3"}], "thoughts": ["<event id>"]} and nothing else.
-"as" is "Narrator", "System", an entity id from the listed entities, "anon:<key>" for an entry in anonymous, or "new:<name>" when the text names a speaker the bible lacks.
-Narration is Narrator; dialogue and thoughts are never Narrator; a figure called by a fixed label is an entity, never anonymous.
-A system or interface voice is "System", never "new:<name>".
+"as" is "Narrator", an entity id from the listed entities, "anon:<key>" for an entry in anonymous, or "new:<name>" when the text names a speaker the bible lacks.
+Every event needs one legal speaker: narration uses Narrator unless it is listed in thoughts; dialogue and thoughts use an entity id, "anon:<key>", or "new:<name>", never Narrator. A figure called by a fixed label is an entity, never anonymous.
+A special character named by the prompt is its entity id, never "new:<name>".
 ]],
     },
     {
@@ -158,8 +159,6 @@ local function post(ctx, raw)
     local name = nil
     if as == "Narrator" then
       speaker = { kind = "narrator" }
-    elseif as == "System" then
-      speaker = { kind = "system" }
     elseif type(as) == "string" and as:match("^E%-") then
       if by_id[as] then
         speaker = { kind = "entity", id = as }
@@ -308,18 +307,37 @@ local function gate(ctx, output)
     }
   end
   local kinds = {}
+  local texts = {}
   for _, event in ipairs(events) do
     kinds[event.id] = event.kind
+    texts[event.id] = event.text or ""
+  end
+  local thought_ids = {}
+  for _, id in ipairs(output.thoughts or {}) do
+    thought_ids[id] = true
   end
   for _, call in ipairs(output.speakers or {}) do
     local kind = kinds[call.event]
+    local is_thought = kind == "thought" or thought_ids[call.event] == true
     local speaker = call.speaker or {}
-    if (kind == "narration" and speaker.kind ~= "narrator")
-      or ((kind == "dialogue" or kind == "thought") and speaker.kind == "narrator") then
+    if ((kind == "narration" and not is_thought) and speaker.kind ~= "narrator")
+      or ((kind == "dialogue" or is_thought) and speaker.kind == "narrator") then
+      local who = tostring(speaker.kind)
+      if speaker.kind == "entity" then
+        who = tostring(speaker.id)
+      elseif speaker.kind == "unnumbered" then
+        who = "anonymous " .. tostring(speaker.n)
+      elseif speaker.kind == "anonymous" then
+        who = "anonymous"
+      end
       return {
         action = "retry",
         code = "speaker_rule",
-        feedback = "Narration is Narrator; dialogue and thoughts are never Narrator.",
+        feedback = "Part " .. tostring(part.id) .. ", event " .. tostring(call.event)
+          .. " (" .. tostring(kind) .. " as " .. who .. ", \""
+          .. tostring(texts[call.event] or "") .. "\"): narration must be Narrator unless it is listed in thoughts; "
+          .. "dialogue and thought must not be Narrator. Legal answer: Narrator for "
+          .. "narration; an entity id, anon:<key>, or new:<name> for dialogue or thought.",
         why = "a speaker breaks the narration rule",
       }
     end

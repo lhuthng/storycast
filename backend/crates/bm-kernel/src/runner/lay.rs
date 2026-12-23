@@ -211,7 +211,12 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
         let entities: Vec<crate::bible::Entity> = snapshot
             .entities
             .into_iter()
-            .filter(|entity| ids.contains(&entity.id))
+            .filter(|entity| {
+                ids.contains(&entity.id)
+                    || entity.hints.iter().any(|hint| {
+                        hint.field == "voice" && hint.values.iter().any(|value| value == "system")
+                    })
+            })
             .collect();
         let slice = json!({ "entities": entities });
         fields.insert("Bible".to_owned(), slice.clone());
