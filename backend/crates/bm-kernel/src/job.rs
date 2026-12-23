@@ -3,6 +3,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,9 @@ use crate::book::Book;
 use crate::cache::Cache;
 use crate::chain::Chain;
 use crate::decl::decl;
-use crate::failure::{Failure, FailureKind};
+use crate::failure::Failure;
+#[cfg(test)]
+use crate::failure::FailureKind;
 use crate::ids::{TakeId, Unit};
 use crate::keys::{sha256, Key};
 use crate::ledger::{ArtifactRecord, LogEvent, LogKind, Status};
@@ -634,6 +637,7 @@ pub fn failed(packet: &Packet, failure: Failure) -> Done {
 
 /// The result of a job that broke before it could run: a config failure,
 /// which stops the run.
+#[cfg(test)]
 pub fn broke(packet: &Packet, why: impl fmt::Display) -> Done {
     let failure = Failure::new(
         FailureKind::Config,

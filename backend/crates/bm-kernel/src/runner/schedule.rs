@@ -12,7 +12,6 @@ use crate::chain::Chain;
 use crate::decl::decl;
 use crate::failure::Failure;
 use crate::ids::{ChapterId, PartId, Unit};
-use crate::job;
 use crate::keys::Key;
 use crate::parts;
 use crate::runner::{lay, Laying};
@@ -302,43 +301,25 @@ pub(crate) fn go(ws: &mut Workspace, chain: &Chain, plan: &Plan) -> Result<Repor
     crate::fleet::go(ws, chain, plan, None, &crate::fleet::Timing::default())
 }
 
-/// Runs one job here, from a packet, the way a worker would (spec §13).
+/// Runs one job directly in-place on the local workspace and chain.
 pub(crate) fn run_here(
     ws: &mut Workspace,
     chain: &Chain,
     unit: &Unit,
     step: StepId,
 ) -> Result<(Outcome, Vec<String>, Key)> {
-    if (chain.has_fixtures() && step != StepId::MergeMix)
-        || matches!(
-            crate::steps::kind(step),
-            crate::steps::Kind::Model | crate::steps::Kind::Driver
-        )
-    {
-        let key = match lay(ws, chain, unit, step)? {
-            Laying::Ready(laid) => laid.key,
-            Laying::Waiting => bail!("{step} on {unit} waits for what it reads"),
-            Laying::Unavailable => bail!("{step} cannot run in this build on {unit}"),
-            Laying::Skipped(why) => bail!("{step} does not apply on {unit}: {why}"),
-        };
-        let (outcome, logs) = {
-            let mut runner = crate::runner::Runner::new(ws, chain)?;
-            let outcome = runner.run(step, unit)?;
-            (outcome, runner.logs_out())
-        };
-        return Ok((outcome, logs, key));
-    }
-    let packet = job::packet(ws, chain, unit, step)?;
-    let key = packet.key;
-    let (done, blobs) = {
-        let source = job::AtHand::with_origins(ws, chain.library_root(), chain.origins_root());
-        match job::execute(&packet, &source) {
-            Ok(found) => found,
-            Err(e) => (job::broke(&packet, format!("{e:#}")), Vec::new()),
-        }
+    let key = match lay(ws, chain, unit, step)? {
+        Laying::Ready(laid) => laid.key,
+        Laying::Waiting => bail!("{step} on {unit} waits for what it reads"),
+        Laying::Unavailable => bail!("{step} cannot run in this build on {unit}"),
+        Laying::Skipped(why) => bail!("{step} does not apply on {unit}: {why}"),
     };
-    job::publish(ws, &packet, &done, &blobs)?;
-    Ok((done.outcome, done.logs, key))
+    let (outcome, logs) = {
+        let mut runner = crate::runner::Runner::new(ws, chain)?;
+        let outcome = runner.run(step, unit)?;
+        (outcome, runner.logs_out())
+    };
+    Ok((outcome, logs, key))
 }
 
 /// A plan, and what a run did with it, as the op's output. The steps this
