@@ -17,6 +17,7 @@ impl Fleet {
             listening: None,
             remotes: Vec::new(),
             streams: BTreeMap::new(),
+            readers: BTreeMap::new(),
             tls: None,
             lease: None,
             boxes,
@@ -86,7 +87,7 @@ impl Fleet {
                 let (out_tx, out_rx) = mpsc::channel();
                 self.streams.insert(id, (Outbound(out_tx), raw));
                 let tx = self.tx.clone();
-                thread::spawn(move || {
+                let handle = thread::spawn(move || {
                     let link = match crate::tls::ServerLink::new(tls_cfg, stream, out_rx) {
                         Ok(link) => link,
                         Err(e) => {
@@ -99,6 +100,7 @@ impl Fleet {
                     };
                     read_side(id, link, tx);
                 });
+                self.readers.insert(id, handle);
                 Ok(())
             }
             Incoming::Hello { id, hello } => self.hello(run, id, hello),

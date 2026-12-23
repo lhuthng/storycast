@@ -182,6 +182,7 @@ struct Fleet {
     remotes: Vec<Remote>,
     /// Connections that did not say hello yet, or came to stop a run.
     streams: BTreeMap<usize, (Outbound, TcpStream)>,
+    readers: BTreeMap<usize, thread::JoinHandle<()>>,
     tls: Option<Arc<rustls::ServerConfig>>,
     lease: Option<Lease>,
     boxes: Boxes,

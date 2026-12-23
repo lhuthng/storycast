@@ -417,6 +417,7 @@ impl Fleet {
     }
 
     pub(super) fn close(&mut self) {
+        let mut closing = Vec::new();
         for mut remote in self.remotes.drain(..) {
             let _ = protocol::send(
                 &mut remote.stream,
@@ -426,6 +427,9 @@ impl Fleet {
             );
             // Dropping the sender triggers pump_out to flush Bye + TLS close_notify.
             drop(remote.stream);
+            if let Some(handle) = self.readers.remove(&remote.id) {
+                closing.push(handle);
+            }
         }
         // A connection that never said hello, or one that came to stop the
         // run, has a reader thread blocked on it.
@@ -434,6 +438,9 @@ impl Fleet {
             let _ = raw.shutdown(Shutdown::Both);
         }
         self.streams.clear();
+        for handle in closing {
+            let _ = handle.join();
+        }
         if let Some((flag, handle)) = self.listening.take() {
             flag.store(true, Ordering::SeqCst);
             let _ = handle.join();
