@@ -86,15 +86,13 @@ fn the_next_edges_follow_the_diagram() {
 #[test]
 fn the_jump_table_is_the_one_in_the_spec() {
     let staging = jumps(StepId::DigestStaging);
-    assert_eq!(staging.len(), 2);
+    assert_eq!(staging.len(), 1);
     assert_eq!(staging[0].to, StepId::DigestAttribution);
     assert_eq!(staging[0].scope, Scope::Part);
-    assert_eq!(staging[1].to, StepId::DigestRepair);
-    assert_eq!(staging[1].scope, Scope::Chapter);
     let attribution = jumps(StepId::DigestAttribution);
-    assert_eq!(attribution.len(), 2);
+    assert_eq!(attribution.len(), 1);
     assert_eq!(attribution[0].to, StepId::DigestBible);
-    assert_eq!(attribution[1].to, StepId::DigestRepair);
+    assert_eq!(attribution[0].scope, Scope::Chapter);
     assert_eq!(jumps(StepId::DigestJudge)[0].to, StepId::DigestRepair);
     for step in StepId::ALL {
         for jump in jumps(step) {
