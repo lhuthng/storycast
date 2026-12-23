@@ -170,6 +170,8 @@ fn a_join_names_the_worker_its_secret_its_interface_and_its_runtimes() {
                 secret: "s3".to_owned(),
                 interface: INTERFACE,
                 runtimes: vec!["op".to_owned()],
+                prefer: Vec::new(),
+                max_jobs: None,
             }
         );
         send(

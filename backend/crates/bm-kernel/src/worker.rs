@@ -11,6 +11,7 @@ use crate::cache::Cache;
 use crate::job::{self, Packet};
 use crate::protocol::{self, Message, INTERFACE};
 use crate::runner::Outcome;
+use crate::tier::Tier;
 use crate::wire::{self, Entry, Frame};
 
 /// How a worker's connection ended.
@@ -38,6 +39,10 @@ pub struct Worker {
     cache_cap: Option<u64>,
     /// The SHA-256 hex fingerprint of the inductor's TLS certificate.
     tls_pin: String,
+    /// Preferred job tiers in priority order.
+    prefer: Vec<Tier>,
+    /// Optional cap on concurrent jobs advertised to the inductor.
+    max_jobs: Option<u16>,
 }
 
 enum Flow {
@@ -58,7 +63,21 @@ impl Worker {
             heartbeat: Duration::from_secs(10),
             cache_cap: None,
             tls_pin: String::new(),
+            prefer: Vec::new(),
+            max_jobs: None,
         }
+    }
+
+    /// Advertises preferred job tiers in priority order.
+    pub fn prefer(mut self, prefer: Vec<Tier>) -> Worker {
+        self.prefer = prefer;
+        self
+    }
+
+    /// Advertises an optional cap on concurrent jobs.
+    pub fn max_jobs(mut self, max_jobs: Option<u16>) -> Worker {
+        self.max_jobs = max_jobs;
+        self
     }
 
     /// Pins the inductor's TLS certificate by its 64-hex SHA-256 fingerprint.
@@ -97,6 +116,8 @@ impl Worker {
             secret: self.secret.clone(),
             interface: INTERFACE,
             runtimes: self.runtimes.clone(),
+            prefer: self.prefer.clone(),
+            max_jobs: self.max_jobs,
         };
         if let Err(e) = protocol::send(&mut stream, &hello) {
             return Ok(Ended::Lost(e.to_string()));

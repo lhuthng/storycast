@@ -25,6 +25,7 @@ use crate::protocol::{self, Message, INTERFACE};
 use crate::runner::schedule::{self, Plan, Report, State};
 use crate::runner::Outcome;
 use crate::steps::{kind, Kind, Scope, StepId};
+use crate::tier::{self, Tier, Weights};
 use crate::wire::{self, Frame};
 use crate::workspace::Workspace;
 
@@ -86,6 +87,7 @@ enum Incoming {
     },
     Result {
         id: usize,
+        job: u64,
         result: std::result::Result<(Done, Vec<Carried>), String>,
     },
     Gone {
@@ -121,6 +123,12 @@ struct Remote {
     id: usize,
     name: String,
     runtimes: Vec<String>,
+    weights: Weights,
+    prefer: Vec<Tier>,
+    /// One revocable waiting slot held by the inductor for anti-starvation.
+    reserved: Option<usize>,
+    /// Offer job id currently in Need/Want/blob sync on this stream.
+    syncing: Option<u64>,
     stream: Outbound,
     /// When it last said anything.
     beat: Instant,
@@ -130,13 +138,14 @@ struct Remote {
     taken: usize,
 }
 
-/// The one job in flight on a worker.
+/// One job in flight on a worker.
 struct Lease {
     /// Where the job is in the plan.
     at: usize,
     /// The worker's connection id.
     remote: usize,
     job: u64,
+    weight: u16,
     packet: job::Packet,
     /// Set once the worker has every blob.
     started: Option<Instant>,
@@ -149,6 +158,8 @@ struct Track {
     not_before: Option<Instant>,
     /// The worker that lost it, which another is preferred to.
     avoid: Option<usize>,
+    /// Currently leased to a worker.
+    in_flight: bool,
     done: bool,
     /// Outside the plan the run started with; skipped unless a jump wakes it.
     excluded: bool,
@@ -184,7 +195,7 @@ struct Fleet {
     streams: BTreeMap<usize, (Outbound, TcpStream)>,
     readers: BTreeMap<usize, thread::JoinHandle<()>>,
     tls: Option<Arc<rustls::ServerConfig>>,
-    lease: Option<Lease>,
+    leases: Vec<Lease>,
     boxes: Boxes,
     /// The join secret checked at hello.
     secret: String,
@@ -278,8 +289,8 @@ pub fn go(
             };
             fleet.hear(ws, chain, &mut run, &mut plan, &mut owners, incoming)?;
         }
-        if let Some(failure) = fleet.expired(&run) {
-            fleet.lost(ws, chain, &mut run, &mut plan, &mut owners, failure)?;
+        for failure in fleet.expired(&run) {
+            fleet.lost(ws, chain, &mut run, &mut plan, &mut owners, failure.0, failure.1)?;
         }
         if run.stop || run.report.stopped.is_some() {
             for chapter in &mut run.chapters {
@@ -287,69 +298,72 @@ pub fn go(
             }
             run.idle_since = None;
         }
-        if fleet.lease.is_none() && !run.stop && run.report.stopped.is_none() {
-            plan.cast = schedule::cast_job(ws, chain);
-            let cast_due = plan
-                .cast
-                .as_ref()
-                .is_some_and(|job| matches!(job.state, State::Missing | State::Stale));
-            if cast_due {
-                let (outcome, logs, _) =
-                    schedule::run_here(ws, chain, &Unit::Book, StepId::RenderCast)?;
-                run.report.logs.extend(logs);
-                match outcome {
-                    Outcome::Next => {
-                        run.report.ran += 1;
-                        for owner in 0..run.chapters.len() {
-                            relayout(ws, chain, &mut run, &mut plan, &mut owners, owner)?;
+        if !run.stop && run.report.stopped.is_none() {
+            if fleet.leases.is_empty() {
+                plan.cast = schedule::cast_job(ws, chain);
+                let cast_due = plan
+                    .cast
+                    .as_ref()
+                    .is_some_and(|job| matches!(job.state, State::Missing | State::Stale));
+                if cast_due {
+                    let (outcome, logs, _) =
+                        schedule::run_here(ws, chain, &Unit::Book, StepId::RenderCast)?;
+                    run.report.logs.extend(logs);
+                    match outcome {
+                        Outcome::Next => {
+                            run.report.ran += 1;
+                            for owner in 0..run.chapters.len() {
+                                relayout(ws, chain, &mut run, &mut plan, &mut owners, owner)?;
+                            }
+                            continue;
                         }
-                        continue;
+                        Outcome::Fail(failure) if failure.stops_the_run() => {
+                            run.report.stopped = Some((Unit::Book, failure));
+                            continue;
+                        }
+                        Outcome::Fail(failure) => {
+                            run.report.failed.push((Unit::Book, failure));
+                            continue;
+                        }
+                        Outcome::Jump { .. } => continue,
                     }
-                    Outcome::Fail(failure) if failure.stops_the_run() => {
-                        run.report.stopped = Some((Unit::Book, failure));
-                        continue;
-                    }
-                    Outcome::Fail(failure) => {
-                        run.report.failed.push((Unit::Book, failure));
-                        continue;
-                    }
-                    Outcome::Jump { .. } => continue,
                 }
             }
             let now = Instant::now();
-            if let Some(at) = ready(&mut run, &plan, &owners, now) {
+            let candidates = ready_jobs(&mut run, &plan, &owners, now);
+            if !candidates.is_empty() {
                 let waiting = {
                     let idle = run.idle_since.get_or_insert(now);
                     run.patient && now.duration_since(*idle) < wait
                 };
-                match fleet.pick(&run, &plan, at) {
-                    Some(id) => fleet.offer(ws, chain, &mut run, &plan, at, id)?,
-                    None if waiting => {}
-                    None => {
-                        run.idle_since = None;
-                        run.patient = false;
-                        let (unit, step) = (plan.jobs[at].unit, plan.jobs[at].step);
-                        run.track[at].tries += 1;
-                        let (outcome, logs, key) = schedule::run_here(ws, chain, &unit, step)?;
-                        land(
-                            ws,
-                            chain,
-                            &mut run,
-                            &mut plan,
-                            &mut owners,
-                            at,
-                            outcome,
-                            logs,
-                            key,
-                        )?;
-                        continue;
-                    }
+                if fleet.remotes.iter().any(|r| !r.quiet) {
+                    fleet.refresh_reservations(&run, &plan, &candidates);
+                    fleet.dispatch(ws, chain, &mut run, &plan, &candidates)?;
+                } else if fleet.leases.is_empty() && !waiting {
+                    let at = candidates[0];
+                    run.idle_since = None;
+                    run.patient = false;
+                    let (unit, step) = (plan.jobs[at].unit, plan.jobs[at].step);
+                    run.track[at].tries += 1;
+                    let (outcome, logs, key) = schedule::run_here(ws, chain, &unit, step)?;
+                    land(
+                        ws,
+                        chain,
+                        &mut run,
+                        &mut plan,
+                        &mut owners,
+                        at,
+                        outcome,
+                        logs,
+                        key,
+                    )?;
+                    continue;
                 }
-            } else {
+            } else if fleet.leases.is_empty() {
                 run.idle_since = None;
             }
         }
-        if fleet.lease.is_none() && !busy(&run, &plan, &owners, Instant::now(), wait) {
+        if fleet.leases.is_empty() && !busy(&run, &plan, &owners, Instant::now(), wait) {
             break;
         }
         if let Ok(incoming) = fleet.rx.recv_timeout(next_wake(&run, tick)) {
@@ -453,9 +467,10 @@ fn what(done: &Done) -> Option<(Unit, StepId, Key)> {
     None
 }
 
-/// The next job to run: the first one of the first open chapter that is
-/// missing or stale, is not done, and is not waiting to be offered again.
-fn ready(run: &mut Run, plan: &Plan, owners: &[usize], now: Instant) -> Option<usize> {
+/// Ready jobs: at most one next pending job per open chapter that is not
+/// already in flight or backing off.
+fn ready_jobs(run: &mut Run, plan: &Plan, owners: &[usize], now: Instant) -> Vec<usize> {
+    let mut found = Vec::new();
     for owner in 0..run.chapters.len() {
         if !run.chapters[owner].open {
             continue;
@@ -463,34 +478,33 @@ fn ready(run: &mut Run, plan: &Plan, owners: &[usize], now: Instant) -> Option<u
         let Some(mut at) = run.chapters[owner].next else {
             continue;
         };
-        let mut found = None;
+        let mut hit = None;
         let mut waiting = false;
         while at < plan.jobs.len() && owners[at] == owner {
             let job = &plan.jobs[at];
             let track = &run.track[at];
             if !track.done && !track.excluded && matches!(job.state, State::Missing | State::Stale)
             {
-                if track.not_before.is_some_and(|then| then > now) {
+                if track.in_flight || track.not_before.is_some_and(|then| then > now) {
                     waiting = true;
                     break;
                 }
-                found = Some(at);
+                hit = Some(at);
                 break;
             }
             at += 1;
         }
-        if let Some(at) = found {
+        if let Some(at) = hit {
             run.chapters[owner].next = Some(at);
-            return Some(at);
-        }
-        if waiting {
+            found.push(at);
+        } else if waiting {
             run.chapters[owner].next = Some(at);
-            continue;
+        } else {
+            run.chapters[owner].next = None;
+            run.chapters[owner].open = false;
         }
-        run.chapters[owner].next = None;
-        run.chapters[owner].open = false;
     }
-    None
+    found
 }
 
 /// Whether the run still has something to wait for.

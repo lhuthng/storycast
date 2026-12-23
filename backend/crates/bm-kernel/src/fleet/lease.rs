@@ -1,8 +1,137 @@
-//! The lease: the offer, the push, the result, and what becomes of one that is lost.
+//! Multi-lease management: weighted capacity, revocable reservation slot,
+//! offer/sync, results, and expiry.
 
 use super::*;
 
 impl Fleet {
+    pub(super) fn remote_load(&self, remote_id: usize) -> (u16, usize) {
+        let mut used = 0u16;
+        let mut count = 0usize;
+        for lease in &self.leases {
+            if lease.remote == remote_id {
+                used = used.saturating_add(lease.weight);
+                count += 1;
+            }
+        }
+        (used, count)
+    }
+
+    pub(super) fn refresh_reservations(&mut self, run: &Run, plan: &Plan, candidates: &[usize]) {
+        // Drop stale reservations.
+        for remote in &mut self.remotes {
+            if let Some(at) = remote.reserved {
+                if remote.quiet || !candidates.contains(&at) || run.track[at].in_flight {
+                    remote.reserved = None;
+                }
+            }
+        }
+        let mut taken: BTreeSet<usize> = self
+            .remotes
+            .iter()
+            .filter_map(|r| r.reserved)
+            .collect();
+        for remote in &mut self.remotes {
+            if remote.quiet {
+                continue;
+            }
+            let current_rank = remote
+                .reserved
+                .map(|at| tier::rank(&remote.prefer, Tier::of(plan.jobs[at].step)));
+            let best = candidates
+                .iter()
+                .copied()
+                .filter(|at| !taken.contains(at) && !run.track[*at].in_flight)
+                .filter(|at| can_run(&remote.runtimes, plan.jobs[*at].step))
+                .min_by_key(|at| {
+                    let t = Tier::of(plan.jobs[*at].step);
+                    (
+                        tier::rank(&remote.prefer, t),
+                        run.track[*at].avoid == Some(remote.id),
+                        *at,
+                    )
+                });
+            if let Some(at) = best {
+                let new_rank = tier::rank(&remote.prefer, Tier::of(plan.jobs[at].step));
+                if current_rank.is_none_or(|cur| new_rank < cur) {
+                    if let Some(old) = remote.reserved.take() {
+                        taken.remove(&old);
+                    }
+                    remote.reserved = Some(at);
+                    taken.insert(at);
+                }
+            }
+        }
+    }
+
+    pub(super) fn dispatch(
+        &mut self,
+        ws: &mut Workspace,
+        chain: &Chain,
+        run: &mut Run,
+        plan: &Plan,
+        candidates: &[usize],
+    ) -> Result<()> {
+        let remote_ids: Vec<usize> = self.remotes.iter().map(|r| r.id).collect();
+        for id in remote_ids {
+            let (used, active) = self.remote_load(id);
+            let Some((quiet, syncing, weights, reserved, runtimes, prefer)) = self
+                .remotes
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| {
+                    (
+                        r.quiet,
+                        r.syncing,
+                        r.weights,
+                        r.reserved,
+                        r.runtimes.clone(),
+                        r.prefer.clone(),
+                    )
+                })
+            else {
+                continue;
+            };
+            if quiet || syncing.is_some() {
+                continue;
+            }
+            if let Some(at) = reserved {
+                if !candidates.contains(&at) || run.track[at].in_flight {
+                    if let Some(r) = self.remotes.iter_mut().find(|r| r.id == id) {
+                        r.reserved = None;
+                    }
+                } else {
+                    let t = Tier::of(plan.jobs[at].step);
+                    if weights.fits(used, active, t) {
+                        if let Some(r) = self.remotes.iter_mut().find(|r| r.id == id) {
+                            r.reserved = None;
+                        }
+                        self.offer(ws, chain, run, plan, at, id)?;
+                    }
+                    // Anti-starvation: wait for capacity to drain instead of
+                    // filling the worker with smaller jobs.
+                    continue;
+                }
+            }
+            let best = candidates
+                .iter()
+                .copied()
+                .filter(|at| !run.track[*at].in_flight)
+                .filter(|at| can_run(&runtimes, plan.jobs[*at].step))
+                .filter(|at| weights.fits(used, active, Tier::of(plan.jobs[*at].step)))
+                .min_by_key(|at| {
+                    (
+                        tier::rank(&prefer, Tier::of(plan.jobs[*at].step)),
+                        run.track[*at].avoid == Some(id),
+                        *at,
+                    )
+                });
+            if let Some(at) = best {
+                self.offer(ws, chain, run, plan, at, id)?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn answer(
         &mut self,
@@ -14,14 +143,26 @@ impl Fleet {
         id: usize,
         want: Vec<String>,
     ) -> Result<()> {
-        let Some(lease) = self.lease.as_ref() else {
+        let Some(sync_job) = self
+            .remotes
+            .iter_mut()
+            .find(|remote| remote.id == id)
+            .and_then(|remote| remote.syncing.take())
+        else {
             return Ok(());
         };
-        if lease.remote != id || lease.started.is_some() {
+        let Some(lease_idx) = self
+            .leases
+            .iter()
+            .position(|lease| lease.remote == id && lease.job == sync_job)
+        else {
+            return Ok(());
+        };
+        if self.leases[lease_idx].started.is_some() {
             return Ok(());
         }
         let (job, entries, unit, step, key) = {
-            let lease = self.lease.as_mut().expect("checked above");
+            let lease = &mut self.leases[lease_idx];
             lease.started = Some(Instant::now());
             (
                 lease.job,
@@ -31,7 +172,6 @@ impl Fleet {
                 lease.packet.key,
             )
         };
-        // An answer is a word too: it keeps the lease alive.
         let Some(remote) = self.remotes.iter_mut().find(|remote| remote.id == id) else {
             return Ok(());
         };
@@ -90,6 +230,7 @@ impl Fleet {
         plan: &mut Plan,
         owners: &mut Vec<usize>,
         id: usize,
+        job: u64,
         result: std::result::Result<(Done, Vec<Carried>), String>,
     ) -> Result<()> {
         let name = self
@@ -98,8 +239,11 @@ impl Fleet {
             .find(|remote| remote.id == id)
             .map(|remote| remote.name.clone())
             .unwrap_or_else(|| "?".to_owned());
-        let holds = self.lease.as_ref().is_some_and(|lease| lease.remote == id);
-        if !holds {
+        let Some(lease_idx) = self
+            .leases
+            .iter()
+            .position(|lease| lease.remote == id && lease.job == job)
+        else {
             if let Ok((done, _)) = result {
                 if let Some((unit, step, key)) = what(&done) {
                     ws.ledger_mut().append(LogKind::Job {
@@ -115,12 +259,11 @@ impl Fleet {
                     .note(&name, "refused", json!({ "why": "its lease was gone" }))?;
             }
             return Ok(());
-        }
+        };
         match result {
             Ok((done, carried)) => {
-                let Some(lease) = self.lease.take() else {
-                    return Ok(());
-                };
+                let lease = self.leases.remove(lease_idx);
+                run.track[lease.at].in_flight = false;
                 if job::publish(ws, &lease.packet, &done, &carried)? {
                     ws.ledger_mut().append(LogKind::Job {
                         unit: lease.packet.unit,
@@ -175,16 +318,14 @@ impl Fleet {
                 }
             }
             Err(why) => {
-                let step = self
-                    .lease
-                    .as_ref()
-                    .map_or(StepId::CrawlClean, |lease| lease.packet.step);
+                let step = self.leases[lease_idx].packet.step;
                 self.lost(
                     ws,
                     chain,
                     run,
                     plan,
                     owners,
+                    job,
                     Failure::new(FailureKind::Resource, "worker_error", why, step, 0),
                 )?;
             }
@@ -211,17 +352,20 @@ impl Fleet {
             .unwrap_or_else(|| "?".to_owned());
         self.remotes.retain(|remote| remote.id != id);
         self.streams.remove(&id);
-        if self.lease.as_ref().is_some_and(|lease| lease.remote == id) {
-            let step = self
-                .lease
-                .as_ref()
-                .map_or(StepId::CrawlClean, |lease| lease.packet.step);
+        let lost_jobs: Vec<(u64, StepId)> = self
+            .leases
+            .iter()
+            .filter(|lease| lease.remote == id)
+            .map(|lease| (lease.job, lease.packet.step))
+            .collect();
+        for (job, step) in lost_jobs {
             self.lost(
                 ws,
                 chain,
                 run,
                 plan,
                 owners,
+                job,
                 Failure::new(
                     FailureKind::Transport,
                     "worker_gone",
@@ -249,11 +393,12 @@ impl Fleet {
         let unit = packet.unit;
         let step = packet.step;
         let key = packet.key;
-        let Some(name) = self
+        let tier = Tier::of(step);
+        let Some((name, weight)) = self
             .remotes
             .iter()
             .find(|remote| remote.id == id)
-            .map(|remote| remote.name.clone())
+            .map(|remote| (remote.name.clone(), remote.weights.weight(tier)))
         else {
             return Ok(());
         };
@@ -280,6 +425,9 @@ impl Fleet {
             self.streams.remove(&id);
             return Ok(());
         }
+        if let Some(remote) = self.remotes.iter_mut().find(|remote| remote.id == id) {
+            remote.syncing = Some(number);
+        }
         ws.ledger_mut().append(LogKind::Job {
             unit,
             step,
@@ -291,80 +439,65 @@ impl Fleet {
         self.boxes.note(
             &name,
             "taken",
-            json!({ "job": number, "unit": unit, "step": step }),
+            json!({ "job": number, "unit": unit, "step": step, "tier": tier, "weight": weight }),
         )?;
         run.track[at].tries += 1;
-        self.lease = Some(Lease {
+        run.track[at].in_flight = true;
+        self.leases.push(Lease {
             at,
             remote: id,
             job: number,
+            weight,
             packet,
             started: None,
         });
         Ok(())
     }
 
-    pub(super) fn pick(&self, run: &Run, plan: &Plan, at: usize) -> Option<usize> {
-        let step = plan.jobs[at].step;
-        let avoid = run.track[at].avoid;
-        let mut best: Option<&Remote> = None;
-        for remote in &self.remotes {
-            if remote.quiet || !can_run(&remote.runtimes, step) {
+    pub(super) fn expired(&self, run: &Run) -> Vec<(u64, Failure)> {
+        let mut out = Vec::new();
+        for lease in &self.leases {
+            let Some(remote) = self.remotes.iter().find(|r| r.id == lease.remote) else {
+                continue;
+            };
+            let step = lease.packet.step;
+            if remote.beat.elapsed() > run.timing.expiry {
+                out.push((
+                    lease.job,
+                    Failure::new(
+                        FailureKind::Timeout,
+                        "lease_expired",
+                        format!("no word from {} for {:?}", remote.name, run.timing.expiry),
+                        step,
+                        0,
+                    ),
+                ));
                 continue;
             }
-            let better = match best {
-                None => true,
-                Some(current) => {
-                    let (mine, theirs) = (avoid == Some(remote.id), avoid == Some(current.id));
-                    if mine != theirs {
-                        !mine
-                    } else {
-                        (remote.taken, remote.id) < (current.taken, current.id)
-                    }
-                }
+            let cap = match kind(step) {
+                Kind::Op | Kind::Script => run.timing.op_cap,
+                Kind::Model => run.timing.model_cap,
+                Kind::Driver => run.timing.driver_cap,
             };
-            if better {
-                best = Some(remote);
+            if let Some(started) = lease.started {
+                if started.elapsed() > cap {
+                    out.push((
+                        lease.job,
+                        Failure::new(
+                            FailureKind::Timeout,
+                            "past_cap",
+                            format!("{} ran {step} for longer than {cap:?}", remote.name),
+                            step,
+                            0,
+                        ),
+                    ));
+                }
             }
         }
-        best.map(|remote| remote.id)
+        out
     }
 
-    pub(super) fn expired(&self, run: &Run) -> Option<Failure> {
-        let lease = self.lease.as_ref()?;
-        let remote = self
-            .remotes
-            .iter()
-            .find(|remote| remote.id == lease.remote)?;
-        let step = lease.packet.step;
-        if remote.beat.elapsed() > run.timing.expiry {
-            return Some(Failure::new(
-                FailureKind::Timeout,
-                "lease_expired",
-                format!("no word from {} for {:?}", remote.name, run.timing.expiry),
-                step,
-                0,
-            ));
-        }
-        let cap = match kind(step) {
-            Kind::Op | Kind::Script => run.timing.op_cap,
-            Kind::Model => run.timing.model_cap,
-            Kind::Driver => run.timing.driver_cap,
-        };
-        if let Some(started) = lease.started {
-            if started.elapsed() > cap {
-                return Some(Failure::new(
-                    FailureKind::Timeout,
-                    "past_cap",
-                    format!("{} ran {step} for longer than {cap:?}", remote.name),
-                    step,
-                    0,
-                ));
-            }
-        }
-        None
-    }
-
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn lost(
         &mut self,
         ws: &mut Workspace,
@@ -372,14 +505,21 @@ impl Fleet {
         run: &mut Run,
         plan: &mut Plan,
         owners: &mut Vec<usize>,
+        job: u64,
         failure: Failure,
     ) -> Result<()> {
-        let Some(lease) = self.lease.take() else {
+        let Some(lease_idx) = self.leases.iter().position(|lease| lease.job == job) else {
             return Ok(());
         };
-        if failure.code == "lease_expired" {
-            if let Some(remote) = self.remotes.iter_mut().find(|r| r.id == lease.remote) {
+        let lease = self.leases.remove(lease_idx);
+        run.track[lease.at].in_flight = false;
+        if let Some(remote) = self.remotes.iter_mut().find(|r| r.id == lease.remote) {
+            if remote.syncing == Some(lease.job) {
+                remote.syncing = None;
+            }
+            if failure.code == "lease_expired" {
                 remote.quiet = true;
+                remote.reserved = None;
             }
         }
         let name = self

@@ -64,19 +64,6 @@ fn wait_address_and_pin(root: &Path) -> (String, String) {
     }
 }
 
-fn real_worker(root: &Path, name: &str, heartbeat: Duration) -> thread::JoinHandle<()> {
-    let root = root.to_path_buf();
-    let name = name.to_owned();
-    thread::spawn(move || {
-        let (address, pin) = wait_address_and_pin(&root);
-        let cache = Cache::open(&root.join("cache"), u64::MAX);
-        let worker = Worker::new(&address, &name, "s3", cache, vec!["op".to_owned()])
-            .pin(&pin)
-            .heartbeat(heartbeat);
-        let _ = worker.serve(&mut Vec::new());
-    })
-}
-
 fn until(file: &Path, text: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -112,6 +99,8 @@ fn taker(root: &Path, act: Act) -> thread::JoinHandle<()> {
                 secret: "s3".to_owned(),
                 interface: INTERFACE,
                 runtimes: vec!["op".to_owned()],
+                prefer: Vec::new(),
+                max_jobs: None,
             },
         )
         .unwrap();
@@ -165,7 +154,16 @@ fn a_job_runs_on_a_worker_and_its_result_is_published_here() {
     let plan = rig.plan();
     let (mut ws, pool) = rig.open();
     let listen = listening(Duration::from_secs(30));
-    let worker = real_worker(rig.root.path(), "lan", Duration::from_millis(20));
+    let root = rig.root.path().to_path_buf();
+    let worker = thread::spawn(move || {
+        let (address, pin) = wait_address_and_pin(&root);
+        let cache = Cache::open(&root.join("cache"), u64::MAX);
+        let worker = Worker::new(&address, "lan", "s3", cache, vec!["op".to_owned()])
+            .pin(&pin)
+            .max_jobs(Some(1))
+            .heartbeat(Duration::from_millis(20));
+        let _ = worker.serve(&mut Vec::new());
+    });
     let report = go(&mut ws, &pool, &plan, Some(&listen), &fast()).unwrap();
     worker.join().unwrap();
     assert_eq!(report.ran, 1);
@@ -252,6 +250,10 @@ fn a_result_from_a_worker_that_holds_no_lease_is_refused() {
         id: 1,
         name: "ghost".to_owned(),
         runtimes: vec!["op".to_owned()],
+        weights: Weights::default(),
+        prefer: Vec::new(),
+        reserved: None,
+        syncing: None,
         stream: Outbound(out_tx),
         beat: Instant::now(),
         quiet: false,
@@ -293,6 +295,7 @@ fn a_result_from_a_worker_that_holds_no_lease_is_refused() {
             &mut owners,
             Incoming::Result {
                 id: 1,
+                job: 1,
                 result: Ok((done, Vec::new())),
             },
         )
@@ -339,6 +342,8 @@ fn a_worker_with_another_interface_or_secret_is_refused_and_nothing_is_offered()
                     secret: secret.to_owned(),
                     interface,
                     runtimes: vec!["op".to_owned()],
+                    prefer: Vec::new(),
+                    max_jobs: None,
                 },
             )
             .unwrap();
@@ -393,7 +398,16 @@ fn a_broken_job_on_a_worker_stops_the_run_as_it_would_here() {
     let plan = rig.plan();
     let (mut ws, pool) = rig.open();
     let listen = listening(Duration::from_secs(30));
-    let worker = real_worker(rig.root.path(), "lan", Duration::from_millis(20));
+    let root = rig.root.path().to_path_buf();
+    let worker = thread::spawn(move || {
+        let (address, pin) = wait_address_and_pin(&root);
+        let cache = Cache::open(&root.join("cache"), u64::MAX);
+        let worker = Worker::new(&address, "lan", "s3", cache, vec!["op".to_owned()])
+            .pin(&pin)
+            .max_jobs(Some(1))
+            .heartbeat(Duration::from_millis(20));
+        let _ = worker.serve(&mut Vec::new());
+    });
     let report = go(&mut ws, &pool, &plan, Some(&listen), &fast()).unwrap();
     worker.join().unwrap();
     assert_eq!(report.ran, 0);
@@ -441,7 +455,16 @@ fn a_stop_offers_nothing_more_and_leaves_the_job_in_flight_to_land() {
     let plan = rig.plan();
     let (mut ws, pool) = rig.open();
     let listen = listening(Duration::from_secs(30));
-    let worker = real_worker(rig.root.path(), "lan", Duration::from_millis(20));
+    let root = rig.root.path().to_path_buf();
+    let worker = thread::spawn(move || {
+        let (address, pin) = wait_address_and_pin(&root);
+        let cache = Cache::open(&root.join("cache"), u64::MAX);
+        let worker = Worker::new(&address, "lan", "s3", cache, vec!["op".to_owned()])
+            .pin(&pin)
+            .max_jobs(Some(1))
+            .heartbeat(Duration::from_millis(20));
+        let _ = worker.serve(&mut Vec::new());
+    });
     let root = rig.root.path().to_path_buf();
     let stopper = thread::spawn(move || {
         until(&root.join("boxes.jsonl"), "taken");

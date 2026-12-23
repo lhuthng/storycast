@@ -11,6 +11,7 @@ use crate::job::Done;
 use crate::keys::Key;
 use crate::ledger::LogKind;
 use crate::steps::StepId;
+use crate::tier::Tier;
 use crate::wire::{self, Entry, Frame};
 
 /// The function-interface version this build speaks. A worker with another
@@ -26,6 +27,10 @@ pub enum Message {
         secret: String,
         interface: u32,
         runtimes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prefer: Vec<Tier>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_jobs: Option<u16>,
     },
     Welcome {
         interface: u32,

@@ -24,6 +24,8 @@ fn a_message_round_trips_through_a_frame() {
             secret: "s3".to_owned(),
             interface: INTERFACE,
             runtimes: vec!["op".to_owned()],
+            prefer: Vec::new(),
+            max_jobs: None,
         },
         Message::Welcome {
             interface: INTERFACE,

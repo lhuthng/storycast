@@ -38,6 +38,7 @@ mod steps;
 mod store;
 #[cfg(test)]
 mod testkit;
+mod tier;
 mod tls;
 mod tokens;
 mod wire;
@@ -81,6 +82,7 @@ pub use script::{Block, MapScope, Parts, Point, Prompt};
 pub use secrets::Secrets;
 pub use settings::Settings;
 pub use steps::{hooks, jumps, kind, next, Hook, Jump, Kind, Scope, Stage, StepId};
+pub use tier::{Tier, Weights};
 pub use store::{BlobKind, BlobRef, Store};
 pub use tokens::{hash, tokens, Lexeme};
 pub use wire::{

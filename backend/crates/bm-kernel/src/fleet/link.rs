@@ -19,7 +19,7 @@ impl Fleet {
             streams: BTreeMap::new(),
             readers: BTreeMap::new(),
             tls: None,
-            lease: None,
+            leases: Vec::new(),
             boxes,
             secret: listen.map_or_else(String::new, |listen| listen.secret.clone()),
             source,
@@ -112,7 +112,9 @@ impl Fleet {
                 }
                 Ok(())
             }
-            Incoming::Result { id, result } => self.result(ws, pool, run, plan, owners, id, result),
+            Incoming::Result { id, job, result } => {
+                self.result(ws, pool, run, plan, owners, id, job, result)
+            }
             Incoming::Gone { id, why } => self.gone(ws, pool, run, plan, owners, id, why),
             Incoming::Stop {
                 id,
@@ -147,6 +149,8 @@ impl Fleet {
             secret,
             interface,
             runtimes,
+            prefer,
+            max_jobs,
         } = hello
         else {
             return Ok(());
@@ -179,6 +183,10 @@ impl Fleet {
             id,
             name: name.clone(),
             runtimes: runtimes.clone(),
+            weights: Weights::default().normalized(max_jobs),
+            prefer,
+            reserved: None,
+            syncing: None,
             stream,
             beat: Instant::now(),
             quiet: false,
@@ -302,7 +310,7 @@ fn read_side(id: usize, mut reader: crate::tls::ServerLink, tx: Sender<Incoming>
                             return;
                         }
                     }
-                    Message::Done { done, .. } => {
+                    Message::Done { job, done, .. } => {
                         let mut carried = Vec::new();
                         let mut failed = None;
                         loop {
@@ -337,6 +345,7 @@ fn read_side(id: usize, mut reader: crate::tls::ServerLink, tx: Sender<Incoming>
                         if tx
                             .send(Incoming::Result {
                                 id,
+                                job,
                                 result: Ok((done, carried)),
                             })
                             .is_err()
@@ -344,10 +353,11 @@ fn read_side(id: usize, mut reader: crate::tls::ServerLink, tx: Sender<Incoming>
                             return;
                         }
                     }
-                    Message::Error { why, .. } => {
+                    Message::Error { job, why, .. } => {
                         if tx
                             .send(Incoming::Result {
                                 id,
+                                job,
                                 result: Err(why),
                             })
                             .is_err()
