@@ -305,6 +305,9 @@ pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Resul
                     || (row.all_parts
                         && crate::ledger::covers(std::slice::from_ref(unit), &record.unit))
                     || take_unit_of(unit, step, &record.unit)
+                    || (step == StepId::DigestAttribution
+                        && record.contract == "BibleChange"
+                        && record.unit.chapter() == unit.chapter())
                     || (step == StepId::DigestBible
                         && (record.contract == "BibleChange"
                             || (bible_prev.is_some()
@@ -719,7 +722,8 @@ fn link_worker_models(local_origins: &Path, temp_root: &Path) -> Result<()> {
                 .join(entry.file_name())
                 .join("models");
             if src_models.is_dir() {
-                link_dir(&src_models, &dest_models)?;
+                let target = fs::canonicalize(&src_models)?;
+                link_dir(&target, &dest_models)?;
             }
         }
     }
@@ -730,7 +734,8 @@ fn link_worker_models(local_origins: &Path, temp_root: &Path) -> Result<()> {
             if let Some(parent) = dest_bin.parent() {
                 fs::create_dir_all(parent)?;
             }
-            link_dir(&src_bin, &dest_bin)?;
+            let target = fs::canonicalize(&src_bin)?;
+            link_dir(&target, &dest_bin)?;
         }
     }
     Ok(())
