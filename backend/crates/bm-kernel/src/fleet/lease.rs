@@ -185,6 +185,7 @@ impl Fleet {
         };
         remote.beat = Instant::now();
         let name = remote.name.clone();
+        eprintln!("[run @{name}]  {step} on {unit}");
         if !want.is_empty() {
             let mut synced = 0u64;
             let outcome: std::io::Result<()> = {
@@ -290,6 +291,28 @@ impl Fleet {
                             "step": lease.packet.step,
                         }),
                     )?;
+                    let took = lease
+                        .started
+                        .map(|t| t.elapsed().as_secs_f32())
+                        .unwrap_or(0.0);
+                    match &done.outcome {
+                        Outcome::Next => eprintln!(
+                            "[ok @{name}]   {} on {} ({took:.1}s)",
+                            lease.packet.step, lease.packet.unit
+                        ),
+                        Outcome::Jump { to, scope, .. } => eprintln!(
+                            "[jump @{name}] {} -> {to} ({scope:?}) on {} ({took:.1}s)",
+                            lease.packet.step, lease.packet.unit
+                        ),
+                        Outcome::Fail(failure) if failure.stops_the_run() => eprintln!(
+                            "[stop @{name}] {} on {}: {}: {} ({took:.1}s)",
+                            lease.packet.step, lease.packet.unit, failure.code, failure.why
+                        ),
+                        Outcome::Fail(failure) => eprintln!(
+                            "[fail @{name}] {} on {}: {}: {} ({took:.1}s)",
+                            lease.packet.step, lease.packet.unit, failure.code, failure.why
+                        ),
+                    }
                     let next = matches!(done.outcome, Outcome::Next);
                     land(
                         ws,

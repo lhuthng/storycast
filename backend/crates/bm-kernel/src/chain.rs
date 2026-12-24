@@ -67,6 +67,22 @@ pub struct Entry {
     pub order: Option<i64>,
 }
 
+/// Which model resources `Chain::resolve_with_models` loads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LoadModels {
+    pub(crate) llm: bool,
+    pub(crate) engine: bool,
+    pub(crate) voices: bool,
+}
+
+impl LoadModels {
+    pub(crate) const ALL: LoadModels = LoadModels {
+        llm: true,
+        engine: true,
+        voices: true,
+    };
+}
+
 impl Chain {
     /// Builds the chain for one workspace from the library's core package, the
     /// crawler its settings name, its recipe (`settings.scripts`) and its
@@ -90,6 +106,26 @@ impl Chain {
         crawler: Option<&str>,
         recipe: &Value,
         bindings: &Value,
+    ) -> Result<Chain> {
+        Chain::resolve_with_models(
+            library,
+            origins,
+            workspace_dir,
+            crawler,
+            recipe,
+            bindings,
+            LoadModels::ALL,
+        )
+    }
+
+    pub(crate) fn resolve_with_models(
+        library: &Library,
+        origins: &Path,
+        workspace_dir: &Path,
+        crawler: Option<&str>,
+        recipe: &Value,
+        bindings: &Value,
+        models: LoadModels,
     ) -> Result<Chain> {
         let mut chain = Chain {
             library_root: library.root().to_path_buf(),
@@ -144,7 +180,7 @@ impl Chain {
             });
             chain.register_vm(&package.name, package.version.as_deref(), package.vm);
         }
-        chain.load_models(origins, &settings, workspace_dir)?;
+        chain.load_models(origins, &settings, workspace_dir, models)?;
         let workspace = library::load::load_package("workspace", None, workspace_dir, None)
             .with_context(|| {
                 format!("loading workspace scripts from {}", workspace_dir.display())
@@ -163,27 +199,35 @@ impl Chain {
         origins: &Path,
         settings: &crate::settings::Settings,
         workspace_dir: &Path,
+        models: LoadModels,
     ) -> Result<()> {
-        let root = workspace_dir
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or(workspace_dir);
-        if let Some(provider) = crate::provider::from_llm_file(root, settings)? {
-            self.provider = Some(provider);
-        }
-        if let Some(origin) = crate::origins::engine(origins, settings)? {
-            let package = self.load_origin("engine", &origin)?;
-            let json = read_manifest_table(&origin.manifest, &package.vm)?;
-            let secrets = crate::secrets::Secrets::open(workspace_dir)?;
-            let mut engine = crate::engine::Engine::load(json, &origin.dir, &secrets)?;
-            for pack in crate::origins::voice_packs(origins, settings)? {
-                let vm = Vm::new(crate::lua::Limits::default())?;
-                crate::host::globals(&vm)?;
-                let voices = crate::engine::voice_pack::load(&pack.dir, &pack.manifest, &vm)?;
-                engine.add_voice_pack(voices)?;
+        if models.llm {
+            let root = workspace_dir
+                .parent()
+                .and_then(Path::parent)
+                .unwrap_or(workspace_dir);
+            if let Some(provider) = crate::provider::from_llm_file(root, settings)? {
+                self.provider = Some(provider);
             }
-            self.engine_key = Some(engine.key());
-            self.engine = Some(engine);
+        }
+        if models.engine {
+            if let Some(origin) = crate::origins::engine(origins, settings)? {
+                let package = self.load_origin("engine", &origin)?;
+                let json = read_manifest_table(&origin.manifest, &package.vm)?;
+                let secrets = crate::secrets::Secrets::open(workspace_dir)?;
+                let mut engine = crate::engine::Engine::load(json, &origin.dir, &secrets)?;
+                if models.voices {
+                    for pack in crate::origins::voice_packs(origins, settings)? {
+                        let vm = Vm::new(crate::lua::Limits::default())?;
+                        crate::host::globals(&vm)?;
+                        let voices =
+                            crate::engine::voice_pack::load(&pack.dir, &pack.manifest, &vm)?;
+                        engine.add_voice_pack(voices)?;
+                    }
+                }
+                self.engine_key = Some(engine.key());
+                self.engine = Some(engine);
+            }
         }
         Ok(())
     }

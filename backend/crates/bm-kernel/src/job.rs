@@ -355,7 +355,18 @@ pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Resul
 }
 
 /// Runs a packet against a workspace built for the job and dropped after it.
+#[cfg(test)]
 pub fn execute<S: Source>(packet: &Packet, source: &S) -> Result<(Done, Vec<Carried>)> {
+    execute_with_origins(packet, source, None)
+}
+
+/// Runs a packet, linking local engine models and `.bm/bin` from `worker_origins`
+/// so multi-GB weights never stream over the wire.
+pub(crate) fn execute_with_origins<S: Source>(
+    packet: &Packet,
+    source: &S,
+    worker_origins: Option<&Path>,
+) -> Result<(Done, Vec<Carried>)> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let home = root.join("workspaces").join(&packet.workspace);
@@ -384,6 +395,9 @@ pub fn execute<S: Source>(packet: &Packet, source: &S) -> Result<(Done, Vec<Carr
             }
         }
     }
+    if let Some(local_origins) = worker_origins {
+        link_worker_models(local_origins, root)?;
+    }
     let mut ledger = String::new();
     for (at, kind) in packet.events.iter().enumerate() {
         let event = LogEvent {
@@ -395,8 +409,12 @@ pub fn execute<S: Source>(packet: &Packet, source: &S) -> Result<(Done, Vec<Carr
         ledger.push('\n');
     }
     fs::write(home.join("ledger.jsonl"), ledger)?;
-    let (mut ws, chain) =
-        schedule::open(temp.path(), &temp.path().join("library"), &packet.workspace)?;
+    let (mut ws, chain) = schedule::open_for_step(
+        temp.path(),
+        &temp.path().join("library"),
+        &packet.workspace,
+        packet.step,
+    )?;
     let (outcome, logs) = {
         let mut runner = Runner::new(&mut ws, &chain)?;
         let outcome = runner.run(packet.step, &packet.unit)?;
@@ -661,6 +679,55 @@ fn take_unit_of(unit: &Unit, step: StepId, at: &Unit) -> bool {
         }
         _ => false,
     }
+}
+
+/// Links local engine model weights and `.bm/bin` into a job's temp root so
+/// multi-GB weights stay on the worker instead of streaming over the wire.
+fn link_worker_models(local_origins: &Path, temp_root: &Path) -> Result<()> {
+    let temp_engines = temp_root.join("origins").join("engines");
+    if temp_engines.is_dir() {
+        for entry in fs::read_dir(&temp_engines)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let dest_models = path.join("models");
+            if dest_models.exists() {
+                continue;
+            }
+            let src_models = local_origins
+                .join("engines")
+                .join(entry.file_name())
+                .join("models");
+            if src_models.is_dir() {
+                link_dir(&src_models, &dest_models)?;
+            }
+        }
+    }
+    if let Some(worker_root) = local_origins.parent() {
+        let src_bin = worker_root.join(".bm").join("bin");
+        let dest_bin = temp_root.join(".bm").join("bin");
+        if src_bin.is_dir() && !dest_bin.exists() {
+            if let Some(parent) = dest_bin.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            link_dir(&src_bin, &dest_bin)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn link_dir(src: &Path, dst: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(src, dst)
+        .with_context(|| format!("linking {} -> {}", dst.display(), src.display()))
+}
+
+#[cfg(windows)]
+fn link_dir(src: &Path, dst: &Path) -> Result<()> {
+    std::os::windows::fs::symlink_dir(src, dst)
+        .with_context(|| format!("linking {} -> {}", dst.display(), src.display()))
 }
 
 fn place(id: &str, root: &Path, home: &Path) -> Result<Option<PathBuf>> {

@@ -14,7 +14,10 @@ fn add_dir(folder: &str, name: &str, dir: &Path, entries: &mut Vec<Entry>) -> Re
             && under
                 .components()
                 .next()
-                .is_some_and(|c| c.as_os_str() == "cache")
+                .is_some_and(|c| {
+                    let s = c.as_os_str();
+                    s == "cache" || s == "models" || s == "runtime"
+                })
         {
             continue;
         }

@@ -225,6 +225,7 @@ impl Fleet {
                 },
             );
         }
+        eprintln!("[join @{name}] capabilities: {}", capabilities.join(", "));
         self.boxes.note(
             &name,
             "hello",

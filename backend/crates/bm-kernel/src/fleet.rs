@@ -357,7 +357,7 @@ pub fn go(
                 plan.cast = schedule::cast_job(ws, chain);
                 let cast_due = plan.cast.as_ref().is_some_and(|job| due(job, stale));
                 if cast_due {
-                    eprintln!("[run]  render.cast on book");
+                    eprintln!("[run @local]  render.cast on book");
                     let started = Instant::now();
                     let (outcome, logs, _) =
                         schedule::run_here(ws, chain, &Unit::Book, StepId::RenderCast)?;
@@ -365,7 +365,7 @@ pub fn go(
                     run.report.logs.extend(logs);
                     match outcome {
                         Outcome::Next => {
-                            eprintln!("[ok]   render.cast on book ({took:.1}s)");
+                            eprintln!("[ok @local]   render.cast on book ({took:.1}s)");
                             run.report.ran += 1;
                             for owner in 0..run.chapters.len() {
                                 relayout(ws, chain, &mut run, &mut plan, &mut owners, owner)?;
@@ -373,12 +373,12 @@ pub fn go(
                             continue;
                         }
                         Outcome::Fail(failure) if failure.stops_the_run() => {
-                            eprintln!("[stop] render.cast on book: {} ({took:.1}s)", failure.code);
+                            eprintln!("[stop @local] render.cast on book: {} ({took:.1}s)", failure.code);
                             run.report.stopped = Some((Unit::Book, failure));
                             continue;
                         }
                         Outcome::Fail(failure) => {
-                            eprintln!("[fail] render.cast on book: {} ({took:.1}s)", failure.code);
+                            eprintln!("[fail @local] render.cast on book: {} ({took:.1}s)", failure.code);
                             run.report.failed.push((Unit::Book, failure));
                             continue;
                         }
@@ -402,24 +402,24 @@ pub fn go(
                     run.patient = false;
                     let (unit, step) = (plan.jobs[at].unit, plan.jobs[at].step);
                     run.track[at].tries += 1;
-                    eprintln!("[run]  {step} on {unit}");
+                    eprintln!("[run @local]  {step} on {unit}");
                     let started = Instant::now();
                     let (outcome, logs, key) = schedule::run_here(ws, chain, &unit, step)?;
                     let took = started.elapsed().as_secs_f32();
                     match &outcome {
-                        Outcome::Next => eprintln!("[ok]   {step} on {unit} ({took:.1}s)"),
+                        Outcome::Next => eprintln!("[ok @local]   {step} on {unit} ({took:.1}s)"),
                         Outcome::Jump { to, scope, .. } => {
-                            eprintln!("[jump] {step} -> {to} ({scope:?}) on {unit} ({took:.1}s)")
+                            eprintln!("[jump @local] {step} -> {to} ({scope:?}) on {unit} ({took:.1}s)")
                         }
                         Outcome::Fail(failure) if failure.stops_the_run() => {
                             eprintln!(
-                                "[stop] {step} on {unit}: {}: {} ({took:.1}s)",
+                                "[stop @local] {step} on {unit}: {}: {} ({took:.1}s)",
                                 failure.code, failure.why
                             )
                         }
                         Outcome::Fail(failure) => {
                             eprintln!(
-                                "[fail] {step} on {unit}: {}: {} ({took:.1}s)",
+                                "[fail @local] {step} on {unit}: {}: {} ({took:.1}s)",
                                 failure.code, failure.why
                             )
                         }

@@ -842,6 +842,7 @@ fn serve_worker(settings: WorkerSettings) -> Result<()> {
         cache,
         settings.runtime,
     )
+    .origins(settings.origins)
     .pin(&settings.pin)
     .prefer(settings.prefer)
     .max_jobs(settings.max_jobs)

@@ -117,6 +117,7 @@ pub struct Report {
 
 /// Opens a workspace and loads its functions: what a run needs before it
 /// offers anything. What does not load names the file or the setting to fix.
+#[cfg(test)]
 pub fn open(root: &Path, library: &Path, name: &str) -> Result<(Workspace, Chain)> {
     open_in(root, library, &root.join("origins"), name)
 }
@@ -127,6 +128,32 @@ pub fn open_in(
     library: &Path,
     origins: &Path,
     name: &str,
+) -> Result<(Workspace, Chain)> {
+    open_with_models(root, library, origins, name, crate::chain::LoadModels::ALL)
+}
+
+/// Opens a job workspace, loading only the model origins the step declares.
+pub(crate) fn open_for_step(
+    root: &Path,
+    library: &Path,
+    name: &str,
+    step: StepId,
+) -> Result<(Workspace, Chain)> {
+    let needs = decl(step).origins;
+    let models = crate::chain::LoadModels {
+        llm: crate::steps::kind(step) == crate::steps::Kind::Model,
+        engine: needs.contains(&crate::decl::OriginNeed::Engine),
+        voices: needs.contains(&crate::decl::OriginNeed::Voices),
+    };
+    open_with_models(root, library, &root.join("origins"), name, models)
+}
+
+fn open_with_models(
+    root: &Path,
+    library: &Path,
+    origins: &Path,
+    name: &str,
+    models: crate::chain::LoadModels,
 ) -> Result<(Workspace, Chain)> {
     let ws = Workspace::open(root, name)?;
     let crawler = ws
@@ -141,13 +168,14 @@ pub fn open_in(
         .cloned()
         .unwrap_or(Value::Null);
     let library = crate::library::Library::open(library);
-    let chain = Chain::resolve_in(
+    let chain = Chain::resolve_with_models(
         &library,
         origins,
         ws.dir(),
         Some(crawler),
         &recipe,
         &bindings,
+        models,
     )?;
     for hook in hooks(StepId::CrawlClean) {
         for function in chain.chain_at(StepId::CrawlClean, *hook) {

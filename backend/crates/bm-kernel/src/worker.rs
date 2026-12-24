@@ -54,6 +54,8 @@ pub struct Worker {
     disabled: Vec<String>,
     /// Apply an inductor's update request by re-exec instead of refusing.
     auto_update: bool,
+    /// The worker's local `origins` folder, for linking local engine models.
+    origins: Option<std::path::PathBuf>,
 }
 
 enum Flow {
@@ -79,7 +81,14 @@ impl Worker {
             capabilities: Vec::new(),
             disabled: Vec::new(),
             auto_update: true,
+            origins: None,
         }
+    }
+
+    /// Uses `origins` for local engine model weights on this worker.
+    pub fn origins(mut self, origins: std::path::PathBuf) -> Worker {
+        self.origins = Some(origins);
+        self
     }
 
     /// Advertises capabilities beyond the runtime flags.
@@ -282,9 +291,16 @@ impl Worker {
                         let tx = out_tx.clone();
                         let cap = self.cache_cap_for(&packet);
                         let logs = Arc::clone(&log_lines);
+                        let worker_origins = self.origins.clone();
                         let handle = thread::spawn(move || {
                             let outcome = thread::scope(|scope| {
-                                let exec = scope.spawn(|| job::execute(&packet, &cache));
+                                let exec = scope.spawn(|| {
+                                    job::execute_with_origins(
+                                        &packet,
+                                        &cache,
+                                        worker_origins.as_deref(),
+                                    )
+                                });
                                 let mut next = Instant::now() + heartbeat;
                                 while !exec.is_finished() {
                                     let now = Instant::now();
