@@ -80,51 +80,70 @@ local function post(ctx, raw)
   local lines = {}
   local dropped = {}
   for _, line in ipairs(raw.lines or {}) do
-    local sources = {}
+    local raw_sources = {}
     for _, id in ipairs(line.sources or {}) do
-      sources[#sources + 1] = id
+      raw_sources[#raw_sources + 1] = id
     end
-    local text = ""
-    for _, id in ipairs(sources) do
-      local event = events[id]
-      if event then
-        text = text .. (event.text or "")
+    local runs = {}
+    for _, id in ipairs(raw_sources) do
+      local who = key(speakers[id])
+      local last = runs[#runs]
+      if not last or (who ~= nil and last.who ~= nil and who ~= last.who) then
+        runs[#runs + 1] = { who = who, sources = { id } }
+      else
+        if last.who == nil then
+          last.who = who
+        end
+        last.sources[#last.sources + 1] = id
       end
     end
-    if not is_speakable(text) then
+    local split_multi = #runs > 1
+    for _, run in ipairs(runs) do
+      local sources = run.sources
+      local text = ""
       for _, id in ipairs(sources) do
-        dropped[#dropped + 1] = { event = id, reason = "no speakable content" }
-      end
-    else
-      local speaker = nil
-      for _, id in ipairs(sources) do
-        if speakers[id] then
-          speaker = speakers[id]
-          break
+        local event = events[id]
+        if event then
+          text = text .. (event.text or "")
         end
       end
-      local mood = {}
-      for _, item in ipairs(line.mood or {}) do
-        mood[#mood + 1] = item
-      end
-      local tokens = {}
-      for _, token in ipairs(line.tokens or {}) do
-        tokens[#tokens + 1] = {
-          class = token.class,
-          phrase = token.phrase,
-          start = token.start,
-          ["end"] = token["end"],
-          reason = token.reason,
+      if not is_speakable(text) then
+        for _, id in ipairs(sources) do
+          dropped[#dropped + 1] = { event = id, reason = "no speakable content" }
+        end
+      else
+        local speaker = nil
+        for _, id in ipairs(sources) do
+          if speakers[id] then
+            speaker = speakers[id]
+            break
+          end
+        end
+        local mood = {}
+        for _, item in ipairs(line.mood or {}) do
+          mood[#mood + 1] = item
+        end
+        local tokens = {}
+        if not split_multi then
+          for _, token in ipairs(line.tokens or {}) do
+            tokens[#tokens + 1] = {
+              class = token.class,
+              phrase = token.phrase,
+              start = token.start,
+              ["end"] = token["end"],
+              reason = token.reason,
+            }
+          end
+        end
+        lines[#lines + 1] = {
+          id = sources[1],
+          sources = sources,
+          speaker = speaker,
+          text = text,
+          mood = mood,
+          tokens = tokens,
         }
       end
-      lines[#lines + 1] = {
-        id = sources[1],
-        sources = sources,
-        speaker = speaker,
-        text = text,
-        mood = mood,
-        tokens = tokens,
-      }
     end
   end
   for _, entry in ipairs(raw.dropped or {}) do
@@ -159,15 +178,14 @@ local function gate(ctx, output)
     if conflict then
       local ids = {}
       for _, id in ipairs(sources) do
-        ids[#ids + 1] = tostring(id)
+        local who = key(speakers[id]) or "unknown"
+        ids[#ids + 1] = tostring(id) .. " (" .. who .. ")"
       end
       return {
-        action = "jump",
-        to = "digest.attribution",
-        scope = "part",
+        action = "retry",
         code = "speaker_conflict",
         feedback = "Part " .. tostring(part.id) .. ": events " .. table.concat(ids, ", ")
-          .. " have different speakers; give them one speaker or put them in separate lines.",
+          .. " have different speakers; split them into separate lines so each line has one speaker.",
         why = "a line's sources have different speakers",
       }
     end

@@ -410,6 +410,28 @@ fn staging_jumps_to_attribution_for_the_same_part_only() {
         &[("Mai Lan waits.", EventType::Narration)],
     );
     add_change(&rig, &change(chapter, vec![entity(1, "Mai Lan")]));
+    rig.function(
+        "jump_to_attribution.lua",
+        r#"return {
+  point = "digest.staging",
+  gate = function(ctx, output)
+    local attr = (ctx.input or {}).Attribution or {}
+    local spks = attr.speakers or {}
+    if #spks >= 2 and spks[1].speaker.kind ~= spks[2].speaker.kind then
+      return {
+        action = "jump",
+        to = "digest.attribution",
+        scope = "part",
+        code = "speaker_conflict",
+        feedback = "Events have different speakers.",
+        why = "test jump to attribution",
+      }
+    end
+    return { action = "next" }
+  end,
+}
+"#,
+    );
     let (mut ws, pool) = rig.open();
     let mut runner = Runner::new(&mut ws, &pool).unwrap();
     assert_eq!(
@@ -601,6 +623,28 @@ fn a_second_jump_on_the_same_unit_fails_with_jump_spent() {
             vec![EntityId(1)],
             Vec::new(),
         ),
+    );
+    rig.function(
+        "jump_to_attribution.lua",
+        r#"return {
+  point = "digest.staging",
+  gate = function(ctx, output)
+    local attr = (ctx.input or {}).Attribution or {}
+    local spks = attr.speakers or {}
+    if #spks >= 2 and spks[1].speaker.kind ~= spks[2].speaker.kind then
+      return {
+        action = "jump",
+        to = "digest.attribution",
+        scope = "part",
+        code = "speaker_conflict",
+        feedback = "Events have different speakers.",
+        why = "test jump_spent",
+      }
+    end
+    return { action = "next" }
+  end,
+}
+"#,
     );
     let (mut ws, pool) = rig.open();
     let mut runner = Runner::new(&mut ws, &pool).unwrap();
@@ -1069,8 +1113,23 @@ fn the_core_functions_of_attribution_and_staging_load() {
         &json!(null),
         &[raw],
     );
-    assert_eq!(output["lines"][0]["text"], "Hello.Hi there.");
+    assert_eq!(output["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(output["lines"][0]["text"], "Hello.");
     assert_eq!(output["lines"][0]["speaker"]["kind"], "entity");
+    assert_eq!(output["lines"][1]["text"], "Hi there.");
+    assert_eq!(output["lines"][1]["speaker"]["kind"], "unnumbered");
+    let unsplit = json!({
+        "part": id.to_string(),
+        "lines": [{
+            "id": e1.to_string(),
+            "sources": [e1.to_string(), e2.to_string()],
+            "speaker": { "kind": "entity", "id": "E-1" },
+            "text": "Hello.Hi there.",
+            "mood": [],
+            "tokens": [],
+        }],
+        "dropped": [],
+    });
     let verdict = call_hook(
         &pool,
         staging,
@@ -1078,11 +1137,9 @@ fn the_core_functions_of_attribution_and_staging_load() {
         &staging_input,
         &empty_book,
         &json!(null),
-        &[output],
+        &[unsplit],
     );
-    assert_eq!(verdict["action"], "jump");
-    assert_eq!(verdict["to"], "digest.attribution");
-    assert_eq!(verdict["scope"], "part");
+    assert_eq!(verdict["action"], "retry");
     assert_eq!(verdict["code"], "speaker_conflict");
     let feedback = verdict["feedback"].as_str().unwrap();
     assert!(feedback.contains(&id.to_string()), "{feedback}");

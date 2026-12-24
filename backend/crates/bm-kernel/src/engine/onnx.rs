@@ -284,6 +284,15 @@ impl OnnxDriver {
         drop(listener);
         let models_dir = self.model_dir.join("models");
         let mut cmd = Command::new(&bin);
+        let threads = std::env::var("BM_TTS_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().saturating_sub(2).max(1))
+                    .unwrap_or(8)
+            });
         cmd.args([
             "--bind",
             "127.0.0.1",
@@ -293,6 +302,8 @@ impl OnnxDriver {
             &models_dir.to_string_lossy(),
             "--voices",
             &voices_path.to_string_lossy(),
+            "--threads",
+            &threads.to_string(),
         ]);
         let dict = models_dir.join("sea_g2p.bin");
         if dict.is_file() {
