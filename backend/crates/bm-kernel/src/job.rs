@@ -236,7 +236,7 @@ pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Resul
             bail!("{step} runs on a chapter")
         };
     } else {
-        for read in row.reads {
+        for read in row.reads.iter().chain(row.one_of.iter()) {
             let at = if matches!(*read, "Book" | "Bible" | "Cast") {
                 Unit::Book
             } else {
@@ -284,6 +284,16 @@ pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Resul
     } else {
         None
     };
+    let bible_prev = if step == StepId::DigestBible {
+        unit.chapter().and_then(|chapter| {
+            let book: Book = ws.tree().ok()?;
+            let chapters = book.chapters();
+            let pos = chapters.iter().position(|id| *id == chapter)?;
+            pos.checked_sub(1).map(|at| chapters[at])
+        })
+    } else {
+        None
+    };
     let events: Vec<LogKind> = ws
         .ledger()
         .events()
@@ -295,6 +305,14 @@ pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Resul
                     || (row.all_parts
                         && crate::ledger::covers(std::slice::from_ref(unit), &record.unit))
                     || take_unit_of(unit, step, &record.unit)
+                    || (step == StepId::DigestBible
+                        && (record.contract == "BibleChange"
+                            || (bible_prev.is_some()
+                                && record.unit.chapter() == bible_prev
+                                && matches!(
+                                    record.contract.as_str(),
+                                    "ChapterText" | "SourceText" | "PreparedPart"
+                                ))))
                     || (step == StepId::RenderCast
                         && record.contract == "Script"
                         && record.unit.chapter().is_some())
