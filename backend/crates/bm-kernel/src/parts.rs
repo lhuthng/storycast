@@ -163,9 +163,13 @@ pub(crate) fn current_parts(ws: &Workspace, chain: &Chain, chapter: ChapterId) -
         latest.insert(id.index, (at, record));
     }
     let unit = Unit::Chapter { id: chapter };
-    let expected = match crate::runner::lay(ws, chain, &unit, StepId::DigestPrepare) {
-        Ok(crate::runner::Laying::Ready(laid)) => laid.part_count.map(|count| (laid, count)),
-        _ => None,
+    let expected = if chain.provider().is_some() {
+        match crate::runner::lay(ws, chain, &unit, StepId::DigestPrepare) {
+            Ok(crate::runner::Laying::Ready(laid)) => laid.part_count.map(|count| (laid, count)),
+            _ => None,
+        }
+    } else {
+        None
     };
     let newest = latest
         .iter()
