@@ -49,7 +49,7 @@ fn a_script_round_trips_and_keeps_its_json_shape() {
         }],
     };
     let cue = Cue {
-        anchor: Anchor::Before { line: event(0) },
+        anchor: Anchor::After { line: event(0) },
         kind: CueKind::Bed,
         tags: vec!["rain".to_owned()],
         negative_tags: vec!["thunder".to_owned()],
@@ -86,7 +86,7 @@ fn a_script_round_trips_and_keeps_its_json_shape() {
     );
     assert_eq!(
         json["cues"][0]["anchor"],
-        serde_json::json!({ "at": "before", "line": event(0).to_string() })
+        serde_json::json!({ "at": "after", "line": event(0).to_string() })
     );
     assert_eq!(
         json["cues"][0]["negative_tags"],

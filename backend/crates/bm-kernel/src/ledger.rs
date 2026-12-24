@@ -286,20 +286,39 @@ impl Ledger {
         None
     }
 
-    /// Jumps from `from` to `to` with target `unit` already recorded.
+    /// Jumps from `from` to `to` with target `unit` recorded since the last
+    /// accepted upstream artifact strictly before `to` on the same chapter.
     pub fn jumps_from(&self, from: StepId, to: StepId, unit: &Unit) -> u32 {
+        let chapter = unit.chapter();
+        let since = self
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                LogKind::Artifact { record }
+                    if record.status == Status::Accepted
+                        && record.step.is_some_and(|s| s < to)
+                        && (record.unit == *unit
+                            || (chapter.is_some() && record.unit.chapter() == chapter)) =>
+                {
+                    Some(event.seq)
+                }
+                _ => None,
+            })
+            .unwrap_or(0);
         self.events
             .iter()
             .filter(|event| {
-                matches!(
-                    &event.kind,
-                    LogKind::Jump {
-                        unit: at,
-                        from: at_from,
-                        to: at_to,
-                        ..
-                    } if at == unit && *at_from == from && *at_to == to
-                )
+                event.seq > since
+                    && matches!(
+                        &event.kind,
+                        LogKind::Jump {
+                            unit: at,
+                            from: at_from,
+                            to: at_to,
+                            ..
+                        } if at == unit && *at_from == from && *at_to == to
+                    )
             })
             .count() as u32
     }

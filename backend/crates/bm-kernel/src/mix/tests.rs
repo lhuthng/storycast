@@ -182,8 +182,8 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
         chapter,
         3,
         vec![
-            cue(Anchor::Before { line: l2 }, CueKind::Bed, Some(0.2)),
-            cue(Anchor::Before { line: l3 }, CueKind::Hit, Some(0.2)),
+            cue(Anchor::After { line: l2 }, CueKind::Bed, Some(0.2)),
+            cue(Anchor::After { line: l3 }, CueKind::Hit, Some(0.2)),
         ],
     );
     let takes = vec![
@@ -206,7 +206,7 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
         &sounds,
     );
     let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
-    let expected = [(0.0, 0.5), (0.65, 1.65), (1.8, 3.3), (4.45, 6.45)];
+    let expected = [(0.0, 0.5), (0.65, 1.65), (1.8, 3.3), (4.2, 6.2)];
     assert_eq!(plan.speech.len(), expected.len());
     for (item, (start, end)) in plan.speech.iter().zip(expected) {
         assert!(
@@ -216,10 +216,10 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
             end_of(item)
         );
     }
-    // The bed's 1.5 s loses to the hit's 2.0 s: one beat, before line 3.
-    assert!(close(plan.sheet.cues[0].at, 1.65));
-    assert!(close(plan.sheet.cues[1].at, 3.3));
-    assert!(close(plan.total, 6.45));
+    // The bed lands after line 2 (1.5 s beat before line 3); the hit lands after line 3.
+    assert!(close(plan.sheet.cues[0].at, 3.3));
+    assert!(close(plan.sheet.cues[1].at, 6.2));
+    assert!(close(plan.total, 6.4));
 
     // With no title the first line starts at 0. Equal pauses go to the
     // earlier line first (bed before line 1, bed before line 2).
@@ -230,8 +230,8 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
         chapter,
         2,
         vec![
-            cue(Anchor::Before { line: l1 }, CueKind::Bed, Some(0.1)),
-            cue(Anchor::Before { line: l2 }, CueKind::Bed, Some(0.1)),
+            cue(Anchor::After { line: l1 }, CueKind::Bed, Some(0.1)),
+            cue(Anchor::After { line: l2 }, CueKind::Bed, Some(0.1)),
         ],
     );
     let takes = vec![
@@ -249,12 +249,11 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
         &sounds,
     );
     assert_eq!(plan.speech[0].start, 0.0);
-    // Title absent: line 1 has no speech before it, so only line 2 counts,
-    // and its 0.5 s beat lands between them.
+    // Title absent: line 1 ends at 2.0, its 0.5 s beat lands before line 2.
     let line2 = 2.0 + 0.3 + 0.5;
     assert!((plan.speech[1].start - line2).abs() < 1e-9);
-    assert!((plan.sheet.cues[0].at - 0.0).abs() < 1e-9);
-    assert!((plan.sheet.cues[1].at - 2.0).abs() < 1e-9);
+    assert!((plan.sheet.cues[0].at - 2.0).abs() < 1e-9);
+    assert!((plan.sheet.cues[1].at - (line2 + 2.0)).abs() < 1e-9);
 
     // Two lines after a title: equal pauses pick the earlier line (line 1).
     let chapter = ChapterId::from_url("https://e.com/3");
@@ -264,8 +263,8 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
         chapter,
         2,
         vec![
-            cue(Anchor::Before { line: l1 }, CueKind::Bed, Some(0.1)),
-            cue(Anchor::Before { line: l2 }, CueKind::Bed, Some(0.1)),
+            cue(Anchor::After { line: l1 }, CueKind::Bed, Some(0.1)),
+            cue(Anchor::After { line: l2 }, CueKind::Bed, Some(0.1)),
         ],
     );
     let takes = vec![
@@ -284,9 +283,9 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
         &sounds,
     );
     let speed = 1.0;
-    // Title ends at 1/speed; line 1 takes gap + beat; line 2 takes the gap only.
-    assert!((plan.speech[1].start - (1.0 + 0.8) / speed).abs() < 1e-9);
-    assert!((plan.speech[2].start - (1.0 + 0.8 + 1.0 + 0.3) / speed).abs() < 1e-9);
+    // Title ends at 1/speed; line 1 takes gap only; line 2 takes gap + beat (after line 1).
+    assert!((plan.speech[1].start - (1.0 + 0.3) / speed).abs() < 1e-9);
+    assert!((plan.speech[2].start - (1.0 + 0.3 + 1.0 + 0.8) / speed).abs() < 1e-9);
     // max_beats_per_chapter = 0 turns the beat off.
     let no_beats = plan_with(
         Some(json!({
@@ -299,7 +298,7 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
         &takes,
         &sounds,
     );
-    assert!((no_beats.speech[1].start - (1.0 + 0.3) / speed).abs() < 1e-9);
+    assert!((no_beats.speech[2].start - (1.0 + 0.3 + 1.0 + 0.3) / speed).abs() < 1e-9);
     // A non-whole cap falls back to 1.
     let bad_cap = plan_with(
         Some(json!({
@@ -312,7 +311,7 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
         &takes,
         &sounds,
     );
-    assert!((bad_cap.speech[1].start - plan.speech[1].start).abs() < 1e-9);
+    assert!((bad_cap.speech[2].start - plan.speech[2].start).abs() < 1e-9);
 }
 
 #[test]
@@ -328,10 +327,10 @@ fn cue_times_follow_their_anchors_and_kinds_and_the_cue_sheet_is_fresh() {
             cue(Anchor::End, CueKind::Hit, None),
             cue(Anchor::Start, CueKind::Bed, None),
             cue(Anchor::End, CueKind::Bed, None),
-            cue(Anchor::Before { line: l2 }, CueKind::Hit, Some(0.2)),
+            cue(Anchor::After { line: l2 }, CueKind::Hit, Some(0.2)),
             cue(Anchor::Start, CueKind::Music, None),
-            cue(Anchor::Before { line: l1 }, CueKind::Music, None),
-            cue(Anchor::Before { line: l2 }, CueKind::Music, None),
+            cue(Anchor::After { line: l1 }, CueKind::Music, None),
+            cue(Anchor::After { line: l2 }, CueKind::Music, None),
             cue(Anchor::End, CueKind::Music, Some(0.5)),
         ],
     );
@@ -368,27 +367,28 @@ fn cue_times_follow_their_anchors_and_kinds_and_the_cue_sheet_is_fresh() {
     assert!((c[2].start - speech_end).abs() < 1e-9);
     assert!((c[2].dur - 3.0).abs() < 1e-9);
     assert_eq!(c[2].fade_out, 3.0);
-    assert!((c[3].start - line1_end).abs() < 1e-9);
+    let _ = title_end;
+    assert!((c[3].start - speech_end).abs() < 1e-9);
     assert!((c[3].dur - 0.2).abs() < 1e-9);
     assert_eq!(c[3].fade_out, 3.0);
-    // Music runs: Start, before line 1, before line 2 (all adjacent, so the
-    // earlier run crosses past the next start), and End with a hold.
+    // Music runs: Start, after line 1, after line 2 (adjacent runs crossfade),
+    // and End with a hold.
     assert_eq!(c[4].track, CueKind::Music);
     assert_eq!(c[4].start, 0.0);
-    assert!((c[4].dur - (title_end + 2.0)).abs() < 1e-9);
+    assert!((c[4].dur - (line1_end + 2.0)).abs() < 1e-9);
     assert_eq!(c[4].fade_in, 3.0);
     assert_eq!(c[4].fade_out, 2.0);
-    assert!((c[5].start - title_end).abs() < 1e-9);
-    assert!((c[5].dur - (line1_end + 2.0 - title_end)).abs() < 1e-9);
+    assert!((c[5].start - line1_end).abs() < 1e-9);
+    assert!((c[5].dur - (speech_end + 2.0 - line1_end)).abs() < 1e-9);
     assert_eq!(c[5].fade_in, 2.0);
     assert_eq!(c[5].fade_out, 2.0);
-    assert!((c[6].start - line1_end).abs() < 1e-9);
-    assert!((c[6].dur - (speech_end + 2.0 - line1_end)).abs() < 1e-9);
+    assert!((c[6].start - speech_end).abs() < 1e-9);
+    assert!((c[6].dur - 3.0).abs() < 1e-9);
     assert_eq!(c[6].fade_in, 2.0);
-    assert_eq!(c[6].fade_out, 2.0);
+    assert_eq!(c[6].fade_out, 3.0);
     assert!((c[7].start - speech_end).abs() < 1e-9);
     assert!((c[7].dur - 0.5).abs() < 1e-9);
-    assert_eq!(c[7].fade_in, 2.0);
+    assert_eq!(c[7].fade_in, 3.0);
     assert_eq!(c[7].fade_out, 3.0);
     // The crossfade tail of the music runs is inside the total.
     assert!((plan.total - (speech_end + 3.0)).abs() < 1e-9);
@@ -593,7 +593,7 @@ fn the_mix_graph_ducks_under_the_voice_lifts_music_and_limits_the_peak() {
         chapter,
         2,
         vec![
-            cue(Anchor::Before { line: l2 }, CueKind::Bed, None),
+            cue(Anchor::After { line: l1 }, CueKind::Bed, None),
             cue(Anchor::Start, CueKind::Music, None),
         ],
     );

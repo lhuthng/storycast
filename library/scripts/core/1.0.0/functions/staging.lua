@@ -15,6 +15,31 @@ local function key(speaker)
   return nil
 end
 
+local function is_speakable(text)
+  if type(text) ~= "string" then
+    return false
+  end
+  for _, cp in utf8.codes(text) do
+    if (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) then
+      return true
+    end
+    if cp >= 0xC0
+      and not (cp >= 0x2000 and cp <= 0x206F)
+      and not (cp >= 0x2190 and cp <= 0x27BF)
+      and not (cp >= 0x3000 and cp <= 0x303F)
+      and not (cp >= 0xFE00 and cp <= 0xFE0F)
+      and not (cp >= 0xFF01 and cp <= 0xFF0F)
+      and not (cp >= 0xFF1A and cp <= 0xFF20)
+      and not (cp >= 0xFF3B and cp <= 0xFF40)
+      and not (cp >= 0xFF5B and cp <= 0xFF65)
+      and not (cp >= 0x1F000 and cp <= 0x1FAFF)
+    then
+      return true
+    end
+  end
+  return false
+end
+
 local function chars(text)
   local out = {}
   for ch in (text or ""):gmatch("[%z\1-\127\194-\244][\128-\191]*") do
@@ -53,6 +78,7 @@ local function post(ctx, raw)
     speakers[call.event] = call.speaker
   end
   local lines = {}
+  local dropped = {}
   for _, line in ipairs(raw.lines or {}) do
     local sources = {}
     for _, id in ipairs(line.sources or {}) do
@@ -65,37 +91,42 @@ local function post(ctx, raw)
         text = text .. (event.text or "")
       end
     end
-    local speaker = nil
-    for _, id in ipairs(sources) do
-      if speakers[id] then
-        speaker = speakers[id]
-        break
+    if not is_speakable(text) then
+      for _, id in ipairs(sources) do
+        dropped[#dropped + 1] = { event = id, reason = "no speakable content" }
       end
-    end
-    local mood = {}
-    for _, item in ipairs(line.mood or {}) do
-      mood[#mood + 1] = item
-    end
-    local tokens = {}
-    for _, token in ipairs(line.tokens or {}) do
-      tokens[#tokens + 1] = {
-        class = token.class,
-        phrase = token.phrase,
-        start = token.start,
-        ["end"] = token["end"],
-        reason = token.reason,
+    else
+      local speaker = nil
+      for _, id in ipairs(sources) do
+        if speakers[id] then
+          speaker = speakers[id]
+          break
+        end
+      end
+      local mood = {}
+      for _, item in ipairs(line.mood or {}) do
+        mood[#mood + 1] = item
+      end
+      local tokens = {}
+      for _, token in ipairs(line.tokens or {}) do
+        tokens[#tokens + 1] = {
+          class = token.class,
+          phrase = token.phrase,
+          start = token.start,
+          ["end"] = token["end"],
+          reason = token.reason,
+        }
+      end
+      lines[#lines + 1] = {
+        id = sources[1],
+        sources = sources,
+        speaker = speaker,
+        text = text,
+        mood = mood,
+        tokens = tokens,
       }
     end
-    lines[#lines + 1] = {
-      id = sources[1],
-      sources = sources,
-      speaker = speaker,
-      text = text,
-      mood = mood,
-      tokens = tokens,
-    }
   end
-  local dropped = {}
   for _, entry in ipairs(raw.dropped or {}) do
     dropped[#dropped + 1] = { event = entry.event, reason = entry.reason }
   end

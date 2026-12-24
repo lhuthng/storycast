@@ -134,7 +134,7 @@ fn render_sound_picks_by_tags_and_variety_and_prepares_each_take() {
     let e1 = event(chapter, 1);
     let cues = vec![
         cue(Anchor::Start, CueKind::Bed, &["forest"], &[]),
-        cue(Anchor::Before { line: e1 }, CueKind::Bed, &["forest"], &[]),
+        cue(Anchor::After { line: e1 }, CueKind::Bed, &["forest"], &[]),
         cue(Anchor::End, CueKind::Hit, &["sword"], &[]),
         cue(Anchor::End, CueKind::Bed, &["cave", "river"], &["drip"]),
     ];
@@ -517,7 +517,7 @@ fn the_whole_digest_to_sound_takes_runs_from_staged_parts() {
     let answer = json!({
         "cues": [
             { "anchor": "start", "kind": "bed", "tags": ["forest"] },
-            { "anchor": format!("before:{e2}"), "kind": "hit", "tags": ["sword"] }
+            { "anchor": format!("after:{e2}"), "kind": "hit", "tags": ["sword"] }
         ]
     });
     let (server, _) = capture_server(answer);

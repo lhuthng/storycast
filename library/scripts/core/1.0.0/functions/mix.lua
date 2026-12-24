@@ -34,6 +34,31 @@ local DEFAULTS = {
   tail_gain = 0.1,
 }
 
+local function is_speakable(text)
+  if type(text) ~= "string" then
+    return false
+  end
+  for _, cp in utf8.codes(text) do
+    if (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) then
+      return true
+    end
+    if cp >= 0xC0
+      and not (cp >= 0x2000 and cp <= 0x206F)
+      and not (cp >= 0x2190 and cp <= 0x27BF)
+      and not (cp >= 0x3000 and cp <= 0x303F)
+      and not (cp >= 0xFE00 and cp <= 0xFE0F)
+      and not (cp >= 0xFF01 and cp <= 0xFF0F)
+      and not (cp >= 0xFF1A and cp <= 0xFF20)
+      and not (cp >= 0xFF3B and cp <= 0xFF40)
+      and not (cp >= 0xFF5B and cp <= 0xFF65)
+      and not (cp >= 0x1F000 and cp <= 0x1FAFF)
+    then
+      return true
+    end
+  end
+  return false
+end
+
 local function finite(value)
   return type(value) == "number"
     and value == value
@@ -336,7 +361,9 @@ return {
       expected[#expected + 1] = chapter .. "#title"
     end
     for _, line in ipairs(lines) do
-      expected[#expected + 1] = line.id
+      if is_speakable(line.text) then
+        expected[#expected + 1] = line.id
+      end
     end
     if #takes ~= #expected then
       return bad(
@@ -383,18 +410,24 @@ return {
     local fades = mix.fades
     local title_offset = title_present and 1 or 0
     local line_pos = {}
-    for i, line in ipairs(lines) do
-      line_pos[line.id] = (i - 1) + title_offset
+    local kept_i = 0
+    for _, line in ipairs(lines) do
+      if is_speakable(line.text) then
+        kept_i = kept_i + 1
+        line_pos[line.id] = (kept_i - 1) + title_offset
+      else
+        line_pos[line.id] = kept_i + title_offset
+      end
     end
     local beat_for = {}
     for _, cue in ipairs(script_cues) do
       local anchor = cue.anchor or {}
-      if anchor.at == "before" then
+      if anchor.at == "after" then
         local idx = line_pos[anchor.line]
-        if idx ~= nil and idx ~= 0 then
+        if idx ~= nil and idx + 1 < #takes then
           local pause = mix.before[cue.kind] or 0.0
-          if pause > 0 and pause > (beat_for[idx] or 0.0) then
-            beat_for[idx] = pause
+          if pause > 0 and pause > (beat_for[idx + 1] or 0.0) then
+            beat_for[idx + 1] = pause
           end
         end
       end
@@ -453,12 +486,12 @@ return {
         return 0.0
       elseif anchor.at == "end" then
         return speech_end
-      elseif anchor.at == "before" then
+      elseif anchor.at == "after" then
         local idx = line_pos[anchor.line]
-        if idx ~= nil and idx > 0 then
-          return speech[idx]["end"]
+        if idx ~= nil and speech[idx + 1] ~= nil then
+          return speech[idx + 1]["end"]
         end
-        return 0.0
+        return speech_end
       end
       return 0.0
     end
@@ -629,21 +662,44 @@ return {
         chain = chain .. string.format(",atempo=%.6f", speed)
       end
       local effect = effects[tostring(item.take.id)]
+      local sox_chain = nil
+      local tail_s = 0.0
       if type(effect) == "string" and effect ~= "" then
         chain = chain .. "," .. effect
+      elseif type(effect) == "table" then
+        if type(effect.ffmpeg) == "string" and effect.ffmpeg ~= "" then
+          chain = chain .. "," .. effect.ffmpeg
+        end
+        if type(effect.sox) == "string" and effect.sox ~= "" then
+          sox_chain = effect.sox
+        end
+        if finite(effect.tail_s) and effect.tail_s > 0 then
+          tail_s = clamp(effect.tail_s, 0.0, 10.0)
+        end
+      end
+      local dur = len + tail_s
+      if item.start + dur > total then
+        total = item.start + dur
       end
       chain = chain .. string.format(
-        ",apad=whole_dur=%.6f,atrim=end=%.6f,asetpts=PTS-STARTPTS", len, len
+        ",apad=whole_dur=%.6f,atrim=end=%.6f,asetpts=PTS-STARTPTS", dur, dur
       )
-      speech_slices[i] = {
+      local slice = {
         start = item.start,
-        dur = len,
+        dur = dur,
         hash = item.take.audio.hash,
         chain = chain,
       }
+      if sox_chain ~= nil then
+        slice.sox = sox_chain
+      end
+      if tail_s > 0 then
+        slice.tail_s = tail_s
+      end
+      speech_slices[i] = slice
       voice_slices[i] = {
         start = item.start,
-        dur = len,
+        dur = dur,
         fade_in = fades.voice_s,
         fade_out = fades.voice_s,
       }

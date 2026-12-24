@@ -435,9 +435,13 @@ pub fn stop_with_secret(root: &Path, workspace: &str, secret: &str) -> Result<St
 }
 
 /// Whether a worker with these runtimes can run the step. Every worker runs
-/// the kernel's op and script steps; a model or driver step needs a matching
-/// runtime.
+/// the kernel's op and script steps except `merge.mix`, which requires working
+/// `ffmpeg` and `sox`; model and driver steps need a matching runtime.
 pub fn can_run(runtimes: &[String], step: StepId) -> bool {
+    if step == StepId::MergeMix {
+        return runtimes.iter().any(|r| r == "ffmpeg")
+            && runtimes.iter().any(|r| r == "sox");
+    }
     match kind(step) {
         Kind::Op | Kind::Script => true,
         Kind::Model => runtimes.iter().any(|runtime| {

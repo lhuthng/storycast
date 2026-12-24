@@ -182,7 +182,7 @@ pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Resul
             );
         }
     }
-    origins::add(ws, chain, &mut entries)?;
+    origins::add(ws, chain, step, unit, &mut entries)?;
     if crate::steps::kind(step) == crate::steps::Kind::Model {
         if let Ok(root) = ws.root() {
             if let Some(bytes) = crate::provider::active_llm_json(root, ws.settings())? {

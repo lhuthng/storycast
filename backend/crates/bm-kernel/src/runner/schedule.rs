@@ -319,6 +319,15 @@ pub(crate) fn run_here(
         let outcome = runner.run(step, unit)?;
         (outcome, runner.logs_out())
     };
+    if step == StepId::MergeMix && matches!(outcome, Outcome::Next) {
+        if let Some(record) = ws.ledger().current("ChapterAudio", unit) {
+            let audio: crate::contracts::ChapterAudio = ws.store().get_json(&record.hash)?;
+            let bytes = ws
+                .store()
+                .get(crate::store::BlobKind::Audio, &audio.audio.hash)?;
+            crate::mix::write_output(ws, audio.chapter, &bytes)?;
+        }
+    }
     Ok((outcome, logs, key))
 }
 

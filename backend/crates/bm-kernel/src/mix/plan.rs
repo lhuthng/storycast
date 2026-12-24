@@ -16,6 +16,11 @@ use crate::workspace::Workspace;
 pub(crate) struct SpeechSlice {
     pub hash: Hash32,
     pub chain: String,
+    #[serde(default)]
+    pub sox: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub tail_s: f64,
 }
 
 #[derive(Debug, Deserialize)]

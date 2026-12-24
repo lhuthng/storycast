@@ -191,23 +191,66 @@ fn a_packet_carries_the_adapter_vocabulary_and_bound_pack_assets() {
     rig.setting("casting.voice_packs", json!(["vi"]));
     let library = rig.root.path().join("library");
     let (ws, chain) = schedule::open(rig.root.path(), &library, "mybook").unwrap();
-    let packet = packet(&ws, &chain, &unit(id), StepId::CrawlClean).unwrap();
-    let ids: Vec<&str> = packet
-        .entries
-        .iter()
-        .map(|entry| entry.id.as_str())
-        .collect();
+    let ids_of = |step: StepId| -> Vec<String> {
+        let mut entries = Vec::new();
+        super::origins::add(&ws, &chain, step, &unit(id), &mut entries).unwrap();
+        entries.into_iter().map(|entry| entry.id).collect()
+    };
+    let clean_ids = ids_of(StepId::CrawlClean);
+    assert!(
+        clean_ids
+            .iter()
+            .any(|id| id == "origins/adapters/en/manifest.lua"),
+        "crawl.clean needs adapter manifest for Chain::load"
+    );
+    assert!(
+        clean_ids
+            .iter()
+            .any(|id| id == "origins/packs/sound/manifest.lua"),
+        "crawl.clean needs pack manifest for Chain::load"
+    );
+    assert!(
+        clean_ids
+            .iter()
+            .all(|id| !id.starts_with("origins/engines/")
+                && !id.starts_with("origins/voices/")
+                && !id.contains("assets/files/")),
+        "crawl.clean should not carry engines, voices, or sound clip blobs, got {clean_ids:?}"
+    );
+    let sound_ids = ids_of(StepId::DigestSound);
     for wanted in [
-        "origins/adapters/en/manifest.lua".to_owned(),
-        "origins/adapters/en/vocab.lua".to_owned(),
+        "origins/adapters/en/manifest.lua",
+        "origins/adapters/en/vocab.lua",
+        "origins/packs/sound/manifest.lua",
+        "origins/packs/sound/assets/sounds.lua",
+    ] {
+        assert!(sound_ids.iter().any(|id| id == wanted), "missing {wanted}");
+    }
+    assert!(
+        !sound_ids.iter().any(|id| id == &format!("origins/packs/sound/{asset}")),
+        "digest.sound should not carry sound clip blobs"
+    );
+    assert!(
+        !sound_ids.iter().any(|id| id.starts_with("origins/voices/")),
+        "digest.sound should not carry voice packs"
+    );
+    let render_sound_ids = ids_of(StepId::RenderSound);
+    assert!(
+        render_sound_ids.iter().any(|id| id == &format!("origins/packs/sound/{asset}")),
+        "render.sound should carry matched sound clip blobs"
+    );
+    let cast_ids = ids_of(StepId::RenderCast);
+    for wanted in [
         "origins/voices/vi/manifest.lua".to_owned(),
         format!("origins/voices/vi/clips/{clip}"),
-        "origins/packs/sound/manifest.lua".to_owned(),
-        "origins/packs/sound/assets/sounds.lua".to_owned(),
-        format!("origins/packs/sound/{asset}"),
     ] {
-        assert!(ids.contains(&wanted.as_str()), "missing {wanted}");
+        assert!(cast_ids.contains(&wanted), "missing {wanted}");
     }
+    assert!(
+        !cast_ids.iter().any(|id| id.contains("assets/files/")),
+        "render.cast should not carry sound clip blobs"
+    );
+    let packet = packet(&ws, &chain, &unit(id), StepId::CrawlClean).unwrap();
     let source = AtHand::with_origins(&ws, chain.library_root(), chain.origins_root());
     let (done, blobs) = execute(&packet, &source).unwrap();
     assert_eq!(done.outcome, Outcome::Next);

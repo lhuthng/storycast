@@ -58,10 +58,10 @@ local function prompt(ctx)
       order = 10,
       text = [[
 Choose the chapter's sound cues: music under a stretch, beds that open a place, and hit effects at the line where a sound happens.
-Answer with one JSON value: {"cues": [{"anchor": "start" | "end" | "before:<line id>", "kind": "bed" | "hit" | "music", "tags": ["..."], "negative_tags": ["..."], "hold": 0.5, "level": 0.8}]} and nothing else.
+Answer with one JSON value: {"cues": [{"anchor": "start" | "end" | "after:<line id>", "kind": "bed" | "hit" | "music", "tags": ["..."], "negative_tags": ["..."], "hold": 0.5, "level": 0.8}]} and nothing else.
 Use only tags from the lists below; omit hold and level unless they matter.
-Each cue's anchor is "start", "end", or "before:<line id>" naming a line id from the staged lines.
-Hits are the chapter's sound effects. Put a hit at "before:<line id>" when the line stages a concrete sound: a knock, a door or lid opening or shutting, footsteps, a fall, a crash, a blade, an impact, an object moving, magic, or a pop-up appearing.
+Each cue's anchor is "start", "end", or "after:<line id>" naming a line id from the staged lines.
+Hits are the chapter's sound effects. Put a hit at "after:<line id>" right after the line that stages a concrete sound: a knock, a door or lid opening or shutting, footsteps, a fall, a crash, a blade, an impact, an object moving, magic, or a pop-up appearing.
 Use one or two tags that name the sound itself. Do not add unrelated scene tags to a hit.
 Do not skip a staged sound. A quiet conversation needs no hits, but a line that stages a sound needs a hit.
 ]],
@@ -84,8 +84,8 @@ local function post(ctx, raw)
         anchor = { at = "start" }
       elseif anchor == "end" then
         anchor = { at = "end" }
-      elseif anchor:sub(1, 7) == "before:" then
-        anchor = { at = "before", line = anchor:sub(8) }
+      elseif anchor:sub(1, 6) == "after:" then
+        anchor = { at = "after", line = anchor:sub(7) }
       end
     end
     local tags = {}
@@ -158,7 +158,7 @@ local function gate(ctx, output)
       end
     end
     local anchor = cue.anchor or {}
-    if anchor.at == "before" then
+    if anchor.at == "after" then
       if not lines[anchor.line] then
         return {
           action = "retry",
@@ -171,7 +171,7 @@ local function gate(ctx, output)
       return {
         action = "retry",
         code = "bad_anchor",
-        feedback = where .. "anchor is \"start\", \"end\" or \"before:<line id>\".",
+        feedback = where .. "anchor is \"start\", \"end\" or \"after:<line id>\".",
         why = "a cue anchor is unknown",
       }
     end

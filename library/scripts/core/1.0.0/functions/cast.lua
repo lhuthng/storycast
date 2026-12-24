@@ -52,7 +52,7 @@ local function hint_wish(bible, entity)
   for _, item in ipairs((bible and bible.entities) or {}) do
     if item.id == entity then
       for _, hint in ipairs(item.hints or {}) do
-        if hint.field == "voice" then
+        if hint.field == "voice" or hint.field == "gender" or hint.field == "age" then
           for _, tag in ipairs(hint.values or {}) do
             append_unique(tags, tag)
           end
@@ -115,10 +115,11 @@ local function eligible(engine, target)
   return out
 end
 
-local function seed(text)
+local function seed(base, text)
+  local input = tostring(base or 0) .. ":" .. text
   local h = 0xcbf29ce484222325
-  for i = 1, #text do
-    local b = string.byte(text, i)
+  for i = 1, #input do
+    local b = string.byte(input, i)
     h = (h ~ b) * 0x00000100000001b3
   end
   return h
@@ -276,14 +277,14 @@ local function same_slots(left, right)
   return true
 end
 
-local function ensure_role(slots, role, tag, wished, engine, target)
+local function ensure_role(slots, role, tag, wished, engine, target, base)
   if has_slot(slots, role, 1) then
     return
   end
   local wanted = wished[role]
   local tags = wanted and wanted.tags or { tag }
   local avoid = wanted and wanted.avoid or {}
-  local voice = pick(engine, target, tags, avoid, seed("role:" .. role))
+  local voice = pick(engine, target, tags, avoid, seed(base, "role:" .. role))
   if not voice then
     error(string.format("no voice speaks %q for %s", target, role))
   end
@@ -368,10 +369,11 @@ return {
       return "no voice in the registry fits " .. who
     end
 
+    local cast_salt = (ctx.rand and ctx.rand(0x7fffffff)) or 0
     for _, id in ipairs(speakers) do
       if not has_entity(entries, id) then
         local wanted = wished[id] or hint_wish(bible, id)
-        local voice = pick(engine, target, wanted.tags, wanted.avoid, seed("entity:" .. id))
+        local voice = pick(engine, target, wanted.tags, wanted.avoid, seed(cast_salt, "entity:" .. id))
         if not voice then
           error(no_voice(id))
         end
@@ -379,7 +381,7 @@ return {
       end
     end
     if narrator then
-      ensure_role(slots, "Narrator", "narrator", wished, engine, target)
+      ensure_role(slots, "Narrator", "narrator", wished, engine, target, cast_salt)
     end
 
     local how = mode(casting)
@@ -432,7 +434,7 @@ return {
         if #found == 0 then
           error(no_voice("anonymous"))
         end
-        local choice = found[unsigned_mod(seed("anonymous:narrator"), #found) + 1]
+        local choice = found[unsigned_mod(seed(cast_salt, "anonymous:narrator"), #found) + 1]
         slots[#slots + 1] = { profile = "anonymous", n = 1, voice = choice.id }
       end
     else
@@ -449,7 +451,7 @@ return {
             end
           end
           if not fallback then
-            local voice = pick(engine, target, { "narrator" }, {}, seed("role:Narrator"))
+            local voice = pick(engine, target, { "narrator" }, {}, seed(cast_salt, "role:Narrator"))
             if not voice then
               error(no_voice(profile))
             end
@@ -494,7 +496,7 @@ return {
                 end
               end
               if #free > 0 then
-                local choice = free[unsigned_mod(seed("slot:" .. profile .. ":" .. tostring(n)), #free) + 1]
+                local choice = free[unsigned_mod(seed(cast_salt, "slot:" .. profile .. ":" .. tostring(n)), #free) + 1]
                 slots[#slots + 1] = { profile = profile, n = n, voice = choice.id }
               end
             end

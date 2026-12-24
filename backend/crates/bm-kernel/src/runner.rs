@@ -611,7 +611,13 @@ impl<'a> Runner<'a> {
             settings: &settings,
             feedback: frame.feedback,
             jumps: &jumps_value,
-            seed: seed(frame.key),
+            seed: if frame.step == StepId::RenderCast {
+                let mut buf = [0u8; 8];
+                getrandom::getrandom(&mut buf).expect("os entropy for cast seed");
+                u64::from_le_bytes(buf)
+            } else {
+                seed(frame.key)
+            },
         };
         let broke_ = |fault: Fault| broke(frame, name(hook), Some(function), fault);
         let table = match vm.context(&ctx, said).map_err(broke_)? {

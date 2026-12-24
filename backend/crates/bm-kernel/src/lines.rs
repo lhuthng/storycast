@@ -201,6 +201,10 @@ pub fn attempts_spent(ws: &Workspace, planned: &[PlannedTake]) -> u32 {
 
 /// The lines of a chapter that have a current `TakeSpec`, in plan order.
 pub fn known_takes(ws: &Workspace, chapter: ChapterId) -> Vec<TakeId> {
+    let script_key = ws
+        .ledger()
+        .current("Script", &Unit::Chapter { id: chapter })
+        .map(|record| record.key);
     let mut seen: Vec<TakeId> = Vec::new();
     for event in ws.ledger().events().iter().rev() {
         let crate::ledger::LogKind::Artifact { record } = &event.kind else {
@@ -211,6 +215,11 @@ pub fn known_takes(ws: &Workspace, chapter: ChapterId) -> Vec<TakeId> {
             || record.step != Some(StepId::RenderLines)
         {
             continue;
+        }
+        if let Some(key) = script_key {
+            if record.inputs.first() != Some(&key) {
+                continue;
+            }
         }
         let Unit::Take {
             id: id @ (TakeId::Title { .. } | TakeId::Line { .. }),

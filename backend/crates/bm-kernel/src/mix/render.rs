@@ -14,10 +14,42 @@ fn s(text: impl ToString) -> String {
     text.to_string()
 }
 
+pub(crate) fn resolve_bin(bin: &str) -> PathBuf {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    #[cfg(unix)]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let candidate = Path::new(dir).join(bin);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(bin)
+}
+
+/// Whether `bin` resolves on disk and exits 0 when invoked with `flag`.
+pub(crate) fn probe_tool(bin: &str, flag: &str) -> bool {
+    let resolved = resolve_bin(bin);
+    Command::new(&resolved)
+        .arg(flag)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 fn run(bin: &str, args: &[String], code: &'static str) -> Result<Vec<u8>, MixError> {
-    let out = Command::new(bin).args(args).output().map_err(|e| {
+    let resolved = resolve_bin(bin);
+    let out = Command::new(&resolved).args(args).output().map_err(|e| {
         let code = match bin {
             "ffprobe" => "no_ffprobe",
+            "sox" => "no_sox",
             _ => "no_ffmpeg",
         };
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -134,6 +166,18 @@ pub(crate) fn render(ws: &Workspace, plan: &MixPlan) -> Result<MixOutput, MixErr
     for (i, item) in plan.speech.iter().enumerate() {
         let raw = blob_path(ws, &item.hash)?;
         let out = work.join(format!("v{i}.wav"));
+        let sox_effects: Vec<String> = item
+            .sox
+            .as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let ffmpeg_out = if sox_effects.is_empty() {
+            out.clone()
+        } else {
+            work.join(format!("v{i}.pre.wav"))
+        };
         let args = vec![
             "-y".into(),
             "-v".into(),
@@ -146,9 +190,14 @@ pub(crate) fn render(ws: &Workspace, plan: &MixPlan) -> Result<MixOutput, MixErr
             "48000".into(),
             "-ac".into(),
             "1".into(),
-            s(out.display()),
+            s(ffmpeg_out.display()),
         ];
         run("ffmpeg", &args, "mix_failed")?;
+        if !sox_effects.is_empty() {
+            let mut sox_args = vec![s(ffmpeg_out.display()), s(out.display())];
+            sox_args.extend(sox_effects);
+            run("sox", &sox_args, "mix_failed")?;
+        }
         voice_files.push(out);
     }
     let voice = work.join("voice.wav");

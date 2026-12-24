@@ -1,6 +1,31 @@
 -- The render.lines step: one TakeSpec for each line and the title when it is
 -- announced, with voices from the cast.
 
+local function is_speakable(text)
+  if type(text) ~= "string" then
+    return false
+  end
+  for _, cp in utf8.codes(text) do
+    if (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) then
+      return true
+    end
+    if cp >= 0xC0
+      and not (cp >= 0x2000 and cp <= 0x206F)
+      and not (cp >= 0x2190 and cp <= 0x27BF)
+      and not (cp >= 0x3000 and cp <= 0x303F)
+      and not (cp >= 0xFE00 and cp <= 0xFE0F)
+      and not (cp >= 0xFF01 and cp <= 0xFF0F)
+      and not (cp >= 0xFF1A and cp <= 0xFF20)
+      and not (cp >= 0xFF3B and cp <= 0xFF40)
+      and not (cp >= 0xFF5B and cp <= 0xFF65)
+      and not (cp >= 0x1F000 and cp <= 0x1FAFF)
+    then
+      return true
+    end
+  end
+  return false
+end
+
 local function slot_voice(cast, profile, n)
   for _, slot in ipairs(cast.slots or {}) do
     if slot.profile == profile and slot.n == n then
@@ -158,17 +183,19 @@ return {
       }
     end
     for _, line in ipairs(script.lines or {}) do
-      local speaker = line.speaker or {}
-      local voice = voice_for(chapter, script, cast, speaker, ranks, mode)
-      takes[#takes + 1] = {
-        id = line.id,
-        speaker = speaker,
-        voice = voice,
-        text = line.text or "",
-        tokens = line.tokens or {},
-        controls = { moods = line.mood or {} },
-        salt = salt_of(settings, line.id),
-      }
+      if is_speakable(line.text) then
+        local speaker = line.speaker or {}
+        local voice = voice_for(chapter, script, cast, speaker, ranks, mode)
+        takes[#takes + 1] = {
+          id = line.id,
+          speaker = speaker,
+          voice = voice,
+          text = line.text or "",
+          tokens = line.tokens or {},
+          controls = { moods = line.mood or {} },
+          salt = salt_of(settings, line.id),
+        }
+      end
     end
     return takes
   end,

@@ -163,13 +163,19 @@ fn a_join_names_the_worker_its_secret_its_interface_and_its_runtimes() {
     let cache = Cache::open(dir.path(), u64::MAX);
     let (address, fake) = inductor(|stream| {
         let hello = receive(stream).unwrap();
+        let mut expected_runtimes = vec!["op".to_owned()];
+        for (bin, flag) in [("ffmpeg", "-version"), ("sox", "--version")] {
+            if crate::mix::probe_tool(bin, flag) {
+                expected_runtimes.push(bin.to_owned());
+            }
+        }
         assert_eq!(
             hello,
             Message::Hello {
                 name: "lan".to_owned(),
                 secret: "s3".to_owned(),
                 interface: INTERFACE,
-                runtimes: vec!["op".to_owned()],
+                runtimes: expected_runtimes,
                 prefer: Vec::new(),
                 max_jobs: None,
             }

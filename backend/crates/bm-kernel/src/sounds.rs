@@ -23,6 +23,15 @@ pub struct SoundFile {
     pub format: String,
 }
 
+/// Optional voice treatment applied to speech while a bed cue is active.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct VoiceFx {
+    pub sox: Option<String>,
+    pub ffmpeg: Option<String>,
+    pub tail_s: Option<f64>,
+    pub narrator: Option<f64>,
+}
+
 /// One pooled sound: what it answers, how, and the files that play it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SoundEntry {
@@ -33,6 +42,8 @@ pub struct SoundEntry {
     pub files: Vec<SoundFile>,
     pub level: Option<f64>,
     pub hold: Option<f64>,
+    #[serde(default)]
+    pub voice_fx: Option<VoiceFx>,
 }
 
 /// Every pack's sound pool, merged by id (a later pack wins), with the
@@ -157,7 +168,7 @@ impl SoundPools {
                 return Some(format!("has unknown tag {tag:?}"));
             }
         }
-        if let (Some(lines), Anchor::Before { line }) = (lines, cue.anchor) {
+        if let (Some(lines), Anchor::After { line }) = (lines, cue.anchor) {
             if !lines.contains(&line) {
                 return Some(format!("names line {line}, which is not in this chapter"));
             }
@@ -309,6 +320,7 @@ pub(crate) fn parse_entry(index: usize, value: &Value) -> Result<SoundEntry, Str
     }
     let level = number_or_none(object.get("level"), "level").map_err(at)?;
     let hold = number_or_none(object.get("hold"), "hold").map_err(at)?;
+    let voice_fx = parse_voice_fx(object.get("voice_fx")).map_err(at)?;
     Ok(SoundEntry {
         id,
         mode,
@@ -317,7 +329,34 @@ pub(crate) fn parse_entry(index: usize, value: &Value) -> Result<SoundEntry, Str
         files,
         level,
         hold,
+        voice_fx,
     })
+}
+
+fn parse_voice_fx(value: Option<&Value>) -> Result<Option<VoiceFx>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "`voice_fx` is a table".to_owned())?;
+    let opt_str = |key: &str| -> Result<Option<String>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("`voice_fx.{key}` is a string")),
+        }
+    };
+    Ok(Some(VoiceFx {
+        sox: opt_str("sox")?,
+        ffmpeg: opt_str("ffmpeg")?,
+        tail_s: number_or_none(obj.get("tail_s"), "voice_fx.tail_s")?,
+        narrator: number_or_none(obj.get("narrator"), "voice_fx.narrator")?,
+    }))
 }
 
 fn tag_list(value: Option<&Value>, field: &str) -> Result<Vec<String>, String> {

@@ -34,7 +34,7 @@ fn digest_sound_asks_once_with_every_staged_line_and_fills_cues_from_the_pack_vo
     let answer = json!({
         "cues": [
             { "anchor": "start", "kind": "bed", "tags": ["forest", "day"], "negative_tags": ["night"] },
-            { "anchor": format!("before:{e2}"), "kind": "music", "tags": ["calm"], "hold": 0.5, "level": 0.8 },
+            { "anchor": format!("after:{e2}"), "kind": "music", "tags": ["calm"], "hold": 0.5, "level": 0.8 },
             { "anchor": "end", "kind": "hit", "tags": ["sword"], "negative_tags": ["day"] }
         ]
     });
@@ -83,7 +83,7 @@ fn digest_sound_asks_once_with_every_staged_line_and_fills_cues_from_the_pack_vo
         [
             cue(Anchor::Start, CueKind::Bed, &["forest", "day"], &["night"]),
             Cue {
-                anchor: Anchor::Before { line: e2 },
+                anchor: Anchor::After { line: e2 },
                 kind: CueKind::Music,
                 tags: vec!["calm".to_owned()],
                 negative_tags: Vec::new(),
@@ -342,7 +342,7 @@ fn digest_sound_invariants_refuse_unknown_tags_unknown_anchors_and_unmatched_cue
     let other = event(chapter, 9);
     assert_eq!(
         check(vec![cue(
-            Anchor::Before { line: other },
+            Anchor::After { line: other },
             CueKind::Bed,
             &["forest"],
             &[]
@@ -394,7 +394,7 @@ fn digest_sound_invariants_refuse_unknown_tags_unknown_anchors_and_unmatched_cue
     let other = event(chapter, 9);
     assert_eq!(
         check_script(vec![cue(
-            Anchor::Before { line: other },
+            Anchor::After { line: other },
             CueKind::Bed,
             &["forest"],
             &[]

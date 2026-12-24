@@ -12,6 +12,17 @@ pub enum Live {
     CrawlAndChapter,
 }
 
+/// Origin bundle families a step reads when dispatched to a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginNeed {
+    Engine,
+    Voices,
+    SoundVocab,
+    SoundClips,
+    SoundFx,
+    Adapter,
+}
+
 /// One node of the chain.
 pub struct Decl {
     pub step: StepId,
@@ -33,6 +44,8 @@ pub struct Decl {
     pub part_job: bool,
     /// Whether each take is its own driver job on a take unit.
     pub take_job: bool,
+    /// Origin bundles this step reads (used for lazy worker shipping).
+    pub origins: &'static [OriginNeed],
     /// Bumped when the step's own action changes, so that its artifacts re-key.
     pub version: u32,
 }
@@ -48,6 +61,7 @@ static CRAWL_DISCOVER: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
+    origins: &[],
     version: 1,
 };
 
@@ -62,6 +76,7 @@ static CRAWL_FETCH: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
+    origins: &[],
     version: 1,
 };
 
@@ -76,6 +91,7 @@ static CRAWL_EXTRACT: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
+    origins: &[],
     version: 1,
 };
 
@@ -90,6 +106,7 @@ static CRAWL_CLEAN: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
+    origins: &[],
     version: 1,
 };
 
@@ -104,6 +121,7 @@ static DIGEST_TRANSLATE: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
+    origins: &[OriginNeed::Adapter],
     version: 1,
 };
 
@@ -119,6 +137,7 @@ static DIGEST_REPAIR: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
+    origins: &[OriginNeed::Adapter],
     version: 1,
 };
 
@@ -133,6 +152,7 @@ static DIGEST_JUDGE: Decl = Decl {
     writes_parts: true,
     part_job: false,
     take_job: false,
+    origins: &[OriginNeed::Adapter],
     version: 1,
 };
 
@@ -147,6 +167,7 @@ static DIGEST_PREPARE: Decl = Decl {
     writes_parts: true,
     part_job: false,
     take_job: false,
+    origins: &[OriginNeed::Adapter],
     version: 1,
 };
 
@@ -161,6 +182,7 @@ static DIGEST_BIBLE: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
+    origins: &[OriginNeed::Adapter],
     version: 1,
 };
 
@@ -175,6 +197,7 @@ static DIGEST_ATTRIBUTION: Decl = Decl {
     writes_parts: false,
     part_job: true,
     take_job: false,
+    origins: &[OriginNeed::Adapter],
     version: 1,
 };
 
@@ -189,6 +212,7 @@ static DIGEST_STAGING: Decl = Decl {
     writes_parts: false,
     part_job: true,
     take_job: false,
+    origins: &[OriginNeed::Adapter],
     version: 1,
 };
 
@@ -203,6 +227,7 @@ static DIGEST_SOUND: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
+    origins: &[OriginNeed::Adapter, OriginNeed::SoundVocab],
     version: 1,
 };
 
@@ -217,6 +242,7 @@ static DIGEST_ASSEMBLE: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
+    origins: &[OriginNeed::Adapter],
     version: 2,
 };
 
@@ -231,6 +257,7 @@ static RENDER_CAST: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
+    origins: &[OriginNeed::Engine, OriginNeed::Voices],
     version: 1,
 };
 
@@ -245,6 +272,7 @@ static RENDER_LINES: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
+    origins: &[OriginNeed::Engine, OriginNeed::Voices],
     version: 1,
 };
 
@@ -259,6 +287,7 @@ static RENDER_SPEAK: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: true,
+    origins: &[OriginNeed::Engine, OriginNeed::Voices],
     version: 1,
 };
 
@@ -273,6 +302,7 @@ static RENDER_SOUND: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
+    origins: &[OriginNeed::SoundClips],
     version: 2,
 };
 
@@ -287,6 +317,7 @@ static MERGE_MIX: Decl = Decl {
     writes_parts: false,
     part_job: false,
     take_job: false,
+    origins: &[OriginNeed::SoundFx],
     version: 1,
 };
 

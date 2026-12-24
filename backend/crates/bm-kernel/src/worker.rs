@@ -115,11 +115,17 @@ impl Worker {
             Ok(link) => link,
             Err(e) => return Ok(Ended::Lost(format!("{e:#}"))),
         };
+        let mut runtimes = self.runtimes.clone();
+        for (bin, flag) in [("ffmpeg", "-version"), ("sox", "--version")] {
+            if !runtimes.iter().any(|r| r == bin) && crate::mix::probe_tool(bin, flag) {
+                runtimes.push(bin.to_owned());
+            }
+        }
         let hello = Message::Hello {
             name: self.name.clone(),
             secret: self.secret.clone(),
             interface: INTERFACE,
-            runtimes: self.runtimes.clone(),
+            runtimes,
             prefer: self.prefer.clone(),
             max_jobs: self.max_jobs,
         };

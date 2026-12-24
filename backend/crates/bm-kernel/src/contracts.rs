@@ -289,7 +289,7 @@ pub struct StagedPart {
 #[serde(tag = "at", rename_all = "snake_case")]
 pub enum Anchor {
     Start,
-    Before { line: LineId },
+    After { line: LineId },
     End,
 }
 

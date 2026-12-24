@@ -21,6 +21,7 @@ fn entry(id: &str, mode: CueKind, tags: &[&str], files: &[&str]) -> SoundEntry {
         files: files.iter().map(|f| file(f, 1.5)).collect(),
         level: None,
         hold: None,
+        voice_fx: None,
     }
 }
 

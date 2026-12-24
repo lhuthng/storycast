@@ -73,6 +73,7 @@ local function prompt(ctx)
 Read this chapter for names, state, hints, glossary and progress.
 Answer with one JSON value: {"entities": [{"ref": "E-1 or new:<key>", "kind": "character|place|thing", "names": [{"text": "...", "kind": "real|alias|title|description"}], "state": [{"field": "...", "value": "..."}], "hints": [{"field": "...", "values": ["..."], "avoid": ["..."]}]}], "glossary": [{"term": "...", "say_as": "...", "note": "..."}], "progress": {"summary": "...", "present": ["<ref>"], "place": null}} and nothing else.
 Use an existing entity's ref (E-n), or new:<key> for one this chapter adds, in entities and in progress. Set progress.place to that ref when an entity is the place; use JSON null, not the string "null", when no entity is the place.
+For every character, include a hint with field "voice", values from ["female", "male", "young", "adult", "old"] when evident from the text, and avoid the opposite gender (for example, {"field": "voice", "values": ["female", "young"], "avoid": ["male"]}).
 Glossary lists known terms; add a glossary entry only for a new term, not one already listed.
 ]]):gsub("%s+$", ""),
     },
