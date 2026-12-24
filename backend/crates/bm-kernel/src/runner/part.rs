@@ -263,14 +263,7 @@ pub(super) fn step(
             r.keep(frame, Status::Rejected, &output, Vec::new())?;
             Ok(Tried::Again(verdict.feedback))
         }
-        Action::Jump => {
-            let jump = r
-                .chain
-                .jumps(frame.step)
-                .iter()
-                .find(|jump| Some(jump.to) == verdict.to)
-                .copied()
-                .expect("a jump the gate checked");
+        Action::Back => {
             record_call(
                 r,
                 frame,
@@ -282,11 +275,11 @@ pub(super) fn step(
                 cost,
                 &blob,
                 &answer.text,
-                Action::Jump,
+                Action::Back,
             )?;
             r.take_logs(frame, said);
             r.keep(frame, Status::Rejected, &output, Vec::new())?;
-            let outcome = r.resolve_jump(frame, jump.to, verdict.feedback)?;
+            let outcome = r.resolve_back(frame, verdict.feedback)?;
             Ok(Tried::Done(outcome))
         }
         Action::Exit => {

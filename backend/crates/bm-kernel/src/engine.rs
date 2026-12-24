@@ -500,22 +500,9 @@ impl Engine {
         }
     }
 
-    /// The registry key: the manifest, the driver's answers and every voice
-    /// with its material.
+    /// The engine's identity: its id alone, not its scripts or voices.
     pub fn key(&self) -> Key {
-        let materials: BTreeMap<&str, Value> = self
-            .materials
-            .iter()
-            .map(|(id, material)| (id.as_str(), material.key_json()))
-            .collect();
-        let bytes = serde_json::to_vec(&json!({
-            "manifest": self.manifest,
-            "describe": self.describe,
-            "voices": self.voices,
-            "materials": materials,
-        }))
-        .unwrap_or_default();
-        KeyBuilder::new().text("Engine").field(&bytes).finish()
+        KeyBuilder::new().text("Engine").text(&self.name).finish()
     }
 
     /// Sends one op to the driver with the fields of `body`.

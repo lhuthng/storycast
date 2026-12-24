@@ -56,13 +56,13 @@ fn every_verdict_reads_and_keeps_what_it_was_given() {
         retry.why.as_deref(),
         Some("lines carry more than three tokens")
     );
-    let jump = Verdict::parse(&serde_json::json!({
-        "action": "jump", "code": "unknown_speaker", "to": "digest.bible",
-        "scope": "chapter"
+    let back = Verdict::parse(&serde_json::json!({
+        "action": "back", "code": "unknown_speaker", "feedback": "missing"
     }))
     .unwrap();
-    assert_eq!(jump.to, Some(StepId::DigestBible));
-    assert_eq!(jump.scope, Some(Scope::Chapter));
+    assert_eq!(back.action, Action::Back);
+    assert_eq!(back.code.as_deref(), Some("unknown_speaker"));
+    assert_eq!(back.feedback.as_deref(), Some("missing"));
     let exit = Verdict::parse(&serde_json::json!({ "action": "exit", "code": "budget" })).unwrap();
     assert_eq!(exit.action, Action::Exit);
     // What a gate adds beyond the shape is kept.
@@ -90,19 +90,15 @@ fn a_table_that_is_not_a_verdict_is_refused() {
         (serde_json::json!({ "action": "retry" }), "names its `code`"),
         (serde_json::json!({ "action": "exit" }), "names its `code`"),
         (
-            serde_json::json!({ "action": "jump", "code": "x" }),
-            "names its `to`",
-        ),
-        (
-            serde_json::json!({ "action": "jump", "to": "digest.nothing" }),
+            serde_json::json!({ "action": "back", "to": "digest.nothing" }),
             "is not one",
         ),
         (
-            serde_json::json!({ "action": "jump", "to": 3 }),
+            serde_json::json!({ "action": "back", "to": 3 }),
             "`to` is a step name",
         ),
         (
-            serde_json::json!({ "action": "jump", "to": "digest.bible", "scope": "book" }),
+            serde_json::json!({ "action": "back", "scope": "book" }),
             "not \"book\"",
         ),
         (
@@ -120,19 +116,18 @@ fn a_table_that_is_not_a_verdict_is_refused() {
 }
 
 #[test]
-fn jump_outranks_retry_and_retry_next() {
+fn back_outranks_retry_and_retry_next() {
     let next = Verdict::parse(&serde_json::json!({ "action": "next" })).unwrap();
     let retry = Verdict::parse(&serde_json::json!({ "action": "retry", "code": "c" })).unwrap();
-    let jump =
-        Verdict::parse(&serde_json::json!({ "action": "jump", "to": "digest.repair" })).unwrap();
+    let back = Verdict::parse(&serde_json::json!({ "action": "back" })).unwrap();
     let exit = Verdict::parse(&serde_json::json!({ "action": "exit", "code": "c" })).unwrap();
     assert!(retry.outranks(&next));
-    assert!(jump.outranks(&retry));
-    assert!(jump.outranks(&next));
+    assert!(back.outranks(&retry));
+    assert!(back.outranks(&next));
     assert!(!next.outranks(&retry));
-    assert!(!retry.outranks(&jump));
+    assert!(!retry.outranks(&back));
     assert!(!retry.outranks(&retry));
-    assert!(!exit.outranks(&jump) && !jump.outranks(&exit));
+    assert!(!exit.outranks(&back) && !back.outranks(&exit));
 }
 
 #[test]

@@ -742,7 +742,7 @@ fn the_jump_feedback_reaches_the_bible_call_and_reruns_attribution() {
     let report = schedule::go(&mut ws, &pool, &plan).unwrap();
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     assert_eq!(report.ran, 3);
-    assert_eq!(server.hits(), 4);
+    assert_eq!(server.hits(), 5);
     let calls: Vec<(StepId, Key, String)> = ws
         .ledger()
         .events()
@@ -764,11 +764,12 @@ fn the_jump_feedback_reaches_the_bible_call_and_reruns_attribution() {
         [
             StepId::DigestBible,
             StepId::DigestAttribution,
+            StepId::DigestAttribution,
             StepId::DigestBible,
             StepId::DigestAttribution,
         ]
     );
-    assert_ne!(calls[0].1, calls[2].1);
+    assert_ne!(calls[0].1, calls[3].1);
     let jumps: Vec<String> = ws
         .ledger()
         .events()
@@ -790,9 +791,9 @@ fn the_jump_feedback_reaches_the_bible_call_and_reruns_attribution() {
         .collect();
     assert_eq!(jumps.len(), 1);
     assert!(
-        calls[2].2.ends_with(&format!("Feedback:\n{}", jumps[0])),
+        calls[3].2.ends_with(&format!("Feedback:\n{}", jumps[0])),
         "{}",
-        calls[2].2
+        calls[3].2
     );
     let bible = crate::bible::current(&ws).unwrap();
     assert!(bible

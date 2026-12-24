@@ -4,7 +4,9 @@
 mod bible;
 mod book;
 mod boxes;
+mod build_info;
 mod cache;
+mod capability;
 mod chain;
 mod contracts;
 mod decl;
@@ -17,6 +19,7 @@ mod ids;
 mod inductor;
 mod invariants;
 mod job;
+mod join;
 mod keys;
 mod ledger;
 mod library;
@@ -28,10 +31,12 @@ mod origins;
 mod parts;
 mod protocol;
 mod provider;
+mod provision;
 mod runner;
 mod script;
 mod secrets;
 mod settings;
+mod setup;
 mod sounds;
 mod speak;
 mod steps;
@@ -41,6 +46,7 @@ mod testkit;
 mod tier;
 mod tls;
 mod tokens;
+mod update;
 mod wire;
 mod worker;
 mod workspace;
@@ -52,7 +58,9 @@ pub use bible::{
 };
 pub use book::{Book, ChapterKind, Node, NodeId, NodeKind};
 pub use boxes::Boxes;
+pub use build_info::{json as version_json, text as version_text, DIRTY, GIT_SHA, IS_DEV, RELEASE_TAG, TARGET, VERSION};
 pub use cache::Cache;
+pub use capability::detect as detect_capabilities;
 pub use chain::Chain;
 pub use contracts::{fits, version};
 pub use contracts::{
@@ -67,12 +75,15 @@ pub use fleet::{stop, Listen, Timing};
 pub use ids::{ChapterId, EntityId, EventId, LineId, PartId, Speaker, TakeId, Unit};
 pub use inductor::Inductor;
 pub use job::{AtHand, Carried, Done, Packet, Source};
+pub use join::JoinToken;
 pub use keys::{artifact_key, impl_hash, sha256, Hash32, Key, KeyBuilder};
 pub use ledger::{ArtifactRecord, JobEvent, Ledger, LogEvent, LogKind, Status};
 pub use library::{Index, Library};
 pub use lua::{Context, Fault, Limits, Said, Vm};
 pub use ops::{apply, Mode, Op, OpClass, OpResult, Target};
 pub use protocol::{new_secret, secret_matches, Message, INTERFACE};
+pub use provision::{provision, ProvisionOptions};
+pub use setup::setup_engine;
 pub use provider::{
     Auth, Backoff, Breaker, CallSpec, Capabilities, Cost, Endpoint, Policy, Provider, Reasoning,
     Runtime,
@@ -83,6 +94,7 @@ pub use secrets::Secrets;
 pub use settings::Settings;
 pub use steps::{hooks, jumps, kind, next, Hook, Jump, Kind, Scope, Stage, StepId};
 pub use tier::{Tier, Weights};
+pub use update::{reexec, update, Updated};
 pub use store::{BlobKind, BlobRef, Store};
 pub use tokens::{hash, tokens, Lexeme};
 pub use wire::{

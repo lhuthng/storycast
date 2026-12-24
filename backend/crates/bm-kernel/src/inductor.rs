@@ -62,6 +62,7 @@ impl Inductor {
                 last,
                 until,
                 mode,
+                stale,
             } => self.run(
                 op,
                 workspace,
@@ -69,6 +70,7 @@ impl Inductor {
                 last.as_deref(),
                 *until,
                 *mode,
+                *stale,
             ),
             Op::Read {
                 query, workspace, ..
@@ -129,6 +131,7 @@ impl Inductor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         op: &Op,
@@ -137,6 +140,7 @@ impl Inductor {
         last: Option<&str>,
         until: StepId,
         mode: Mode,
+        stale: bool,
     ) -> Result<OpResult> {
         let (mut ws, chain) = schedule::open_in(&self.root, &self.library, &self.origins, name)?;
         let plan = schedule::plan(&ws, &chain, first, last, until)?;
@@ -149,7 +153,8 @@ impl Inductor {
                 output: schedule::output(&plan, None),
             });
         }
-        let report = crate::fleet::go(&mut ws, &chain, &plan, self.listen.as_ref(), &self.timing)?;
+        let report =
+            crate::fleet::go(&mut ws, &chain, &plan, self.listen.as_ref(), &self.timing, stale)?;
         // What the run left, not what it found.
         let after = schedule::plan(&ws, &chain, first, last, until)?;
         let output = schedule::output(&after, Some(&report));

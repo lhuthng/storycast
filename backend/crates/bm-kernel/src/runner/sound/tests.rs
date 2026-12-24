@@ -44,8 +44,7 @@ fn digest_sound_asks_once_with_every_staged_line_and_fills_cues_from_the_pack_vo
     let Laying::Ready(laid) = lay(&ws, &pool, &unit(chapter), StepId::DigestSound).unwrap() else {
         panic!("digest.sound is ready")
     };
-    let pool_key = pool.sound_key();
-    assert_eq!(laid.inputs, [s1, s2, pool_key]);
+    assert_eq!(laid.inputs, [s1, s2]);
     let outcome = Runner::new(&mut ws, &pool)
         .unwrap()
         .run(StepId::DigestSound, &unit(chapter))
@@ -437,11 +436,12 @@ fn assemble_copies_sound_cues_and_sound_warnings_into_the_script() {
             Outcome::Next
         );
     }
-    let sound_key = ws
-        .ledger()
-        .current("SoundCues", &unit(chapter))
-        .unwrap()
-        .key;
+    let sound_key = crate::keys::Key::from(
+        ws.ledger()
+            .current("SoundCues", &unit(chapter))
+            .unwrap()
+            .hash,
+    );
     let kept: SoundCues = ws
         .store()
         .get_json(

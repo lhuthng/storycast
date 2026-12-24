@@ -25,6 +25,7 @@ impl Fleet {
             source,
             job: 0,
             inductor_file: None,
+            speak_engine: None,
         };
         if let Some(listen) = listen {
             let identity = crate::tls::Identity::generate()?;
@@ -35,14 +36,24 @@ impl Fleet {
             listener.set_nonblocking(true)?;
             let path = root.join("inductor.json");
             let bound = listener.local_addr()?.to_string();
+            let pin = identity.fingerprint.clone();
             fs::write(
                 &path,
                 serde_json::to_string_pretty(&json!({
                     "address": bound,
-                    "tls_pin": identity.fingerprint,
+                    "tls_pin": pin,
                     "pid": std::process::id(),
                 }))?,
             )?;
+            let tag = crate::build_info::release_tag().unwrap_or_default();
+            let token = crate::join::JoinToken::new(
+                &bound,
+                &listen.secret,
+                &pin,
+                &tag,
+                crate::build_info::REPO,
+            );
+            eprintln!("join token: {}", token.encode());
             fleet.inductor_file = Some(path);
             let stop = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&stop);
@@ -148,9 +159,11 @@ impl Fleet {
             name,
             secret,
             interface,
-            runtimes,
+            mut runtimes,
             prefer,
             max_jobs,
+            capabilities,
+            ..
         } = hello
         else {
             return Ok(());
@@ -163,21 +176,31 @@ impl Fleet {
         } else {
             name.clone()
         };
-        let why = if interface != INTERFACE {
-            Some(format!(
-                "interface {INTERFACE} is wanted, this worker has {interface}"
-            ))
-        } else if !protocol::secret_matches(&secret, &self.secret) {
-            Some("wrong join secret".to_owned())
-        } else if self.remotes.iter().any(|remote| remote.name == name) {
-            Some(format!("a worker named {name} is already connected"))
-        } else {
-            None
-        };
-        if let Some(why) = why {
-            let _ = protocol::send(&mut stream, &Message::Refused { why: why.clone() });
-            self.boxes.note(&who, "refused", json!({ "why": why }))?;
-            return Ok(());
+        let name_taken = self.remotes.iter().any(|remote| remote.name == name);
+        let available = crate::build_info::release_tag()
+            .map(|tag| (tag, crate::build_info::REPO.to_owned()));
+        match join_verdict(
+            interface,
+            protocol::secret_matches(&secret, &self.secret),
+            name_taken,
+            &name,
+            available,
+        ) {
+            Verdict::Welcome => {}
+            Verdict::Update { tag, repo, why } => {
+                let _ = protocol::send(&mut stream, &Message::Update { tag, repo, why });
+                return Ok(());
+            }
+            Verdict::Refused(why) => {
+                let _ = protocol::send(&mut stream, &Message::Refused { why: why.clone() });
+                self.boxes.note(&who, "refused", json!({ "why": why }))?;
+                return Ok(());
+            }
+        }
+        for cap in &capabilities {
+            if !runtimes.contains(cap) {
+                runtimes.push(cap.clone());
+            }
         }
         self.remotes.push(Remote {
             id,
@@ -205,7 +228,11 @@ impl Fleet {
         self.boxes.note(
             &name,
             "hello",
-            json!({ "runtimes": runtimes, "interface": interface }),
+            json!({
+                "runtimes": runtimes,
+                "interface": interface,
+                "capabilities": capabilities,
+            }),
         )?;
         run.patient = true;
         run.idle_since = None;

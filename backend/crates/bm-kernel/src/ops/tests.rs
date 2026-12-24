@@ -166,6 +166,7 @@ fn what_is_not_built_yet_says_so() {
             last: None,
             until: StepId::MergeMix,
             mode: Mode::Go,
+            stale: false,
         },
         false,
     )

@@ -174,11 +174,12 @@ pub fn take_unit(id: TakeId) -> Unit {
     Unit::Take { id }
 }
 
-/// Whether one planned take has a current accepted `TakeSpec` under its key.
+/// Whether one planned take has a current accepted `TakeSpec` with this content.
 pub fn take_current(ws: &Workspace, take: &PlannedTake) -> bool {
+    let content = serde_json::to_vec(&take.value).ok().map(|bytes| sha256(&bytes));
     ws.ledger()
         .latest("TakeSpec", &take.unit, Some(StepId::RenderLines))
-        .is_some_and(|record| record.key == take.key)
+        .is_some_and(|record| record.key == take.key || content == Some(record.hash))
 }
 
 /// Whether every planned take has a current accepted `TakeSpec` under its key.
@@ -201,10 +202,6 @@ pub fn attempts_spent(ws: &Workspace, planned: &[PlannedTake]) -> u32 {
 
 /// The lines of a chapter that have a current `TakeSpec`, in plan order.
 pub fn known_takes(ws: &Workspace, chapter: ChapterId) -> Vec<TakeId> {
-    let script_key = ws
-        .ledger()
-        .current("Script", &Unit::Chapter { id: chapter })
-        .map(|record| record.key);
     let mut seen: Vec<TakeId> = Vec::new();
     for event in ws.ledger().events().iter().rev() {
         let crate::ledger::LogKind::Artifact { record } = &event.kind else {
@@ -215,11 +212,6 @@ pub fn known_takes(ws: &Workspace, chapter: ChapterId) -> Vec<TakeId> {
             || record.step != Some(StepId::RenderLines)
         {
             continue;
-        }
-        if let Some(key) = script_key {
-            if record.inputs.first() != Some(&key) {
-                continue;
-            }
         }
         let Unit::Take {
             id: id @ (TakeId::Title { .. } | TakeId::Line { .. }),

@@ -47,6 +47,7 @@ ruzstd = "0.9"
 # decoder. Both are pure Rust, on the same argument as the line above: a
 # cross-built agent must not need a system `unzip` to read a book.
 zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
 # A package document and a container are XML, and the difference matters: html5ever
 # reads `<item/>` as an *open* tag, which silently nests every manifest entry
 # inside the first one. One chapter where there were three is exactly the bug

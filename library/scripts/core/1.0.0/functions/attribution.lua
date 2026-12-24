@@ -238,10 +238,17 @@ local function gate(ctx, output)
         text = event.text or ""
       end
     end
+    if ((ctx.step and ctx.step.attempt) or 1) <= 1 then
+      return {
+        action = "retry",
+        code = "unknown_speaker",
+        feedback = "Speaker \"" .. tostring(entry.name) .. "\" on event " .. tostring(entry.event)
+          .. " is not in the bible. If this is an unnamed or generic role, use \"anon:<key>\" with an allowed profile instead; if it is a known character, use their listed E-n id; only repeat \"new:<name>\" if it is a genuine proper name missing from the bible.",
+        why = "a speaker is not in the bible",
+      }
+    end
     return {
-      action = "jump",
-      to = "digest.bible",
-      scope = "chapter",
+      action = "back",
       code = "unknown_speaker",
       feedback = "Part " .. tostring(part.id) .. ", event " .. tostring(entry.event)
         .. " (\"" .. text .. "\"): speaker \"" .. tostring(entry.name)

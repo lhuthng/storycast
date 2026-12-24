@@ -2,16 +2,17 @@
 
 use anyhow::{bail, Context, Result};
 use bm_kernel::{
-    Cache, Ended, Inductor, Listen, LogKind, Op, OpClass, OpResult, Target, Unit, Worker, Workspace,
+    Cache, Ended, Inductor, JoinToken, Listen, LogKind, Op, OpClass, OpResult, ProvisionOptions,
+    Target, Tier, Unit, Worker, Workspace,
 };
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 
 /// The storycast pipeline: one command runs it, the rest looks or steps in.
 #[derive(Parser)]
-#[command(name = "bm")]
+#[command(name = "bm", disable_version_flag = true)]
 struct Cli {
     /// The directory that holds `workspaces/`.
     #[arg(long, global = true, default_value = ".")]
@@ -27,6 +28,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Make a workspace from a JSON config file.
     Create {
@@ -62,6 +64,9 @@ enum Command {
         /// Show what would run, and run nothing.
         #[arg(long)]
         plan: bool,
+        /// Also run stale crawl and digest jobs. By default they stay cached.
+        #[arg(long)]
+        stale: bool,
         /// Listen for workers on this address, `host:port`, for the length of the run.
         #[arg(long)]
         listen: Option<String>,
@@ -108,34 +113,18 @@ enum Command {
         outline: bool,
     },
     /// Run steps for an inductor: join it, take jobs, hand results back.
+    #[command(args_conflicts_with_subcommands = true)]
     Worker {
-        /// The inductor, as `host:port`.
+        #[command(subcommand)]
+        command: Option<WorkerCmd>,
+        #[command(flatten)]
+        run: WorkerRunArgs,
+    },
+    /// Print the build identity: version, commit, target and release tag.
+    Version {
+        /// Print the fields as JSON.
         #[arg(long)]
-        at: String,
-        /// What the inductor calls this worker.
-        #[arg(long, default_value = "worker")]
-        name: String,
-        /// The join secret; by default the one in the file `--secret-file` names.
-        #[arg(long)]
-        secret: Option<String>,
-        /// A file that holds the join secret.
-        #[arg(long)]
-        secret_file: Option<PathBuf>,
-        /// The inductor's TLS certificate SHA-256 fingerprint (defaults to `<root>/inductor.json`).
-        #[arg(long)]
-        pin: Option<String>,
-        /// Where this worker keeps blobs; by default `<root>/cache`.
-        #[arg(long)]
-        cache: Option<PathBuf>,
-        /// A runtime this worker has, besides the kernel's own steps.
-        #[arg(long)]
-        runtime: Vec<String>,
-        /// Leave when the inductor says goodbye, instead of waiting to join again.
-        #[arg(long)]
-        once: bool,
-        /// How long to wait before joining again after the connection is lost.
-        #[arg(long, default_value_t = 5)]
-        retry_secs: u64,
+        json: bool,
     },
     /// Show an artifact of a chapter, by the chapter's id or its place in the book.
     Show {
@@ -174,6 +163,101 @@ enum Bible {
         /// The chapter, by its id or by its place in the book.
         #[arg(long)]
         at: Option<String>,
+    },
+}
+
+#[derive(Args, Debug, Default)]
+struct WorkerRunArgs {
+    /// The inductor, as `host:port`.
+    #[arg(long)]
+    at: Option<String>,
+    /// What the inductor calls this worker.
+    #[arg(long, default_value = "worker")]
+    name: String,
+    /// The join secret; by default the one in the file `--secret-file` names.
+    #[arg(long)]
+    secret: Option<String>,
+    /// A file that holds the join secret.
+    #[arg(long)]
+    secret_file: Option<PathBuf>,
+    /// The inductor's TLS certificate SHA-256 fingerprint (defaults to `<root>/inductor.json`).
+    #[arg(long)]
+    pin: Option<String>,
+    /// Where this worker keeps blobs; by default `<root>/cache`.
+    #[arg(long)]
+    cache: Option<PathBuf>,
+    /// A runtime this worker has, besides the kernel's own steps.
+    #[arg(long)]
+    runtime: Vec<String>,
+    /// A preferred job tier, in priority order: `heavy`, `medium`, `light`, `tiny`.
+    #[arg(long)]
+    prefer: Vec<String>,
+    /// A cap on concurrent jobs.
+    #[arg(long)]
+    max_jobs: Option<u16>,
+    /// A capability to keep off this worker, such as `tts:chatterbox`.
+    #[arg(long)]
+    disable: Vec<String>,
+    /// Apply an inductor's update request (the default).
+    #[arg(long)]
+    auto_update: bool,
+    /// Refuse an inductor's update request instead of applying it.
+    #[arg(long)]
+    no_auto_update: bool,
+    /// Leave when the inductor says goodbye, instead of waiting to join again.
+    #[arg(long)]
+    once: bool,
+    /// How long to wait before joining again after the connection is lost.
+    #[arg(long, default_value_t = 5)]
+    retry_secs: u64,
+}
+
+#[derive(Subcommand)]
+enum WorkerCmd {
+    /// Print the join token of the inductor listening under `--root`.
+    Token {
+        /// The GitHub repository the token names.
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Join an inductor from a join token and start working.
+    Join {
+        token: String,
+        /// What the inductor calls this worker; by default the host name.
+        #[arg(long)]
+        name: Option<String>,
+        /// A preferred job tier, in priority order.
+        #[arg(long)]
+        prefer: Vec<String>,
+        /// A cap on concurrent jobs.
+        #[arg(long)]
+        max_jobs: Option<u16>,
+    },
+    /// Install and start a worker on a remote host over SSH.
+    Provision {
+        /// The remote host, as `user@host`.
+        host: String,
+        /// What the inductor calls this worker; defaults to the remote host name.
+        #[arg(long)]
+        name: Option<String>,
+        /// The inductor address the worker joins; defaults to `inductor.json`.
+        #[arg(long)]
+        at: Option<String>,
+        /// The remote directory.
+        #[arg(long, default_value = "~/bm-worker")]
+        dir: String,
+        /// The GitHub repository that publishes releases.
+        #[arg(long, default_value = "lhuthng/storycast")]
+        repo: String,
+        /// Install or restart a user service for the worker.
+        #[arg(long)]
+        service: bool,
+    },
+    /// Check this worker has a TTS engine's models and `bm-tts`.
+    Setup {
+        /// The engine name under `origins/engines`.
+        #[arg(long)]
+        engine: String,
     },
 }
 
@@ -274,6 +358,11 @@ enum LibraryCmd {
 }
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--version" {
+        println!("{}", bm_kernel::version_text());
+        return Ok(());
+    }
     let cli = Cli::parse();
     let root = cli.root;
     let library_path = cli.library.unwrap_or_else(|| root.join("library"));
@@ -521,6 +610,7 @@ fn main() -> Result<()> {
                 last,
                 until,
                 plan,
+                stale,
                 listen,
                 wait,
                 secret,
@@ -557,6 +647,7 @@ fn main() -> Result<()> {
                         } else {
                             bm_kernel::Mode::Go
                         },
+                        stale,
                     },
                     false,
                 )?
@@ -636,20 +727,22 @@ fn main() -> Result<()> {
                     false,
                 )?
             }
-            Command::Worker {
-                at,
-                name,
-                secret,
-                secret_file,
-                pin,
-                cache,
-                runtime,
-                once,
-                retry_secs,
-            } => {
-                let secret = match secret {
+            Command::Version { json: false } => {
+                println!("{}", bm_kernel::version_text());
+                return Ok(());
+            }
+            Command::Version { json: true } => {
+                println!("{}", serde_json::to_string_pretty(&bm_kernel::version_json())?);
+                return Ok(());
+            }
+            Command::Worker { command, run } => {
+                if let Some(command) = command {
+                    return worker_command(command, &root, &origins_path);
+                }
+                let at = run.at.clone().context("--at is required")?;
+                let secret = match run.secret {
                     Some(secret) => secret,
-                    None => match secret_file {
+                    None => match run.secret_file {
                         Some(path) => std::fs::read_to_string(&path)
                             .with_context(|| format!("reading {}", path.display()))?
                             .trim()
@@ -657,47 +750,27 @@ fn main() -> Result<()> {
                         None => bail!("a worker needs --secret or --secret-file"),
                     },
                 };
-                let pin = match pin {
+                let pin = match run.pin {
                     Some(pin) => pin,
-                    None => {
-                        let path = root.join("inductor.json");
-                        let text = std::fs::read_to_string(&path)
-                            .with_context(|| format!("a worker needs --pin (or {} with tls_pin)", path.display()))?;
-                        let info: Value = serde_json::from_str(&text)?;
-                        info.get("tls_pin")
-                            .and_then(Value::as_str)
-                            .context("inductor.json names a tls_pin")?
-                            .to_owned()
-                    }
+                    None => pin_from_root(&root)?,
                 };
-                let cache_dir = cache.unwrap_or_else(|| root.join("cache"));
-                std::fs::create_dir_all(&cache_dir)?;
-                let cache = Cache::open(&cache_dir, u64::MAX);
-                let worker = Worker::new(&at, &name, &secret, cache, runtime).pin(&pin);
-                loop {
-                    match worker.serve(&mut std::io::stdout().lock())? {
-                        Ended::Refused(why) => {
-                            eprintln!("refused: {why}");
-                            std::process::exit(1);
-                        }
-                        Ended::Bye(why) if once => {
-                            eprintln!("bye: {why}");
-                            return Ok(());
-                        }
-                        Ended::Bye(why) => {
-                            eprintln!("bye: {why}; waiting to join again in {retry_secs}s");
-                            std::thread::sleep(std::time::Duration::from_secs(retry_secs));
-                        }
-                        Ended::Lost(why) if once => {
-                            eprintln!("lost the inductor: {why}");
-                            std::process::exit(1);
-                        }
-                        Ended::Lost(why) => {
-                            eprintln!("lost the inductor: {why}; joining again in {retry_secs}s");
-                            std::thread::sleep(std::time::Duration::from_secs(retry_secs));
-                        }
-                    }
-                }
+                serve_worker(WorkerSettings {
+                    root,
+                    origins: origins_path,
+                    at,
+                    name: run.name,
+                    secret,
+                    pin,
+                    cache: run.cache,
+                    runtime: run.runtime,
+                    prefer: parse_tiers(&run.prefer)?,
+                    max_jobs: run.max_jobs,
+                    disable: run.disable,
+                    once: run.once,
+                    retry_secs: run.retry_secs,
+                    auto_update: !run.no_auto_update,
+                })?;
+                return Ok(());
             }
         };
     println!("{}", serde_json::to_string_pretty(&result)?);
@@ -705,6 +778,180 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn pin_from_root(root: &std::path::Path) -> Result<String> {
+    let path = root.join("inductor.json");
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("a worker needs --pin (or {} with tls_pin)", path.display()))?;
+    let info: Value = serde_json::from_str(&text)?;
+    Ok(info
+        .get("tls_pin")
+        .and_then(Value::as_str)
+        .context("inductor.json names a tls_pin")?
+        .to_owned())
+}
+
+fn parse_tiers(names: &[String]) -> Result<Vec<Tier>> {
+    names
+        .iter()
+        .map(|name| Tier::parse(name).with_context(|| format!("unknown tier: {name}")))
+        .collect()
+}
+
+fn default_worker_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or_else(|| "worker".to_owned())
+}
+
+struct WorkerSettings {
+    root: PathBuf,
+    origins: PathBuf,
+    at: String,
+    name: String,
+    secret: String,
+    pin: String,
+    cache: Option<PathBuf>,
+    runtime: Vec<String>,
+    prefer: Vec<Tier>,
+    max_jobs: Option<u16>,
+    disable: Vec<String>,
+    once: bool,
+    retry_secs: u64,
+    auto_update: bool,
+}
+
+fn serve_worker(settings: WorkerSettings) -> Result<()> {
+    let cache_dir = settings.cache.unwrap_or_else(|| settings.root.join("cache"));
+    std::fs::create_dir_all(&cache_dir)?;
+    let cache = Cache::open(&cache_dir, u64::MAX);
+    let capabilities = bm_kernel::detect_capabilities(&settings.origins, &[]);
+    let worker = Worker::new(
+        &settings.at,
+        &settings.name,
+        &settings.secret,
+        cache,
+        settings.runtime,
+    )
+    .pin(&settings.pin)
+    .prefer(settings.prefer)
+    .max_jobs(settings.max_jobs)
+    .capabilities(capabilities)
+    .disable(settings.disable)
+    .auto_update(settings.auto_update);
+    loop {
+        match worker.serve(&mut std::io::stdout().lock())? {
+            Ended::Refused(why) => {
+                eprintln!("refused: {why}");
+                std::process::exit(1);
+            }
+            Ended::Update { tag, repo, why } => {
+                eprintln!("update: {why}; switching to {tag}");
+                bm_kernel::update(&settings.root, Some(&tag), Some(&repo))?;
+                bm_kernel::reexec()?;
+                return Ok(());
+            }
+            Ended::Bye(why) if settings.once => {
+                eprintln!("bye: {why}");
+                return Ok(());
+            }
+            Ended::Bye(why) => {
+                eprintln!(
+                    "bye: {why}; waiting to join again in {}s",
+                    settings.retry_secs
+                );
+                std::thread::sleep(std::time::Duration::from_secs(settings.retry_secs));
+            }
+            Ended::Lost(why) if settings.once => {
+                eprintln!("lost the inductor: {why}");
+                std::process::exit(1);
+            }
+            Ended::Lost(why) => {
+                eprintln!(
+                    "lost the inductor: {why}; joining again in {}s",
+                    settings.retry_secs
+                );
+                std::thread::sleep(std::time::Duration::from_secs(settings.retry_secs));
+            }
+        }
+    }
+}
+
+fn worker_command(
+    command: WorkerCmd,
+    root: &std::path::Path,
+    origins: &std::path::Path,
+) -> Result<()> {
+    match command {
+        WorkerCmd::Token { repo } => {
+            let mut token = JoinToken::from_root(root)?;
+            if let Some(repo) = repo {
+                token.repo = repo;
+            }
+            println!("{}", token.encode());
+            Ok(())
+        }
+        WorkerCmd::Join {
+            token,
+            name,
+            prefer,
+            max_jobs,
+        } => {
+            let token = JoinToken::decode(&token)?;
+            token.write(root)?;
+            let prefer = parse_tiers(&prefer)?;
+            serve_worker(WorkerSettings {
+                root: root.to_path_buf(),
+                origins: origins.to_path_buf(),
+                at: token.at.clone(),
+                name: name.unwrap_or_else(default_worker_name),
+                secret: token.secret.clone(),
+                pin: token.pin.clone(),
+                cache: None,
+                runtime: Vec::new(),
+                prefer,
+                max_jobs,
+                disable: Vec::new(),
+                once: false,
+                retry_secs: 5,
+                auto_update: true,
+            })
+        }
+        WorkerCmd::Provision {
+            host,
+            name,
+            at,
+            dir,
+            repo,
+            service,
+        } => {
+            let report = bm_kernel::provision(&ProvisionOptions {
+                host,
+                name,
+                at,
+                dir,
+                repo,
+                service,
+                root: root.to_path_buf(),
+            })?;
+            println!("{report}");
+            Ok(())
+        }
+        WorkerCmd::Setup { engine } => {
+            let report = bm_kernel::setup_engine(root, origins, &engine)?;
+            println!("{report}");
+            Ok(())
+        }
+    }
 }
 
 /// Whether a go run failed chapters, or stopped: then the exit code says so.

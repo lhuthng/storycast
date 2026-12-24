@@ -14,7 +14,7 @@ use crate::failure::Failure;
 use crate::ids::{ChapterId, PartId, Unit};
 use crate::keys::Key;
 use crate::parts;
-use crate::runner::{lay, Laying};
+use crate::runner::{lay, record_current, Laying};
 use crate::script::MapScope;
 use crate::steps::{hooks, next, StepId};
 use crate::workspace::Workspace;
@@ -177,7 +177,7 @@ pub fn plan(
     let cast = cast_job(ws, chain);
     let unread = outline
         .as_ref()
-        .is_some_and(|job| job.state != State::Current);
+        .is_some_and(|job| job.state == State::Missing);
     // The tree is about to change, so naming chapters now would name the old ones.
     let (chapters, jobs) = if unread {
         (Vec::new(), Vec::new())
@@ -298,7 +298,7 @@ pub(crate) fn chapter_jobs(
 /// stops the run (spec §5).
 #[cfg(test)]
 pub(crate) fn go(ws: &mut Workspace, chain: &Chain, plan: &Plan) -> Result<Report> {
-    crate::fleet::go(ws, chain, plan, None, &crate::fleet::Timing::default())
+    crate::fleet::go(ws, chain, plan, None, &crate::fleet::Timing::default(), false)
 }
 
 /// Runs one job directly in-place on the local workspace and chain.
@@ -649,7 +649,7 @@ pub(crate) fn job(
         if count == 0
             || records
                 .iter()
-                .all(|record| record.is_some_and(|record| record.key == key))
+                .all(|record| record.is_some_and(|record| record_current(ws, step, record, &laid)))
         {
             job.state = State::Current;
         } else if let Some(failure) = ws.ledger().failed(unit, step, &key) {
@@ -666,8 +666,8 @@ pub(crate) fn job(
         let audio = ws.ledger().latest("ChapterAudio", unit, Some(step));
         let sheet = ws.ledger().latest("CueSheet", unit, Some(step));
         job.attempts = ws.ledger().attempts("ChapterAudio", unit, step, &key);
-        if audio.is_some_and(|record| record.key == key)
-            && sheet.is_some_and(|record| record.key == key)
+        if audio.is_some_and(|record| record_current(ws, step, record, &laid))
+            && sheet.is_some_and(|record| record_current(ws, step, record, &laid))
         {
             job.state = State::Current;
         } else if let Some(failure) = ws.ledger().failed(unit, step, &key) {
@@ -708,7 +708,7 @@ pub(crate) fn job(
         if count == 0
             || records
                 .iter()
-                .all(|record| record.is_some_and(|record| record.key == key))
+                .all(|record| record.is_some_and(|record| record_current(ws, step, record, &laid)))
         {
             job.state = State::Current;
         } else if let Some(failure) = ws.ledger().failed(unit, step, &key) {
@@ -723,7 +723,7 @@ pub(crate) fn job(
     }
     let latest = ws.ledger().latest(writes, unit, Some(step));
     job.attempts = ws.ledger().attempts(writes, unit, step, &key);
-    if latest.is_some_and(|record| record.key == key)
+    if latest.is_some_and(|record| record_current(ws, step, record, &laid))
         || (step == StepId::RenderSpeak && crate::speak::pinned_matches(ws, unit))
     {
         job.state = State::Current;

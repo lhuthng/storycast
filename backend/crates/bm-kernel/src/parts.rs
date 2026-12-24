@@ -164,20 +164,21 @@ pub(crate) fn current_parts(ws: &Workspace, chain: &Chain, chapter: ChapterId) -
     }
     let unit = Unit::Chapter { id: chapter };
     let expected = match crate::runner::lay(ws, chain, &unit, StepId::DigestPrepare) {
-        Ok(crate::runner::Laying::Ready(laid)) => laid.part_count.map(|count| (laid.key, count)),
+        Ok(crate::runner::Laying::Ready(laid)) => laid.part_count.map(|count| (laid, count)),
         _ => None,
     };
     let newest = latest
         .iter()
         .max_by_key(|(_, (at, _))| *at)
         .map(|(index, (_, record))| (*index, *record));
-    let (candidates, want): (Vec<u16>, usize) = if let Some((key, count)) = expected {
+    let (candidates, want): (Vec<u16>, usize) = if let Some((laid, count)) = expected {
         let cap = u16::try_from(count).unwrap_or(u16::MAX);
         let candidates = (1..=cap)
             .filter(|index| {
-                latest
-                    .get(index)
-                    .is_some_and(|(_, record)| record.implementation.is_none() || record.key == key)
+                latest.get(index).is_some_and(|(_, record)| {
+                    record.implementation.is_none()
+                        || crate::runner::record_current(ws, StepId::DigestPrepare, record, &laid)
+                })
             })
             .collect();
         (candidates, count)

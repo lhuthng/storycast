@@ -15,7 +15,7 @@ fn a_clean_step_lays_on_one_contract() {
     assert_eq!(laid.inputs.len(), 1);
     assert_eq!(
         laid.inputs[0],
-        ws.ledger().current("CrawlResult", &unit(id)).unwrap().key
+        Key::from(ws.ledger().current("CrawlResult", &unit(id)).unwrap().hash)
     );
     assert_eq!(laid.input["title"], "One");
     assert_eq!(laid.artifacts["CrawlResult"]["title"], "One");

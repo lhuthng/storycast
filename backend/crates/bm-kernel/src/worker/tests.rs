@@ -178,6 +178,11 @@ fn a_join_names_the_worker_its_secret_its_interface_and_its_runtimes() {
                 runtimes: expected_runtimes,
                 prefer: Vec::new(),
                 max_jobs: None,
+                version: crate::build_info::VERSION.to_owned(),
+                git_sha: crate::build_info::GIT_SHA.to_owned(),
+                target: crate::build_info::TARGET.to_owned(),
+                release_tag: crate::build_info::RELEASE_TAG.map(str::to_owned),
+                capabilities: Vec::new(),
             }
         );
         send(

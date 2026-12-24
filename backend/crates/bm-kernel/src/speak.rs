@@ -325,13 +325,13 @@ pub(super) fn step(
                 frame.attempt,
             ))))
         }
-        Action::Jump => {
+        Action::Back => {
             r.keep(frame, Status::Rejected, &output, warnings)?;
             r.take_logs(frame, said);
             Ok(Tried::Done(Outcome::Fail(Failure::new(
                 FailureKind::Config,
-                "render.speak cannot jump",
-                "render.speak has no jump table",
+                "render.speak cannot go back",
+                "render.speak does not support back",
                 frame.step,
                 frame.attempt,
             ))))

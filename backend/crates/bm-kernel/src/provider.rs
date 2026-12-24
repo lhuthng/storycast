@@ -698,9 +698,14 @@ fn try_model(
         ));
     }
     let json = decode_content(&content, level).ok_or_else(|| {
+        let kind = if content.trim().is_empty() {
+            FailureKind::Transport
+        } else {
+            FailureKind::Content
+        };
         (
             Failure::new(
-                FailureKind::Content,
+                kind,
                 "no_answer",
                 format!("the answer was not JSON: {}", first_bytes(&content, 200)),
                 blame,

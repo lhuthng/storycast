@@ -110,7 +110,8 @@ impl fmt::Display for Failure {
 pub enum Action {
     Next,
     Retry,
-    Jump,
+    #[serde(alias = "jump")]
+    Back,
     Exit,
 }
 
@@ -150,11 +151,11 @@ impl Verdict {
         let action = match action {
             "next" => Action::Next,
             "retry" => Action::Retry,
-            "jump" => Action::Jump,
+            "back" => Action::Back,
             "exit" => Action::Exit,
             other => {
                 return Err(format!(
-                    "a verdict's action is next, retry, jump or exit, not {other:?}"
+                    "a verdict's action is next, retry, back or exit, not {other:?}"
                 ))
             }
         };
@@ -188,9 +189,8 @@ impl Verdict {
             to,
             scope,
         };
-        let missing = match (verdict.action, &verdict.code, verdict.to) {
-            (Action::Retry | Action::Exit, None, _) => Some("code"),
-            (Action::Jump, _, None) => Some("to"),
+        let missing = match (verdict.action, &verdict.code) {
+            (Action::Retry | Action::Exit, None) => Some("code"),
             _ => None,
         };
         match missing {
@@ -202,7 +202,7 @@ impl Verdict {
         }
     }
 
-    /// Whether this verdict outranks `other`: `jump`, then `retry`, then `next`.
+    /// Whether this verdict outranks `other`: `back`, then `retry`, then `next`.
     pub fn outranks(&self, other: &Verdict) -> bool {
         severity(self.action) > severity(other.action)
     }
@@ -213,7 +213,7 @@ impl Action {
         match self {
             Action::Next => "next",
             Action::Retry => "retry",
-            Action::Jump => "jump",
+            Action::Back => "back",
             Action::Exit => "exit",
         }
     }
@@ -223,7 +223,7 @@ fn severity(action: Action) -> u8 {
     match action {
         Action::Next => 0,
         Action::Retry => 1,
-        Action::Jump | Action::Exit => 2,
+        Action::Back | Action::Exit => 2,
     }
 }
 

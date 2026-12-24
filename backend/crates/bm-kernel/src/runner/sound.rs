@@ -322,17 +322,10 @@ pub(super) fn render_step(
                 r.take_logs(frame, said);
                 return Ok(Tried::Again(verdict.feedback));
             }
-            Action::Jump => {
-                let jump = r
-                    .chain
-                    .jumps(frame.step)
-                    .iter()
-                    .find(|jump| Some(jump.to) == verdict.to)
-                    .copied()
-                    .expect("a jump the gate checked");
+            Action::Back => {
                 r.keep_at(frame, unit, Status::Rejected, &output, warnings)?;
                 r.take_logs(frame, said);
-                let outcome = r.resolve_jump(frame, jump.to, verdict.feedback)?;
+                let outcome = r.resolve_back(frame, verdict.feedback)?;
                 return Ok(Tried::Done(outcome));
             }
             Action::Exit => {

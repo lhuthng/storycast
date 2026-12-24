@@ -12,7 +12,7 @@ mod jump;
 mod lay;
 mod lines;
 mod merge;
-pub(crate) use lay::{lay, Act, Laid, Laying};
+pub(crate) use lay::{lay, record_current, Act, Laid, Laying};
 mod model;
 mod part;
 mod prepare;
@@ -182,13 +182,23 @@ impl<'a> Runner<'a> {
                 bail!("{step} runs on a chapter")
             };
             let count = sound::cue_count(&laid.input)?;
-            crate::sounds::takes_current(self.ws, chapter, count, &laid.key)
+            count == 0
+                || (1..=count).all(|cue| {
+                    self.ws
+                        .ledger()
+                        .latest(
+                            laid.writes,
+                            &crate::sounds::take_unit(chapter, cue as u32),
+                            Some(step),
+                        )
+                        .is_some_and(|record| lay::record_current(self.ws, step, record, &laid))
+                })
         } else if step == StepId::MergeMix {
             ["ChapterAudio", "CueSheet"].iter().all(|contract| {
                 self.ws
                     .ledger()
                     .latest(contract, unit, Some(step))
-                    .is_some_and(|record| record.key == laid.key)
+                    .is_some_and(|record| lay::record_current(self.ws, step, record, &laid))
             })
         } else if decl(step).writes_parts {
             let Unit::Chapter { id: chapter } = *unit else {
@@ -209,13 +219,13 @@ impl<'a> Runner<'a> {
                             },
                             Some(step),
                         )
-                        .is_some_and(|record| record.key == laid.key)
+                        .is_some_and(|record| lay::record_current(self.ws, step, record, &laid))
                 })
         } else {
             self.ws
                 .ledger()
                 .latest(laid.writes, unit, Some(step))
-                .is_some_and(|record| record.key == laid.key)
+                .is_some_and(|record| lay::record_current(self.ws, step, record, &laid))
                 || (step == StepId::RenderSpeak && crate::speak::pinned_matches(self.ws, unit))
         };
         if published {
@@ -402,17 +412,9 @@ impl<'a> Runner<'a> {
                 self.keep(frame, Status::Rejected, &output, warnings)?;
                 Ok(Tried::Again(verdict.feedback))
             }
-            Action::Jump => {
-                // The gate let it past only for a jump the table holds.
-                let jump = self
-                    .chain
-                    .jumps(frame.step)
-                    .iter()
-                    .find(|jump| Some(jump.to) == verdict.to)
-                    .copied()
-                    .expect("a jump the gate checked");
+            Action::Back => {
                 self.keep(frame, Status::Rejected, &output, warnings)?;
-                let outcome = self.resolve_jump(frame, jump.to, verdict.feedback)?;
+                let outcome = self.resolve_back(frame, verdict.feedback)?;
                 Ok(Tried::Done(outcome))
             }
             Action::Exit => {
@@ -500,22 +502,12 @@ impl<'a> Runner<'a> {
                     )
                 })?,
             };
-            if verdict.action == Action::Jump
-                && !self
-                    .chain
-                    .jumps(frame.step)
-                    .iter()
-                    .any(|jump| Some(jump.to) == verdict.to)
-            {
+            if verdict.action == Action::Back && crate::steps::prev(frame.step).is_none() {
                 return Err(broke(
                     frame,
                     Hook::Gate.name(),
                     Some(&function),
-                    format!(
-                        "its gate jumps to {}, which the jump table does not hold for {}",
-                        verdict.to.map_or("nothing".to_owned(), |to| to.to_string()),
-                        frame.step
-                    ),
+                    format!("{} has no previous step to go back to", frame.step),
                 ));
             }
             self.ws

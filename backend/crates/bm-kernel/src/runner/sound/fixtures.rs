@@ -144,20 +144,22 @@ pub(super) fn seed_part(
     };
     let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
     let at = Unit::Part { id };
-    let kp = ws.seed(StepId::DigestPrepare, &at, &prepared).unwrap().key;
-    let ks = ws.seed(StepId::DigestStaging, &at, &staged).unwrap().key;
+    let kp = crate::keys::Key::from(ws.seed(StepId::DigestPrepare, &at, &prepared).unwrap().hash);
+    let ks = crate::keys::Key::from(ws.seed(StepId::DigestStaging, &at, &staged).unwrap().hash);
     (kp, ks)
 }
 
 pub(super) fn seed_cues(rig: &Rig, chapter: ChapterId, cues: Vec<Cue>) -> crate::keys::Key {
     let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
-    ws.seed(
-        StepId::DigestSound,
-        &unit(chapter),
-        &SoundCues { chapter, cues },
+    crate::keys::Key::from(
+        ws.seed(
+            StepId::DigestSound,
+            &unit(chapter),
+            &SoundCues { chapter, cues },
+        )
+        .unwrap()
+        .hash,
     )
-    .unwrap()
-    .key
 }
 
 pub(super) fn capture_server(answer: Value) -> (Server, Seen) {

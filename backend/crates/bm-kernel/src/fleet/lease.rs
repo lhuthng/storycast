@@ -17,6 +17,7 @@ impl Fleet {
     }
 
     pub(super) fn refresh_reservations(&mut self, run: &Run, plan: &Plan, candidates: &[usize]) {
+        let engine = self.speak_engine.clone();
         // Drop stale reservations.
         for remote in &mut self.remotes {
             if let Some(at) = remote.reserved {
@@ -41,7 +42,13 @@ impl Fleet {
                 .iter()
                 .copied()
                 .filter(|at| !taken.contains(at) && !run.track[*at].in_flight)
-                .filter(|at| can_run(&remote.runtimes, plan.jobs[*at].step))
+                .filter(|at| {
+                    can_run_for(
+                        &remote.runtimes,
+                        plan.jobs[*at].step,
+                        engine.as_deref(),
+                    )
+                })
                 .min_by_key(|at| {
                     let t = Tier::of(plan.jobs[*at].step);
                     (
@@ -72,6 +79,7 @@ impl Fleet {
         candidates: &[usize],
     ) -> Result<()> {
         let remote_ids: Vec<usize> = self.remotes.iter().map(|r| r.id).collect();
+        let engine = self.speak_engine.clone();
         for id in remote_ids {
             let (used, active) = self.remote_load(id);
             let Some((quiet, syncing, weights, reserved, runtimes, prefer)) = self
@@ -116,7 +124,7 @@ impl Fleet {
                 .iter()
                 .copied()
                 .filter(|at| !run.track[*at].in_flight)
-                .filter(|at| can_run(&runtimes, plan.jobs[*at].step))
+                .filter(|at| can_run_for(&runtimes, plan.jobs[*at].step, engine.as_deref()))
                 .filter(|at| weights.fits(used, active, Tier::of(plan.jobs[*at].step)))
                 .min_by_key(|at| {
                     (

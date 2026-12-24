@@ -7,51 +7,41 @@ use anyhow::Context;
 use crate::ledger::at_or_after;
 
 impl Runner<'_> {
-    /// Records a jump: the target's live artifacts are rejected, the jump is
-    /// appended, and the stored Bible is rebuilt; a spent jump fails.
-    pub(super) fn resolve_jump(
+    /// Steps back to the immediately preceding step, rejecting its live
+    /// artifacts (and anything after it in scope) and recording the feedback.
+    pub(super) fn resolve_back(
         &mut self,
         frame: &Frame<'_>,
-        to: StepId,
         feedback: Option<String>,
     ) -> Result<Outcome> {
-        let jump = self
-            .chain
-            .jumps(frame.step)
-            .iter()
-            .find(|jump| jump.to == to)
-            .copied()
-            .expect("a jump the gate checked");
-        let target = match jump.scope {
+        let to = crate::steps::prev(frame.step)
+            .with_context(|| format!("{} has no previous step to go back to", frame.step))?;
+        let scope = if decl(to).part_job && matches!(frame.unit, Unit::Part { .. }) {
+            Scope::Part
+        } else {
+            Scope::Chapter
+        };
+        let target = match scope {
             Scope::Part => *frame.unit,
             Scope::Chapter => Unit::Chapter {
                 id: frame
                     .unit
                     .chapter()
-                    .context("a chapter jump starts on a chapter or part")?,
+                    .context("a chapter back starts on a chapter or part")?,
             },
         };
         let feedback = feedback.unwrap_or_default();
-        if self.ws.ledger().jumps_from(frame.step, jump.to, &target) >= jump.times {
-            return Ok(Outcome::Fail(Failure::new(
-                FailureKind::Permanent,
-                "jump_spent",
-                format!("{} on {} already jumped to {}", frame.step, target, jump.to),
-                frame.step,
-                frame.attempt,
-            )));
-        }
-        self.reject_target(&target, jump.to)?;
+        self.reject_target(&target, to)?;
         self.ws.ledger_mut().append(LogKind::Jump {
             unit: target,
             from: frame.step,
-            to: jump.to,
+            to,
             feedback: feedback.clone(),
         })?;
         crate::bible::rebuild(self.ws)?;
         Ok(Outcome::Jump {
-            to: jump.to,
-            scope: jump.scope,
+            to,
+            scope,
             feedback,
         })
     }
@@ -70,11 +60,9 @@ impl Runner<'_> {
             let Some(step) = record.step else {
                 continue;
             };
-            let step_reached = match target {
-                Unit::Chapter { .. } => at_or_after(step, to),
-                _ => step == to,
-            };
-            if !step_reached || !crate::ledger::covers(std::slice::from_ref(target), &record.unit) {
+            if !at_or_after(step, to)
+                || !crate::ledger::covers(std::slice::from_ref(target), &record.unit)
+            {
                 continue;
             }
             if self.ws.ledger().redone(at, &record.unit, step) {

@@ -272,6 +272,13 @@ pub fn next(step: StepId) -> Option<StepId> {
     }
 }
 
+/// The immediately preceding step in the chain, if any.
+pub fn prev(step: StepId) -> Option<StepId> {
+    StepId::ALL
+        .into_iter()
+        .find(|&from| next(from) == Some(step))
+}
+
 /// The default jumps a step's gate may ask for; scripts may extend or override
 /// these when `Chain::resolve` builds the workspace jump graph.
 pub fn jumps(from: StepId) -> &'static [Jump] {

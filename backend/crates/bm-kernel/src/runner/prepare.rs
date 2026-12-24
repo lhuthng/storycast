@@ -118,15 +118,8 @@ pub(super) fn step(
                     feedback = vec![verdict.feedback.unwrap_or_default()];
                     attempt += 1;
                 }
-                Action::Jump => {
-                    let jump = r
-                        .chain
-                        .jumps(frame.step)
-                        .iter()
-                        .find(|jump| Some(jump.to) == verdict.to)
-                        .copied()
-                        .expect("a jump the gate checked");
-                    let outcome = r.resolve_jump(frame, jump.to, verdict.feedback)?;
+                Action::Back => {
+                    let outcome = r.resolve_back(frame, verdict.feedback)?;
                     return Ok(Tried::Done(outcome));
                 }
                 Action::Exit => {

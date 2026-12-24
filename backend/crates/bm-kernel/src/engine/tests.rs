@@ -4,7 +4,7 @@ use crate::testkit::Rig;
 const CLIP: &[u8] = b"clip-bytes";
 
 #[test]
-fn an_engine_loads_its_voices_and_the_registry_key_changes_with_them() {
+fn an_engine_loads_its_voices_and_its_key_is_only_its_id() {
     let rig = Rig::new();
     let voices: &[(&str, &[&str])] = &[
         ("narrator", &["narrator"]),
@@ -35,8 +35,8 @@ fn an_engine_loads_its_voices_and_the_registry_key_changes_with_them() {
     ];
     rig.engine(voices2);
     let (_, pool2) = rig.open();
-    assert_ne!(key, pool2.engine_key().unwrap());
-    assert_ne!(voice, voice_key("young", &pool2.engine_key().unwrap()));
+    assert_eq!(key, pool2.engine_key().unwrap());
+    assert_eq!(voice, voice_key("young", &pool2.engine_key().unwrap()));
 }
 
 #[test]

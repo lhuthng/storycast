@@ -26,6 +26,16 @@ fn a_message_round_trips_through_a_frame() {
             runtimes: vec!["op".to_owned()],
             prefer: Vec::new(),
             max_jobs: None,
+            version: "0.2.4".to_owned(),
+            git_sha: "407c274".to_owned(),
+            target: "linux-x86_64".to_owned(),
+            release_tag: Some("dev-407c274".to_owned()),
+            capabilities: vec!["tts:chatterbox".to_owned()],
+        },
+        Message::Update {
+            tag: "v0.2.5".to_owned(),
+            repo: "lhuthng/storycast".to_owned(),
+            why: "interface 1 is wanted".to_owned(),
         },
         Message::Welcome {
             interface: INTERFACE,
@@ -74,6 +84,35 @@ fn a_message_round_trips_through_a_frame() {
         send(&mut bytes, &message).unwrap();
         let mut cursor = Cursor::new(bytes);
         assert_eq!(receive(&mut cursor).unwrap(), message);
+    }
+}
+
+#[test]
+fn an_old_hello_without_the_new_fields_still_reads() {
+    let value = serde_json::json!({
+        "type": "hello",
+        "name": "old",
+        "secret": "s3",
+        "interface": INTERFACE,
+        "runtimes": ["op"],
+    });
+    let hello: Message = serde_json::from_value(value).unwrap();
+    match hello {
+        Message::Hello {
+            version,
+            git_sha,
+            target,
+            release_tag,
+            capabilities,
+            ..
+        } => {
+            assert!(version.is_empty());
+            assert!(git_sha.is_empty());
+            assert!(target.is_empty());
+            assert_eq!(release_tag, None);
+            assert!(capabilities.is_empty());
+        }
+        other => panic!("expected a hello, got {other:?}"),
     }
 }
 

@@ -17,9 +17,7 @@ Answer with one JSON value: {"accepted": true, "findings": [{"start", "end", "co
   gate = function(ctx, output)
     if not output.accepted then
       return {
-        action = "jump",
-        to = "digest.repair",
-        scope = "chapter",
+        action = "back",
         code = "rejected_part",
         feedback = "The judge rejected the part. Keep the meaning of the source.",
         why = "the judge rejected the part",

@@ -9,21 +9,103 @@ use serde_json::json;
 use std::net::TcpListener;
 
 #[test]
-fn worker_runtimes_decide_model_and_driver_steps() {
+fn stale_crawl_and_digest_jobs_wait_for_the_flag_while_render_and_merge_run() {
+    let job = |step: StepId, state: State| crate::runner::schedule::Job {
+        unit: Unit::Book,
+        ordinal: 0,
+        step,
+        state,
+        key: None,
+        attempts: 0,
+        asks: 1,
+        failure: None,
+    };
+    for step in [
+        StepId::CrawlFetch,
+        StepId::CrawlClean,
+        StepId::DigestRepair,
+        StepId::DigestStaging,
+    ] {
+        assert!(due(&job(step, State::Missing), false));
+        assert!(!due(&job(step, State::Stale), false));
+        assert!(due(&job(step, State::Stale), true));
+    }
+    for step in [
+        StepId::RenderCast,
+        StepId::RenderLines,
+        StepId::RenderSpeak,
+        StepId::RenderSound,
+        StepId::MergeMix,
+    ] {
+        assert!(due(&job(step, State::Missing), false));
+        assert!(due(&job(step, State::Stale), false));
+    }
+}
+
+#[test]
+fn worker_capabilities_decide_which_steps_it_can_run() {
     assert!(can_run(&[], StepId::CrawlClean));
     assert!(can_run(&[], StepId::CrawlDiscover));
-    assert!(!can_run(&[], StepId::DigestRepair));
+    assert!(can_run(&[], StepId::DigestRepair));
+    assert!(can_run(&[], StepId::DigestTranslate));
+    assert!(can_run(&[], StepId::RenderCast));
+    assert!(can_run(&[], StepId::RenderLines));
+    assert!(can_run(&[], StepId::RenderSound));
+    assert!(!can_run(&[], StepId::MergeMix));
     assert!(!can_run(&[], StepId::RenderSpeak));
-    assert!(can_run(&["model".to_owned()], StepId::DigestRepair));
     assert!(can_run(
-        &["openai-chat".to_owned()],
-        StepId::DigestTranslate
+        &["ffmpeg".to_owned(), "sox".to_owned()],
+        StepId::MergeMix
     ));
-    assert!(!can_run(&["model".to_owned()], StepId::RenderSpeak));
-    assert!(can_run(&["driver".to_owned()], StepId::RenderSpeak));
-    assert!(can_run(&["driver:tts".to_owned()], StepId::RenderSpeak));
-    assert!(!can_run(&["tts".to_owned()], StepId::RenderSpeak));
-    assert!(!can_run(&["driver".to_owned()], StepId::DigestRepair));
+    assert!(!can_run(&["ffmpeg".to_owned()], StepId::MergeMix));
+    assert!(can_run(&["tts:chatterbox".to_owned()], StepId::RenderSpeak));
+    assert!(can_run(
+        &["tts:chatterbox".to_owned()],
+        StepId::RenderSpeak
+    ));
+    assert!(!can_run(
+        &["tts:chatterbox".to_owned()],
+        StepId::MergeMix
+    ));
+    assert!(can_run_for(
+        &["tts:vieneu".to_owned()],
+        StepId::RenderSpeak,
+        Some("vieneu")
+    ));
+    assert!(!can_run_for(
+        &["tts:chatterbox".to_owned()],
+        StepId::RenderSpeak,
+        Some("vieneu")
+    ));
+}
+
+#[test]
+fn hello_verdicts_cover_welcome_update_and_dev_refusal() {
+    let available = Some(("v0.2.5".to_owned(), "lhuthng/storycast".to_owned()));
+    assert_eq!(
+        join_verdict(INTERFACE, true, false, "lan", available.clone()),
+        Verdict::Welcome
+    );
+    assert!(matches!(
+        join_verdict(INTERFACE, false, false, "lan", available.clone()),
+        Verdict::Refused(why) if why == "wrong join secret"
+    ));
+    assert!(matches!(
+        join_verdict(INTERFACE, true, true, "lan", available.clone()),
+        Verdict::Refused(why) if why.contains("already connected")
+    ));
+    assert_eq!(
+        join_verdict(99, true, false, "lan", available),
+        Verdict::Update {
+            tag: "v0.2.5".to_owned(),
+            repo: "lhuthng/storycast".to_owned(),
+            why: format!("interface {INTERFACE} is wanted, this worker has 99"),
+        }
+    );
+    assert!(matches!(
+        join_verdict(99, true, false, "lan", None),
+        Verdict::Refused(why) if why == "inductor is a dev build; run bm worker provision"
+    ));
 }
 
 fn fast() -> Timing {
@@ -101,6 +183,11 @@ fn taker(root: &Path, act: Act) -> thread::JoinHandle<()> {
                 runtimes: vec!["op".to_owned()],
                 prefer: Vec::new(),
                 max_jobs: None,
+                version: crate::build_info::VERSION.to_owned(),
+                git_sha: crate::build_info::GIT_SHA.to_owned(),
+                target: crate::build_info::TARGET.to_owned(),
+                release_tag: crate::build_info::RELEASE_TAG.map(str::to_owned),
+                capabilities: Vec::new(),
             },
         )
         .unwrap();
@@ -135,7 +222,7 @@ fn with_no_listener_a_run_runs_everything_here_and_writes_no_job_events() {
     rig.chapter("https://x/2", "Two", "text");
     let plan = rig.plan();
     let (mut ws, pool) = rig.open();
-    let report = go(&mut ws, &pool, &plan, None, &Timing::default()).unwrap();
+    let report = go(&mut ws, &pool, &plan, None, &Timing::default(), false).unwrap();
     assert_eq!(report.ran, 2);
     assert!(report.workers.is_empty());
     assert!(ws
@@ -164,7 +251,7 @@ fn a_job_runs_on_a_worker_and_its_result_is_published_here() {
             .heartbeat(Duration::from_millis(20));
         let _ = worker.serve(&mut Vec::new());
     });
-    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast()).unwrap();
+    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast(), false).unwrap();
     worker.join().unwrap();
     assert_eq!(report.ran, 1);
     assert_eq!(report.workers.len(), 1);
@@ -198,7 +285,7 @@ fn a_run_waits_for_a_worker_then_runs_here_when_none_comes() {
     let (mut ws, pool) = rig.open();
     let listen = listening(Duration::from_millis(300));
     let start = Instant::now();
-    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast()).unwrap();
+    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast(), false).unwrap();
     assert!(
         start.elapsed() >= Duration::from_millis(300),
         "{:?}",
@@ -216,7 +303,7 @@ fn a_worker_that_falls_silent_loses_its_job_and_the_job_runs_here() {
     let (mut ws, pool) = rig.open();
     let listen = listening(Duration::from_millis(300));
     let t = taker(rig.root.path(), Act::Silent);
-    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast()).unwrap();
+    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast(), false).unwrap();
     t.join().unwrap();
     assert!(report.failed.is_empty());
     assert_eq!(report.ran, 1);
@@ -344,18 +431,24 @@ fn a_worker_with_another_interface_or_secret_is_refused_and_nothing_is_offered()
                     runtimes: vec!["op".to_owned()],
                     prefer: Vec::new(),
                     max_jobs: None,
+                    version: String::new(),
+                    git_sha: String::new(),
+                    target: String::new(),
+                    release_tag: None,
+                    capabilities: Vec::new(),
                 },
             )
             .unwrap();
             match protocol::receive(&mut stream).unwrap() {
-                Message::Refused { .. } => {}
-                other => panic!("expected a refused, got {other:?}"),
+                Message::Refused { .. } if secret == "no" => {}
+                Message::Refused { .. } | Message::Update { .. } if interface != INTERFACE => {}
+                other => panic!("expected a refused or an update, got {other:?}"),
             }
         })
     };
     let bad_interface = make(99, "s3");
     let bad_secret = make(INTERFACE, "no");
-    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast()).unwrap();
+    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast(), false).unwrap();
     bad_interface.join().unwrap();
     bad_secret.join().unwrap();
     assert_eq!(report.ran, 1);
@@ -382,7 +475,7 @@ fn a_job_past_its_cap_fails_with_a_timeout() {
     timing.op_cap = Duration::from_millis(150);
     timing.tries = 1;
     let t = taker(rig.root.path(), Act::Beating);
-    let report = go(&mut ws, &pool, &plan, Some(&listen), &timing).unwrap();
+    let report = go(&mut ws, &pool, &plan, Some(&listen), &timing, false).unwrap();
     t.join().unwrap();
     assert_eq!(report.ran, 0);
     assert_eq!(report.failed.len(), 1);
@@ -408,7 +501,7 @@ fn a_broken_job_on_a_worker_stops_the_run_as_it_would_here() {
             .heartbeat(Duration::from_millis(20));
         let _ = worker.serve(&mut Vec::new());
     });
-    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast()).unwrap();
+    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast(), false).unwrap();
     worker.join().unwrap();
     assert_eq!(report.ran, 0);
     assert_eq!(report.stopped.as_ref().unwrap().1.kind, FailureKind::Config);
@@ -438,7 +531,7 @@ fn a_stop_during_the_wait_for_a_worker_ends_the_run_at_once() {
         until(&root.join("inductor.json"), "address");
         stop_with_secret(&root, "mybook", "s3").unwrap()
     });
-    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast()).unwrap();
+    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast(), false).unwrap();
     let stopped = stopper.join().unwrap();
     assert_eq!(stopped, "mybook");
     assert_eq!(report.stopped_by, Some("stop".to_owned()));
@@ -470,7 +563,7 @@ fn a_stop_offers_nothing_more_and_leaves_the_job_in_flight_to_land() {
         until(&root.join("boxes.jsonl"), "taken");
         stop_with_secret(&root, "mybook", "s3").unwrap()
     });
-    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast()).unwrap();
+    let report = go(&mut ws, &pool, &plan, Some(&listen), &fast(), false).unwrap();
     let stopped = stopper.join().unwrap();
     worker.join().unwrap();
     assert_eq!(stopped, "mybook");
@@ -556,7 +649,7 @@ fn a_job_that_meets_the_network_comes_back_after_the_backoff() {
         backoff: Duration::from_millis(600),
         ..Timing::default()
     };
-    let report = go(&mut ws, &pool, &plan, None, &timing).unwrap();
+    let report = go(&mut ws, &pool, &plan, None, &timing, false).unwrap();
     assert_eq!(report.ran, 0);
     assert_eq!(report.failed.len(), 1);
     assert_eq!(report.failed[0].0, unit(id));
@@ -598,7 +691,7 @@ return {
     let id = rig.chapter(&format!("{}/b/1", server.base), "One", "One.");
     let (mut ws, pool) = rig.open();
     let plan = schedule::plan(&ws, &pool, None, None, StepId::CrawlFetch).unwrap();
-    let report = go(&mut ws, &pool, &plan, None, &Timing::default()).unwrap();
+    let report = go(&mut ws, &pool, &plan, None, &Timing::default(), false).unwrap();
     assert_eq!(report.failed.len(), 1);
     assert_eq!(report.failed[0].0, unit(id));
     assert_eq!(report.failed[0].1.code, "fetch_budget_spent");

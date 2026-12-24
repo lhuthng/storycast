@@ -22,6 +22,8 @@ use crate::wire::{self, Entry, Frame};
 pub enum Ended {
     /// The inductor would not have it.
     Refused(String),
+    /// The inductor wants this tag before the worker can join.
+    Update { tag: String, repo: String, why: String },
     /// The inductor said goodbye.
     Bye(String),
     /// The connection closed or broke; the text says how.
@@ -46,6 +48,12 @@ pub struct Worker {
     prefer: Vec<Tier>,
     /// Optional cap on concurrent jobs advertised to the inductor.
     max_jobs: Option<u16>,
+    /// Capabilities beyond `runtimes`, such as `tts:<engine>`.
+    capabilities: Vec<String>,
+    /// Capabilities the operator turned off.
+    disabled: Vec<String>,
+    /// Apply an inductor's update request by re-exec instead of refusing.
+    auto_update: bool,
 }
 
 enum Flow {
@@ -68,7 +76,28 @@ impl Worker {
             tls_pin: String::new(),
             prefer: Vec::new(),
             max_jobs: None,
+            capabilities: Vec::new(),
+            disabled: Vec::new(),
+            auto_update: true,
         }
+    }
+
+    /// Advertises capabilities beyond the runtime flags.
+    pub fn capabilities(mut self, capabilities: Vec<String>) -> Worker {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// Leaves these capabilities out of the hello.
+    pub fn disable(mut self, disabled: Vec<String>) -> Worker {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Whether an update request is applied or reported as a refusal.
+    pub fn auto_update(mut self, auto_update: bool) -> Worker {
+        self.auto_update = auto_update;
+        self
     }
 
     /// Advertises preferred job tiers in priority order.
@@ -116,11 +145,18 @@ impl Worker {
             Err(e) => return Ok(Ended::Lost(format!("{e:#}"))),
         };
         let mut runtimes = self.runtimes.clone();
+        let off = |name: &str| self.disabled.iter().any(|cap| cap == name);
         for (bin, flag) in [("ffmpeg", "-version"), ("sox", "--version")] {
-            if !runtimes.iter().any(|r| r == bin) && crate::mix::probe_tool(bin, flag) {
+            if !off(bin) && !runtimes.iter().any(|r| r == bin) && crate::mix::probe_tool(bin, flag) {
                 runtimes.push(bin.to_owned());
             }
         }
+        let capabilities: Vec<String> = self
+            .capabilities
+            .iter()
+            .filter(|cap| !self.disabled.iter().any(|name| name == *cap))
+            .cloned()
+            .collect();
         let hello = Message::Hello {
             name: self.name.clone(),
             secret: self.secret.clone(),
@@ -128,6 +164,11 @@ impl Worker {
             runtimes,
             prefer: self.prefer.clone(),
             max_jobs: self.max_jobs,
+            version: crate::build_info::VERSION.to_owned(),
+            git_sha: crate::build_info::GIT_SHA.to_owned(),
+            target: crate::build_info::TARGET.to_owned(),
+            release_tag: crate::build_info::RELEASE_TAG.map(str::to_owned),
+            capabilities,
         };
         if let Err(e) = send_msg(&out_tx, &hello) {
             return Ok(Ended::Lost(e.to_string()));
@@ -138,6 +179,12 @@ impl Worker {
                 heartbeat = heartbeat.min(Duration::from_millis(heartbeat_ms));
             }
             Ok(Message::Refused { why }) => return Ok(Ended::Refused(why)),
+            Ok(Message::Update { tag, repo, why }) if self.auto_update => {
+                return Ok(Ended::Update { tag, repo, why });
+            }
+            Ok(Message::Update { why, .. }) => {
+                return Ok(Ended::Refused(format!("the inductor wants an update: {why}")));
+            }
             Ok(other) => return Ok(Ended::Lost(format!("expected a welcome, got {other:?}"))),
             Err(e) => return Ok(Ended::Lost(e.to_string())),
         }

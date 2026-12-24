@@ -229,12 +229,12 @@ fn assemble_keeps_part_order_text_and_dropped_events() {
     let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
     let u1 = Unit::Part { id: p1 };
     let u2 = Unit::Part { id: p2 };
-    let kp1 = ws.seed(StepId::DigestPrepare, &u1, &prepared1).unwrap().key;
-    let kp2 = ws.seed(StepId::DigestPrepare, &u2, &prepared2).unwrap().key;
-    let ks1 = ws.seed(StepId::DigestStaging, &u1, &staged1).unwrap().key;
-    let ks2 = ws.seed(StepId::DigestStaging, &u2, &staged2).unwrap().key;
-    let kc = ws
-        .seed(
+    let kp1 = crate::keys::Key::from(ws.seed(StepId::DigestPrepare, &u1, &prepared1).unwrap().hash);
+    let kp2 = crate::keys::Key::from(ws.seed(StepId::DigestPrepare, &u2, &prepared2).unwrap().hash);
+    let ks1 = crate::keys::Key::from(ws.seed(StepId::DigestStaging, &u1, &staged1).unwrap().hash);
+    let ks2 = crate::keys::Key::from(ws.seed(StepId::DigestStaging, &u2, &staged2).unwrap().hash);
+    let kc = crate::keys::Key::from(
+        ws.seed(
             StepId::DigestSound,
             &unit(chapter),
             &SoundCues {
@@ -243,7 +243,8 @@ fn assemble_keeps_part_order_text_and_dropped_events() {
             },
         )
         .unwrap()
-        .key;
+        .hash,
+    );
     drop(ws);
     let (mut ws, pool) = rig.open();
     let outcome = Runner::new(&mut ws, &pool)

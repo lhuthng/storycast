@@ -140,14 +140,14 @@ pub(super) fn step(
                 r.take_logs(frame, said);
                 return Ok(Tried::Again(verdict.feedback));
             }
-            Action::Jump => {
+            Action::Back => {
                 return r.stopped(
                     frame,
                     said,
                     Failure::new(
                         FailureKind::Config,
-                        "render.lines cannot jump",
-                        "render.lines has no jump table",
+                        "render.lines cannot go back",
+                        "render.lines does not support back",
                         frame.step,
                         frame.attempt,
                     ),

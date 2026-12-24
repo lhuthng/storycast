@@ -21,6 +21,21 @@ pub enum Tier {
 impl Tier {
     pub const DEFAULT_ORDER: [Tier; 4] = [Tier::Heavy, Tier::Medium, Tier::Light, Tier::Tiny];
 
+    /// The tier's name, as `--prefer` takes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Tier::Heavy => "heavy",
+            Tier::Medium => "medium",
+            Tier::Light => "light",
+            Tier::Tiny => "tiny",
+        }
+    }
+
+    /// Reads a tier name.
+    pub fn parse(name: &str) -> Option<Tier> {
+        Tier::DEFAULT_ORDER.into_iter().find(|tier| tier.name() == name)
+    }
+
     /// The tier of a step.
     pub fn of(step: StepId) -> Tier {
         if step == StepId::RenderSpeak {

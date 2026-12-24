@@ -31,6 +31,22 @@ pub enum Message {
         prefer: Vec<Tier>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_jobs: Option<u16>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        version: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        git_sha: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release_tag: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<String>,
+    },
+    /// The worker speaks another interface; it should update to `tag`.
+    Update {
+        tag: String,
+        repo: String,
+        why: String,
     },
     Welcome {
         interface: u32,

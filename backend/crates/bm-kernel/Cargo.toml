@@ -20,4 +20,11 @@ tempfile = { workspace = true }
 mlua = { workspace = true }
 reqwest = { workspace = true }
 scraper = { workspace = true }
+flate2 = { workspace = true }
+tar = { workspace = true }
+zip = { workspace = true }
 encoding_rs = { workspace = true }
+
+[features]
+# Lets a debug build ship remote-build provisioning in a release binary.
+dev-provision = []

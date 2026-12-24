@@ -118,6 +118,7 @@ impl Rig {
             last: None,
             until: StepId::MergeMix,
             mode,
+            stale: false,
         })
     }
 
@@ -222,14 +223,14 @@ fn a_run_plans_then_goes_then_finds_everything_current() {
 }
 
 #[test]
-fn a_workspace_script_rekeys_its_chapter_and_shows_in_the_chain() {
+fn a_workspace_script_shows_in_the_chain_and_keeps_its_chapter_current() {
     let rig = Rig::new();
-    rig.chapter("https://e.com/1", "One", "One.");
+    let id = rig.chapter("https://e.com/1", "One", "One.");
     rig.run(Mode::Go).unwrap();
     rig.opt_in("close", CLOSE);
     assert_eq!(
         rig.run(Mode::Plan).unwrap().summary,
-        "1 chapter, 16 jobs: 1 stale, 4 waiting, 11 unavailable"
+        "1 chapter, 16 jobs: 1 current, 4 waiting, 11 unavailable"
     );
     let listed = rig
         .run_op(&Op::Read {
@@ -268,6 +269,15 @@ fn a_workspace_script_rekeys_its_chapter_and_shows_in_the_chain() {
     assert_eq!(every["scripts"][6]["hooks"], json!([]));
     assert_eq!(every["scripts"][7]["id"], "workspace/close");
     assert_eq!(every["scripts"][7]["hooks"], json!(["post"]));
+    assert_eq!(rig.run(Mode::Go).unwrap().output["ran"], 0);
+    let shown = rig.show("1", "SourceText").unwrap().output;
+    assert_eq!(shown["paragraphs"], json!(["One."]));
+    rig.run_op(&Op::Redo {
+        workspace: "mybook".to_owned(),
+        from: StepId::CrawlClean,
+        units: vec![Unit::Chapter { id }],
+    })
+    .unwrap();
     assert_eq!(rig.run(Mode::Go).unwrap().output["ran"], 1);
     let shown = rig.show("1", "SourceText").unwrap().output;
     assert_eq!(
@@ -277,6 +287,52 @@ fn a_workspace_script_rekeys_its_chapter_and_shows_in_the_chain() {
     assert_eq!(
         rig.run(Mode::Plan).unwrap().summary,
         "1 chapter, 16 jobs: 1 current, 4 waiting, 11 unavailable"
+    );
+}
+
+#[test]
+fn a_stale_crawl_job_stays_cached_until_the_stale_flag_is_set() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://e.com/1", "One", "One.");
+    rig.run(Mode::Go).unwrap();
+    let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
+    ws.seed(
+        StepId::CrawlExtract,
+        &Unit::Chapter { id },
+        &CrawlResult {
+            chapter: id,
+            url: "https://e.com/1".to_owned(),
+            title: "One".to_owned(),
+            text: "Two.".to_owned(),
+            language: "en".to_owned(),
+        },
+    )
+    .unwrap();
+    drop(ws);
+    assert_eq!(
+        rig.run(Mode::Plan).unwrap().summary,
+        "1 chapter, 16 jobs: 1 stale, 4 waiting, 11 unavailable"
+    );
+    let skipped = rig.run(Mode::Go).unwrap();
+    assert_eq!(skipped.output["ran"], 0);
+    assert_eq!(
+        rig.show("1", "SourceText").unwrap().output["paragraphs"],
+        json!(["One."])
+    );
+    let forced = rig
+        .run_op(&Op::Run {
+            workspace: "mybook".to_owned(),
+            first: None,
+            last: None,
+            until: StepId::MergeMix,
+            mode: Mode::Go,
+            stale: true,
+        })
+        .unwrap();
+    assert_eq!(forced.output["ran"], 1);
+    assert_eq!(
+        rig.show("1", "SourceText").unwrap().output["paragraphs"],
+        json!(["Two."])
     );
 }
 
@@ -332,6 +388,7 @@ fn what_does_not_load_names_the_file_or_the_setting_to_fix() {
                     last: None,
                     until: StepId::MergeMix,
                     mode: Mode::Plan,
+                    stale: false,
                 },
                 false,
             )
@@ -346,6 +403,7 @@ fn what_does_not_load_names_the_file_or_the_setting_to_fix() {
             last: None,
             until: StepId::MergeMix,
             mode: Mode::Plan,
+            stale: false,
         })
         .unwrap_err()
         .to_string();

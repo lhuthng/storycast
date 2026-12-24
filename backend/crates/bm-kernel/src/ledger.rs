@@ -226,6 +226,18 @@ impl Ledger {
 
     /// Whether a redo after the event at `at` forgot, for `unit`, what
     /// `step` wrote: an artifact, an attempt or a failure.
+    /// True when an explicit `Op::Redo` invalidated `(unit, step)` after `at`.
+    fn redone_by_op(&self, at: usize, unit: &Unit, step: StepId) -> bool {
+        self.events.iter().skip(at + 1).any(|event| match &event.kind {
+            LogKind::Op {
+                class: OpClass::Redo,
+                op: Op::Redo { from, units, .. },
+                ..
+            } => covers(units, unit) && at_or_after(step, *from),
+            _ => false,
+        })
+    }
+
     pub fn redone(&self, at: usize, unit: &Unit, step: StepId) -> bool {
         self.events
             .iter()
@@ -286,43 +298,6 @@ impl Ledger {
         None
     }
 
-    /// Jumps from `from` to `to` with target `unit` recorded since the last
-    /// accepted upstream artifact strictly before `to` on the same chapter.
-    pub fn jumps_from(&self, from: StepId, to: StepId, unit: &Unit) -> u32 {
-        let chapter = unit.chapter();
-        let since = self
-            .events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                LogKind::Artifact { record }
-                    if record.status == Status::Accepted
-                        && record.step.is_some_and(|s| s < to)
-                        && (record.unit == *unit
-                            || (chapter.is_some() && record.unit.chapter() == chapter)) =>
-                {
-                    Some(event.seq)
-                }
-                _ => None,
-            })
-            .unwrap_or(0);
-        self.events
-            .iter()
-            .filter(|event| {
-                event.seq > since
-                    && matches!(
-                        &event.kind,
-                        LogKind::Jump {
-                            unit: at,
-                            from: at_from,
-                            to: at_to,
-                            ..
-                        } if at == unit && *at_from == from && *at_to == to
-                    )
-            })
-            .count() as u32
-    }
-
     /// The newest accepted artifact of that contract for that unit and step.
     pub fn latest(
         &self,
@@ -344,6 +319,22 @@ impl Ledger {
             }
         }
         None
+    }
+
+    /// Every key an accepted artifact with that content hash was stored under.
+    pub fn keys_for_hash(&self, hash: Hash32) -> Vec<Key> {
+        let mut keys: Vec<Key> = Vec::new();
+        for event in &self.events {
+            if let LogKind::Artifact { record } = &event.kind {
+                if record.status == Status::Accepted
+                    && record.hash == hash
+                    && !keys.contains(&record.key)
+                {
+                    keys.push(record.key);
+                }
+            }
+        }
+        keys
     }
 
     /// The newest accepted artifact of that contract for that unit, whoever
@@ -395,7 +386,7 @@ impl Ledger {
                         && record.key == *key
                         && !record
                             .step
-                            .is_some_and(|at_step| self.redone(*at, unit, at_step))
+                            .is_some_and(|at_step| self.redone_by_op(*at, unit, at_step))
                 }
                 _ => false,
             })

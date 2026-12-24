@@ -7,7 +7,6 @@ use crate::contracts::{
     Attribution, Dropped, EditBy, Event, EventType, Judgment, PreparedPart, SpeakerCall,
     StagedPart, Token,
 };
-use crate::failure::FailureKind;
 use crate::ids::{ChapterId, EntityId, EventId, PartId, Speaker, Unit};
 use crate::ledger::{LogKind, Status};
 use crate::lua::{Context as LuaContext, Said};
@@ -45,7 +44,7 @@ return {
   post = function(ctx, raw) return { accepted = raw.accepted, findings = raw.findings or {} } end,
   gate = function(ctx, output)
     if not output.accepted then
-      return { action = "jump", to = "digest.repair", scope = "chapter",
+      return { action = "back",
                code = "rejected_part",
                feedback = "The judge rejected the part. Keep the meaning of the source.",
                why = "the judge rejected the part" }
@@ -62,7 +61,7 @@ return {
   post = function(ctx, raw) return { accepted = raw.accepted, findings = raw.findings or {} } end,
   gate = function(ctx, output)
     if not output.accepted then
-      return { action = "jump", to = "digest.repair", scope = "chapter",
+      return { action = "back",
                code = "rejected_part",
                feedback = "The judge rejected the part. Keep the meaning of the source.",
                why = "the judge rejected the part" }
@@ -419,9 +418,7 @@ fn staging_jumps_to_attribution_for_the_same_part_only() {
     local spks = attr.speakers or {}
     if #spks >= 2 and spks[1].speaker.kind ~= spks[2].speaker.kind then
       return {
-        action = "jump",
-        to = "digest.attribution",
-        scope = "part",
+        action = "back",
         code = "speaker_conflict",
         feedback = "Events have different speakers.",
         why = "test jump to attribution",
@@ -572,7 +569,7 @@ fn staging_jumps_to_attribution_for_the_same_part_only() {
 }
 
 #[test]
-fn a_second_jump_on_the_same_unit_fails_with_jump_spent() {
+fn a_second_jump_on_the_same_unit_is_allowed_until_budget_is_spent() {
     let rig = Rig::new();
     let chapter = ChapterId::from_url("https://e.com/1");
     let id = part_id(chapter, 1);
@@ -633,9 +630,7 @@ fn a_second_jump_on_the_same_unit_fails_with_jump_spent() {
     local spks = attr.speakers or {}
     if #spks >= 2 and spks[1].speaker.kind ~= spks[2].speaker.kind then
       return {
-        action = "jump",
-        to = "digest.attribution",
-        scope = "part",
+        action = "back",
         code = "speaker_conflict",
         feedback = "Events have different speakers.",
         why = "test jump_spent",
@@ -669,21 +664,20 @@ fn a_second_jump_on_the_same_unit_fails_with_jump_spent() {
         .run(StepId::DigestStaging, &part(chapter, 1))
         .unwrap();
     drop(runner);
-    let Outcome::Fail(failure) = second else {
-        panic!("expected a failure, got {second:?}");
-    };
-    assert_eq!(failure.kind, FailureKind::Permanent);
-    assert_eq!(failure.code, "jump_spent");
-    assert_eq!(
-        failure.why,
-        format!("digest.staging on part {id} already jumped to digest.attribution")
-    );
+    assert!(matches!(
+        second,
+        Outcome::Jump {
+            to: StepId::DigestAttribution,
+            scope: Scope::Part,
+            ..
+        }
+    ));
     let events = ws.ledger().events();
     let jumps = events
         .iter()
         .filter(|log| matches!(&log.kind, LogKind::Jump { .. }))
         .count();
-    assert_eq!(jumps, 1);
+    assert_eq!(jumps, 2);
     let rejected = events
         .iter()
         .filter(|log| {
@@ -760,16 +754,6 @@ fn a_judge_jump_to_repair_restarts_repair_with_feedback() {
         .current("ChapterText", &unit(chapter))
         .unwrap()
         .clone();
-    let old_judgment = ws
-        .ledger()
-        .current("Judgment", &part(chapter, 1))
-        .unwrap()
-        .clone();
-    let old_prepared = ws
-        .ledger()
-        .current("PreparedPart", &part(chapter, 1))
-        .unwrap()
-        .clone();
     let old_repair_call_key = ws
         .ledger()
         .events()
@@ -784,6 +768,16 @@ fn a_judge_jump_to_repair_restarts_repair_with_feedback() {
         })
         .unwrap();
     rig.function("judge", JUDGE_JUMP);
+    crate::ops::apply(
+        rig.root.path(),
+        &crate::ops::Op::Redo {
+            workspace: "mybook".to_owned(),
+            from: StepId::DigestJudge,
+            units: vec![unit(chapter)],
+        },
+        false,
+    )
+    .unwrap();
     let (mut ws, pool) = rig.open();
     let mut plan = schedule::plan(&ws, &pool, None, None, StepId::DigestPrepare).unwrap();
     plan.jobs.retain(|job| {
@@ -797,8 +791,6 @@ fn a_judge_jump_to_repair_restarts_repair_with_feedback() {
     assert_eq!(judge_hits.load(Ordering::SeqCst), 3);
     let events = ws.ledger().events();
     assert!(rejected_copy(events, &old_text));
-    assert!(rejected_copy(events, &old_judgment));
-    assert!(rejected_copy(events, &old_prepared));
     let jumps: Vec<String> = events
         .iter()
         .filter_map(|log| match &log.kind {
@@ -878,16 +870,16 @@ fn a_judge_jump_to_repair_restarts_repair_with_feedback() {
         .retain(|job| matches!(job.step, StepId::DigestJudge));
     let report = schedule::go(&mut ws, &pool, &plan).unwrap();
     assert_eq!(report.failed.len(), 1);
-    assert_eq!(report.failed[0].1.kind, FailureKind::Permanent);
-    assert_eq!(report.failed[0].1.code, "jump_spent");
-    assert_eq!(judge_hits.load(Ordering::SeqCst), 4);
+    assert_eq!(report.failed[0].1.code, "budget_spent");
+    assert_eq!(report.failed[0].1.blame, StepId::DigestRepair);
+    assert_eq!(judge_hits.load(Ordering::SeqCst), 5);
     let jumps = ws
         .ledger()
         .events()
         .iter()
         .filter(|log| matches!(&log.kind, LogKind::Jump { .. }))
         .count();
-    assert_eq!(jumps, 1);
+    assert_eq!(jumps, 3);
 }
 
 fn hook_fn(function: &crate::script::Script, hook: Hook) -> mlua::Function {
@@ -1034,14 +1026,10 @@ fn the_core_functions_of_attribution_and_staging_load() {
         &vocab,
         &[output],
     );
-    assert_eq!(verdict["action"], "jump");
-    assert_eq!(verdict["to"], "digest.bible");
-    assert_eq!(verdict["scope"], "chapter");
+    assert_eq!(verdict["action"], "retry");
     assert_eq!(verdict["code"], "unknown_speaker");
     let feedback = verdict["feedback"].as_str().unwrap();
-    assert!(feedback.contains(&id.to_string()), "{feedback}");
     assert!(feedback.contains(&e2.to_string()), "{feedback}");
-    assert!(feedback.contains("The old man speaks."), "{feedback}");
     assert!(feedback.contains("the old man"), "{feedback}");
 
     let staging_input = json!({

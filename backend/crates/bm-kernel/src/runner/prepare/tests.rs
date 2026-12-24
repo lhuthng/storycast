@@ -616,9 +616,7 @@ fn the_core_functions_of_text_prep_load() {
         &settings,
         &[json!({ "accepted": false, "findings": [] })],
     );
-    assert_eq!(rejected["action"], "jump");
-    assert_eq!(rejected["to"], "digest.repair");
-    assert_eq!(rejected["scope"], "chapter");
+    assert_eq!(rejected["action"], "back");
     assert_eq!(rejected["code"], "rejected_part");
     assert_eq!(
         rejected["feedback"],

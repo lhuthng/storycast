@@ -60,7 +60,7 @@ fn a_step_runs_its_hooks_its_action_and_its_gate_then_stores_once() {
     assert_eq!(record.inputs.len(), 1);
     assert_eq!(
         record.inputs[0],
-        ws.ledger().current("CrawlResult", &unit(id)).unwrap().key
+        Key::from(ws.ledger().current("CrawlResult", &unit(id)).unwrap().hash)
     );
     assert_eq!(
         record.implementation,
@@ -262,7 +262,7 @@ fn a_gate_that_is_not_a_verdict_or_jumps_nowhere_is_a_config_failure() {
         ),
         (
             r#"return { point = "crawl.clean.gate", gate = function() return { action = "jump", to = "digest.repair" } end }"#,
-            "the jump table does not hold",
+            "is not a verdict",
         ),
     ] {
         let rig = Rig::new();
@@ -453,7 +453,7 @@ return {
 }
 
 #[test]
-fn a_changed_function_makes_the_chapter_stale_and_the_old_artifact_stays() {
+fn a_changed_function_keeps_the_chapter_current_and_redo_opts_back_in() {
     let rig = Rig::new();
     let id = rig.chapter("https://e.com/1", "One", "One.");
     rig.go();
@@ -467,7 +467,20 @@ fn a_changed_function_makes_the_chapter_stale_and_the_old_artifact_stays() {
         .into_iter()
         .find(|job| job.step == StepId::CrawlClean)
         .unwrap();
-    assert_eq!(clean.state, State::Stale);
+    assert_eq!(clean.state, State::Current);
+    let report = rig.go();
+    assert_eq!((report.ran, report.failed.len()), (0, 0));
+    assert_eq!(text_of(&rig, id).unwrap().paragraphs, ["One."]);
+    crate::ops::apply(
+        rig.root.path(),
+        &crate::ops::Op::Redo {
+            workspace: "mybook".to_owned(),
+            from: StepId::CrawlClean,
+            units: vec![unit(id)],
+        },
+        false,
+    )
+    .unwrap();
     let report = rig.go();
     assert_eq!((report.ran, report.failed.len()), (1, 0));
     let after = text_of(&rig, id).unwrap();
@@ -482,7 +495,9 @@ fn a_changed_function_makes_the_chapter_stale_and_the_old_artifact_stays() {
             _ => None,
         })
         .collect();
-    assert_eq!(keys, [old_key, rig.plan().jobs[2].key.unwrap()]);
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], old_key);
+    assert_eq!(keys[1], old_key);
     // A binding that names nothing is refused before anything runs.
     rig.setting(
         "bindings",

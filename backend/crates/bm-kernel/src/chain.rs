@@ -13,7 +13,7 @@ use crate::keys::{impl_hash, sha256, Hash32, Key, KeyBuilder};
 use crate::library::{self, Library, LoadedPackage};
 use crate::lua::Vm;
 use crate::provider::Provider;
-use crate::script::{Point, Script, HOOKS};
+use crate::script::{Point, Script};
 use crate::sounds::SoundPools;
 use crate::steps::{Hook, Jump, StepId};
 
@@ -523,25 +523,10 @@ impl Chain {
         self.vocab_key
     }
 
-    /// `impl(step)` (spec §9): the step's version and every script attached
-    /// to it, by code and by parameters.
+    /// `impl(step)` (spec §9): only the step's name and version. Script edits
+    /// do not invalidate completed work; redo opts back in.
     pub fn implementation(&self, step: StepId, version: u32) -> Hash32 {
-        let mut parts = Vec::new();
-        if let Some(script) = self.program(step) {
-            parts.push(script.code);
-            parts.push(sha256(
-                &serde_json::to_vec(&script.params).unwrap_or_default(),
-            ));
-        }
-        for hook in HOOKS {
-            for script in self.chain_at(step, hook) {
-                parts.push(script.code);
-                parts.push(sha256(
-                    &serde_json::to_vec(&script.params).unwrap_or_default(),
-                ));
-            }
-        }
-        impl_hash(step, version, &parts)
+        impl_hash(step, version, &[])
     }
 
     /// Whether tests passed provider, engine, vocabulary or sounds directly.

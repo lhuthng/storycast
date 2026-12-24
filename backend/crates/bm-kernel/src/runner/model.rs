@@ -470,14 +470,7 @@ fn part(
                 prev_answer = Some(answer.text.clone());
                 attempt += 1;
             }
-            Action::Jump => {
-                let jump = r
-                    .chain
-                    .jumps(frame.step)
-                    .iter()
-                    .find(|jump| Some(jump.to) == verdict.to)
-                    .copied()
-                    .expect("a jump the gate checked");
+            Action::Back => {
                 record_call(
                     r,
                     &part_frame,
@@ -489,7 +482,7 @@ fn part(
                     cost,
                     &blob,
                     &answer.text,
-                    Action::Jump,
+                    Action::Back,
                 )?;
                 if decl(frame.step).writes_parts {
                     keep_parts(
@@ -502,7 +495,7 @@ fn part(
                 } else {
                     r.keep(&part_frame, Status::Rejected, &output, Vec::new())?;
                 }
-                let outcome = r.resolve_jump(&part_frame, jump.to, verdict.feedback)?;
+                let outcome = r.resolve_back(&part_frame, verdict.feedback)?;
                 r.take_logs(&part_frame, said);
                 return Ok(Parted::Done(outcome));
             }
@@ -843,14 +836,7 @@ pub(super) fn one_call(
             r.take_logs(frame, said);
             Ok(Asked::Again(verdict.feedback))
         }
-        Action::Jump => {
-            let jump = r
-                .chain
-                .jumps(frame.step)
-                .iter()
-                .find(|jump| Some(jump.to) == verdict.to)
-                .copied()
-                .expect("a jump the gate checked");
+        Action::Back => {
             record_call(
                 r,
                 frame,
@@ -862,10 +848,10 @@ pub(super) fn one_call(
                 cost,
                 &blob,
                 &answer.text,
-                Action::Jump,
+                Action::Back,
             )?;
             r.take_logs(frame, said);
-            let outcome = r.resolve_jump(frame, jump.to, verdict.feedback)?;
+            let outcome = r.resolve_back(frame, verdict.feedback)?;
             Ok(Asked::Done(outcome))
         }
         Action::Exit => {

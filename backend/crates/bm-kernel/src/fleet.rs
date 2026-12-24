@@ -24,7 +24,7 @@ use crate::ledger::{at_or_after, JobEvent, LogKind};
 use crate::protocol::{self, Message, INTERFACE};
 use crate::runner::schedule::{self, Plan, Report, State};
 use crate::runner::Outcome;
-use crate::steps::{kind, Kind, Scope, StepId};
+use crate::steps::{kind, Kind, Scope, Stage, StepId};
 use crate::tier::{self, Tier, Weights};
 use crate::wire::{self, Frame};
 use crate::workspace::Workspace;
@@ -205,29 +205,78 @@ struct Fleet {
     job: u64,
     /// `inductor.json`, while the run wrote it.
     inductor_file: Option<PathBuf>,
+    /// The TTS engine name the workspace uses, for `render.speak` matching.
+    speak_engine: Option<String>,
+}
+
+/// What the inductor answers a hello with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Welcome,
+    Update {
+        tag: String,
+        repo: String,
+        why: String,
+    },
+    Refused(String),
+}
+
+/// The answer to a hello, given the build's release tag when one is available.
+pub(crate) fn join_verdict(
+    interface: u32,
+    secret_ok: bool,
+    name_taken: bool,
+    name: &str,
+    available: Option<(String, String)>,
+) -> Verdict {
+    if !secret_ok {
+        return Verdict::Refused("wrong join secret".to_owned());
+    }
+    if interface != INTERFACE {
+        let why = format!("interface {INTERFACE} is wanted, this worker has {interface}");
+        return match available {
+            Some((tag, repo)) => Verdict::Update { tag, repo, why },
+            None => Verdict::Refused("inductor is a dev build; run bm worker provision".to_owned()),
+        };
+    }
+    if name_taken {
+        return Verdict::Refused(format!("a worker named {name} is already connected"));
+    }
+    Verdict::Welcome
 }
 
 mod lease;
 mod link;
 mod outline;
 
-/// Runs what is missing or stale: on the workers that can, and here while
-/// none is connected (spec §5, §13).
+/// Whether a job is due now. Missing jobs always run. Stale jobs run for
+/// render and merge always, and for crawl and digest only with `stale`.
+fn due(job: &crate::runner::schedule::Job, stale: bool) -> bool {
+    match job.state {
+        State::Missing => true,
+        State::Stale => {
+            stale || matches!(job.step.stage(), Stage::Render | Stage::Merge)
+        }
+        _ => false,
+    }
+}
+
+/// Runs what is due: on the workers that can, and here while none is
+/// connected (spec §5, §13).
 pub fn go(
     ws: &mut Workspace,
     chain: &Chain,
     plan: &Plan,
     listen: Option<&Listen>,
     timing: &Timing,
+    stale: bool,
 ) -> Result<Report> {
     let mut plan = plan.clone();
     let mut report = Report::default();
     // The tree is read first, here: it is what names the chapters (spec §10).
-    if plan
-        .outline
-        .as_ref()
-        .is_some_and(|job| job.state != State::Current)
-    {
+    if plan.outline.as_ref().is_some_and(|job| {
+        job.state != State::Current && (job.state != State::Stale || stale)
+    }) {
         match outline::read(ws, chain, timing)? {
             outline::Read::Done(logs) => {
                 report.ran += 1;
@@ -254,6 +303,7 @@ pub fn go(
     }
     let source = job::AtHand::with_origins(ws, chain.library_root(), chain.origins_root());
     let mut fleet = Fleet::open(ws, listen, source)?;
+    fleet.speak_engine = chain.engine().map(|engine| engine.name.clone());
     let wait = listen.map_or(Duration::ZERO, |l| l.wait);
     // Which chapter each job belongs to.
     let mut owners: Vec<usize> = plan
@@ -299,18 +349,23 @@ pub fn go(
             run.idle_since = None;
         }
         if !run.stop && run.report.stopped.is_none() {
-            if fleet.leases.is_empty() {
+            let wants_cast = matches!(
+                plan.until.stage(),
+                crate::steps::Stage::Render | crate::steps::Stage::Merge
+            );
+            if wants_cast && fleet.leases.is_empty() {
                 plan.cast = schedule::cast_job(ws, chain);
-                let cast_due = plan
-                    .cast
-                    .as_ref()
-                    .is_some_and(|job| matches!(job.state, State::Missing | State::Stale));
+                let cast_due = plan.cast.as_ref().is_some_and(|job| due(job, stale));
                 if cast_due {
+                    eprintln!("[run]  render.cast on book");
+                    let started = Instant::now();
                     let (outcome, logs, _) =
                         schedule::run_here(ws, chain, &Unit::Book, StepId::RenderCast)?;
+                    let took = started.elapsed().as_secs_f32();
                     run.report.logs.extend(logs);
                     match outcome {
                         Outcome::Next => {
+                            eprintln!("[ok]   render.cast on book ({took:.1}s)");
                             run.report.ran += 1;
                             for owner in 0..run.chapters.len() {
                                 relayout(ws, chain, &mut run, &mut plan, &mut owners, owner)?;
@@ -318,10 +373,12 @@ pub fn go(
                             continue;
                         }
                         Outcome::Fail(failure) if failure.stops_the_run() => {
+                            eprintln!("[stop] render.cast on book: {} ({took:.1}s)", failure.code);
                             run.report.stopped = Some((Unit::Book, failure));
                             continue;
                         }
                         Outcome::Fail(failure) => {
+                            eprintln!("[fail] render.cast on book: {} ({took:.1}s)", failure.code);
                             run.report.failed.push((Unit::Book, failure));
                             continue;
                         }
@@ -330,7 +387,7 @@ pub fn go(
                 }
             }
             let now = Instant::now();
-            let candidates = ready_jobs(&mut run, &plan, &owners, now);
+            let candidates = ready_jobs(&mut run, &plan, &owners, now, stale);
             if !candidates.is_empty() {
                 let waiting = {
                     let idle = run.idle_since.get_or_insert(now);
@@ -345,7 +402,28 @@ pub fn go(
                     run.patient = false;
                     let (unit, step) = (plan.jobs[at].unit, plan.jobs[at].step);
                     run.track[at].tries += 1;
+                    eprintln!("[run]  {step} on {unit}");
+                    let started = Instant::now();
                     let (outcome, logs, key) = schedule::run_here(ws, chain, &unit, step)?;
+                    let took = started.elapsed().as_secs_f32();
+                    match &outcome {
+                        Outcome::Next => eprintln!("[ok]   {step} on {unit} ({took:.1}s)"),
+                        Outcome::Jump { to, scope, .. } => {
+                            eprintln!("[jump] {step} -> {to} ({scope:?}) on {unit} ({took:.1}s)")
+                        }
+                        Outcome::Fail(failure) if failure.stops_the_run() => {
+                            eprintln!(
+                                "[stop] {step} on {unit}: {}: {} ({took:.1}s)",
+                                failure.code, failure.why
+                            )
+                        }
+                        Outcome::Fail(failure) => {
+                            eprintln!(
+                                "[fail] {step} on {unit}: {}: {} ({took:.1}s)",
+                                failure.code, failure.why
+                            )
+                        }
+                    }
                     land(
                         ws,
                         chain,
@@ -363,7 +441,7 @@ pub fn go(
                 run.idle_since = None;
             }
         }
-        if fleet.leases.is_empty() && !busy(&run, &plan, &owners, Instant::now(), wait) {
+        if fleet.leases.is_empty() && !busy(&run, &plan, &owners, Instant::now(), wait, stale) {
             break;
         }
         if let Ok(incoming) = fleet.rx.recv_timeout(next_wake(&run, tick)) {
@@ -434,26 +512,32 @@ pub fn stop_with_secret(root: &Path, workspace: &str, secret: &str) -> Result<St
     }
 }
 
-/// Whether a worker with these runtimes can run the step. Every worker runs
-/// the kernel's op and script steps except `merge.mix`, which requires working
-/// `ffmpeg` and `sox`; model and driver steps need a matching runtime.
+/// The capabilities a step needs. Most steps need none; `merge.mix` needs the
+/// mix tools and `render.speak` needs the workspace's TTS engine.
+pub fn requirements(step: StepId, engine: Option<&str>) -> Vec<String> {
+    match step {
+        StepId::MergeMix => vec!["ffmpeg".to_owned(), "sox".to_owned()],
+        StepId::RenderSpeak => vec![match engine.filter(|name| !name.is_empty()) {
+            Some(name) => format!("tts:{name}"),
+            None => "tts:".to_owned(),
+        }],
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a worker with these runtimes and capabilities can run the step.
+pub fn can_run_for(runtimes: &[String], step: StepId, engine: Option<&str>) -> bool {
+    requirements(step, engine).iter().all(|need| {
+        runtimes.iter().any(|runtime| {
+            runtime == need || (need == "tts:" && runtime.starts_with("tts:"))
+        })
+    })
+}
+
+/// `can_run_for` without a known engine; `render.speak` accepts any `tts:`.
+#[cfg(test)]
 pub fn can_run(runtimes: &[String], step: StepId) -> bool {
-    if step == StepId::MergeMix {
-        return runtimes.iter().any(|r| r == "ffmpeg")
-            && runtimes.iter().any(|r| r == "sox");
-    }
-    match kind(step) {
-        Kind::Op | Kind::Script => true,
-        Kind::Model => runtimes.iter().any(|runtime| {
-            matches!(
-                runtime.as_str(),
-                "model" | "llm" | "openai-chat" | "http:openai-chat"
-            )
-        }),
-        Kind::Driver => runtimes
-            .iter()
-            .any(|runtime| runtime == "driver" || runtime.starts_with("driver:")),
-    }
+    can_run_for(runtimes, step, None)
 }
 
 fn what(done: &Done) -> Option<(Unit, StepId, Key)> {
@@ -473,7 +557,13 @@ fn what(done: &Done) -> Option<(Unit, StepId, Key)> {
 
 /// Ready jobs: at most one next pending job per open chapter that is not
 /// already in flight or backing off.
-fn ready_jobs(run: &mut Run, plan: &Plan, owners: &[usize], now: Instant) -> Vec<usize> {
+fn ready_jobs(
+    run: &mut Run,
+    plan: &Plan,
+    owners: &[usize],
+    now: Instant,
+    stale: bool,
+) -> Vec<usize> {
     let mut found = Vec::new();
     for owner in 0..run.chapters.len() {
         if !run.chapters[owner].open {
@@ -487,8 +577,7 @@ fn ready_jobs(run: &mut Run, plan: &Plan, owners: &[usize], now: Instant) -> Vec
         while at < plan.jobs.len() && owners[at] == owner {
             let job = &plan.jobs[at];
             let track = &run.track[at];
-            if !track.done && !track.excluded && matches!(job.state, State::Missing | State::Stale)
-            {
+            if !track.done && !track.excluded && due(job, stale) {
                 if track.in_flight || track.not_before.is_some_and(|then| then > now) {
                     waiting = true;
                     break;
@@ -512,12 +601,19 @@ fn ready_jobs(run: &mut Run, plan: &Plan, owners: &[usize], now: Instant) -> Vec
 }
 
 /// Whether the run still has something to wait for.
-fn busy(run: &Run, plan: &Plan, owners: &[usize], now: Instant, wait: Duration) -> bool {
+fn busy(
+    run: &Run,
+    plan: &Plan,
+    owners: &[usize],
+    now: Instant,
+    wait: Duration,
+    stale: bool,
+) -> bool {
     let pending = |at: usize| {
         run.chapters[owners[at]].open
             && !run.track[at].done
             && !run.track[at].excluded
-            && matches!(plan.jobs[at].state, State::Missing | State::Stale)
+            && due(&plan.jobs[at], stale)
     };
     for at in 0..plan.jobs.len() {
         if pending(at) && run.track[at].not_before.is_some_and(|then| then > now) {

@@ -34,6 +34,8 @@ pub(crate) struct Laid {
     pub contract: Option<&'static str>,
     /// The keys of what it reads, in the order of the step's row.
     pub inputs: Vec<Key>,
+    /// The old key-chained inputs, so old records with the same content stay current.
+    pub legacy: Vec<Key>,
     /// `ctx.input`: the artifact itself when it reads one thing, else a field per read.
     pub input: Value,
     /// `ctx.artifacts`: the contracts it reads, by name.
@@ -44,6 +46,47 @@ pub(crate) struct Laid {
     pub feedback: Vec<String>,
     pub key: Key,
     pub implementation: Hash32,
+}
+
+/// Whether an accepted record is still current for this laying: under its key,
+/// or from an older key scheme with the same input content.
+pub(crate) fn record_current(
+    ws: &Workspace,
+    step: StepId,
+    record: &crate::ledger::ArtifactRecord,
+    laid: &Laid,
+) -> bool {
+    if record.key == laid.key {
+        return true;
+    }
+    if record.implementation.is_none() || laid.inputs.is_empty() {
+        return false;
+    }
+    // Engine steps hashed the full engine registry before; ignore that slot.
+    let engine_step = matches!(
+        step,
+        StepId::RenderCast | StepId::RenderLines | StepId::RenderSpeak
+    );
+    let len = if engine_step {
+        laid.inputs.len().saturating_sub(1)
+    } else {
+        laid.inputs.len()
+    };
+    if len == 0 || record.inputs.len() < len {
+        return false;
+    }
+    for (i, expected) in laid.inputs.iter().take(len).enumerate() {
+        let old = record.inputs[i];
+        if old == *expected || old == laid.legacy[i] {
+            continue;
+        }
+        let hash: Hash32 = (*expected).into();
+        if ws.ledger().keys_for_hash(hash).contains(&old) {
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 /// How a step stands on a unit.
@@ -124,6 +167,7 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
     let mut fields = Map::new();
     let mut artifacts = Map::new();
     let mut keys = Vec::new();
+    let mut legacy = Vec::new();
     let mut chosen: Option<&'static str> = None;
     if row.all_parts {
         let Unit::Chapter { id: chapter } = *unit else {
@@ -146,7 +190,8 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
                     return Ok(Laying::Waiting);
                 };
                 let value: Value = ws.store().get_json(&record.hash)?;
-                keys.push(record.key);
+                keys.push(Key::from(record.hash));
+                legacy.push(record.key);
                 artifacts.insert((*read).to_owned(), value.clone());
                 fields.insert((*read).to_owned(), value);
                 continue;
@@ -158,7 +203,8 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
                     return Ok(Laying::Waiting);
                 };
                 let value: Value = ws.store().get_json(&record.hash)?;
-                keys.push(record.key);
+                keys.push(Key::from(record.hash));
+                legacy.push(record.key);
                 values.push(value);
             }
             let values = Value::Array(values);
@@ -176,7 +222,8 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
                 return Ok(Laying::Waiting);
             };
             let value: Value = ws.store().get_json(&record.hash)?;
-            keys.push(record.key);
+            keys.push(Key::from(record.hash));
+            legacy.push(record.key);
             artifacts.insert(name.to_owned(), value.clone());
             fields.insert(name.to_owned(), value);
             chosen = Some(name);
@@ -191,7 +238,8 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
                 return Ok(Laying::Waiting);
             };
             let value: Value = ws.store().get_json(&record.hash)?;
-            keys.push(record.key);
+            keys.push(Key::from(record.hash));
+            legacy.push(record.key);
             artifacts.insert((*read).to_owned(), value.clone());
             fields.insert((*read).to_owned(), value);
         }
@@ -221,10 +269,9 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
         let slice = json!({ "entities": entities });
         fields.insert("Bible".to_owned(), slice.clone());
         artifacts.insert("Bible".to_owned(), slice.clone());
-        keys.push(Key::from(sha256(&serde_json::to_vec(&slice)?)));
-        if let Some(vocab) = chain.vocab_key() {
-            keys.push(vocab);
-        }
+        let slice_key = Key::from(sha256(&serde_json::to_vec(&slice)?));
+        keys.push(slice_key);
+        legacy.push(slice_key);
     }
     if step == StepId::DigestBible {
         let Unit::Chapter { id: chapter } = *unit else {
@@ -282,13 +329,9 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
             "previous_excerpt": previous_excerpt,
             "progress_chapters": window,
         });
-        keys.push(Key::from(sha256(&serde_json::to_vec(&canonical)?)));
-        if let Some(vocab) = chain.vocab_key() {
-            keys.push(vocab);
-        }
-    }
-    if step == StepId::DigestSound {
-        keys.push(chain.sound_key());
+        let canonical_key = Key::from(sha256(&serde_json::to_vec(&canonical)?));
+        keys.push(canonical_key);
+        legacy.push(canonical_key);
     }
     if step == StepId::RenderSound {
         let sound = ws
@@ -296,8 +339,9 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
             .get("sound")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        keys.push(Key::from(sha256(&serde_json::to_vec(&sound)?)));
-        keys.push(chain.sound_key());
+        let sound_key = Key::from(sha256(&serde_json::to_vec(&sound)?));
+        keys.push(sound_key);
+        legacy.push(sound_key);
     }
     if step == StepId::RenderCast {
         let Unit::Book = *unit else {
@@ -311,7 +355,8 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
                 continue;
             };
             let script: Value = ws.store().get_json(&record.hash)?;
-            keys.push(record.key);
+            keys.push(Key::from(record.hash));
+            legacy.push(record.key);
             scripts.push(json!({ "chapter": id, "script": script }));
         }
         if scripts.is_empty() {
@@ -325,11 +370,15 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
                 .get(path)
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            keys.push(Key::from(sha256(&serde_json::to_vec(&value)?)));
+            let value_key = Key::from(sha256(&serde_json::to_vec(&value)?));
+            keys.push(value_key);
+            legacy.push(value_key);
             fields.insert(name.to_owned(), value.clone());
             artifacts.insert(name.to_owned(), value);
         }
-        keys.push(chain.engine_key().expect("an engine is bound"));
+        let engine_key = chain.engine_key().expect("an engine is bound");
+        keys.push(engine_key);
+        legacy.push(engine_key);
     }
     if step == StepId::RenderLines {
         let Unit::Chapter { id } = *unit else {
@@ -345,17 +394,17 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
             .to_owned();
         fields.insert("title".to_owned(), json!(title));
         artifacts.insert("title".to_owned(), json!(title));
-        keys.push(Key::from(sha256(title.as_bytes())));
-        keys.push(chain.engine_key().expect("an engine is bound"));
-        let takes = ws
-            .settings()
-            .get("takes")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        keys.push(Key::from(sha256(&serde_json::to_vec(&takes)?)));
+        let title_key = Key::from(sha256(title.as_bytes()));
+        keys.push(title_key);
+        legacy.push(title_key);
+        let engine_key = chain.engine_key().expect("an engine is bound");
+        keys.push(engine_key);
+        legacy.push(engine_key);
     }
     if step == StepId::RenderSpeak {
-        keys.push(chain.engine_key().expect("an engine is bound"));
+        let engine_key = chain.engine_key().expect("an engine is bound");
+        keys.push(engine_key);
+        legacy.push(engine_key);
     }
     if row.live != Live::Nothing {
         // The settings are what the step runs on, so they are an input.
@@ -364,7 +413,9 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
             .get("crawl")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        keys.push(Key::from(sha256(&serde_json::to_vec(&crawl)?)));
+        let crawl_key = Key::from(sha256(&serde_json::to_vec(&crawl)?));
+        keys.push(crawl_key);
+        legacy.push(crawl_key);
         fields.insert("crawl".to_owned(), crawl);
         if row.live == Live::CrawlAndChapter {
             let Unit::Chapter { id } = *unit else {
@@ -373,12 +424,12 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
             let Some(node) = chapter(ws, id)? else {
                 return Ok(Laying::Waiting);
             };
-            keys.push(
-                KeyBuilder::new()
-                    .text("chapter")
-                    .text(&id.to_string())
-                    .finish(),
-            );
+            let chapter_key = KeyBuilder::new()
+                .text("chapter")
+                .text(&id.to_string())
+                .finish();
+            keys.push(chapter_key);
+            legacy.push(chapter_key);
             fields.insert("chapter".to_owned(), node);
         }
     }
@@ -390,16 +441,21 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
             return Ok(Laying::Waiting);
         };
         for record in &collected.records {
-            keys.push(record.key);
+            keys.push(Key::from(record.hash));
+            legacy.push(record.key);
         }
         let raw_mix = ws
             .settings()
             .get("mix")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        keys.push(Key::from(sha256(&serde_json::to_vec(&raw_mix)?)));
+        let mix_key = Key::from(sha256(&serde_json::to_vec(&raw_mix)?));
+        keys.push(mix_key);
+        legacy.push(mix_key);
         let rel = crate::mix::output_rel_path(ws, chapter).map_err(anyhow::Error::msg)?;
-        keys.push(Key::from(sha256(rel.as_bytes())));
+        let rel_key = Key::from(sha256(rel.as_bytes()));
+        keys.push(rel_key);
+        legacy.push(rel_key);
         let takes = Value::Array(collected.takes.clone());
         let sound_takes = Value::Array(collected.sound_takes.clone());
         fields.insert("Script".to_owned(), collected.script.clone());
@@ -469,7 +525,9 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
     };
     let implementation = chain.implementation(step, row.version);
     if let Some(feedback) = ws.ledger().jump_feedback(unit, step) {
-        keys.push(Key::from(sha256(feedback.as_bytes())));
+        let feedback_key = Key::from(sha256(feedback.as_bytes()));
+        keys.push(feedback_key);
+        legacy.push(feedback_key);
     }
     let feedback = ws
         .ledger()
@@ -487,6 +545,7 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
         act,
         contract,
         inputs: keys,
+        legacy,
         input,
         artifacts: Value::Object(artifacts),
         part_count,

@@ -67,6 +67,9 @@ pub enum Op {
         last: Option<String>,
         until: StepId,
         mode: Mode,
+        /// Run stale crawl and digest jobs too, not only missing ones.
+        #[serde(default)]
+        stale: bool,
     },
     Stop {
         workspace: String,
