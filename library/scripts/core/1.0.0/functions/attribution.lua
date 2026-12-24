@@ -175,8 +175,11 @@ local function post(ctx, raw)
       end
     elseif type(as) == "string" and as:match("^anon:") then
       local key = as:sub(6)
-      if anon_by_key[key] ~= nil then
-        local profile = anon_by_key[key]
+      local profile = anon_by_key[key]
+      if profile == nil and is_allowed(allowed, key) then
+        profile = key
+      end
+      if profile ~= nil then
         if not is_allowed(allowed, profile) then
           if not bad_seen[key] then
             bad_seen[key] = true

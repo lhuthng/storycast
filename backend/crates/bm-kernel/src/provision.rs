@@ -170,7 +170,7 @@ fn remote_build(host: &str, dir: &str, tag: Option<&str>, target: &str) -> Resul
             "-o",
             "BatchMode=yes",
             host,
-            "command -v cargo >/dev/null 2>&1 && command -v tar >/dev/null 2>&1",
+            "PATH=\"$HOME/.cargo/bin:$PATH\" command -v cargo >/dev/null 2>&1 && command -v tar >/dev/null 2>&1",
         ])
         .status();
     if !checked.is_ok_and(|status| status.success()) {
@@ -189,14 +189,16 @@ fn remote_build(host: &str, dir: &str, tag: Option<&str>, target: &str) -> Resul
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting ssh to {host}"))?;
-    if let Some(stdin) = child.stdin.take() {
+    let pack = if let Some(stdin) = child.stdin.take() {
         let backend = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)
             .context("finding the backend directory")?
             .to_path_buf();
-        pack_backend(&backend, stdin)?;
-    }
+        pack_backend(&backend, stdin)
+    } else {
+        Ok(())
+    };
     let output = child.wait_with_output()?;
     if !output.status.success() {
         bail!(
@@ -204,8 +206,9 @@ fn remote_build(host: &str, dir: &str, tag: Option<&str>, target: &str) -> Resul
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
+    pack?;
     let build = format!(
-        "set -eu\ncd {src}\ncargo build --release --bin bm >&2\ninstall -m 755 target/release/bm {dest}/bm"
+        "set -eu\nexport PATH=\"$HOME/.cargo/bin:$PATH\"\ncd {src}\ncargo build --release --bin bm >&2\ninstall -m 755 target/release/bm {dest}/bm"
     );
     ssh(host, &build, None)?;
     Ok(())
