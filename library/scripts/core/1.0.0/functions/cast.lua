@@ -320,15 +320,24 @@ return {
       by_id[voice.id] = voice
     end
 
+    local known = {}
+    for _, ent in ipairs((input.Bible or {}).entities or {}) do
+      if type(ent) == "table" and ent.id then
+        known[ent.id] = true
+      end
+    end
+
     local same_engine = old.engine == engine_name
     local entries = {}
     for _, entry in ipairs(old.entries or {}) do
-      if same_engine then
-        entries[#entries + 1] = copy_entry(entry)
-      elseif entry.pinned then
-        local voice = by_id[entry.voice]
-        if voice and speaks(voice, target) then
+      if known[entry.entity] then
+        if same_engine then
           entries[#entries + 1] = copy_entry(entry)
+        elseif entry.pinned then
+          local voice = by_id[entry.voice]
+          if voice and speaks(voice, target) then
+            entries[#entries + 1] = copy_entry(entry)
+          end
         end
       end
     end

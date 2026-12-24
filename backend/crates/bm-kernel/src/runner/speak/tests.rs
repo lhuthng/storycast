@@ -649,7 +649,7 @@ end }"#,
         ("reflective", Some("[narration]")),
         ("whispering", Some("[whispering]")),
         ("calm", None),
-        ("sad", None),
+        ("sad", Some("[crying]")),
         ("gossipy", None),
         ("angry, loud", Some("[angry]")),
     ];
