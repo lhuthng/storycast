@@ -61,7 +61,7 @@ impl Default for Timing {
             expiry: Duration::from_secs(60),
             op_cap: Duration::from_secs(30 * 60),
             model_cap: Duration::from_secs(10 * 60),
-            driver_cap: Duration::from_secs(2 * 60),
+            driver_cap: Duration::from_secs(10 * 60),
             backoff: Duration::from_secs(2),
             tries: 2,
         }
