@@ -137,3 +137,49 @@ fn the_match_drops_avoided_tags_takes_the_most_overlap_and_is_stable() {
     );
     assert!(engine.pick("vi", &tags, &[], 42).is_none());
 }
+
+#[test]
+fn declarative_onnx_and_python_manifests_load_without_runtime_scripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let onnx_dir = dir.path().join("origins/engines/chatterbox");
+    std::fs::create_dir_all(&onnx_dir).unwrap();
+    let manifest = json!({
+        "name": "chatterbox",
+        "runtime": {
+            "kind": "onnx",
+            "languages": ["en-US"],
+        },
+        "source": {
+            "kind": "huggingface",
+            "repo": "ResembleAI/chatterbox",
+            "revision": "main",
+        },
+    });
+    let secrets = Secrets::open(dir.path()).unwrap();
+    let engine = Engine::load(manifest, &onnx_dir, &secrets).unwrap();
+    assert_eq!(engine.name, "chatterbox");
+    assert_eq!(engine.describe.languages, ["en-US"]);
+    assert!(engine.describe.accepts.clips && !engine.describe.accepts.prompt);
+    assert_eq!(engine.runtime.kind, RuntimeKind::Onnx);
+    let source = engine.source.as_ref().expect("source declared");
+    assert_eq!(source.kind, SourceKind::HuggingFace);
+    assert_eq!(source.repo.as_deref(), Some("ResembleAI/chatterbox"));
+    assert_eq!(source.revision.as_deref(), Some("main"));
+
+    let py_rt: EngineRuntime = serde_json::from_value(json!({
+        "kind": "python",
+        "entry": "serve.py",
+        "languages": ["en-US"],
+    }))
+    .unwrap();
+    assert_eq!(py_rt.kind, RuntimeKind::Python);
+    assert_eq!(py_rt.entry.as_deref(), Some("serve.py"));
+
+    let local_src: WeightSource = serde_json::from_value(json!({
+        "kind": "local",
+        "path": "models",
+    }))
+    .unwrap();
+    assert_eq!(local_src.kind, SourceKind::Local);
+    assert_eq!(local_src.path.as_deref(), Some("models"));
+}

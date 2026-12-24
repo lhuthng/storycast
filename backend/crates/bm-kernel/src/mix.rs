@@ -24,7 +24,9 @@ mod render;
 pub(crate) use collect::collect;
 pub(crate) use path::{output_path, output_rel_path, write_output};
 pub(crate) use plan::{decode, plan, PlanOutcome};
-pub(crate) use render::{check_audio, check_audio_plan, check_cue_sheet, probe_tool, render, MixOutput};
+pub(crate) use render::{
+    check_audio, check_audio_plan, check_cue_sheet, probe_tool, render, resolve_bin, MixOutput,
+};
 
 #[derive(Debug)]
 pub(crate) enum MixError {

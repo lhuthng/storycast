@@ -1,0 +1,457 @@
+//! Shared ONNX TTS runtime: runs one `bm-tts` sidecar per loaded engine,
+//! caching resampled voice-pack reference clips lazily under `.bm/cache/voices/`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+use super::DriverError;
+
+struct Sidecar {
+    child: Child,
+    port: u16,
+    loaded: BTreeSet<String>,
+}
+
+impl Drop for Sidecar {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub(super) struct OnnxDriver {
+    engine_name: String,
+    model_dir: PathBuf,
+    cache_dir: PathBuf,
+    languages: Vec<String>,
+    client: reqwest::blocking::Client,
+    sidecar: Mutex<Option<Sidecar>>,
+}
+
+impl OnnxDriver {
+    pub(super) fn new(engine_name: String, model_dir: PathBuf, languages: Vec<String>) -> Self {
+        let cache_dir = shared_voice_cache(&model_dir, &engine_name);
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        Self {
+            engine_name,
+            model_dir,
+            cache_dir,
+            languages,
+            client,
+            sidecar: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn exchange(&self, op: &str, body: &Value) -> Result<Value, DriverError> {
+        match op {
+            "describe" => Ok(self.describe()),
+            "voices" => Ok(json!({ "ok": true, "voices": [] })),
+            "prepare" => self.prepare(body),
+            "status" => Ok(json!({
+                "ok": true,
+                "state": body.get("state").cloned().unwrap_or(Value::Null),
+                "ready": true,
+            })),
+            "speak" => self.speak(body),
+            other => Err(DriverError::Refused {
+                code: Some("bad_request".to_owned()),
+                message: format!("unknown op {other:?}"),
+            }),
+        }
+    }
+
+    fn describe(&self) -> Value {
+        let langs = if !self.languages.is_empty() {
+            self.languages.clone()
+        } else if self.model_dir.join("models/sea_g2p.bin").is_file() {
+            vec!["vi-VN".to_owned()]
+        } else {
+            vec!["en-US".to_owned()]
+        };
+        json!({
+            "ok": true,
+            "languages": langs,
+            "tokens": [],
+            "moods": {},
+            "seed": true,
+            "format": "wav",
+            "chars_per_second": { "min": 1.0, "max": 1000.0 },
+            "accepts": { "clips": true, "prompt": false },
+        })
+    }
+
+    fn voices_file(&self) -> PathBuf {
+        self.cache_dir.join("voices.json")
+    }
+
+    fn refs_dir(&self) -> PathBuf {
+        self.cache_dir.join("refs")
+    }
+
+    fn load_presets(&self) -> BTreeMap<String, Value> {
+        let path = self.voices_file();
+        let Ok(bytes) = fs::read(&path) else {
+            return BTreeMap::new();
+        };
+        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+            return BTreeMap::new();
+        };
+        doc.get("presets")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
+    }
+
+    fn save_presets(&self, presets: &BTreeMap<String, Value>) -> Result<(), String> {
+        fs::create_dir_all(self.refs_dir()).map_err(|e| e.to_string())?;
+        let target = self.voices_file();
+        let tmp = self
+            .cache_dir
+            .join(format!("voices.json.tmp-{}", std::process::id()));
+        let bytes =
+            serde_json::to_vec_pretty(&json!({ "presets": presets })).map_err(|e| e.to_string())?;
+        fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn ensure_ref_wav(&self, hash: &str, format: &str, raw: &[u8]) -> Result<PathBuf, String> {
+        let refs = self.refs_dir();
+        fs::create_dir_all(&refs).map_err(|e| e.to_string())?;
+        let target = refs.join(format!("{hash}.wav"));
+        if target.metadata().is_ok_and(|m| m.len() > 44) {
+            return Ok(target);
+        }
+        let ext = if !format.is_empty() && format.chars().all(|c| c.is_ascii_alphanumeric()) {
+            format
+        } else {
+            "wav"
+        };
+        let pid = std::process::id();
+        let src = refs.join(format!(".tmp-{pid}-{hash}.{ext}"));
+        let tmp_out = refs.join(format!(".tmp-{pid}-{hash}.out.wav"));
+        fs::write(&src, raw).map_err(|e| format!("writing temp clip: {e}"))?;
+        let ffmpeg = crate::mix::resolve_bin("ffmpeg");
+        let output = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                &src.to_string_lossy(),
+                "-ar",
+                "24000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                &tmp_out.to_string_lossy(),
+            ])
+            .output();
+        let _ = fs::remove_file(&src);
+        let output = match output {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_out);
+                return Err(format!("running ffmpeg for voice clip: {e}"));
+            }
+        };
+        if !output.status.success() {
+            let _ = fs::remove_file(&tmp_out);
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("ffmpeg resample failed: {}", err.trim()));
+        }
+        fs::rename(&tmp_out, &target).map_err(|e| format!("saving cached ref wav: {e}"))?;
+        Ok(target)
+    }
+
+    fn prepare(&self, body: &Value) -> Result<Value, DriverError> {
+        let voice = body
+            .get("voice")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DriverError::Refused {
+                code: Some("bad_request".to_owned()),
+                message: "prepare needs a voice".to_owned(),
+            })?;
+        let clip = body
+            .get("material")
+            .and_then(|m| m.get("clips"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .ok_or_else(|| DriverError::Refused {
+                code: Some("bad_material".to_owned()),
+                message: "prepare needs at least one voice clip".to_owned(),
+            })?;
+        let hash = clip
+            .get("hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DriverError::Refused {
+                code: Some("bad_material".to_owned()),
+                message: "prepare clip needs hash".to_owned(),
+            })?;
+        let audio_b64 = clip
+            .get("audio")
+            .or_else(|| clip.get("bytes"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| DriverError::Refused {
+                code: Some("bad_material".to_owned()),
+                message: "prepare clip needs base64 audio".to_owned(),
+            })?;
+        let format = clip.get("format").and_then(Value::as_str).unwrap_or("wav");
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(audio_b64)
+            .map_err(|e| DriverError::Refused {
+                code: Some("bad_material".to_owned()),
+                message: format!("bad base64 audio: {e}"),
+            })?;
+        let ref_wav = self
+            .ensure_ref_wav(hash, format, &raw)
+            .map_err(|message| DriverError::Refused {
+                code: Some("bad_material".to_owned()),
+                message,
+            })?;
+        let abs = fs::canonicalize(&ref_wav).unwrap_or(ref_wav);
+        let abs_str = abs.to_string_lossy().into_owned();
+        let mut presets = self.load_presets();
+        let changed = presets
+            .get(voice)
+            .and_then(|v| v.get("file"))
+            .and_then(Value::as_str)
+            != Some(abs_str.as_str());
+        if changed {
+            presets.insert(
+                voice.to_owned(),
+                json!({
+                    "description": format!("Cached clip {} for {voice}", &hash[..hash.len().min(12)]),
+                    "file": abs_str,
+                }),
+            );
+            self.save_presets(&presets)
+                .map_err(|message| DriverError::Refused {
+                    code: Some("bad_material".to_owned()),
+                    message,
+                })?;
+        }
+        Ok(json!({
+            "ok": true,
+            "state": { "voice": voice, "clip": hash },
+            "ready": true,
+        }))
+    }
+
+    fn ensure_sidecar(&self, needed_voice: &str) -> Result<u16, DriverError> {
+        let mut guard = self
+            .sidecar
+            .lock()
+            .map_err(|_| DriverError::Transport("the onnx sidecar lock is poisoned".to_owned()))?;
+        if let Some(sc) = guard.as_mut() {
+            if sc.child.try_wait().ok().flatten().is_none() && sc.loaded.contains(needed_voice) {
+                return Ok(sc.port);
+            }
+        }
+        *guard = None;
+        let presets = self.load_presets();
+        let loaded: BTreeSet<String> = presets.keys().cloned().collect();
+        let voices_path = if !presets.is_empty() {
+            self.voices_file()
+        } else {
+            self.model_dir.join("models/voices.json")
+        };
+        let bin = find_bm_tts(&self.model_dir).ok_or_else(|| {
+            DriverError::Transport(format!(
+                "shared ONNX runtime binary `bm-tts` not found for engine {:?}",
+                self.engine_name
+            ))
+        })?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| DriverError::Transport(format!("picking sidecar port: {e}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| DriverError::Transport(e.to_string()))?
+            .port();
+        drop(listener);
+        let models_dir = self.model_dir.join("models");
+        let mut cmd = Command::new(&bin);
+        cmd.args([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--models",
+            &models_dir.to_string_lossy(),
+            "--voices",
+            &voices_path.to_string_lossy(),
+        ]);
+        let dict = models_dir.join("sea_g2p.bin");
+        if dict.is_file() {
+            cmd.args([
+                "--codec",
+                &models_dir.to_string_lossy(),
+                "--dict",
+                &dict.to_string_lossy(),
+            ]);
+        }
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| DriverError::Transport(format!("starting {}: {e}", bin.display())))?;
+        let health_url = format!("http://127.0.0.1:{port}/health");
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let probe = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(DriverError::Transport(format!(
+                    "the bm-tts sidecar exited with {status}"
+                )));
+            }
+            if probe
+                .get(&health_url)
+                .send()
+                .is_ok_and(|r| r.status().is_success())
+            {
+                *guard = Some(Sidecar {
+                    child,
+                    port,
+                    loaded,
+                });
+                return Ok(port);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(DriverError::Transport(
+            "the bm-tts sidecar did not become ready in 180 s".to_owned(),
+        ))
+    }
+
+    fn speak(&self, body: &Value) -> Result<Value, DriverError> {
+        let voice = body
+            .get("voice")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DriverError::Refused {
+                code: Some("bad_request".to_owned()),
+                message: "speak needs a voice".to_owned(),
+            })?;
+        let text = body
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| DriverError::Refused {
+                code: Some("bad_request".to_owned()),
+                message: "speak needs text".to_owned(),
+            })?;
+        let port = self.ensure_sidecar(voice)?;
+        let controls = body.get("controls").and_then(Value::as_object);
+        let temperature = controls
+            .and_then(|c| c.get("temperature"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.8);
+        let mut req = json!({
+            "text": text,
+            "voice": voice,
+            "temperature": temperature,
+        });
+        if let Some(seed) = body.get("seed").and_then(Value::as_i64) {
+            req["seed"] = json!(seed);
+        }
+        if let Some(expr) = controls
+            .and_then(|c| c.get("expression"))
+            .and_then(Value::as_array)
+        {
+            let tags: Vec<&str> = expr.iter().filter_map(Value::as_str).collect();
+            req["expression"] = json!(tags);
+        }
+        let resp = self
+            .client
+            .post(format!("http://127.0.0.1:{port}/infer"))
+            .json(&req)
+            .send()
+            .map_err(|e| DriverError::Transport(format!("bm-tts /infer: {e}")))?;
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .map_err(|e| DriverError::Transport(format!("reading bm-tts audio: {e}")))?;
+        if !status.is_success() {
+            let raw = String::from_utf8_lossy(&bytes);
+            let message = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| raw.into_owned());
+            let code = if status.is_client_error() {
+                "bad_request"
+            } else {
+                "bad_audio"
+            };
+            return Err(DriverError::Refused {
+                code: Some(code.to_owned()),
+                message,
+            });
+        }
+        Ok(json!({
+            "ok": true,
+            "audio": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            "format": "wav",
+        }))
+    }
+}
+
+/// Shared host voice-reference cache: `<root>/.bm/cache/voices/<engine>/`.
+fn shared_voice_cache(model_dir: &Path, engine_name: &str) -> PathBuf {
+    if let Some(root) = model_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        return root.join(".bm/cache/voices").join(engine_name);
+    }
+    std::env::temp_dir().join("bm-voice-cache").join(engine_name)
+}
+
+/// Locates the shared `bm-tts` binary: `BM_TTS_BIN` env, `.bm/bin/bm-tts`,
+/// `PATH`, or fallback `<model_dir>/runtime/bm-tts`.
+fn find_bm_tts(model_dir: &Path) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("BM_TTS_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(root) = model_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        let shared = root.join(".bm/bin/bm-tts");
+        if shared.is_file() {
+            return Some(shared);
+        }
+    }
+    let on_path = crate::mix::resolve_bin("bm-tts");
+    if on_path.is_file() {
+        return Some(on_path);
+    }
+    let legacy = model_dir.join("runtime/bm-tts");
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    None
+}

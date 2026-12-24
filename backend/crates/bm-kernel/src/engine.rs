@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use crate::keys::{Hash32, Key, KeyBuilder};
 use crate::secrets::Secrets;
 
+mod onnx;
 pub(crate) mod voice_pack;
 
 /// One voice of the registry: the driver's own, or one of a voice pack.
@@ -133,10 +134,53 @@ impl Material {
     }
 }
 
+/// Where an engine's model weights live.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    HuggingFace,
+    R2,
+    Local,
+}
+
+/// Declarative weight source on `model.lua`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightSource {
+    pub kind: SourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Which shared runtime executes an engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeKind {
+    /// Legacy or custom command array (`command = { ... }`).
+    #[default]
+    Command,
+    /// Shared ONNX runtime (`bm-tts`) with lazy voice-ref caching.
+    Onnx,
+    /// Shared Python runtime (`python3 <entry>`).
+    Python,
+}
+
 /// The engine manifest's `runtime` table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineRuntime {
+    #[serde(default)]
+    pub kind: RuntimeKind,
+    #[serde(default)]
     pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub languages: Vec<String>,
     #[serde(default)]
     pub secrets: Vec<String>,
 }
@@ -278,11 +322,26 @@ struct Prepared {
     ready: bool,
 }
 
+enum Driver {
+    Process(ProcessDriver),
+    Onnx(onnx::OnnxDriver),
+}
+
+impl Driver {
+    fn exchange(&self, op: &str, body: &Value) -> Result<Value, DriverError> {
+        match self {
+            Driver::Process(p) => p.exchange(&request(op, body)),
+            Driver::Onnx(o) => o.exchange(op, body),
+        }
+    }
+}
+
 /// One TTS engine, as its `model.lua` says and its driver answers.
 #[derive(Clone)]
 pub struct Engine {
     pub name: String,
     pub runtime: EngineRuntime,
+    pub source: Option<WeightSource>,
     pub describe: Describe,
     /// Every voice a cast may name: the driver's own and the accepted packs'.
     pub voices: Vec<Voice>,
@@ -290,7 +349,7 @@ pub struct Engine {
     pub manifest: Value,
     materials: BTreeMap<String, Material>,
     prepared: Arc<Mutex<BTreeMap<String, Prepared>>>,
-    driver: Arc<ProcessDriver>,
+    driver: Arc<Driver>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -333,9 +392,13 @@ impl Engine {
                 .context("model.lua: an engine names its runtime")?,
         )
         .map_err(|e| anyhow!("model.lua: runtime: {e}"))?;
-        if runtime.command.is_empty() || runtime.command[0].trim().is_empty() {
-            bail!("model.lua: runtime.command names the driver program");
-        }
+        let source: Option<WeightSource> = match object.get("source") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(
+                serde_json::from_value(val.clone())
+                    .map_err(|e| anyhow!("model.lua: source: {e}"))?,
+            ),
+        };
         let mut env = Vec::new();
         for secret in &runtime.secrets {
             let value = secrets.get(secret).with_context(|| {
@@ -345,14 +408,41 @@ impl Engine {
             })?;
             env.push((secret.clone(), value));
         }
-        let driver = Arc::new(ProcessDriver {
-            command: runtime.command.clone(),
-            cwd: dir.to_path_buf(),
-            env,
-            process: Mutex::new(None),
-        });
+        let driver = match runtime.kind {
+            RuntimeKind::Onnx => Arc::new(Driver::Onnx(onnx::OnnxDriver::new(
+                name.clone(),
+                dir.to_path_buf(),
+                runtime.languages.clone(),
+            ))),
+            RuntimeKind::Python => {
+                let entry = runtime
+                    .entry
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .context("model.lua: python runtime needs `entry`")?;
+                let mut command = vec!["python3".to_owned(), entry.to_owned()];
+                command.extend(runtime.command.iter().cloned());
+                Arc::new(Driver::Process(ProcessDriver {
+                    command,
+                    cwd: dir.to_path_buf(),
+                    env,
+                    process: Mutex::new(None),
+                }))
+            }
+            RuntimeKind::Command => {
+                if runtime.command.is_empty() || runtime.command[0].trim().is_empty() {
+                    bail!("model.lua: runtime.command names the driver program");
+                }
+                Arc::new(Driver::Process(ProcessDriver {
+                    command: runtime.command.clone(),
+                    cwd: dir.to_path_buf(),
+                    env,
+                    process: Mutex::new(None),
+                }))
+            }
+        };
         let described = driver
-            .exchange(&request("describe", &json!({})))
+            .exchange("describe", &json!({}))
             .map_err(|e| anyhow!("model.lua: engine {name:?}: describe: {}", e.message()))?;
         let describe: Describe = serde_json::from_value(described)
             .map_err(|e| anyhow!("model.lua: engine {name:?}: describe: {e}"))?;
@@ -365,7 +455,7 @@ impl Engine {
             bail!("engine {name:?}: describe.chars_per_second needs 0 < min <= max");
         }
         let listed = driver
-            .exchange(&request("voices", &json!({})))
+            .exchange("voices", &json!({}))
             .map_err(|e| anyhow!("model.lua: engine {name:?}: voices: {}", e.message()))?;
         let voices = driver_voices(&listed, &describe)?;
         let mut seen = std::collections::BTreeSet::new();
@@ -377,6 +467,7 @@ impl Engine {
         Ok(Engine {
             name,
             runtime,
+            source,
             describe,
             voices,
             manifest: json,
@@ -429,7 +520,7 @@ impl Engine {
 
     /// Sends one op to the driver with the fields of `body`.
     pub(crate) fn exchange(&self, op: &str, body: &Value) -> Result<Value, DriverError> {
-        self.driver.exchange(&request(op, body))
+        self.driver.exchange(op, body)
     }
 
     /// Calls the driver's `speak` op with one prepared request.
