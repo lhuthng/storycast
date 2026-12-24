@@ -555,8 +555,8 @@ fn what(done: &Done) -> Option<(Unit, StepId, Key)> {
     None
 }
 
-/// Ready jobs: at most one next pending job per open chapter that is not
-/// already in flight or backing off.
+/// Ready jobs: the next pending job per open chapter, or all independent
+/// pending `render.speak` takes of that chapter when it reaches speech render.
 fn ready_jobs(
     run: &mut Run,
     plan: &Plan,
@@ -572,24 +572,40 @@ fn ready_jobs(
         let Some(mut at) = run.chapters[owner].next else {
             continue;
         };
-        let mut hit = None;
+        let mut first_pending = None;
+        let mut speaking = false;
         let mut waiting = false;
         while at < plan.jobs.len() && owners[at] == owner {
             let job = &plan.jobs[at];
             let track = &run.track[at];
             if !track.done && !track.excluded && due(job, stale) {
+                if first_pending.is_none() {
+                    first_pending = Some(at);
+                }
+                if job.step == StepId::RenderSpeak {
+                    speaking = true;
+                    if track.in_flight || track.not_before.is_some_and(|then| then > now) {
+                        waiting = true;
+                    } else {
+                        found.push(at);
+                    }
+                    at += 1;
+                    continue;
+                }
+                if speaking {
+                    break;
+                }
                 if track.in_flight || track.not_before.is_some_and(|then| then > now) {
                     waiting = true;
                     break;
                 }
-                hit = Some(at);
+                found.push(at);
                 break;
             }
             at += 1;
         }
-        if let Some(at) = hit {
+        if let Some(at) = first_pending {
             run.chapters[owner].next = Some(at);
-            found.push(at);
         } else if waiting {
             run.chapters[owner].next = Some(at);
         } else {
