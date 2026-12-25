@@ -34,6 +34,7 @@ struct StorycastApp {
     active_workspace: Option<RecentWorkspace>,
     snapshot: WorkspaceSnapshot,
     sse_rx: Option<tokio::sync::mpsc::UnboundedReceiver<ControlEvent>>,
+    starting_inductor: Option<(std::process::Child, std::time::Instant)>,
     pending_cast_op: Option<PendingCastOp>,
     view: CenterView,
     inspector_tab: InspectorTab,
@@ -64,6 +65,7 @@ impl StorycastApp {
             active_workspace,
             snapshot: WorkspaceSnapshot::default(),
             sse_rx: None,
+            starting_inductor: None,
             pending_cast_op: None,
             view: CenterView::Fleet,
             inspector_tab: InspectorTab::Inductor,
@@ -324,6 +326,7 @@ impl StorycastApp {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
+                        .overflow_hidden()
                         .child(status_dot(if selected && self.snapshot.is_running() {
                             theme::status_ok()
                         } else {
@@ -331,6 +334,11 @@ impl StorycastApp {
                         }))
                         .child(
                             div()
+                                .min_w_0()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_size(px(12.0))
                                 .text_color(theme::text_primary())
                                 .child(ws.title.clone()),
@@ -622,7 +630,15 @@ impl Render for StorycastApp {
         if self.config.sidebar_open {
             middle = middle.child(self.render_sidebar(cx));
         }
-        middle = middle.child(div().flex_1().h_full().bg(theme::bg_base()).child(center));
+        middle = middle.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .bg(theme::bg_base())
+                .child(center),
+        );
         if self.inspector_open {
             let entity_tab = cx.entity().downgrade();
             let entity_flt = cx.entity().downgrade();
@@ -828,7 +844,9 @@ fn main() {
                     .await;
                 let keep_going = weak
                     .update(cx, |this, cx| {
-                        if this.drain_sse_events() {
+                        let a = this.poll_starting_inductor();
+                        let b = this.drain_sse_events();
+                        if a || b {
                             cx.notify();
                         }
                     })

@@ -187,6 +187,31 @@ impl StorycastApp {
         cx.notify();
     }
 
+    pub(crate) fn poll_starting_inductor(&mut self) -> bool {
+        let Some((mut child, started_at)) = self.starting_inductor.take() else {
+            return false;
+        };
+        let elapsed = started_at.elapsed().as_secs_f32();
+        if let Ok(Some(status)) = child.try_wait() {
+            self.status_message = Some(format!("Inductor exited ({status})."));
+            return true;
+        }
+        self.refresh_from_lock();
+        if self.snapshot.inductor_online {
+            self.status_message = None;
+            return true;
+        }
+        if elapsed > 15.0 {
+            self.status_message = Some(format!(
+                "Starting the inductor · waiting for lock ({elapsed:.0}s)"
+            ));
+        } else {
+            self.status_message = Some(format!("Starting the inductor · {elapsed:.1}s"));
+        }
+        self.starting_inductor = Some((child, started_at));
+        true
+    }
+
     pub(crate) fn start_or_refresh_local(&mut self, cx: &mut Context<Self>) {
         if self.snapshot.inductor_online {
             self.refresh_from_lock();
@@ -194,24 +219,22 @@ impl StorycastApp {
             return;
         }
         let Some(ws) = self.active_workspace.clone() else {
-            self.status_message = Some("Open a .storycast workspace first.".to_owned());
+            self.status_message = Some("No workspace open.".to_owned());
             cx.notify();
             return;
         };
         let Some(bm_bin) = launcher::find_bm_binary(&self.config.store_dir) else {
-            self.status_message =
-                Some("bm binary not found in ~/.storycast/bin or PATH.".to_owned());
+            self.status_message = Some("bm binary missing.".to_owned());
             cx.notify();
             return;
         };
         match launcher::spawn_local_inductor(&bm_bin, &self.config.store_dir, &ws.dir) {
-            Ok(_) => {
-                self.status_message = Some(format!("Starting local Inductor for {}…", ws.title));
-                std::thread::sleep(std::time::Duration::from_millis(350));
-                self.refresh_from_lock();
+            Ok(child) => {
+                self.status_message = Some("Starting the inductor.".to_owned());
+                self.starting_inductor = Some((child, std::time::Instant::now()));
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to spawn Inductor: {e:#}"));
+                self.status_message = Some(format!("Start failed: {e:#}"));
             }
         }
         cx.notify();
