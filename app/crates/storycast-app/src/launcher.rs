@@ -1,0 +1,169 @@
+//! Local Inductor process launcher, lock-file inspection, and external editor helper.
+
+use crate::app_config::ExternalEditor;
+use anyhow::{bail, Context, Result};
+use bm_protocol::InductorLock;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+/// Result of checking a workspace's `.inductor.lock` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockStatus {
+    /// No `.inductor.lock` exists.
+    Absent,
+    /// Lock exists and its PID appears alive.
+    Running(InductorLock),
+    /// Lock exists but its PID is no longer alive.
+    Stale(InductorLock),
+}
+
+/// Reads `.inductor.lock` and checks whether the recorded PID is still alive.
+pub fn inspect_lock(workspace_dir: &Path) -> LockStatus {
+    let Ok(lock) = InductorLock::read(workspace_dir) else {
+        return LockStatus::Absent;
+    };
+    if is_pid_alive(lock.pid) {
+        LockStatus::Running(lock)
+    } else {
+        LockStatus::Stale(lock)
+    }
+}
+
+/// Locates the `bm` binary in the shared Store, next to this app, or on `PATH`.
+pub fn find_bm_binary(store_dir: &Path) -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) { "bm.exe" } else { "bm" };
+    let store_bin = store_dir.join("bin").join(exe_name);
+    if store_bin.is_file() {
+        return Some(store_bin);
+    }
+    if let Ok(self_exe) = std::env::current_exe() {
+        if let Some(parent) = self_exe.parent() {
+            let sibling = parent.join(exe_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    // Dev convenience: check repo-local backend/target/{debug,release}/bm.
+    for rel in ["backend/target/debug", "backend/target/release"] {
+        let p = PathBuf::from(rel).join(exe_name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    which_on_path(exe_name)
+}
+
+/// Spawns a detached local `bm inductor` process for `workspace_dir`.
+pub fn spawn_local_inductor(
+    bm_bin: &Path,
+    store_dir: &Path,
+    workspace_dir: &Path,
+) -> Result<Child> {
+    if let LockStatus::Stale(_) = inspect_lock(workspace_dir) {
+        InductorLock::remove(workspace_dir);
+    }
+    Command::new(bm_bin)
+        .arg("--home")
+        .arg(store_dir)
+        .arg("inductor")
+        .arg("--workspace")
+        .arg(workspace_dir)
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawning {} inductor", bm_bin.display()))
+}
+
+/// Opens a script file or directory in the user's configured external editor.
+pub fn open_in_editor(editor: &ExternalEditor, path: &Path) -> Result<()> {
+    let cmd = editor.command();
+    if cmd.trim().is_empty() {
+        bail!("no external editor configured");
+    }
+    Command::new(cmd)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("launching {cmd} for {}", path.display()))?;
+    Ok(())
+}
+
+fn which_on_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_pid_alive(pid: u32) -> bool {
+    pid != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("storycast-launcher-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn inspect_lock_distinguishes_absent_running_and_stale() {
+        let dir = temp_dir("lock");
+        assert_eq!(inspect_lock(&dir), LockStatus::Absent);
+
+        let live = InductorLock {
+            pid: std::process::id(),
+            port: 9876,
+            auth_token: "tok".to_owned(),
+            interface: 1,
+            version: "0.2.4".to_owned(),
+            git_sha: "abc".to_owned(),
+            workspace: "demo".to_owned(),
+        };
+        live.write(&dir).unwrap();
+        assert_eq!(inspect_lock(&dir), LockStatus::Running(live.clone()));
+
+        let stale = InductorLock {
+            pid: 999_999,
+            ..live
+        };
+        stale.write(&dir).unwrap();
+        assert_eq!(inspect_lock(&dir), LockStatus::Stale(stale));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

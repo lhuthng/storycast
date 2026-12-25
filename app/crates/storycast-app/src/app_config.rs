@@ -1,0 +1,199 @@
+//! Persisted standalone desktop app configuration and recent workspaces.
+
+use anyhow::{Context, Result};
+use bm_protocol::{default_config, resolve_config, ResolvedConfig};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Preferred external editor for opening workspace scripts.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalEditor {
+    #[default]
+    Zed,
+    VsCode,
+    Custom(String),
+}
+
+impl ExternalEditor {
+    pub fn command(&self) -> &str {
+        match self {
+            ExternalEditor::Zed => "zed",
+            ExternalEditor::VsCode => "code",
+            ExternalEditor::Custom(cmd) => cmd.as_str(),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            ExternalEditor::Zed => "Zed",
+            ExternalEditor::VsCode => "VS Code",
+            ExternalEditor::Custom(cmd) => cmd.as_str(),
+        }
+    }
+}
+
+/// Recent workspace entry tracked by the desktop app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentWorkspace {
+    pub name: String,
+    pub title: String,
+    pub descriptor_path: PathBuf,
+    pub dir: PathBuf,
+}
+
+/// Desktop app preferences stored in `<store_dir>/app.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub store_dir: PathBuf,
+    pub registry_url: Option<String>,
+    pub editor: ExternalEditor,
+    pub keep_awake: bool,
+    pub sidebar_open: bool,
+    pub recent_workspaces: Vec<RecentWorkspace>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let store_dir = default_store_dir();
+        Self {
+            store_dir,
+            registry_url: None,
+            editor: ExternalEditor::default(),
+            keep_awake: false,
+            sidebar_open: true,
+            recent_workspaces: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Loads `app.json` from the default store directory, returning defaults if absent.
+    pub fn load_default() -> Self {
+        let path = Self::config_path(&default_store_dir());
+        Self::load_from(&path).unwrap_or_default()
+    }
+
+    pub fn config_path(store_dir: &Path) -> PathBuf {
+        store_dir.join("app.json")
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let text =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        let text = serde_json::to_string_pretty(self)?;
+        fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+        fs::rename(&tmp, path).with_context(|| format!("placing {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn save_default(&self) -> Result<()> {
+        self.save_to(&Self::config_path(&self.store_dir))
+    }
+
+    /// Resolves effective registry/release/port settings layering `config.default.json`
+    /// with `<store_dir>/config.json` and any app-level `registry_url` override.
+    pub fn resolved_config(&self) -> ResolvedConfig {
+        let mut cfg = resolve_config(Some(&self.store_dir)).unwrap_or_else(|_| {
+            let d = default_config();
+            ResolvedConfig {
+                release_repo: d.release_repo,
+                registry_url: d.registry_url,
+                inductor_port: d.inductor_port,
+                worker_port: d.worker_port,
+            }
+        });
+        if let Some(url) = &self.registry_url {
+            if !url.trim().is_empty() {
+                cfg.registry_url = url.clone();
+            }
+        }
+        cfg
+    }
+
+    /// Inserts or promotes a workspace descriptor to the top of `recent_workspaces`.
+    #[allow(dead_code)]
+    pub fn add_workspace(&mut self, entry: RecentWorkspace) {
+        self.recent_workspaces
+            .retain(|w| w.descriptor_path != entry.descriptor_path);
+        self.recent_workspaces.insert(0, entry);
+        self.recent_workspaces.truncate(32);
+    }
+
+    #[allow(dead_code)]
+    pub fn remove_workspace(&mut self, descriptor_path: &Path) {
+        self.recent_workspaces
+            .retain(|w| w.descriptor_path != descriptor_path);
+    }
+}
+
+/// Default shared resource root (`$STORYCAST_HOME` or `~/.storycast`).
+pub fn default_store_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("STORYCAST_HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".storycast")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("storycast-app-cfg-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn config_round_trip_and_recent_dedupe() {
+        let dir = temp_dir("rt");
+        let path = dir.join("app.json");
+        let mut cfg = AppConfig {
+            store_dir: dir.clone(),
+            registry_url: Some("https://r2.example.invalid".to_owned()),
+            editor: ExternalEditor::VsCode,
+            keep_awake: true,
+            sidebar_open: false,
+            recent_workspaces: Vec::new(),
+        };
+        let ws = RecentWorkspace {
+            name: "demo".to_owned(),
+            title: "Demo Book".to_owned(),
+            descriptor_path: dir.join("demo.storycast"),
+            dir: dir.clone(),
+        };
+        cfg.add_workspace(ws.clone());
+        cfg.add_workspace(ws.clone());
+        assert_eq!(cfg.recent_workspaces.len(), 1);
+        cfg.save_to(&path).unwrap();
+
+        let loaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(loaded, cfg);
+        assert_eq!(
+            loaded.resolved_config().registry_url,
+            "https://r2.example.invalid"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

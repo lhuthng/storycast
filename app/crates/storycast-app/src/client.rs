@@ -1,0 +1,410 @@
+//! HTTP/JSON + SSE clients for the Inductor and direct Worker control planes.
+#![allow(dead_code)]
+
+use anyhow::{bail, Context, Result};
+use bm_protocol::{
+    CatalogEntry, ControlEvent, GrantScope, HealthResponse, InductorLock, LogFilter, LogRecord,
+    WorkerGrantResponse, WorkerPolicyPatch, WorkerSummary,
+};
+use futures_util::StreamExt;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// Chapter summary returned by `GET /chapters`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterSummary {
+    pub id: String,
+    pub ordinal: usize,
+    pub title: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChaptersResponse {
+    chapters: Vec<ChapterSummary>,
+}
+
+/// Workspace snapshot returned by `GET /workspace`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceInfo {
+    pub name: String,
+    pub dir: String,
+    pub inductor_id: String,
+    pub settings: Value,
+}
+
+/// Authenticated client for a workspace's persistent Inductor server.
+#[derive(Clone)]
+pub struct InductorClient {
+    base_url: String,
+    auth_token: String,
+    http: Client,
+}
+
+impl InductorClient {
+    pub fn from_lock(lock: &InductorLock) -> Result<Self> {
+        Self::new(format!("http://127.0.0.1:{}", lock.port), lock.auth_token.clone())
+    }
+
+    pub fn from_workspace_dir(workspace_dir: &Path) -> Result<Self> {
+        let lock = InductorLock::read(workspace_dir)?;
+        Self::from_lock(&lock)
+    }
+
+    pub fn new(base_url: impl Into<String>, auth_token: String) -> Result<Self> {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .context("building HTTP client")?;
+        Ok(Self {
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            auth_token,
+            http,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub async fn health(&self) -> Result<HealthResponse> {
+        let resp = self
+            .http
+            .get(format!("{}/health", self.base_url))
+            .send()
+            .await
+            .context("querying inductor /health")?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn workspace(&self) -> Result<WorkspaceInfo> {
+        self.get_json("/workspace").await
+    }
+
+    pub async fn settings(&self) -> Result<Value> {
+        self.get_json("/settings").await
+    }
+
+    pub async fn patch_settings(&self, patch: &Value) -> Result<Value> {
+        let resp = self
+            .http
+            .patch(format!("{}/settings", self.base_url))
+            .bearer_auth(&self.auth_token)
+            .json(patch)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn chapters(&self) -> Result<Vec<ChapterSummary>> {
+        let data: ChaptersResponse = self.get_json("/chapters").await?;
+        Ok(data.chapters)
+    }
+
+    pub async fn workers(&self) -> Result<Vec<WorkerSummary>> {
+        self.get_json("/workers").await
+    }
+
+    pub async fn mint_worker_token(
+        &self,
+        worker_id_or_alias: &str,
+        scope: GrantScope,
+        ttl_secs: Option<u64>,
+    ) -> Result<WorkerGrantResponse> {
+        let body = json!({ "scope": scope, "ttl_secs": ttl_secs });
+        self.post_json(&format!("/workers/{worker_id_or_alias}/token"), &body)
+            .await
+    }
+
+    pub async fn update_worker_policy(
+        &self,
+        worker_id_or_alias: &str,
+        patch: &WorkerPolicyPatch,
+    ) -> Result<WorkerSummary> {
+        self.post_json(&format!("/workers/{worker_id_or_alias}/policy"), patch)
+            .await
+    }
+
+    pub async fn logs(&self, filter: &LogFilter) -> Result<Vec<LogRecord>> {
+        let mut req = self
+            .http
+            .get(format!("{}/logs", self.base_url))
+            .bearer_auth(&self.auth_token);
+        for (k, v) in log_filter_params(filter) {
+            req = req.query(&[(k, v)]);
+        }
+        let resp = req.send().await?.error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn registry_packs(&self) -> Result<Vec<CatalogEntry>> {
+        self.get_json("/registry/packs").await
+    }
+
+    pub async fn pause(&self) -> Result<String> {
+        self.run_action("/pause").await
+    }
+
+    pub async fn resume(&self) -> Result<String> {
+        self.run_action("/resume").await
+    }
+
+    pub async fn stop(&self) -> Result<String> {
+        self.run_action("/stop").await
+    }
+
+    /// Subscribes to `GET /events` and forwards decoded `ControlEvent`s until closed.
+    pub async fn subscribe_events(&self, tx: mpsc::UnboundedSender<ControlEvent>) -> Result<()> {
+        let sse_http = Client::builder().build()?;
+        subscribe_sse(&sse_http, &format!("{}/events", self.base_url), &self.auth_token, tx).await
+    }
+
+    async fn run_action(&self, path: &str) -> Result<String> {
+        let val: Value = self.post_json(path, &json!({})).await?;
+        Ok(val
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_owned())
+    }
+
+    async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.auth_token)
+            .send()
+            .await
+            .with_context(|| format!("GET {path}"))?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    async fn post_json<B: Serialize, T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.auth_token)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("POST {path}"))?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+}
+
+/// Direct HTTP/SSE client for a Worker node using an Inductor-minted Worker Grant.
+#[derive(Clone)]
+pub struct WorkerClient {
+    base_url: String,
+    grant_token: String,
+    http: Client,
+}
+
+impl WorkerClient {
+    pub fn from_grant(grant: &WorkerGrantResponse) -> Result<Self> {
+        if grant.worker_url.trim().is_empty() {
+            bail!("worker has no direct inspect_url; use inductor relay");
+        }
+        Self::new(grant.worker_url.clone(), grant.token.clone())
+    }
+
+    pub fn new(base_url: impl Into<String>, grant_token: String) -> Result<Self> {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .context("building worker HTTP client")?;
+        Ok(Self {
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            grant_token,
+            http,
+        })
+    }
+
+    pub async fn status(&self) -> Result<WorkerSummary> {
+        let resp = self
+            .http
+            .get(format!("{}/status", self.base_url))
+            .bearer_auth(&self.grant_token)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn logs(&self, filter: &LogFilter) -> Result<Vec<LogRecord>> {
+        let mut req = self
+            .http
+            .get(format!("{}/logs", self.base_url))
+            .bearer_auth(&self.grant_token);
+        for (k, v) in log_filter_params(filter) {
+            req = req.query(&[(k, v)]);
+        }
+        let resp = req.send().await?.error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn update_policy(&self, patch: &WorkerPolicyPatch) -> Result<WorkerSummary> {
+        let resp = self
+            .http
+            .post(format!("{}/policy", self.base_url))
+            .bearer_auth(&self.grant_token)
+            .json(patch)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn recheck_capabilities(&self) -> Result<WorkerSummary> {
+        let resp = self
+            .http
+            .post(format!("{}/recheck", self.base_url))
+            .bearer_auth(&self.grant_token)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn toggle_drain(&self) -> Result<WorkerSummary> {
+        let resp = self
+            .http
+            .post(format!("{}/drain", self.base_url))
+            .bearer_auth(&self.grant_token)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn subscribe_events(&self, tx: mpsc::UnboundedSender<ControlEvent>) -> Result<()> {
+        let sse_http = Client::builder().build()?;
+        subscribe_sse(
+            &sse_http,
+            &format!("{}/events", self.base_url),
+            &self.grant_token,
+            tx,
+        )
+        .await
+    }
+}
+
+/// Applies a worker policy patch directly via Worker Grant when reachable,
+/// falling back to relaying through the Inductor on NAT/unreachable errors.
+pub async fn update_worker_policy_with_fallback(
+    inductor: &InductorClient,
+    worker_id: &str,
+    patch: &WorkerPolicyPatch,
+) -> Result<WorkerSummary> {
+    if let Ok(grant) = inductor
+        .mint_worker_token(worker_id, GrantScope::Admin, Some(120))
+        .await
+    {
+        if let Ok(worker) = WorkerClient::from_grant(&grant) {
+            if let Ok(summary) = worker.update_policy(patch).await {
+                return Ok(summary);
+            }
+        }
+    }
+    inductor.update_worker_policy(worker_id, patch).await
+}
+
+fn log_filter_params(filter: &LogFilter) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if let Some(level) = filter.min_level {
+        let s = serde_json::to_string(&level)
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_owned();
+        out.push(("level", s));
+    }
+    if let Some(step) = &filter.step {
+        out.push(("step", step.clone()));
+    }
+    if let Some(after) = filter.after_seq {
+        out.push(("after_seq", after.to_string()));
+    }
+    if let Some(limit) = filter.limit {
+        out.push(("limit", limit.to_string()));
+    }
+    out
+}
+
+/// Parses a single SSE `data:` line into a `ControlEvent`.
+pub fn parse_sse_data_line(line: &str) -> Option<ControlEvent> {
+    let payload = line.strip_prefix("data:")?.trim();
+    if payload.is_empty() {
+        return None;
+    }
+    serde_json::from_str(payload).ok()
+}
+
+async fn subscribe_sse(
+    http: &Client,
+    url: &str,
+    token: &str,
+    tx: mpsc::UnboundedSender<ControlEvent>,
+) -> Result<()> {
+    let mut stream = http
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes_stream();
+    let mut buf = String::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = buf.find('\n') {
+            let line = buf[..pos].trim_end_matches('\r').to_owned();
+            buf.drain(..=pos);
+            if let Some(ev) = parse_sse_data_line(&line) {
+                if tx.send(ev).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sse_run_state_and_ignores_comments() {
+        assert!(parse_sse_data_line(": keepalive").is_none());
+        assert!(parse_sse_data_line("data:   ").is_none());
+        let ev = parse_sse_data_line(r#"data: {"event":"run_state","state":"paused"}"#).unwrap();
+        assert_eq!(
+            ev,
+            ControlEvent::RunState {
+                state: "paused".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn worker_client_rejects_empty_inspect_url() {
+        let grant = WorkerGrantResponse {
+            worker_url: String::new(),
+            cert_pin: None,
+            token: "tok".to_owned(),
+            expires_at: 9999,
+        };
+        assert!(WorkerClient::from_grant(&grant).is_err());
+    }
+}

@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/storycast-app",
+]
+
+[workspace.package]
+version = "0.2.4"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Storycast: standalone GPUI desktop studio"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
