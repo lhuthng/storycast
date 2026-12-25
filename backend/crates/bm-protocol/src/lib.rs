@@ -6,6 +6,7 @@ mod control;
 mod descriptor;
 mod logs;
 mod mix;
+mod registry;
 mod worker;
 
 pub use config::{
@@ -20,4 +21,5 @@ pub use descriptor::{
 };
 pub use logs::{ChapterRef, LogFilter, LogLevel, LogRecord, LogSource};
 pub use mix::{MixOutputConfig, MixOutputFormat};
+pub use registry::{CatalogEntry, MergedPack, PackKind, PackStatus, RegistryIndex};
 pub use worker::{AutoOffMode, AutoOffPolicy, PriorityChain, TaskPriorityEntry, TaskState};

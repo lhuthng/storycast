@@ -21,6 +21,7 @@ use std::sync::{Arc, RwLock};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::cast_studio::{self, CharacterIndex};
 use crate::grant;
 use crate::logbus::LogBus;
 use crate::paths::StorePaths;
@@ -34,6 +35,7 @@ const DEFAULT_GRANT_TTL_SECS: u64 = 15 * 60;
 #[derive(Clone)]
 struct InductorState {
     workspace_dir: PathBuf,
+    store_dir: PathBuf,
     workspace_name: String,
     inductor_id: String,
     auth_token: String,
@@ -138,6 +140,7 @@ impl InductorServer {
 
         let state = InductorState {
             workspace_dir: self.workspace_dir.clone(),
+            store_dir: self._store_paths.store_dir.clone(),
             workspace_name: workspace_name.clone(),
             inductor_id: inductor_id.clone(),
             auth_token: auth_token.clone(),
@@ -169,6 +172,11 @@ impl InductorServer {
             .route("/workspace", get(get_workspace))
             .route("/settings", get(get_settings).patch(patch_settings))
             .route("/chapters", get(get_chapters))
+            .route("/characters", get(get_characters))
+            .route("/characters/{id}/segments", get(get_character_segments))
+            .route("/characters/{id}/voice", post(replace_character_voice))
+            .route("/characters/merge", post(merge_characters))
+            .route("/registry/packs", get(get_registry_packs))
             .route("/workers", get(get_workers))
             .route("/workers/{id}/token", post(mint_worker_token))
             .route("/workers/{id}/policy", post(update_worker_policy))
@@ -521,4 +529,133 @@ fn set_run_state(state: &InductorState, headers: &HeaderMap, next: &str) -> Resp
         meta: Value::Null,
     });
     Json(json!({ "state": next })).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SegmentQuery {
+    #[serde(default)]
+    cursor: usize,
+    #[serde(default = "default_segment_limit")]
+    limit: usize,
+}
+
+fn default_segment_limit() -> usize {
+    50
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceReplaceRequest {
+    voice: String,
+    #[serde(default = "default_pinned")]
+    pinned: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+fn default_pinned() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct CharacterMergeRequest {
+    from: String,
+    into: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn get_characters(State(state): State<InductorState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    let ws = match Workspace::open_dir(&state.workspace_dir) {
+        Ok(ws) => ws,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    };
+    match CharacterIndex::build(&ws) {
+        Ok(idx) => Json(idx.characters()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    }
+}
+
+async fn get_character_segments(
+    State(state): State<InductorState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(q): Query<SegmentQuery>,
+) -> Response {
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    let ws = match Workspace::open_dir(&state.workspace_dir) {
+        Ok(ws) => ws,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    };
+    match CharacterIndex::build(&ws) {
+        Ok(idx) => Json(idx.segments(&id, q.cursor, q.limit)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    }
+}
+
+async fn replace_character_voice(
+    State(state): State<InductorState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<VoiceReplaceRequest>,
+) -> Response {
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    let mut ws = match Workspace::open_dir(&state.workspace_dir) {
+        Ok(ws) => ws,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    };
+    if req.dry_run {
+        return match CharacterIndex::build(&ws) {
+            Ok(idx) => Json(idx.impact_for(&id)).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+        };
+    }
+    match cast_studio::apply_voice_replace(&mut ws, &id, &req.voice, req.pinned) {
+        Ok(impact) => Json(impact).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+    }
+}
+
+async fn merge_characters(
+    State(state): State<InductorState>,
+    headers: HeaderMap,
+    Json(req): Json<CharacterMergeRequest>,
+) -> Response {
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    let mut ws = match Workspace::open_dir(&state.workspace_dir) {
+        Ok(ws) => ws,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    };
+    if req.dry_run {
+        let idx = match CharacterIndex::build(&ws) {
+            Ok(idx) => idx,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+        };
+        return match cast_studio::preview_character_merge(&idx, &req.from, &req.into) {
+            Ok(impact) => Json(impact).into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        };
+    }
+    match cast_studio::apply_character_merge(&mut ws, &req.from, &req.into) {
+        Ok(impact) => Json(impact).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+    }
+}
+
+async fn get_registry_packs(State(state): State<InductorState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    match crate::registry::scan_store(&state.store_dir) {
+        Ok(entries) => Json(entries).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    }
 }

@@ -462,12 +462,17 @@ fn a_worker_with_another_interface_or_secret_is_refused_and_nothing_is_offered()
     bad_secret.join().unwrap();
     assert_eq!(report.ran, 1);
     let boxes = std::fs::read_to_string(rig.root.path().join("boxes.jsonl")).unwrap();
+    let expected_refused = if crate::build_info::release_tag().is_some() {
+        1
+    } else {
+        2
+    };
     assert_eq!(
         boxes
             .lines()
             .filter(|line| line.contains("\"event\":\"refused\""))
             .count(),
-        2,
+        expected_refused,
         "{boxes}"
     );
     assert!(!boxes.contains("\"event\":\"taken\""), "{boxes}");

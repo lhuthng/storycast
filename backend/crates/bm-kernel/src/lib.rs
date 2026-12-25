@@ -8,6 +8,7 @@ mod boxes;
 mod build_info;
 mod cache;
 mod capability;
+mod cast_studio;
 mod chain;
 mod contracts;
 mod control;
@@ -37,6 +38,7 @@ mod paths;
 mod protocol;
 mod provider;
 mod provision;
+mod registry;
 mod runner;
 mod script;
 mod secrets;
@@ -88,15 +90,20 @@ pub use library::{Index, Library};
 pub use lua::{Context, Fault, Limits, Said, Vm};
 pub use ops::{apply, Mode, Op, OpClass, OpResult, Target};
 pub use bm_protocol::{
-    default_config, find_descriptor, resolve_config, AutoOffMode, AutoOffPolicy, ChapterRef,
-    ControlEvent, DefaultConfig, GrantScope, HealthResponse, InductorLock, LogFilter, LogLevel,
-    LogRecord, LogSource, MixOutputConfig, MixOutputFormat, PriorityChain, ResolvedConfig,
-    StoreConfig, TaskPriorityEntry, TaskState, WorkerGrantClaims, WorkerGrantResponse,
-    WorkerPolicyPatch, WorkerSummary, WorkspaceDescriptor, WorkspaceLocation, DESCRIPTOR_EXT,
-    DESCRIPTOR_VERSION,
+    default_config, find_descriptor, resolve_config, AutoOffMode, AutoOffPolicy, CatalogEntry,
+    ChapterRef, ControlEvent, DefaultConfig, GrantScope, HealthResponse, InductorLock, LogFilter,
+    LogLevel, LogRecord, LogSource, MergedPack, MixOutputConfig, MixOutputFormat, PackKind,
+    PackStatus, PriorityChain, RegistryIndex, ResolvedConfig, StoreConfig, TaskPriorityEntry,
+    TaskState, WorkerGrantClaims, WorkerGrantResponse, WorkerPolicyPatch, WorkerSummary,
+    WorkspaceDescriptor, WorkspaceLocation, DESCRIPTOR_EXT, DESCRIPTOR_VERSION,
+};
+pub use cast_studio::{
+    apply_character_merge, apply_voice_replace, preview_character_merge, CharacterIndex,
+    CharacterSummary, ImpactPreview, SegmentItem, SegmentPage,
 };
 pub use control::{InductorHandle, InductorServer, WorkerServer, WorkerServerHandle};
 pub use grant::{mint_grant, now_unix, verify_grant};
+pub use registry::{build_index, merge_index, scan_store, FetchedIndex, Registry};
 pub use logbus::{format_human as format_log_human, pin_failure_tail, LogBus};
 pub use paths::StorePaths;
 pub use protocol::{new_secret, secret_matches, Message, INTERFACE};
