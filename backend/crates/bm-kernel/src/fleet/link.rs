@@ -123,6 +123,39 @@ impl Fleet {
                 }
                 Ok(())
             }
+            Incoming::Cancelled { id, job } => {
+                if let Some(pos) = self
+                    .leases
+                    .iter()
+                    .position(|lease| lease.remote == id && lease.job == job)
+                {
+                    let lease = self.leases.remove(pos);
+                    run.track[lease.at].in_flight = false;
+                }
+                Ok(())
+            }
+            Incoming::Capabilities {
+                id,
+                mut runtimes,
+                capabilities,
+            } => {
+                for cap in &capabilities {
+                    if !runtimes.contains(cap) {
+                        runtimes.push(cap.clone());
+                    }
+                }
+                if let Some(remote) = self.remotes.iter_mut().find(|remote| remote.id == id) {
+                    remote.runtimes = runtimes.clone();
+                    remote.beat = Instant::now();
+                    let name = remote.name.clone();
+                    let _ = self.boxes.note(
+                        &name,
+                        "capabilities",
+                        json!({ "runtimes": runtimes, "capabilities": capabilities }),
+                    );
+                }
+                Ok(())
+            }
             Incoming::Result { id, job, result } => {
                 self.result(ws, pool, run, plan, owners, id, job, result)
             }
@@ -163,6 +196,9 @@ impl Fleet {
             prefer,
             max_jobs,
             capabilities,
+            worker_id,
+            priority_chain,
+            disabled_steps,
             ..
         } = hello
         else {
@@ -204,10 +240,13 @@ impl Fleet {
         }
         self.remotes.push(Remote {
             id,
+            worker_id: worker_id.clone(),
             name: name.clone(),
             runtimes: runtimes.clone(),
             weights: Weights::default().normalized(max_jobs),
             prefer,
+            priority_chain,
+            disabled_steps,
             reserved: None,
             syncing: None,
             stream,
@@ -230,6 +269,7 @@ impl Fleet {
             &name,
             "hello",
             json!({
+                "worker_id": worker_id,
                 "runtimes": runtimes,
                 "interface": interface,
                 "capabilities": capabilities,
@@ -335,6 +375,26 @@ fn read_side(id: usize, mut reader: crate::tls::ServerLink, tx: Sender<Incoming>
                     }
                     Message::Beat { .. } => {
                         if tx.send(Incoming::Beat { id }).is_err() {
+                            return;
+                        }
+                    }
+                    Message::Cancelled { job } => {
+                        if tx.send(Incoming::Cancelled { id, job }).is_err() {
+                            return;
+                        }
+                    }
+                    Message::Capabilities {
+                        runtimes,
+                        capabilities,
+                    } => {
+                        if tx
+                            .send(Incoming::Capabilities {
+                                id,
+                                runtimes,
+                                capabilities,
+                            })
+                            .is_err()
+                        {
                             return;
                         }
                     }

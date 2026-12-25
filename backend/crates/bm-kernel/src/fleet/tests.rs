@@ -188,6 +188,9 @@ fn taker(root: &Path, act: Act) -> thread::JoinHandle<()> {
                 target: crate::build_info::TARGET.to_owned(),
                 release_tag: crate::build_info::RELEASE_TAG.map(str::to_owned),
                 capabilities: Vec::new(),
+                worker_id: String::new(),
+                priority_chain: Vec::new(),
+                disabled_steps: Vec::new(),
             },
         )
         .unwrap();
@@ -335,10 +338,13 @@ fn a_result_from_a_worker_that_holds_no_lease_is_refused() {
     let (out_tx, _out_rx) = mpsc::channel();
     fleet.remotes.push(Remote {
         id: 1,
+        worker_id: String::new(),
         name: "ghost".to_owned(),
         runtimes: vec!["op".to_owned()],
         weights: Weights::default(),
         prefer: Vec::new(),
+        priority_chain: Vec::new(),
+        disabled_steps: Vec::new(),
         reserved: None,
         syncing: None,
         stream: Outbound(out_tx),
@@ -436,6 +442,9 @@ fn a_worker_with_another_interface_or_secret_is_refused_and_nothing_is_offered()
                     target: String::new(),
                     release_tag: None,
                     capabilities: Vec::new(),
+                    worker_id: String::new(),
+                    priority_chain: Vec::new(),
+                    disabled_steps: Vec::new(),
                 },
             )
             .unwrap();

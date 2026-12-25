@@ -3,9 +3,10 @@
 //! back over the shared pinned TLS connection.
 
 use anyhow::Result;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,6 +57,14 @@ pub struct Worker {
     auto_update: bool,
     /// The worker's local `origins` folder, for linking local engine models.
     origins: Option<std::path::PathBuf>,
+    /// Stable immutable worker identifier.
+    worker_id: String,
+    /// Ordered step priority chain advertised to the inductor.
+    priority_chain: Vec<String>,
+    /// Steps explicitly disabled by policy.
+    disabled_steps: Vec<String>,
+    /// Health-based auto-off policy.
+    auto_off: bm_protocol::AutoOffPolicy,
 }
 
 enum Flow {
@@ -82,7 +91,35 @@ impl Worker {
             disabled: Vec::new(),
             auto_update: true,
             origins: None,
+            worker_id: String::new(),
+            priority_chain: Vec::new(),
+            disabled_steps: Vec::new(),
+            auto_off: bm_protocol::AutoOffPolicy::default(),
         }
+    }
+
+    /// Sets the stable immutable `worker_id`.
+    pub fn worker_id(mut self, id: impl Into<String>) -> Worker {
+        self.worker_id = id.into();
+        self
+    }
+
+    /// Sets the ordered per-step priority chain (`A > B > C`).
+    pub fn priority_chain(mut self, chain: Vec<String>) -> Worker {
+        self.priority_chain = chain;
+        self
+    }
+
+    /// Disables specific pipeline steps on this worker.
+    pub fn disable_steps(mut self, steps: Vec<String>) -> Worker {
+        self.disabled_steps = steps;
+        self
+    }
+
+    /// Configures health-based auto-off behavior.
+    pub fn auto_off(mut self, policy: bm_protocol::AutoOffPolicy) -> Worker {
+        self.auto_off = policy;
+        self
     }
 
     /// Uses `origins` for local engine model weights on this worker.
@@ -178,6 +215,9 @@ impl Worker {
             target: crate::build_info::TARGET.to_owned(),
             release_tag: crate::build_info::RELEASE_TAG.map(str::to_owned),
             capabilities,
+            worker_id: self.worker_id.clone(),
+            priority_chain: self.priority_chain.clone(),
+            disabled_steps: self.disabled_steps.clone(),
         };
         if let Err(e) = send_msg(&out_tx, &hello) {
             return Ok(Ended::Lost(e.to_string()));
@@ -200,6 +240,8 @@ impl Worker {
         writeln!(log, "joined as {} at {}", self.name, self.at)?;
         log.flush()?;
         let log_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let active_cancels: Arc<Mutex<BTreeMap<u64, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
         let mut jobs: Vec<thread::JoinHandle<()>> = Vec::new();
         let ended = loop {
             flush_logs(&log_lines, log)?;
@@ -292,6 +334,11 @@ impl Worker {
                         let cap = self.cache_cap_for(&packet);
                         let logs = Arc::clone(&log_lines);
                         let worker_origins = self.origins.clone();
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        if let Ok(mut map) = active_cancels.lock() {
+                            map.insert(job, Arc::clone(&cancel_flag));
+                        }
+                        let cancels_ref = Arc::clone(&active_cancels);
                         let handle = thread::spawn(move || {
                             let outcome = thread::scope(|scope| {
                                 let exec = scope.spawn(|| {
@@ -303,6 +350,9 @@ impl Worker {
                                 });
                                 let mut next = Instant::now() + heartbeat;
                                 while !exec.is_finished() {
+                                    if cancel_flag.load(Ordering::SeqCst) {
+                                        break;
+                                    }
                                     let now = Instant::now();
                                     if now >= next {
                                         if send_msg(&tx, &Message::Beat { job: Some(job) }).is_err()
@@ -316,6 +366,13 @@ impl Worker {
                                 }
                                 exec.join()
                             });
+                            if let Ok(mut map) = cancels_ref.lock() {
+                                map.remove(&job);
+                            }
+                            if cancel_flag.load(Ordering::SeqCst) {
+                                note_log(&logs, format!("job {job} cancelled"));
+                                return;
+                            }
                             let (done, carried) = match outcome {
                                 Ok(Ok(found)) => found,
                                 Ok(Err(why)) => {
@@ -384,6 +441,46 @@ impl Worker {
                         Ok(Flow::End(ended)) => break ended,
                         Err(e) => break Ended::Lost(e.to_string()),
                     }
+                }
+                Message::Cancel { job, why } => {
+                    if let Ok(map) = active_cancels.lock() {
+                        if let Some(flag) = map.get(&job) {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    let _ = send_msg(&out_tx, &Message::Cancelled { job });
+                    note_log(&log_lines, format!("job {job}: cancel requested ({why})"));
+                }
+                Message::RecheckCapabilities => {
+                    let mut probed_runtimes = self.runtimes.clone();
+                    let off = |name: &str| self.disabled.iter().any(|cap| cap == name);
+                    for (bin, flag) in [("ffmpeg", "-version"), ("sox", "--version")] {
+                        if !off(bin)
+                            && !probed_runtimes.iter().any(|r| r == bin)
+                            && crate::mix::probe_tool(bin, flag)
+                        {
+                            probed_runtimes.push(bin.to_owned());
+                        }
+                    }
+                    let probed_caps = match self.origins.as_deref() {
+                        Some(origins) => crate::capability::detect(origins, &self.disabled),
+                        None => self
+                            .capabilities
+                            .iter()
+                            .filter(|cap| !self.disabled.iter().any(|d| d == *cap))
+                            .cloned()
+                            .collect(),
+                    };
+                    let _ = send_msg(
+                        &out_tx,
+                        &Message::Capabilities {
+                            runtimes: probed_runtimes,
+                            capabilities: probed_caps,
+                        },
+                    );
+                }
+                Message::SetWorkerPolicy { .. } => {
+                    note_log(&log_lines, "worker policy updated by inductor".to_owned());
                 }
                 Message::Bye { why } => break Ended::Bye(why),
                 other => break Ended::Lost(format!("expected an offer, got {other:?}")),

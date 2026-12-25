@@ -183,6 +183,9 @@ fn a_join_names_the_worker_its_secret_its_interface_and_its_runtimes() {
                 target: crate::build_info::TARGET.to_owned(),
                 release_tag: crate::build_info::RELEASE_TAG.map(str::to_owned),
                 capabilities: Vec::new(),
+                worker_id: String::new(),
+                priority_chain: Vec::new(),
+                disabled_steps: Vec::new(),
             }
         );
         send(

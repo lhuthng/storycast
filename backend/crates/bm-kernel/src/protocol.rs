@@ -41,6 +41,12 @@ pub enum Message {
         release_tag: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         capabilities: Vec<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        worker_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        priority_chain: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        disabled_steps: Vec<String>,
     },
     /// The worker speaks another interface; it should update to `tag`.
     Update {
@@ -94,6 +100,35 @@ pub enum Message {
     /// The stop was taken.
     Stopped {
         workspace: String,
+    },
+    /// Inductor asks the worker to abort an obsolete in-flight job immediately.
+    Cancel {
+        job: u64,
+        why: String,
+    },
+    /// Worker confirms a cancelled job was aborted.
+    Cancelled {
+        job: u64,
+    },
+    /// Inductor asks the worker to re-probe its tools and engine weights live.
+    RecheckCapabilities,
+    /// Worker reports its refreshed tools and engine capabilities live.
+    Capabilities {
+        runtimes: Vec<String>,
+        capabilities: Vec<String>,
+    },
+    /// Inductor pushes live worker policy updates (control parity).
+    SetWorkerPolicy {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority_chain: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disabled_steps: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_jobs: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_off: Option<bm_protocol::AutoOffPolicy>,
     },
 }
 

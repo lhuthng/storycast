@@ -1,6 +1,7 @@
 //! Kernel of the remade pipeline: contracts, ids, keys, the store, the ledger,
 //! the functions, and the loop that runs a step on a unit.
 
+mod auto_off;
 mod bible;
 mod book;
 mod boxes;
@@ -24,6 +25,7 @@ mod keys;
 mod ledger;
 mod library;
 mod lines;
+mod logbus;
 mod lua;
 mod mix;
 mod ops;
@@ -52,6 +54,7 @@ mod wire;
 mod worker;
 mod workspace;
 
+pub use auto_off::{load_or_create_worker_id, AutoOffAction, AutoOffTracker};
 pub use bible::{
     Bible, BibleChange, Entity, EntityChange, EntityKind, Glossary, GlossaryChange, Hint,
     HintChange, Name, NameChange, NameKind, PartMentions, Progress, ProgressChange, Relation,
@@ -83,10 +86,12 @@ pub use library::{Index, Library};
 pub use lua::{Context, Fault, Limits, Said, Vm};
 pub use ops::{apply, Mode, Op, OpClass, OpResult, Target};
 pub use bm_protocol::{
-    default_config, find_descriptor, resolve_config, DefaultConfig, MixOutputConfig,
-    MixOutputFormat, ResolvedConfig, StoreConfig, WorkspaceDescriptor, WorkspaceLocation,
-    DESCRIPTOR_EXT, DESCRIPTOR_VERSION,
+    default_config, find_descriptor, resolve_config, AutoOffMode, AutoOffPolicy, ChapterRef,
+    DefaultConfig, LogFilter, LogLevel, LogRecord, LogSource, MixOutputConfig, MixOutputFormat,
+    PriorityChain, ResolvedConfig, StoreConfig, TaskPriorityEntry, TaskState, WorkspaceDescriptor,
+    WorkspaceLocation, DESCRIPTOR_EXT, DESCRIPTOR_VERSION,
 };
+pub use logbus::{format_human as format_log_human, pin_failure_tail, LogBus};
 pub use paths::StorePaths;
 pub use protocol::{new_secret, secret_matches, Message, INTERFACE};
 pub use provision::{provision, ProvisionOptions};

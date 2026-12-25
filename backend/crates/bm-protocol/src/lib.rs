@@ -3,7 +3,9 @@
 
 mod config;
 mod descriptor;
+mod logs;
 mod mix;
+mod worker;
 
 pub use config::{
     default_config, resolve_config, DefaultConfig, ResolvedConfig, StoreConfig, DEFAULT_CONFIG_JSON,
@@ -11,4 +13,6 @@ pub use config::{
 pub use descriptor::{
     find_descriptor, WorkspaceDescriptor, WorkspaceLocation, DESCRIPTOR_EXT, DESCRIPTOR_VERSION,
 };
+pub use logs::{ChapterRef, LogFilter, LogLevel, LogRecord, LogSource};
 pub use mix::{MixOutputConfig, MixOutputFormat};
+pub use worker::{AutoOffMode, AutoOffPolicy, PriorityChain, TaskPriorityEntry, TaskState};

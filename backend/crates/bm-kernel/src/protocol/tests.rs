@@ -31,6 +31,9 @@ fn a_message_round_trips_through_a_frame() {
             target: "linux-x86_64".to_owned(),
             release_tag: Some("dev-407c274".to_owned()),
             capabilities: vec!["tts:chatterbox".to_owned()],
+            worker_id: "w_0123456789abcdef".to_owned(),
+            priority_chain: vec!["render.speak".to_owned(), "merge.mix".to_owned()],
+            disabled_steps: Vec::new(),
         },
         Message::Update {
             tag: "v0.2.5".to_owned(),
@@ -77,6 +80,23 @@ fn a_message_round_trips_through_a_frame() {
         },
         Message::Stopped {
             workspace: "mybook".to_owned(),
+        },
+        Message::Cancel {
+            job: 7,
+            why: "cast changed".to_owned(),
+        },
+        Message::Cancelled { job: 7 },
+        Message::RecheckCapabilities,
+        Message::Capabilities {
+            runtimes: vec!["op".to_owned(), "ffmpeg".to_owned()],
+            capabilities: vec!["tts:chatterbox".to_owned()],
+        },
+        Message::SetWorkerPolicy {
+            alias: Some("thang".to_owned()),
+            priority_chain: Some(vec!["render.speak".to_owned()]),
+            disabled_steps: Some(Vec::new()),
+            max_jobs: Some(2),
+            auto_off: Some(bm_protocol::AutoOffPolicy::default()),
         },
     ];
     for message in messages {

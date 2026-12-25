@@ -85,6 +85,15 @@ enum Incoming {
     Beat {
         id: usize,
     },
+    Cancelled {
+        id: usize,
+        job: u64,
+    },
+    Capabilities {
+        id: usize,
+        runtimes: Vec<String>,
+        capabilities: Vec<String>,
+    },
     Result {
         id: usize,
         job: u64,
@@ -121,10 +130,14 @@ impl Write for Outbound {
 /// A worker that joined. The run is the only writer to `stream`.
 struct Remote {
     id: usize,
+    #[allow(dead_code)]
+    worker_id: String,
     name: String,
     runtimes: Vec<String>,
     weights: Weights,
     prefer: Vec<Tier>,
+    priority_chain: Vec<String>,
+    disabled_steps: Vec<String>,
     /// One revocable waiting slot held by the inductor for anti-starvation.
     reserved: Option<usize>,
     /// Offer job id currently in Need/Want/blob sync on this stream.

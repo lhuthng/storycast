@@ -35,13 +35,18 @@ impl Fleet {
             if remote.quiet {
                 continue;
             }
-            let current_rank = remote
-                .reserved
-                .map(|at| tier::rank(&remote.prefer, Tier::of(plan.jobs[at].step)));
+            let current_rank = remote.reserved.map(|at| {
+                job_priority_rank(
+                    &remote.priority_chain,
+                    &remote.prefer,
+                    plan.jobs[at].step,
+                )
+            });
             let best = candidates
                 .iter()
                 .copied()
                 .filter(|at| !taken.contains(at) && !run.track[*at].in_flight)
+                .filter(|at| !step_disabled(&remote.disabled_steps, plan.jobs[*at].step))
                 .filter(|at| {
                     can_run_for(
                         &remote.runtimes,
@@ -50,15 +55,15 @@ impl Fleet {
                     )
                 })
                 .min_by_key(|at| {
-                    let t = Tier::of(plan.jobs[*at].step);
                     (
-                        tier::rank(&remote.prefer, t),
+                        job_priority_rank(&remote.priority_chain, &remote.prefer, plan.jobs[*at].step),
                         run.track[*at].avoid == Some(remote.id),
                         *at,
                     )
                 });
             if let Some(at) = best {
-                let new_rank = tier::rank(&remote.prefer, Tier::of(plan.jobs[at].step));
+                let new_rank =
+                    job_priority_rank(&remote.priority_chain, &remote.prefer, plan.jobs[at].step);
                 if current_rank.is_none_or(|cur| new_rank < cur) {
                     if let Some(old) = remote.reserved.take() {
                         taken.remove(&old);
@@ -82,20 +87,22 @@ impl Fleet {
         let engine = self.speak_engine.clone();
         for id in remote_ids {
             let (used, active) = self.remote_load(id);
-            let Some((quiet, syncing, weights, reserved, runtimes, prefer)) = self
-                .remotes
-                .iter()
-                .find(|r| r.id == id)
-                .map(|r| {
-                    (
-                        r.quiet,
-                        r.syncing,
-                        r.weights,
-                        r.reserved,
-                        r.runtimes.clone(),
-                        r.prefer.clone(),
-                    )
-                })
+            let Some((quiet, syncing, weights, reserved, runtimes, prefer, priority_chain, disabled_steps)) =
+                self.remotes
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| {
+                        (
+                            r.quiet,
+                            r.syncing,
+                            r.weights,
+                            r.reserved,
+                            r.runtimes.clone(),
+                            r.prefer.clone(),
+                            r.priority_chain.clone(),
+                            r.disabled_steps.clone(),
+                        )
+                    })
             else {
                 continue;
             };
@@ -124,11 +131,12 @@ impl Fleet {
                 .iter()
                 .copied()
                 .filter(|at| !run.track[*at].in_flight)
+                .filter(|at| !step_disabled(&disabled_steps, plan.jobs[*at].step))
                 .filter(|at| can_run_for(&runtimes, plan.jobs[*at].step, engine.as_deref()))
                 .filter(|at| weights.fits(used, active, Tier::of(plan.jobs[*at].step)))
                 .min_by_key(|at| {
                     (
-                        tier::rank(&prefer, Tier::of(plan.jobs[*at].step)),
+                        job_priority_rank(&priority_chain, &prefer, plan.jobs[*at].step),
                         run.track[*at].avoid == Some(id),
                         *at,
                     )
@@ -620,4 +628,51 @@ impl Fleet {
             let _ = fs::remove_file(path);
         }
     }
+
+    /// Sends `Cancel` to the worker holding `job`, frees its lease slot, and
+    /// drops any late result that may still be in flight.
+    #[allow(dead_code)]
+    pub(super) fn cancel_lease(&mut self, run: &mut Run, job: u64, why: &str) {
+        let Some(pos) = self.leases.iter().position(|lease| lease.job == job) else {
+            return;
+        };
+        let lease = self.leases.remove(pos);
+        run.track[lease.at].in_flight = false;
+        if let Some(remote) = self.remotes.iter_mut().find(|r| r.id == lease.remote) {
+            let _ = protocol::send(
+                &mut remote.stream,
+                &Message::Cancel {
+                    job,
+                    why: why.to_owned(),
+                },
+            );
+        }
+    }
+
+    /// Asks a connected worker to re-probe its tools and engines live.
+    #[allow(dead_code)]
+    pub(super) fn recheck_worker(&mut self, remote_id: usize) {
+        if let Some(remote) = self.remotes.iter_mut().find(|r| r.id == remote_id) {
+            let _ = protocol::send(&mut remote.stream, &Message::RecheckCapabilities);
+        }
+    }
+}
+
+pub(super) fn step_disabled(disabled_steps: &[String], step: StepId) -> bool {
+    let name = step.to_string();
+    disabled_steps.iter().any(|d| d == &name)
+}
+
+pub(super) fn job_priority_rank(
+    priority_chain: &[String],
+    prefer: &[Tier],
+    step: StepId,
+) -> (usize, usize) {
+    let name = step.to_string();
+    let step_rank = priority_chain
+        .iter()
+        .position(|s| s == &name)
+        .unwrap_or(usize::MAX);
+    let tier_rank = tier::rank(prefer, Tier::of(step));
+    (step_rank, tier_rank)
 }
