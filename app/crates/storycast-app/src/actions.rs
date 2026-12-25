@@ -223,6 +223,14 @@ impl StorycastApp {
             cx.notify();
             return;
         };
+        if matches!(launcher::inspect_lock(&ws.dir), LockStatus::Running(_)) {
+            self.refresh_from_lock();
+            if self.snapshot.inductor_online {
+                self.status_message = None;
+                cx.notify();
+                return;
+            }
+        }
         let Some(bm_bin) = launcher::find_bm_binary(&self.config.store_dir) else {
             self.status_message = Some("bm binary missing.".to_owned());
             cx.notify();
