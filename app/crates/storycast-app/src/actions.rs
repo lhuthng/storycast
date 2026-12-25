@@ -419,6 +419,100 @@ impl StorycastApp {
         cx.notify();
     }
 
+    pub(crate) fn apply_chain_action(
+        &mut self,
+        action: crate::ui::inspector::ChainAction,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::inspector::ChainAction;
+        use bm_protocol::{TaskState, WorkerPolicyPatch};
+
+        let (worker_id, step) = match &action {
+            ChainAction::MoveUp { worker_id, step }
+            | ChainAction::MoveDown { worker_id, step }
+            | ChainAction::Toggle { worker_id, step } => (worker_id.clone(), step.clone()),
+        };
+        let Some(worker) = self
+            .snapshot
+            .workers
+            .iter()
+            .find(|w| w.worker_id == worker_id)
+            .cloned()
+        else {
+            return;
+        };
+        let mut order: Vec<String> = worker
+            .priority_chain
+            .entries
+            .iter()
+            .map(|e| e.step.clone())
+            .collect();
+        let mut disabled: Vec<String> = worker
+            .priority_chain
+            .entries
+            .iter()
+            .filter(|e| e.state == TaskState::Disabled)
+            .map(|e| e.step.clone())
+            .collect();
+
+        match action {
+            ChainAction::MoveUp { .. } => {
+                if let Some(pos) = order.iter().position(|s| s == &step) {
+                    if pos > 0 {
+                        order.swap(pos, pos - 1);
+                    }
+                }
+            }
+            ChainAction::MoveDown { .. } => {
+                if let Some(pos) = order.iter().position(|s| s == &step) {
+                    if pos + 1 < order.len() {
+                        order.swap(pos, pos + 1);
+                    }
+                }
+            }
+            ChainAction::Toggle { .. } => {
+                if let Some(pos) = disabled.iter().position(|s| s == &step) {
+                    disabled.remove(pos);
+                } else {
+                    disabled.push(step);
+                }
+            }
+        }
+
+        let patch = WorkerPolicyPatch {
+            priority_chain: Some(order),
+            disabled_steps: Some(disabled),
+            ..Default::default()
+        };
+        let Some(ws) = self.active_workspace.clone() else {
+            return;
+        };
+        let LockStatus::Running(lock) = launcher::inspect_lock(&ws.dir) else {
+            return;
+        };
+        if let Ok(ind) = InductorClient::from_lock(&lock) {
+            let res = self.rt.block_on(async move {
+                client::update_worker_policy_with_fallback(&ind, &worker_id, &patch).await
+            });
+            match res {
+                Ok(updated) => {
+                    if let Some(slot) = self
+                        .snapshot
+                        .workers
+                        .iter_mut()
+                        .find(|w| w.worker_id == updated.worker_id)
+                    {
+                        *slot = updated;
+                    }
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("Priority Chain update failed: {e:#}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn open_scripts_in_editor(&mut self, cx: &mut Context<Self>) {
         let target = self
             .active_workspace

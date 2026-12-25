@@ -138,6 +138,58 @@ pub fn pick_storycast_file() -> Option<PathBuf> {
     }
 }
 
+/// Holds a macOS `caffeinate -di` child process to prevent sleep while active.
+pub struct KeepAwakeGuard {
+    #[cfg(target_os = "macos")]
+    child: Option<Child>,
+}
+
+impl Default for KeepAwakeGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeepAwakeGuard {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            child: None,
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            if enabled {
+                if self.child.is_none() {
+                    self.child = Command::new("caffeinate")
+                        .arg("-di")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .ok();
+                }
+            } else if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = enabled;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for KeepAwakeGuard {
+    fn drop(&mut self) {
+        self.set_enabled(false);
+    }
+}
+
 /// Formats byte counts cleanly for disk usage displays.
 pub fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;

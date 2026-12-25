@@ -18,8 +18,8 @@ use gpui::{
     div, prelude::*, px, AnyElement, App, Application, Bounds, Context, Window, WindowBounds,
     WindowOptions,
 };
-use launcher::LockStatus;
-use state::{CenterView, InspectorTab, PackSource, WorkspaceSnapshot};
+use launcher::{KeepAwakeGuard, LockStatus};
+use state::{CenterView, InspectorTab, LogFilterLevel, PackSource, WorkspaceSnapshot};
 use std::path::PathBuf;
 use std::sync::Arc;
 use ui::widgets::{badge, section_title, status_dot};
@@ -33,7 +33,9 @@ struct StorycastApp {
     pending_cast_op: Option<PendingCastOp>,
     view: CenterView,
     inspector_tab: InspectorTab,
+    log_filter: LogFilterLevel,
     inspector_open: bool,
+    keep_awake_guard: KeepAwakeGuard,
     selected_worker_id: Option<String>,
     selected_character_id: Option<String>,
     pack_source: PackSource,
@@ -50,6 +52,8 @@ impl StorycastApp {
         );
         let config = AppConfig::load_default();
         let active_workspace = config.recent_workspaces.first().cloned();
+        let mut keep_awake_guard = KeepAwakeGuard::new();
+        keep_awake_guard.set_enabled(config.keep_awake);
         let mut app = Self {
             rt,
             config,
@@ -59,7 +63,9 @@ impl StorycastApp {
             pending_cast_op: None,
             view: CenterView::Fleet,
             inspector_tab: InspectorTab::Inductor,
+            log_filter: LogFilterLevel::All,
             inspector_open: true,
+            keep_awake_guard,
             selected_worker_id: None,
             selected_character_id: None,
             pack_source: PackSource::Local,
@@ -498,6 +504,7 @@ impl Render for StorycastApp {
                 }),
                 cx.listener(|this, _, _, cx| {
                     this.config.keep_awake = !this.config.keep_awake;
+                    this.keep_awake_guard.set_enabled(this.config.keep_awake);
                     let _ = this.config.save_default();
                     cx.notify();
                 }),
@@ -517,15 +524,24 @@ impl Render for StorycastApp {
         middle = middle.child(div().flex_1().h_full().bg(theme::bg_base()).child(center));
         if self.inspector_open {
             let entity_tab = cx.entity().downgrade();
+            let entity_flt = cx.entity().downgrade();
             let entity_recheck = cx.entity().downgrade();
             let entity_drain = cx.entity().downgrade();
+            let entity_chain = cx.entity().downgrade();
             middle = middle.child(ui::inspector::render_inspector(
                 self.inspector_tab,
+                self.log_filter,
                 &self.snapshot,
                 selected_worker.as_ref(),
                 move |tab, app| {
                     let _ = entity_tab.update(app, |this, cx| {
                         this.inspector_tab = tab;
+                        cx.notify();
+                    });
+                },
+                move |lvl, app| {
+                    let _ = entity_flt.update(app, |this, cx| {
+                        this.log_filter = lvl;
                         cx.notify();
                     });
                 },
@@ -541,6 +557,11 @@ impl Render for StorycastApp {
                 move |id, app| {
                     let _ = entity_drain.update(app, |this, cx| {
                         this.worker_direct_action(id, false, cx);
+                    });
+                },
+                move |action, app| {
+                    let _ = entity_chain.update(app, |this, cx| {
+                        this.apply_chain_action(action, cx);
                     });
                 },
             ));

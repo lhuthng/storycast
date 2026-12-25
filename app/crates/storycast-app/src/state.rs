@@ -36,6 +36,25 @@ impl CenterView {
     }
 }
 
+/// Minimum level filter shown in the Inspector Logs tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogFilterLevel {
+    #[default]
+    All,
+    WarnPlus,
+    ErrorOnly,
+}
+
+impl LogFilterLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            LogFilterLevel::All => "All",
+            LogFilterLevel::WarnPlus => "Warn+",
+            LogFilterLevel::ErrorOnly => "Error",
+        }
+    }
+}
+
 /// Active tab inside the right-hand Inspector drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InspectorTab {
