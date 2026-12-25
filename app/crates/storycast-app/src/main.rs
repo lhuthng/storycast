@@ -16,7 +16,7 @@ use gpui::{
     WindowOptions,
 };
 use launcher::LockStatus;
-use state::{CenterView, InspectorTab, WorkspaceSnapshot};
+use state::{CenterView, InspectorTab, PackSource, WorkspaceSnapshot};
 use std::path::PathBuf;
 use std::sync::Arc;
 use ui::widgets::{badge, section_title, status_dot};
@@ -30,6 +30,8 @@ struct StorycastApp {
     inspector_tab: InspectorTab,
     inspector_open: bool,
     selected_worker_id: Option<String>,
+    selected_character_id: Option<String>,
+    pack_source: PackSource,
     failed_only: bool,
     palette_open: bool,
     status_message: Option<String>,
@@ -52,6 +54,8 @@ impl StorycastApp {
             inspector_tab: InspectorTab::Inductor,
             inspector_open: true,
             selected_worker_id: None,
+            selected_character_id: None,
+            pack_source: PackSource::Local,
             failed_only: false,
             palette_open: false,
             status_message: None,
@@ -82,9 +86,18 @@ impl StorycastApp {
                             .await
                             .unwrap_or_default();
                         let packs = client.registry_packs().await.unwrap_or_default();
-                        (health, workers, chapters, logs, packs, client.base_url().to_owned())
+                        let characters = client.characters().await.unwrap_or_default();
+                        (
+                            health,
+                            workers,
+                            chapters,
+                            logs,
+                            packs,
+                            characters,
+                            client.base_url().to_owned(),
+                        )
                     });
-                    let (health, workers, chapters, logs, packs, url) = fetched;
+                    let (health, workers, chapters, logs, packs, characters, url) = fetched;
                     self.snapshot.inductor_online = health.is_some();
                     self.snapshot.run_state = health
                         .as_ref()
@@ -96,9 +109,14 @@ impl StorycastApp {
                     self.snapshot.chapters = chapters;
                     self.snapshot.logs = logs;
                     self.snapshot.packs = packs;
+                    self.snapshot.characters = characters;
                     if self.selected_worker_id.is_none() {
                         self.selected_worker_id =
                             self.snapshot.workers.first().map(|w| w.worker_id.clone());
+                    }
+                    if self.selected_character_id.is_none() {
+                        self.selected_character_id =
+                            self.snapshot.characters.first().map(|c| c.id.clone());
                     }
                     self.status_message = None;
                 }
@@ -217,6 +235,86 @@ impl StorycastApp {
         cx.notify();
     }
 
+    fn load_character_segments(&mut self, character_id: String, cx: &mut Context<Self>) {
+        self.selected_character_id = Some(character_id.clone());
+        let Some(ws) = self.active_workspace.clone() else {
+            return;
+        };
+        let LockStatus::Running(lock) = launcher::inspect_lock(&ws.dir) else {
+            return;
+        };
+        if let Ok(client) = InductorClient::from_lock(&lock) {
+            let res = self
+                .rt
+                .block_on(async move { client.character_segments(&character_id, 0, 50).await });
+            match res {
+                Ok(page) => self.snapshot.segments = Some(page),
+                Err(e) => self.status_message = Some(format!("Segment fetch failed: {e:#}")),
+            }
+        }
+        cx.notify();
+    }
+
+    fn preview_cast_impact(&mut self, character_id: String, is_merge: bool, cx: &mut Context<Self>) {
+        let Some(ws) = self.active_workspace.clone() else {
+            return;
+        };
+        let LockStatus::Running(lock) = launcher::inspect_lock(&ws.dir) else {
+            return;
+        };
+        let other = self
+            .snapshot
+            .characters
+            .iter()
+            .find(|c| c.id != character_id)
+            .map(|c| c.id.clone());
+        if let Ok(client) = InductorClient::from_lock(&lock) {
+            let res = self.rt.block_on(async move {
+                if is_merge {
+                    let target = other.ok_or_else(|| anyhow::anyhow!("no second character to merge into"))?;
+                    client.merge_characters(&character_id, &target, true).await
+                } else {
+                    client
+                        .replace_character_voice(&character_id, "preview", true, true)
+                        .await
+                }
+            });
+            match res {
+                Ok(impact) => {
+                    let label = if is_merge {
+                        "Character Merge"
+                    } else {
+                        "Voice Replace"
+                    };
+                    self.snapshot.pending_impact = Some((label.to_owned(), impact));
+                }
+                Err(e) => self.status_message = Some(format!("Impact preview failed: {e:#}")),
+            }
+        }
+        cx.notify();
+    }
+
+    fn fetch_live_packs(&mut self, cx: &mut Context<Self>) {
+        let url = self.config.resolved_config().registry_url;
+        let res = self
+            .rt
+            .block_on(async move { client::fetch_live_registry(&url).await });
+        match res {
+            Ok(list) => {
+                self.snapshot.live_packs = list;
+                self.pack_source = PackSource::LiveR2;
+                self.status_message = Some(format!(
+                    "Loaded {} pack(s) from live R2 registry.",
+                    self.snapshot.live_packs.len()
+                ));
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Live R2 fetch failed (offline?): {e:#}"));
+            }
+        }
+        cx.notify();
+    }
+
     fn open_scripts_in_editor(&mut self, cx: &mut Context<Self>) {
         let target = self
             .active_workspace
@@ -243,7 +341,12 @@ impl StorycastApp {
             theme::status_idle()
         };
 
-        let switcher_views = [CenterView::Fleet, CenterView::Pipeline, CenterView::Scripts];
+        let switcher_views = [
+            CenterView::Fleet,
+            CenterView::Pipeline,
+            CenterView::Cast,
+            CenterView::Scripts,
+        ];
         let mut switcher = div().flex().items_center().gap(px(4.0));
         for v in switcher_views {
             let active = self.view == v;
@@ -564,12 +667,68 @@ impl Render for StorycastApp {
                     cx.notify();
                 }),
             ),
+            CenterView::Cast => {
+                let entity_sel = cx.entity().downgrade();
+                let entity_play = cx.entity().downgrade();
+                let entity_voice = cx.entity().downgrade();
+                let entity_merge = cx.entity().downgrade();
+                ui::cast::render_cast(
+                    &self.snapshot,
+                    self.selected_character_id.as_deref(),
+                    move |id, app| {
+                        let _ = entity_sel.update(app, |this, cx| {
+                            this.load_character_segments(id, cx);
+                        });
+                    },
+                    move |seg, app| {
+                        let _ = entity_play.update(app, |this, cx| {
+                            let dur = seg.duration.map(std::time::Duration::from_secs_f64);
+                            this.player.load_track(
+                                format!("Ch {} · {}", seg.chapter_ordinal, seg.line_id),
+                                seg.text,
+                                seg.audio_hash.map(PathBuf::from),
+                                dur,
+                            );
+                            cx.notify();
+                        });
+                    },
+                    move |id, app| {
+                        let _ = entity_voice.update(app, |this, cx| {
+                            this.preview_cast_impact(id, false, cx);
+                        });
+                    },
+                    move |id, app| {
+                        let _ = entity_merge.update(app, |this, cx| {
+                            this.preview_cast_impact(id, true, cx);
+                        });
+                    },
+                    cx.listener(|this, _, _, cx| {
+                        this.snapshot.pending_impact = None;
+                        cx.notify();
+                    }),
+                )
+            }
             CenterView::Scripts => ui::scripts::render_scripts(
                 ws_dir.as_deref(),
                 &self.config.editor,
                 cx.listener(|this, _, _, cx| this.open_scripts_in_editor(cx)),
             ),
-            CenterView::Packs => ui::packs::render_packs(&registry_url, &self.snapshot.packs),
+            CenterView::Packs => {
+                let entity_src = cx.entity().downgrade();
+                ui::packs::render_packs(
+                    &registry_url,
+                    self.pack_source,
+                    &self.snapshot.packs,
+                    &self.snapshot.live_packs,
+                    move |src, app| {
+                        let _ = entity_src.update(app, |this, cx| {
+                            this.pack_source = src;
+                            cx.notify();
+                        });
+                    },
+                    cx.listener(|this, _, _, cx| this.fetch_live_packs(cx)),
+                )
+            }
             CenterView::Settings => ui::settings::render_settings(
                 &self.config,
                 cx.listener(|this, _, _, cx| {
@@ -584,6 +743,12 @@ impl Render for StorycastApp {
                 cx.listener(|this, _, _, cx| {
                     this.config.keep_awake = !this.config.keep_awake;
                     let _ = this.config.save_default();
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    if let Err(e) = launcher::reveal_in_finder(&this.config.store_dir) {
+                        this.status_message = Some(format!("Reveal failed: {e:#}"));
+                    }
                     cx.notify();
                 }),
             ),

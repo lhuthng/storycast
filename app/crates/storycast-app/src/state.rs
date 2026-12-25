@@ -1,7 +1,15 @@
 //! Shared UI state types for the Storycast 3-pane obsidian studio.
 
-use crate::client::ChapterSummary;
+use crate::client::{ChapterSummary, CharacterSummary, ImpactPreview, SegmentPage};
 use bm_protocol::{CatalogEntry, LogRecord, WorkerSummary};
+
+/// Source selector for the Packs browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PackSource {
+    #[default]
+    Local,
+    LiveR2,
+}
 
 /// Active main-stage view in the center canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -9,6 +17,7 @@ pub enum CenterView {
     #[default]
     Fleet,
     Pipeline,
+    Cast,
     Scripts,
     Packs,
     Settings,
@@ -19,6 +28,7 @@ impl CenterView {
         match self {
             CenterView::Fleet => "Fleet",
             CenterView::Pipeline => "Pipeline",
+            CenterView::Cast => "Cast",
             CenterView::Scripts => "Scripts",
             CenterView::Packs => "Packs",
             CenterView::Settings => "Settings",
@@ -54,8 +64,12 @@ pub struct WorkspaceSnapshot {
     pub inductor_version: Option<String>,
     pub workers: Vec<WorkerSummary>,
     pub chapters: Vec<ChapterSummary>,
+    pub characters: Vec<CharacterSummary>,
+    pub segments: Option<SegmentPage>,
+    pub pending_impact: Option<(String, ImpactPreview)>,
     pub logs: Vec<LogRecord>,
     pub packs: Vec<CatalogEntry>,
+    pub live_packs: Vec<CatalogEntry>,
     pub stale_notice: Option<String>,
     pub stale_ignored: bool,
 }

@@ -10,6 +10,7 @@ pub fn render_settings(
     cfg: &AppConfig,
     on_cycle_editor: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_toggle_keep_awake: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_reveal_store: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let resolved = cfg.resolved_config();
     let bm_path = launcher::find_bm_binary(&cfg.store_dir);
@@ -31,7 +32,26 @@ pub fn render_settings(
         .child(setting_row(
             "Shared Resource Root (Store)",
             &cfg.store_dir.display().to_string(),
-            badge("STORYCAST_HOME", theme::accent()),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(badge("STORYCAST_HOME", theme::accent()))
+                .child(
+                    div()
+                        .id("settings-reveal-store")
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(theme::bg_elevated())
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .text_size(px(11.0))
+                        .text_color(theme::text_primary())
+                        .cursor_pointer()
+                        .on_click(on_reveal_store)
+                        .child("Reveal"),
+                ),
         ))
         .child(setting_row(
             "Registry URL (R2)",

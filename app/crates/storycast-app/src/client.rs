@@ -4,7 +4,7 @@
 use anyhow::{bail, Context, Result};
 use bm_protocol::{
     CatalogEntry, ControlEvent, GrantScope, HealthResponse, InductorLock, LogFilter, LogRecord,
-    WorkerGrantResponse, WorkerPolicyPatch, WorkerSummary,
+    RegistryIndex, WorkerGrantResponse, WorkerPolicyPatch, WorkerSummary,
 };
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -20,6 +20,48 @@ pub struct ChapterSummary {
     pub id: String,
     pub ordinal: usize,
     pub title: String,
+}
+
+/// Summary of one character returned by `GET /characters`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterSummary {
+    pub id: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub voice: Option<String>,
+    pub pinned: bool,
+    pub segment_count: usize,
+    pub chapter_count: usize,
+}
+
+/// One dialogue segment returned by `GET /characters/{id}/segments`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SegmentItem {
+    pub chapter_id: String,
+    pub chapter_ordinal: usize,
+    pub chapter_title: String,
+    pub line_id: String,
+    pub text: String,
+    pub mood: Vec<String>,
+    pub audio_hash: Option<String>,
+    pub duration: Option<f64>,
+}
+
+/// Cursor-paginated slice of a character's dialogue segments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SegmentPage {
+    pub character_id: String,
+    pub total: usize,
+    pub next_cursor: Option<usize>,
+    pub items: Vec<SegmentItem>,
+}
+
+/// Exact dry-run invalidation impact preview for voice replace / character merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImpactPreview {
+    pub affected_segments: usize,
+    pub affected_chapters: usize,
+    pub affected_chapter_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,6 +186,50 @@ impl InductorClient {
 
     pub async fn registry_packs(&self) -> Result<Vec<CatalogEntry>> {
         self.get_json("/registry/packs").await
+    }
+
+    pub async fn characters(&self) -> Result<Vec<CharacterSummary>> {
+        self.get_json("/characters").await
+    }
+
+    pub async fn character_segments(
+        &self,
+        character_id: &str,
+        cursor: usize,
+        limit: usize,
+    ) -> Result<SegmentPage> {
+        let resp = self
+            .http
+            .get(format!("{}/characters/{character_id}/segments", self.base_url))
+            .bearer_auth(&self.auth_token)
+            .query(&[("cursor", cursor), ("limit", limit)])
+            .send()
+            .await
+            .with_context(|| format!("GET /characters/{character_id}/segments"))?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn replace_character_voice(
+        &self,
+        character_id: &str,
+        voice: &str,
+        pinned: bool,
+        dry_run: bool,
+    ) -> Result<ImpactPreview> {
+        let body = json!({ "voice": voice, "pinned": pinned, "dry_run": dry_run });
+        self.post_json(&format!("/characters/{character_id}/voice"), &body)
+            .await
+    }
+
+    pub async fn merge_characters(
+        &self,
+        from: &str,
+        into: &str,
+        dry_run: bool,
+    ) -> Result<ImpactPreview> {
+        let body = json!({ "from": from, "into": into, "dry_run": dry_run });
+        self.post_json("/characters/merge", &body).await
     }
 
     pub async fn pause(&self) -> Result<String> {
@@ -339,6 +425,21 @@ fn log_filter_params(filter: &LogFilter) -> Vec<(&'static str, String)> {
         out.push(("limit", limit.to_string()));
     }
     out
+}
+
+/// Fetches the public read-only `index.json` catalog from an R2 registry URL.
+pub async fn fetch_live_registry(registry_url: &str) -> Result<Vec<CatalogEntry>> {
+    let url = format!("{}/index.json", registry_url.trim_end_matches('/'));
+    let http = Client::builder().timeout(Duration::from_secs(8)).build()?;
+    let index: RegistryIndex = http
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("fetching {url}"))?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(index.packs)
 }
 
 /// Parses a single SSE `data:` line into a `ControlEvent`.

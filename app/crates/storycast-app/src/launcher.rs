@@ -94,6 +94,42 @@ pub fn open_in_editor(editor: &ExternalEditor, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Reveals a file or directory in the platform file manager (Finder on macOS).
+pub fn reveal_in_finder(path: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let (cmd, args) = ("open", vec!["-R".to_owned(), path.display().to_string()]);
+    #[cfg(target_os = "windows")]
+    let (cmd, args) = ("explorer", vec![format!("/select,{}", path.display())]);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let (cmd, args) = ("xdg-open", vec![path.display().to_string()]);
+
+    Command::new(cmd)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("revealing {}", path.display()))?;
+    Ok(())
+}
+
+/// Formats byte counts cleanly for disk usage displays.
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn which_on_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
