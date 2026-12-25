@@ -2,6 +2,7 @@
 //! descriptors (`.storycast`), and configurable mix output settings.
 
 mod config;
+mod control;
 mod descriptor;
 mod logs;
 mod mix;
@@ -9,6 +10,10 @@ mod worker;
 
 pub use config::{
     default_config, resolve_config, DefaultConfig, ResolvedConfig, StoreConfig, DEFAULT_CONFIG_JSON,
+};
+pub use control::{
+    ControlEvent, GrantScope, HealthResponse, InductorLock, WorkerGrantClaims,
+    WorkerGrantResponse, WorkerPolicyPatch, WorkerSummary,
 };
 pub use descriptor::{
     find_descriptor, WorkspaceDescriptor, WorkspaceLocation, DESCRIPTOR_EXT, DESCRIPTOR_VERSION,

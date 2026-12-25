@@ -10,10 +10,12 @@ mod cache;
 mod capability;
 mod chain;
 mod contracts;
+mod control;
 mod decl;
 mod engine;
 mod failure;
 mod fleet;
+mod grant;
 mod hex;
 mod host;
 mod ids;
@@ -87,10 +89,14 @@ pub use lua::{Context, Fault, Limits, Said, Vm};
 pub use ops::{apply, Mode, Op, OpClass, OpResult, Target};
 pub use bm_protocol::{
     default_config, find_descriptor, resolve_config, AutoOffMode, AutoOffPolicy, ChapterRef,
-    DefaultConfig, LogFilter, LogLevel, LogRecord, LogSource, MixOutputConfig, MixOutputFormat,
-    PriorityChain, ResolvedConfig, StoreConfig, TaskPriorityEntry, TaskState, WorkspaceDescriptor,
-    WorkspaceLocation, DESCRIPTOR_EXT, DESCRIPTOR_VERSION,
+    ControlEvent, DefaultConfig, GrantScope, HealthResponse, InductorLock, LogFilter, LogLevel,
+    LogRecord, LogSource, MixOutputConfig, MixOutputFormat, PriorityChain, ResolvedConfig,
+    StoreConfig, TaskPriorityEntry, TaskState, WorkerGrantClaims, WorkerGrantResponse,
+    WorkerPolicyPatch, WorkerSummary, WorkspaceDescriptor, WorkspaceLocation, DESCRIPTOR_EXT,
+    DESCRIPTOR_VERSION,
 };
+pub use control::{InductorHandle, InductorServer, WorkerServer, WorkerServerHandle};
+pub use grant::{mint_grant, now_unix, verify_grant};
 pub use logbus::{format_human as format_log_human, pin_failure_tail, LogBus};
 pub use paths::StorePaths;
 pub use protocol::{new_secret, secret_matches, Message, INTERFACE};

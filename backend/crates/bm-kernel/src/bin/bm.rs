@@ -134,6 +134,15 @@ enum Command {
     },
     /// Print the resolved global configuration (`config.default.json` + `<home>/config.json` + env).
     Config,
+    /// Run a persistent HTTP/JSON + SSE inductor daemon for one workspace directory.
+    Inductor {
+        /// Path to the workspace directory (or a `.storycast` descriptor file).
+        #[arg(long)]
+        workspace: PathBuf,
+        /// HTTP/SSE bind address (defaults to `127.0.0.1:0` for ephemeral port).
+        #[arg(long, default_value = "127.0.0.1:0")]
+        bind: String,
+    },
     /// Show an artifact of a chapter, by the chapter's id or its place in the book.
     Show {
         name: String,
@@ -382,6 +391,33 @@ fn main() -> Result<()> {
             Command::Config => {
                 let resolved = store_paths.config()?;
                 println!("{}", serde_json::to_string_pretty(&resolved)?);
+                return Ok(());
+            }
+            Command::Inductor { workspace, bind } => {
+                let ws_dir = if workspace.is_file() {
+                    let desc = bm_kernel::WorkspaceDescriptor::read(&workspace)?;
+                    desc.resolve_local_dir(&workspace)
+                        .with_context(|| format!("{} is not a local workspace", workspace.display()))?
+                } else {
+                    workspace
+                };
+                let secret = bm_kernel::new_secret();
+                let server = bm_kernel::InductorServer::new(ws_dir, store_paths, secret)?;
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(async move {
+                    let handle = server.bind(&bind).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "address": handle.addr().to_string(),
+                            "inductor_id": handle.inductor_id(),
+                            "auth_token": handle.auth_token(),
+                        }))?
+                    );
+                    tokio::signal::ctrl_c().await?;
+                    handle.shutdown();
+                    Ok::<(), anyhow::Error>(())
+                })?;
                 return Ok(());
             }
             Command::Create { name, config, at } => {

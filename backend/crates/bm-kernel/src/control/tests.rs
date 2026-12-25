@@ -1,0 +1,259 @@
+use super::*;
+use bm_protocol::{
+    AutoOffPolicy, GrantScope, HealthResponse, InductorLock, LogLevel, LogRecord, LogSource,
+    PriorityChain, WorkerGrantResponse, WorkerPolicyPatch, WorkerSummary,
+};
+use serde_json::{json, Value};
+
+use crate::logbus::LogBus;
+use crate::paths::StorePaths;
+use crate::store::BlobKind;
+use crate::workspace::Workspace;
+
+fn make_log(inductor_id: &str, msg: &str) -> LogRecord {
+    LogRecord {
+        seq: 0,
+        ts: String::new(),
+        level: LogLevel::Info,
+        source: LogSource::Worker,
+        worker_id: Some("w_thang".to_owned()),
+        worker_alias: Some("thang".to_owned()),
+        inductor_id: Some(inductor_id.to_owned()),
+        chapter: None,
+        step: Some("render.speak".to_owned()),
+        unit: Some("take:1".to_owned()),
+        kind: "job.ok".to_owned(),
+        message: msg.to_owned(),
+        meta: Value::Null,
+    }
+}
+
+#[tokio::test]
+async fn inductor_auth_settings_range_media_and_lock_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_dir = dir.path().join("mybook");
+    let ws = Workspace::create_at(&ws_dir, "mybook", &json!({})).unwrap();
+    let audio_bytes = b"RIFFxxxxWAVE0123456789abcdef";
+    let blob = ws.store().put(BlobKind::Audio, audio_bytes).unwrap();
+
+    let server = InductorServer::new(
+        ws_dir.clone(),
+        StorePaths::new(dir.path()),
+        "join-secret-123".to_owned(),
+    )
+    .unwrap();
+    let handle = server.bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", handle.addr());
+
+    // Lock file is written on bind.
+    let lock = InductorLock::read(&ws_dir).unwrap();
+    assert_eq!(lock.port, handle.addr().port());
+    assert_eq!(lock.auth_token, handle.auth_token());
+
+    let client = reqwest::Client::new();
+
+    // Unauthenticated /health works; /workspace requires bearer token.
+    let health: HealthResponse = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(health.ok);
+    assert_eq!(health.role, "inductor");
+    assert_eq!(health.state, "idle");
+
+    let unauth = client
+        .get(format!("{base}/workspace"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // PATCH /settings persists and returns updated settings.
+    let patched: Value = client
+        .patch(format!("{base}/settings"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({ "book.title": "Updated Book" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["book"]["title"], "Updated Book");
+
+    // HTTP Range audio streaming (206 Partial Content).
+    let range_resp = client
+        .get(format!("{base}/media/blob/audio/{}", blob.hash))
+        .bearer_auth(handle.auth_token())
+        .header("Range", "bytes=0-11")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range_resp.headers().get("content-range").unwrap(),
+        &format!("bytes 0-11/{}", audio_bytes.len())
+    );
+    assert_eq!(range_resp.bytes().await.unwrap().as_ref(), &audio_bytes[..12]);
+
+    // Pause updates state and emits a log record.
+    let paused: Value = client
+        .post(format!("{base}/pause"))
+        .bearer_auth(handle.auth_token())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paused["state"], "paused");
+
+    let logs: Vec<LogRecord> = client
+        .get(format!("{base}/logs"))
+        .bearer_auth(handle.auth_token())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(logs.iter().any(|r| r.kind == "run.state"));
+
+    // Clean shutdown removes .inductor.lock.
+    handle.shutdown();
+    assert!(!ws_dir.join(InductorLock::INDUCTOR_LOCK_FILE).exists());
+}
+
+#[tokio::test]
+async fn inductor_mints_grant_for_direct_worker_access_with_inductor_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_dir = dir.path().join("book-a");
+    Workspace::create_at(&ws_dir, "book-a", &json!({})).unwrap();
+    let shared_secret = "pair-secret-xyz".to_owned();
+
+    // Start WorkerServer directly.
+    let worker_summary = WorkerSummary {
+        worker_id: "w_thang".to_owned(),
+        alias: "thang".to_owned(),
+        online: true,
+        draining: false,
+        capabilities: vec!["ffmpeg".to_owned()],
+        priority_chain: PriorityChain::from_steps(&["render.speak", "merge.mix"]),
+        max_jobs: Some(2),
+        active_jobs: 0,
+        auto_off: AutoOffPolicy::default(),
+        inspect_url: None,
+        version: crate::build_info::VERSION.to_owned(),
+    };
+    let worker_server = WorkerServer::new(
+        shared_secret.clone(),
+        None,
+        LogBus::in_memory(),
+        worker_summary.clone(),
+    );
+    let worker_handle = worker_server.bind("127.0.0.1:0").await.unwrap();
+
+    // Start InductorServer and register the worker with its direct inspect_url.
+    let inductor_server = InductorServer::new(
+        ws_dir.clone(),
+        StorePaths::new(dir.path()),
+        shared_secret,
+    )
+    .unwrap();
+    let inductor_handle = inductor_server.bind("127.0.0.1:0").await.unwrap();
+    let mut registered = worker_summary;
+    registered.inspect_url = Some(worker_handle.url());
+    inductor_handle.upsert_worker(registered);
+
+    // Emit one log for this inductor and one log for another inductor.
+    worker_handle.emit_log(make_log(inductor_handle.inductor_id(), "for book-a"));
+    worker_handle.emit_log(make_log("ind_other", "secret from book-b"));
+
+    let client = reqwest::Client::new();
+    let ind_base = format!("http://{}", inductor_handle.addr());
+
+    // Mint a Read grant from the Inductor.
+    let read_grant: WorkerGrantResponse = client
+        .post(format!("{ind_base}/workers/thang/token"))
+        .bearer_auth(inductor_handle.auth_token())
+        .json(&json!({ "scope": "read" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(read_grant.worker_url, worker_handle.url());
+
+    // Direct worker /logs returns ONLY book-a's log (ind_other is isolated).
+    let worker_logs: Vec<LogRecord> = client
+        .get(format!("{}/logs", read_grant.worker_url))
+        .bearer_auth(&read_grant.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(worker_logs.len(), 1);
+    assert_eq!(worker_logs[0].message, "for book-a");
+
+    // Read grant is forbidden on Admin endpoints.
+    let denied = client
+        .post(format!("{}/drain", read_grant.worker_url))
+        .bearer_auth(&read_grant.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Mint an Admin grant and update policy + drain directly on the worker.
+    let admin_grant: WorkerGrantResponse = client
+        .post(format!("{ind_base}/workers/w_thang/token"))
+        .bearer_auth(inductor_handle.auth_token())
+        .json(&json!({ "scope": GrantScope::Admin }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let updated: WorkerSummary = client
+        .post(format!("{}/policy", admin_grant.worker_url))
+        .bearer_auth(&admin_grant.token)
+        .json(&WorkerPolicyPatch {
+            alias: Some("thang-gpu".to_owned()),
+            priority_chain: Some(vec!["merge.mix".to_owned(), "render.speak".to_owned()]),
+            disabled_steps: None,
+            max_jobs: Some(4),
+            auto_off: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated.alias, "thang-gpu");
+    assert_eq!(updated.max_jobs, Some(4));
+    assert_eq!(updated.priority_chain.rank("merge.mix"), 0);
+
+    let drained: WorkerSummary = client
+        .post(format!("{}/drain", admin_grant.worker_url))
+        .bearer_auth(&admin_grant.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(drained.draining);
+
+    worker_handle.shutdown();
+    inductor_handle.shutdown();
+}
