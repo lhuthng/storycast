@@ -1,5 +1,6 @@
 //! Right tabbed Inspector drawer: Inductor, Worker (Priority Chain), and Logs.
 
+use crate::icons::icon;
 use crate::state::{InspectorTab, LogFilterLevel, WorkspaceSnapshot};
 use crate::theme;
 use crate::ui::widgets::{badge, chip, panel_card, section_title, status_dot};
@@ -26,6 +27,7 @@ pub fn render_inspector(
     on_recheck_worker: impl Fn(String, &mut gpui::App) + 'static,
     on_toggle_drain: impl Fn(String, &mut gpui::App) + 'static,
     on_chain_action: impl Fn(ChainAction, &mut gpui::App) + 'static,
+    on_close: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let on_tab = std::rc::Rc::new(on_select_tab);
     let tabs = [InspectorTab::Inductor, InspectorTab::Worker, InspectorTab::Logs];
@@ -36,15 +38,16 @@ pub fn render_inspector(
         .border_color(theme::border())
         .flex()
         .items_center()
-        .gap(px(4.0));
+        .justify_between();
+    let mut tab_row = div().flex().items_center().gap(px(4.0));
     for tab in tabs {
         let cb = on_tab.clone();
         let active = active_tab == tab;
-        tab_bar = tab_bar.child(
+        tab_row = tab_row.child(
             div()
                 .id(gpui::SharedString::from(format!("insp-tab-{}", tab.label())))
-                .px(px(10.0))
-                .py(px(5.0))
+                .px(px(9.0))
+                .py(px(4.0))
                 .rounded(px(5.0))
                 .bg(if active {
                     theme::bg_elevated()
@@ -57,11 +60,27 @@ pub fn render_inspector(
                 } else {
                     theme::text_muted()
                 })
+                .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
                 .cursor_pointer()
                 .on_click(move |_, _, app| cb(tab, app))
                 .child(tab.label()),
         );
     }
+    tab_bar = tab_bar.child(tab_row).child(
+        div()
+            .id("insp-close")
+            .w(px(22.0))
+            .h(px(22.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(theme::text_muted())
+            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+            .cursor_pointer()
+            .on_click(on_close)
+            .child(icon("x", 13.0)),
+    );
 
     let body: AnyElement = match active_tab {
         InspectorTab::Inductor => render_inductor_tab(snap, on_dismiss_stale),

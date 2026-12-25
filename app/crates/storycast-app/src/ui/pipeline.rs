@@ -83,11 +83,8 @@ pub fn render_pipeline(
         );
 
     let body: AnyElement = if snap.chapters.is_empty() {
-        empty_state(
-            "No chapters loaded",
-            "Start the local Inductor to inspect chapters and pipeline progress.",
-        )
-        .into_any_element()
+        empty_state("activity", "No chapters")
+            .into_any_element()
     } else {
         let mut list = div().flex().flex_col().gap(px(6.0));
         for ch in &snap.chapters {

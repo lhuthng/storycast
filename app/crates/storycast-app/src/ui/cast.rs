@@ -50,10 +50,7 @@ pub fn render_cast(
             .flex_col()
             .gap(px(16.0))
             .child(header)
-            .child(empty_state(
-                "No characters indexed yet",
-                "Attach a running Inductor with digested chapters to browse characters, preview lines, and edit voices.",
-            ))
+            .child(div().flex_1().flex().items_center().justify_center().child(empty_state("users", "No characters")))
             .into_any_element();
     }
 
@@ -237,10 +234,7 @@ pub fn render_cast(
     detail = detail.child(section_title("SEGMENTS"));
     if let Some(page) = &snap.segments {
         if page.items.is_empty() {
-            detail = detail.child(empty_state(
-                "No segments for this character",
-                "Run digest and speak steps to populate dialogue previews.",
-            ));
+            detail = detail.child(empty_state("users", "No segments"));
         } else {
             let on_play = std::rc::Rc::new(on_play_segment);
             let mut list = div().flex().flex_col().gap(px(6.0));
@@ -306,10 +300,7 @@ pub fn render_cast(
             detail = detail.child(list);
         }
     } else {
-        detail = detail.child(empty_state(
-            "Select a character",
-            "Click a character on the left to load paginated dialogue segments.",
-        ));
+        detail = detail.child(empty_state("users", "Select a character"));
     }
 
     div()

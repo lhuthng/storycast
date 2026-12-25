@@ -4,6 +4,7 @@ pub(crate) mod actions;
 pub(crate) mod app_config;
 pub(crate) mod audio;
 pub(crate) mod client;
+pub(crate) mod icons;
 pub(crate) mod launcher;
 pub(crate) mod state;
 pub(crate) mod theme;
@@ -18,6 +19,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, App, Application, Bounds, Context, Window, WindowBounds,
     WindowOptions,
 };
+use icons::{icon, StorycastAssets};
 use launcher::{KeepAwakeGuard, LockStatus};
 use state::{CenterView, InspectorTab, LogFilterLevel, PackSource, WorkspaceSnapshot};
 use std::path::PathBuf;
@@ -64,7 +66,7 @@ impl StorycastApp {
             view: CenterView::Fleet,
             inspector_tab: InspectorTab::Inductor,
             log_filter: LogFilterLevel::All,
-            inspector_open: true,
+            inspector_open: false,
             keep_awake_guard,
             selected_worker_id: None,
             selected_character_id: None,
@@ -93,36 +95,49 @@ impl StorycastApp {
         };
 
         let switcher_views = [
-            CenterView::Fleet,
-            CenterView::Pipeline,
-            CenterView::Cast,
-            CenterView::Scripts,
+            (CenterView::Fleet, "network"),
+            (CenterView::Pipeline, "activity"),
+            (CenterView::Cast, "users"),
+            (CenterView::Scripts, "code"),
         ];
-        let mut switcher = div().flex().items_center().gap(px(4.0));
-        for v in switcher_views {
+        let mut switcher = div()
+            .p(px(2.0))
+            .rounded(px(7.0))
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border())
+            .flex()
+            .items_center()
+            .gap(px(2.0));
+        for (v, ico) in switcher_views {
             let active = self.view == v;
             switcher = switcher.child(
                 div()
                     .id(gpui::SharedString::from(format!("nav-{}", v.label())))
-                    .px(px(10.0))
+                    .px(px(9.0))
                     .py(px(4.0))
                     .rounded(px(5.0))
                     .bg(if active {
                         theme::bg_elevated()
                     } else {
-                        theme::bg_base()
+                        theme::bg_surface()
                     })
-                    .text_size(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(11.0))
                     .text_color(if active {
                         theme::text_primary()
                     } else {
                         theme::text_muted()
                     })
+                    .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.view = v;
                         cx.notify();
                     }))
+                    .child(icon(ico, 13.0))
                     .child(v.label()),
             );
         }
@@ -130,7 +145,7 @@ impl StorycastApp {
         div()
             .h(px(42.0))
             .w_full()
-            .px(px(12.0))
+            .px(px(10.0))
             .bg(theme::bg_base())
             .border_b_1()
             .border_color(theme::border())
@@ -141,35 +156,40 @@ impl StorycastApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .id("toggle-sidebar")
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::border())
-                            .text_size(px(11.0))
-                            .text_color(theme::text_secondary())
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(if self.config.sidebar_open {
+                                theme::text_primary()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.config.sidebar_open = !this.config.sidebar_open;
                                 let _ = this.config.save_default();
                                 cx.notify();
                             }))
-                            .child("Sidebar"),
+                            .child(icon("panel-left", 15.0)),
                     )
+                    .child(status_dot(theme::accent()))
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(px(12.0))
                             .text_color(theme::text_primary())
                             .child("Storycast"),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(11.0))
                             .text_color(theme::text_muted())
                             .child(format!("/ {ws_label}")),
                     ),
@@ -179,43 +199,52 @@ impl StorycastApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .id("open-palette")
                             .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
+                            .h(px(26.0))
+                            .rounded(px(5.0))
                             .bg(theme::bg_surface())
                             .border_1()
                             .border_color(theme::border())
-                            .text_size(px(11.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(10.0))
                             .text_color(theme::text_muted())
+                            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.palette_open = !this.palette_open;
                                 cx.notify();
                             }))
-                            .child("Cmd+K"),
+                            .child(icon("search", 12.0))
+                            .child("⌘K"),
                     )
                     .child(badge(self.snapshot.status_label(), status_color))
                     .child(
                         div()
                             .id("toggle-inspector")
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::border())
-                            .text_size(px(11.0))
-                            .text_color(theme::text_secondary())
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(if self.inspector_open {
+                                theme::text_primary()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.inspector_open = !this.inspector_open;
                                 cx.notify();
                             }))
-                            .child("Inspector"),
+                            .child(icon("panel-right", 15.0)),
                     ),
             )
             .into_any_element()
@@ -305,12 +334,14 @@ impl StorycastApp {
                             .gap(px(4.0))
                             .child(sidebar_btn(
                                 "sb-open-ws",
-                                "Open .storycast…",
+                                "folder-open",
+                                "Open .storycast",
                                 false,
                                 cx.listener(|this, _, _, cx| this.open_workspace_dialog(cx)),
                             ))
                             .child(sidebar_btn(
                                 "sb-packs",
+                                "package",
                                 "Packs",
                                 self.view == CenterView::Packs,
                                 cx.listener(|this, _, _, cx| {
@@ -320,7 +351,8 @@ impl StorycastApp {
                             ))
                             .child(sidebar_btn(
                                 "sb-refresh",
-                                "Refresh Workspace",
+                                "refresh",
+                                "Refresh",
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     this.refresh_from_lock();
@@ -339,6 +371,7 @@ impl StorycastApp {
             )
             .child(sidebar_btn(
                 "sb-settings",
+                "settings",
                 "Settings",
                 self.view == CenterView::Settings,
                 cx.listener(|this, _, _, cx| {
@@ -352,30 +385,40 @@ impl StorycastApp {
 
 fn sidebar_btn(
     id: &'static str,
+    icon_name: &'static str,
     label: &'static str,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
-        .px(px(10.0))
-        .py(px(7.0))
+        .px(px(9.0))
+        .py(px(6.0))
         .rounded(px(6.0))
         .bg(if active {
             theme::bg_elevated()
         } else {
-            theme::bg_surface()
+            theme::bg_base()
         })
         .border_1()
         .border_color(if active {
             theme::border_strong()
         } else {
-            theme::border()
+            theme::bg_base()
         })
+        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
         .text_size(px(12.0))
-        .text_color(theme::text_primary())
+        .text_color(if active {
+            theme::text_primary()
+        } else {
+            theme::text_secondary()
+        })
         .cursor_pointer()
         .on_click(on_click)
+        .child(icon(icon_name, 14.0))
         .child(label)
 }
 
@@ -398,6 +441,7 @@ impl Render for StorycastApp {
                 ws_name.as_deref(),
                 &self.snapshot,
                 self.selected_worker_id.as_deref(),
+                cx.listener(|this, _, _, cx| this.open_workspace_dialog(cx)),
                 cx.listener(|this, _, _, cx| this.start_or_refresh_local(cx)),
                 cx.listener(|this, _, _, cx| {
                     this.inspector_open = true;
@@ -565,6 +609,10 @@ impl Render for StorycastApp {
                         this.apply_chain_action(action, cx);
                     });
                 },
+                cx.listener(|this, _, _, cx| {
+                    this.inspector_open = false;
+                    cx.notify();
+                }),
             ));
         }
 
@@ -590,25 +638,32 @@ impl Render for StorycastApp {
             );
         }
 
-        root = root.child(middle).child(ui::player::render_player_bar(
-            self.player.snapshot(),
-            cx.listener(|this, _, _, cx| {
-                this.player.toggle_play();
-                cx.notify();
-            }),
-            cx.listener(|this, _, _, cx| {
-                this.player.seek_by_secs(-5);
-                cx.notify();
-            }),
-            cx.listener(|this, _, _, cx| {
-                this.player.seek_by_secs(5);
-                cx.notify();
-            }),
-            cx.listener(|this, _, _, cx| {
-                this.player.cycle_speed();
-                cx.notify();
-            }),
-        ));
+        root = root.child(middle);
+        if self.player.snapshot().source_path.is_some() {
+            root = root.child(ui::player::render_player_bar(
+                self.player.snapshot(),
+                cx.listener(|this, _, _, cx| {
+                    this.player.toggle_play();
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.player.seek_by_secs(-5);
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.player.seek_by_secs(5);
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.player.cycle_speed();
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.player.clear();
+                    cx.notify();
+                }),
+            ));
+        }
 
         if self.palette_open {
             root = root.child(
@@ -633,7 +688,8 @@ impl Render for StorycastApp {
                             .child(section_title("QUICK ACTIONS (CMD+K)"))
                             .child(sidebar_btn(
                                 "pal-open",
-                                "Open .storycast…",
+                                "folder-open",
+                                "Open .storycast",
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     this.palette_open = false;
@@ -642,7 +698,8 @@ impl Render for StorycastApp {
                             ))
                             .child(sidebar_btn(
                                 "pal-fleet",
-                                "Go to Fleet",
+                                "network",
+                                "Fleet",
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     this.view = CenterView::Fleet;
@@ -652,7 +709,8 @@ impl Render for StorycastApp {
                             ))
                             .child(sidebar_btn(
                                 "pal-pipeline",
-                                "Go to Pipeline",
+                                "activity",
+                                "Pipeline",
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     this.view = CenterView::Pipeline;
@@ -662,7 +720,8 @@ impl Render for StorycastApp {
                             ))
                             .child(sidebar_btn(
                                 "pal-cast",
-                                "Go to Cast Studio",
+                                "users",
+                                "Cast Studio",
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     this.view = CenterView::Cast;
@@ -672,7 +731,8 @@ impl Render for StorycastApp {
                             ))
                             .child(sidebar_btn(
                                 "pal-close",
-                                "Close Palette",
+                                "x",
+                                "Close",
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     this.palette_open = false;
@@ -688,7 +748,9 @@ impl Render for StorycastApp {
 }
 
 fn main() {
-    Application::new().run(|cx: &mut App| {
+    Application::new()
+        .with_assets(StorycastAssets)
+        .run(|cx: &mut App| {
         let bounds = Bounds::centered(None, gpui::size(px(1280.0), px(800.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

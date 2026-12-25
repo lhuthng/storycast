@@ -18,7 +18,6 @@ pub fn bg_elevated() -> Rgba {
 }
 
 /// Subtle hover surface.
-#[allow(dead_code)]
 pub fn bg_hover() -> Rgba {
     rgb(0x202736)
 }

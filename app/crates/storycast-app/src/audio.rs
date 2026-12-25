@@ -109,13 +109,17 @@ impl PlayerController {
         }
     }
 
-    #[allow(dead_code)]
     pub fn stop(&mut self) {
         self.state.playing = false;
         self.state.position = Duration::ZERO;
         if let Some(tx) = &self.audio_tx {
             let _ = tx.send(AudioCmd::Stop);
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.stop();
+        self.state = PlayerSnapshot::default();
     }
 
     pub fn seek_by_secs(&mut self, delta: i64) {

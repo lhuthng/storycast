@@ -99,17 +99,17 @@ pub fn render_packs(
         );
 
     let body: AnyElement = if active_list.is_empty() {
-        let (title, sub) = match source {
-            PackSource::Local => (
-                "No local packs scanned yet",
-                "Attach a running Inductor to scan Store packs (voices, SFX, scripts, adapters, engines).",
-            ),
-            PackSource::LiveR2 => (
-                "Live R2 catalog not loaded",
-                "Click Fetch Catalog to download index.json from the configured R2 endpoint.",
-            ),
+        let title = match source {
+            PackSource::Local => "No local packs",
+            PackSource::LiveR2 => "Catalog not loaded",
         };
-        empty_state(title, sub).into_any_element()
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(empty_state("package", title))
+            .into_any_element()
     } else {
         let mut grid = div().flex().flex_wrap().gap(px(10.0));
         for entry in active_list {

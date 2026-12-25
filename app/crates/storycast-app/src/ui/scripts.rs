@@ -1,6 +1,7 @@
 //! Scripts view: hook chain overview with external editor launch.
 
 use crate::app_config::ExternalEditor;
+use crate::icons::icon;
 use crate::theme;
 use crate::ui::widgets::{badge, chip, panel_card, section_title};
 use gpui::{div, prelude::*, px, AnyElement};
@@ -25,21 +26,9 @@ pub fn render_scripts(
                 .justify_between()
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(16.0))
-                                .text_color(theme::text_primary())
-                                .child("Scripts"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme::text_muted())
-                                .child("Core → Adapter → Workspace override chain"),
-                        ),
+                        .text_size(px(16.0))
+                        .text_color(theme::text_primary())
+                        .child("Scripts"),
                 )
                 .child(
                     div()
@@ -48,10 +37,14 @@ pub fn render_scripts(
                         .py(px(6.0))
                         .rounded(px(6.0))
                         .bg(theme::accent())
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
                         .text_size(px(12.0))
                         .text_color(theme::bg_base())
                         .cursor_pointer()
                         .on_click(on_open_editor)
+                        .child(icon("external-link", 13.0))
                         .child(editor_btn_label),
                 ),
         )

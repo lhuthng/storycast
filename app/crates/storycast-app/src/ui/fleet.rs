@@ -1,5 +1,6 @@
 //! Fleet canvas: interactive Inductor <-> Workers topology view.
 
+use crate::icons::icon;
 use crate::state::WorkspaceSnapshot;
 use crate::theme;
 use crate::ui::widgets::{badge, chip, empty_state, panel_card, section_title, status_dot};
@@ -10,6 +11,7 @@ pub fn render_fleet(
     workspace_name: Option<&str>,
     snap: &WorkspaceSnapshot,
     selected_worker_id: Option<&str>,
+    on_open_workspace: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_start_local: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_select_inductor: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_select_worker: impl Fn(String, &mut gpui::App) + 'static,
@@ -17,14 +19,31 @@ pub fn render_fleet(
     let Some(ws_name) = workspace_name else {
         return div()
             .flex_1()
+            .h_full()
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
+            .gap(px(12.0))
             .p(px(24.0))
-            .child(empty_state(
-                "No workspace selected",
-                "Open a .storycast workspace from the sidebar or start a new one.",
-            ))
+            .child(empty_state("network", "No workspace open"))
+            .child(
+                div()
+                    .id("fleet-empty-open")
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(theme::accent())
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .text_size(px(12.0))
+                    .text_color(theme::bg_base())
+                    .cursor_pointer()
+                    .on_click(on_open_workspace)
+                    .child(icon("folder-open", 13.0))
+                    .child("Open .storycast"),
+            )
             .into_any_element();
     };
 
@@ -163,11 +182,8 @@ pub fn render_fleet(
     let workers_area: AnyElement = if snap.workers.is_empty() {
         div()
             .w_full()
-            .max_w(px(560.0))
-            .child(empty_state(
-                "No workers connected yet",
-                "Workers join automatically over TLS or appear here when discovered on LAN.",
-            ))
+            .max_w(px(360.0))
+            .child(empty_state("cpu", "No workers"))
             .into_any_element()
     } else {
         let mut grid = div().flex().flex_wrap().gap(px(12.0)).justify_center();
@@ -247,6 +263,7 @@ fn render_worker_card(
         } else {
             theme::border()
         })
+        .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::border_strong()))
         .cursor_pointer()
         .on_click(move |_, _, app| on_click(id.clone(), app))
         .flex()
