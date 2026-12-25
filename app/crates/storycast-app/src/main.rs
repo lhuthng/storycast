@@ -512,6 +512,7 @@ impl Render for StorycastApp {
                     this.inspector_tab = InspectorTab::Inductor;
                     cx.notify();
                 }),
+                cx.listener(|this, _, _, cx| this.add_local_worker(cx)),
                 {
                     let entity = cx.entity().downgrade();
                     move |worker_id, app| {

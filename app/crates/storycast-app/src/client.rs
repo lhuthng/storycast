@@ -152,6 +152,10 @@ impl InductorClient {
         self.get_json("/workers").await
     }
 
+    pub async fn register_local_worker(&self) -> Result<WorkerSummary> {
+        self.post_json("/workers/local", &json!({})).await
+    }
+
     pub async fn mint_worker_token(
         &self,
         worker_id_or_alias: &str,

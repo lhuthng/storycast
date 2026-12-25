@@ -7,6 +7,7 @@ use crate::ui::widgets::{empty_state, status_dot};
 use bm_protocol::WorkerSummary;
 use gpui::{div, prelude::*, px, AnyElement};
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_fleet(
     workspace_name: Option<&str>,
     snap: &WorkspaceSnapshot,
@@ -14,6 +15,7 @@ pub fn render_fleet(
     on_open_workspace: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_start_local: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_select_inductor: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_add_local_worker: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_select_worker: impl Fn(String, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let Some(_ws_name) = workspace_name else {
@@ -135,26 +137,37 @@ pub fn render_fleet(
         theme::border()
     };
 
-    let workers_row: AnyElement = if snap.workers.is_empty() {
-        div()
-            .pt(px(8.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w(px(64.0))
-                    .h(px(64.0))
-                    .rounded(px(14.0))
-                    .border_1()
-                    .border_color(theme::border())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon_colored("instrument", 26.0, theme::status_idle())),
-            )
-            .into_any_element()
-    } else {
+    let add_worker_tile = div()
+        .id("fleet-add-local-worker")
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(8.0))
+        .cursor_pointer()
+        .on_click(on_add_local_worker)
+        .child(
+            div()
+                .w(px(68.0))
+                .h(px(68.0))
+                .rounded(px(14.0))
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border_strong())
+                .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::accent()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon_colored("plus", 22.0, theme::text_secondary())),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::text_muted())
+                .child("Local"),
+        );
+
+    let workers_row: AnyElement = if ind_active {
         let mut row = div()
             .flex()
             .flex_wrap()
@@ -167,7 +180,9 @@ pub fn render_fleet(
             let cb = on_sel.clone();
             row = row.child(render_worker_node(worker, selected, move |id, app| cb(id, app)));
         }
-        row.into_any_element()
+        row.child(add_worker_tile).into_any_element()
+    } else {
+        div().into_any_element()
     };
 
     div()
@@ -181,7 +196,11 @@ pub fn render_fleet(
         .items_center()
         .justify_center()
         .child(inductor_node)
-        .child(div().h(px(36.0)).w(px(2.0)).bg(line_color))
+        .child(if ind_active {
+            div().h(px(36.0)).w(px(2.0)).bg(line_color)
+        } else {
+            div().h(px(0.0))
+        })
         .child(workers_row)
         .into_any_element()
 }

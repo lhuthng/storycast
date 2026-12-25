@@ -277,6 +277,44 @@ impl StorycastApp {
         cx.notify();
     }
 
+    pub(crate) fn add_local_worker(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = self.active_workspace.clone() else {
+            return;
+        };
+        let LockStatus::Running(lock) = launcher::inspect_lock(&ws.dir) else {
+            self.status_message = Some("Inductor is offline.".to_owned());
+            cx.notify();
+            return;
+        };
+        if let Ok(client) = InductorClient::from_lock(&lock) {
+            let res = self
+                .rt
+                .block_on(async move { client.register_local_worker().await });
+            match res {
+                Ok(worker) => {
+                    self.selected_worker_id = Some(worker.worker_id.clone());
+                    if let Some(slot) = self
+                        .snapshot
+                        .workers
+                        .iter_mut()
+                        .find(|w| w.worker_id == worker.worker_id)
+                    {
+                        *slot = worker;
+                    } else {
+                        self.snapshot.workers.push(worker);
+                    }
+                    self.inspector_open = true;
+                    self.inspector_tab = InspectorTab::Worker;
+                    self.status_message = None;
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("Restart Inductor to add local worker: {e:#}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn worker_direct_action(
         &mut self,
         worker_id: String,

@@ -178,6 +178,7 @@ impl InductorServer {
             .route("/characters/merge", post(merge_characters))
             .route("/registry/packs", get(get_registry_packs))
             .route("/workers", get(get_workers))
+            .route("/workers/local", post(register_local_worker))
             .route("/workers/{id}/token", post(mint_worker_token))
             .route("/workers/{id}/policy", post(update_worker_policy))
             .route("/logs", get(get_logs))
@@ -323,6 +324,54 @@ async fn get_chapters(State(state): State<InductorState>, headers: HeaderMap) ->
         })
         .collect();
     Json(json!({ "chapters": chapters })).into_response()
+}
+
+async fn register_local_worker(State(state): State<InductorState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    let origins = state.store_dir.join("origins");
+    let capabilities = if origins.is_dir() {
+        crate::capability::detect(&origins, &[])
+    } else {
+        crate::capability::probe_tools()
+    };
+    let worker_id = crate::auto_off::load_or_create_worker_id(&state.store_dir)
+        .unwrap_or_else(|_| format!("w_{}", &protocol::new_secret()[..12]));
+    let summary = WorkerSummary {
+        worker_id: worker_id.clone(),
+        alias: "local".to_owned(),
+        online: true,
+        draining: false,
+        capabilities,
+        priority_chain: bm_protocol::PriorityChain::default(),
+        max_jobs: None,
+        active_jobs: 0,
+        auto_off: bm_protocol::AutoOffPolicy::default(),
+        inspect_url: None,
+        version: crate::build_info::VERSION.to_owned(),
+    };
+    if let Ok(mut map) = state.workers.write() {
+        map.insert(worker_id.clone(), summary.clone());
+    }
+    let _ = state.events.send(ControlEvent::WorkerUpdated(summary.clone()));
+    let emitted = state.log_bus.emit(LogRecord {
+        seq: 0,
+        ts: String::new(),
+        level: LogLevel::Info,
+        source: LogSource::Inductor,
+        worker_id: Some(worker_id),
+        worker_alias: Some("local".to_owned()),
+        inductor_id: Some(state.inductor_id.clone()),
+        chapter: None,
+        step: None,
+        unit: None,
+        kind: "worker.join".to_owned(),
+        message: format!("@local joined ({} capabilities)", summary.capabilities.len()),
+        meta: Value::Null,
+    });
+    let _ = state.events.send(ControlEvent::Log(emitted));
+    Json(summary).into_response()
 }
 
 async fn get_workers(State(state): State<InductorState>, headers: HeaderMap) -> Response {
