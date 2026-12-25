@@ -1,6 +1,6 @@
 //! Fleet canvas: interactive Inductor <-> Workers topology view.
 
-use crate::icons::icon;
+use crate::icons::icon_colored;
 use crate::state::WorkspaceSnapshot;
 use crate::theme;
 use crate::ui::widgets::{badge, chip, empty_state, panel_card, section_title, status_dot};
@@ -41,7 +41,7 @@ pub fn render_fleet(
                     .text_color(theme::bg_base())
                     .cursor_pointer()
                     .on_click(on_open_workspace)
-                    .child(icon("folder-open", 13.0))
+                    .child(icon_colored("folder-open", 13.0, theme::bg_base()))
                     .child("Open .storycast"),
             )
             .into_any_element();

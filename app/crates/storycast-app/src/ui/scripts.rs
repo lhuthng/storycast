@@ -1,7 +1,7 @@
 //! Scripts view: hook chain overview with external editor launch.
 
 use crate::app_config::ExternalEditor;
-use crate::icons::icon;
+use crate::icons::icon_colored;
 use crate::theme;
 use crate::ui::widgets::{badge, chip, panel_card, section_title};
 use gpui::{div, prelude::*, px, AnyElement};
@@ -44,7 +44,7 @@ pub fn render_scripts(
                         .text_color(theme::bg_base())
                         .cursor_pointer()
                         .on_click(on_open_editor)
-                        .child(icon("external-link", 13.0))
+                        .child(icon_colored("external-link", 13.0, theme::bg_base()))
                         .child(editor_btn_label),
                 ),
         )

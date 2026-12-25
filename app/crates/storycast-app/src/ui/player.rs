@@ -1,7 +1,7 @@
 //! Sleek bottom audio player bar — rendered only when a track is loaded.
 
 use crate::audio::PlayerSnapshot;
-use crate::icons::icon;
+use crate::icons::icon_colored;
 use crate::theme;
 use crate::ui::widgets::status_dot;
 use gpui::{div, prelude::*, px, AnyElement};
@@ -96,7 +96,7 @@ pub fn render_player_bar(
                         .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
                         .cursor_pointer()
                         .on_click(on_back)
-                        .child(icon("skip-back", 13.0)),
+                        .child(icon_colored("skip-back", 13.0, theme::text_secondary())),
                 )
                 .child(
                     div()
@@ -111,7 +111,7 @@ pub fn render_player_bar(
                         .text_color(theme::bg_base())
                         .cursor_pointer()
                         .on_click(on_toggle)
-                        .child(icon(play_icon, 13.0)),
+                        .child(icon_colored(play_icon, 13.0, theme::bg_base())),
                 )
                 .child(
                     div()
@@ -126,7 +126,7 @@ pub fn render_player_bar(
                         .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
                         .cursor_pointer()
                         .on_click(on_fwd)
-                        .child(icon("skip-forward", 13.0)),
+                        .child(icon_colored("skip-forward", 13.0, theme::text_secondary())),
                 )
                 .child(
                     div()
@@ -196,7 +196,7 @@ pub fn render_player_bar(
                         .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
                         .cursor_pointer()
                         .on_click(on_close)
-                        .child(icon("x", 13.0)),
+                        .child(icon_colored("x", 13.0, theme::text_muted())),
                 ),
         )
         .into_any_element()

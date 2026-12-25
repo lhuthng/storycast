@@ -16,10 +16,12 @@ use audio::PlayerController;
 use bm_protocol::ControlEvent;
 use client::{InductorClient, WorkerClient};
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Application, Bounds, Context, Window, WindowBounds,
-    WindowOptions,
+    actions, div, prelude::*, px, AnyElement, App, Application, Bounds, Context, KeyBinding, Menu,
+    MenuItem, Window, WindowBounds, WindowOptions,
 };
-use icons::{icon, StorycastAssets};
+use icons::{icon_colored, StorycastAssets};
+
+actions!(storycast, [Quit]);
 use launcher::{KeepAwakeGuard, LockStatus};
 use state::{CenterView, InspectorTab, LogFilterLevel, PackSource, WorkspaceSnapshot};
 use std::path::PathBuf;
@@ -137,7 +139,15 @@ impl StorycastApp {
                         this.view = v;
                         cx.notify();
                     }))
-                    .child(icon(ico, 13.0))
+                    .child(icon_colored(
+                        ico,
+                        13.0,
+                        if active {
+                            theme::text_primary()
+                        } else {
+                            theme::text_muted()
+                        },
+                    ))
                     .child(v.label()),
             );
         }
@@ -178,7 +188,15 @@ impl StorycastApp {
                                 let _ = this.config.save_default();
                                 cx.notify();
                             }))
-                            .child(icon("panel-left", 15.0)),
+                            .child(icon_colored(
+                                "panel-left",
+                                15.0,
+                                if self.config.sidebar_open {
+                                    theme::text_primary()
+                                } else {
+                                    theme::text_muted()
+                                },
+                            )),
                     )
                     .child(status_dot(theme::accent()))
                     .child(
@@ -220,7 +238,7 @@ impl StorycastApp {
                                 this.palette_open = !this.palette_open;
                                 cx.notify();
                             }))
-                            .child(icon("search", 12.0))
+                            .child(icon_colored("search", 12.0, theme::text_muted()))
                             .child("⌘K"),
                     )
                     .child(badge(self.snapshot.status_label(), status_color))
@@ -244,7 +262,15 @@ impl StorycastApp {
                                 this.inspector_open = !this.inspector_open;
                                 cx.notify();
                             }))
-                            .child(icon("panel-right", 15.0)),
+                            .child(icon_colored(
+                                "panel-right",
+                                15.0,
+                                if self.inspector_open {
+                                    theme::text_primary()
+                                } else {
+                                    theme::text_muted()
+                                },
+                            )),
                     ),
             )
             .into_any_element()
@@ -418,7 +444,15 @@ fn sidebar_btn(
         })
         .cursor_pointer()
         .on_click(on_click)
-        .child(icon(icon_name, 14.0))
+        .child(icon_colored(
+            icon_name,
+            14.0,
+            if active {
+                theme::text_primary()
+            } else {
+                theme::text_secondary()
+            },
+        ))
         .child(label)
 }
 
@@ -751,7 +785,14 @@ fn main() {
     Application::new()
         .with_assets(StorycastAssets)
         .run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, gpui::size(px(1280.0), px(800.0)), cx);
+            cx.activate(true);
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.set_menus(vec![Menu {
+                name: "Storycast".into(),
+                items: vec![MenuItem::action("Quit Storycast", Quit)],
+            }]);
+            let bounds = Bounds::centered(None, gpui::size(px(1280.0), px(800.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
