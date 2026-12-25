@@ -7,6 +7,7 @@ use crate::theme;
 use crate::ui::widgets::{badge, chip, empty_state, panel_card, section_title};
 use gpui::{div, prelude::*, px, AnyElement};
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_cast(
     snap: &WorkspaceSnapshot,
     selected_character_id: Option<&str>,
@@ -14,6 +15,7 @@ pub fn render_cast(
     on_play_segment: impl Fn(SegmentItem, &mut gpui::App) + 'static,
     on_preview_voice: impl Fn(String, &mut gpui::App) + 'static,
     on_preview_merge: impl Fn(String, &mut gpui::App) + 'static,
+    on_confirm_impact: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_dismiss_impact: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let header = div()
@@ -127,18 +129,37 @@ pub fn render_cast(
                 )
                 .child(
                     div()
-                        .id("cast-dismiss-impact")
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(5.0))
-                        .bg(theme::bg_elevated())
-                        .border_1()
-                        .border_color(theme::border())
-                        .text_size(px(11.0))
-                        .text_color(theme::text_primary())
-                        .cursor_pointer()
-                        .on_click(on_dismiss_impact)
-                        .child("Dismiss"),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("cast-confirm-impact")
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(theme::status_warn())
+                                .text_size(px(11.0))
+                                .text_color(theme::bg_base())
+                                .cursor_pointer()
+                                .on_click(on_confirm_impact)
+                                .child("Confirm"),
+                        )
+                        .child(
+                            div()
+                                .id("cast-dismiss-impact")
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(theme::bg_elevated())
+                                .border_1()
+                                .border_color(theme::border())
+                                .text_size(px(11.0))
+                                .text_color(theme::text_primary())
+                                .cursor_pointer()
+                                .on_click(on_dismiss_impact)
+                                .child("Dismiss"),
+                        ),
                 ),
         );
     }

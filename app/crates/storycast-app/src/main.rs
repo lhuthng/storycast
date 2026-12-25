@@ -1,5 +1,6 @@
 //! Storycast standalone GPUI desktop studio.
 
+pub(crate) mod actions;
 pub(crate) mod app_config;
 pub(crate) mod audio;
 pub(crate) mod client;
@@ -8,8 +9,10 @@ pub(crate) mod state;
 pub(crate) mod theme;
 pub(crate) mod ui;
 
+use actions::PendingCastOp;
 use app_config::{AppConfig, ExternalEditor, RecentWorkspace};
 use audio::PlayerController;
+use bm_protocol::ControlEvent;
 use client::{InductorClient, WorkerClient};
 use gpui::{
     div, prelude::*, px, AnyElement, App, Application, Bounds, Context, Window, WindowBounds,
@@ -26,6 +29,8 @@ struct StorycastApp {
     config: AppConfig,
     active_workspace: Option<RecentWorkspace>,
     snapshot: WorkspaceSnapshot,
+    sse_rx: Option<tokio::sync::mpsc::UnboundedReceiver<ControlEvent>>,
+    pending_cast_op: Option<PendingCastOp>,
     view: CenterView,
     inspector_tab: InspectorTab,
     inspector_open: bool,
@@ -50,6 +55,8 @@ impl StorycastApp {
             config,
             active_workspace,
             snapshot: WorkspaceSnapshot::default(),
+            sse_rx: None,
+            pending_cast_op: None,
             view: CenterView::Fleet,
             inspector_tab: InspectorTab::Inductor,
             inspector_open: true,
@@ -63,268 +70,6 @@ impl StorycastApp {
         };
         app.refresh_from_lock();
         app
-    }
-
-    fn refresh_from_lock(&mut self) {
-        let Some(ws) = self.active_workspace.clone() else {
-            self.snapshot = WorkspaceSnapshot::default();
-            return;
-        };
-        match launcher::inspect_lock(&ws.dir) {
-            LockStatus::Running(lock) => {
-                if let Ok(client) = InductorClient::from_lock(&lock) {
-                    let rt = self.rt.clone();
-                    let fetched = rt.block_on(async move {
-                        let health = client.health().await.ok();
-                        let workers = client.workers().await.unwrap_or_default();
-                        let chapters = client.chapters().await.unwrap_or_default();
-                        let logs = client
-                            .logs(&bm_protocol::LogFilter {
-                                limit: Some(80),
-                                ..Default::default()
-                            })
-                            .await
-                            .unwrap_or_default();
-                        let packs = client.registry_packs().await.unwrap_or_default();
-                        let characters = client.characters().await.unwrap_or_default();
-                        (
-                            health,
-                            workers,
-                            chapters,
-                            logs,
-                            packs,
-                            characters,
-                            client.base_url().to_owned(),
-                        )
-                    });
-                    let (health, workers, chapters, logs, packs, characters, url) = fetched;
-                    self.snapshot.inductor_online = health.is_some();
-                    self.snapshot.run_state = health
-                        .as_ref()
-                        .map(|h| h.state.clone())
-                        .unwrap_or_else(|| "offline".to_owned());
-                    self.snapshot.inductor_version = health.map(|h| h.version);
-                    self.snapshot.inductor_url = Some(url);
-                    self.snapshot.workers = workers;
-                    self.snapshot.chapters = chapters;
-                    self.snapshot.logs = logs;
-                    self.snapshot.packs = packs;
-                    self.snapshot.characters = characters;
-                    if self.selected_worker_id.is_none() {
-                        self.selected_worker_id =
-                            self.snapshot.workers.first().map(|w| w.worker_id.clone());
-                    }
-                    if self.selected_character_id.is_none() {
-                        self.selected_character_id =
-                            self.snapshot.characters.first().map(|c| c.id.clone());
-                    }
-                    self.status_message = None;
-                }
-            }
-            LockStatus::Stale(_) => {
-                self.snapshot.inductor_online = false;
-                self.snapshot.stale_notice = Some(
-                    "Found a stale .inductor.lock from an exited process. Click Start Local Inductor to recover."
-                        .to_owned(),
-                );
-            }
-            LockStatus::Absent => {
-                self.snapshot.inductor_online = false;
-                self.snapshot.inductor_url = None;
-            }
-        }
-    }
-
-    fn start_or_refresh_local(&mut self, cx: &mut Context<Self>) {
-        if self.snapshot.inductor_online {
-            self.refresh_from_lock();
-            cx.notify();
-            return;
-        }
-        let Some(ws) = self.active_workspace.clone() else {
-            self.status_message = Some("Select or add a workspace first.".to_owned());
-            cx.notify();
-            return;
-        };
-        let Some(bm_bin) = launcher::find_bm_binary(&self.config.store_dir) else {
-            self.status_message =
-                Some("bm binary not found in ~/.storycast/bin or PATH.".to_owned());
-            cx.notify();
-            return;
-        };
-        match launcher::spawn_local_inductor(&bm_bin, &self.config.store_dir, &ws.dir) {
-            Ok(_) => {
-                self.status_message = Some(format!("Starting local Inductor for {}…", ws.title));
-                std::thread::sleep(std::time::Duration::from_millis(350));
-                self.refresh_from_lock();
-            }
-            Err(e) => {
-                self.status_message = Some(format!("Failed to spawn Inductor: {e:#}"));
-            }
-        }
-        cx.notify();
-    }
-
-    fn run_inductor_action(&mut self, action: &'static str, cx: &mut Context<Self>) {
-        let Some(ws) = self.active_workspace.clone() else {
-            return;
-        };
-        let LockStatus::Running(lock) = launcher::inspect_lock(&ws.dir) else {
-            self.status_message = Some("Inductor is not running.".to_owned());
-            cx.notify();
-            return;
-        };
-        if let Ok(client) = InductorClient::from_lock(&lock) {
-            let res = self.rt.block_on(async move {
-                match action {
-                    "resume" => client.resume().await,
-                    "pause" => client.pause().await,
-                    "stop" => client.stop().await,
-                    _ => Ok("idle".to_owned()),
-                }
-            });
-            match res {
-                Ok(next) => {
-                    self.snapshot.run_state = next;
-                    self.refresh_from_lock();
-                }
-                Err(e) => self.status_message = Some(format!("Action failed: {e:#}")),
-            }
-        }
-        cx.notify();
-    }
-
-    fn worker_direct_action(&mut self, worker_id: String, recheck: bool, cx: &mut Context<Self>) {
-        let Some(ws) = self.active_workspace.clone() else {
-            return;
-        };
-        let LockStatus::Running(lock) = launcher::inspect_lock(&ws.dir) else {
-            return;
-        };
-        if let Ok(ind) = InductorClient::from_lock(&lock) {
-            let res = self.rt.block_on(async move {
-                let grant = ind
-                    .mint_worker_token(&worker_id, bm_protocol::GrantScope::Admin, Some(120))
-                    .await?;
-                let worker = WorkerClient::from_grant(&grant)?;
-                if recheck {
-                    worker.recheck_capabilities().await
-                } else {
-                    worker.toggle_drain().await
-                }
-            });
-            match res {
-                Ok(updated) => {
-                    if let Some(slot) = self
-                        .snapshot
-                        .workers
-                        .iter_mut()
-                        .find(|w| w.worker_id == updated.worker_id)
-                    {
-                        *slot = updated;
-                    }
-                    self.status_message = Some(if recheck {
-                        "Capabilities re-checked.".to_owned()
-                    } else {
-                        "Worker drain state updated.".to_owned()
-                    });
-                }
-                Err(e) => self.status_message = Some(format!("Worker action failed: {e:#}")),
-            }
-        }
-        cx.notify();
-    }
-
-    fn load_character_segments(&mut self, character_id: String, cx: &mut Context<Self>) {
-        self.selected_character_id = Some(character_id.clone());
-        let Some(ws) = self.active_workspace.clone() else {
-            return;
-        };
-        let LockStatus::Running(lock) = launcher::inspect_lock(&ws.dir) else {
-            return;
-        };
-        if let Ok(client) = InductorClient::from_lock(&lock) {
-            let res = self
-                .rt
-                .block_on(async move { client.character_segments(&character_id, 0, 50).await });
-            match res {
-                Ok(page) => self.snapshot.segments = Some(page),
-                Err(e) => self.status_message = Some(format!("Segment fetch failed: {e:#}")),
-            }
-        }
-        cx.notify();
-    }
-
-    fn preview_cast_impact(&mut self, character_id: String, is_merge: bool, cx: &mut Context<Self>) {
-        let Some(ws) = self.active_workspace.clone() else {
-            return;
-        };
-        let LockStatus::Running(lock) = launcher::inspect_lock(&ws.dir) else {
-            return;
-        };
-        let other = self
-            .snapshot
-            .characters
-            .iter()
-            .find(|c| c.id != character_id)
-            .map(|c| c.id.clone());
-        if let Ok(client) = InductorClient::from_lock(&lock) {
-            let res = self.rt.block_on(async move {
-                if is_merge {
-                    let target = other.ok_or_else(|| anyhow::anyhow!("no second character to merge into"))?;
-                    client.merge_characters(&character_id, &target, true).await
-                } else {
-                    client
-                        .replace_character_voice(&character_id, "preview", true, true)
-                        .await
-                }
-            });
-            match res {
-                Ok(impact) => {
-                    let label = if is_merge {
-                        "Character Merge"
-                    } else {
-                        "Voice Replace"
-                    };
-                    self.snapshot.pending_impact = Some((label.to_owned(), impact));
-                }
-                Err(e) => self.status_message = Some(format!("Impact preview failed: {e:#}")),
-            }
-        }
-        cx.notify();
-    }
-
-    fn fetch_live_packs(&mut self, cx: &mut Context<Self>) {
-        let url = self.config.resolved_config().registry_url;
-        let res = self
-            .rt
-            .block_on(async move { client::fetch_live_registry(&url).await });
-        match res {
-            Ok(list) => {
-                self.snapshot.live_packs = list;
-                self.pack_source = PackSource::LiveR2;
-                self.status_message = Some(format!(
-                    "Loaded {} pack(s) from live R2 registry.",
-                    self.snapshot.live_packs.len()
-                ));
-            }
-            Err(e) => {
-                self.status_message = Some(format!("Live R2 fetch failed (offline?): {e:#}"));
-            }
-        }
-        cx.notify();
-    }
-
-    fn open_scripts_in_editor(&mut self, cx: &mut Context<Self>) {
-        let target = self
-            .active_workspace
-            .as_ref()
-            .map(|w| w.dir.join("scripts"))
-            .unwrap_or_else(|| PathBuf::from("."));
-        if let Err(e) = launcher::open_in_editor(&self.config.editor, &target) {
-            self.status_message = Some(format!("Could not open editor: {e:#}"));
-        }
-        cx.notify();
     }
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -509,6 +254,8 @@ impl StorycastApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.active_workspace = Some(ws_clone.clone());
                             this.selected_worker_id = None;
+                            this.selected_character_id = None;
+                            this.sse_rx = None;
                             this.refresh_from_lock();
                             cx.notify();
                         }))
@@ -550,6 +297,12 @@ impl StorycastApp {
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
+                            .child(sidebar_btn(
+                                "sb-open-ws",
+                                "Open .storycast…",
+                                false,
+                                cx.listener(|this, _, _, cx| this.open_workspace_dialog(cx)),
+                            ))
                             .child(sidebar_btn(
                                 "sb-packs",
                                 "Packs",
@@ -622,6 +375,7 @@ fn sidebar_btn(
 
 impl Render for StorycastApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drain_sse_events();
         let ws_name = self.active_workspace.as_ref().map(|w| w.title.clone());
         let ws_dir = self
             .active_workspace
@@ -702,7 +456,9 @@ impl Render for StorycastApp {
                             this.preview_cast_impact(id, true, cx);
                         });
                     },
+                    cx.listener(|this, _, _, cx| this.confirm_cast_impact(cx)),
                     cx.listener(|this, _, _, cx| {
+                        this.pending_cast_op = None;
                         this.snapshot.pending_impact = None;
                         cx.notify();
                     }),
@@ -854,6 +610,15 @@ impl Render for StorycastApp {
                             .gap(px(6.0))
                             .child(section_title("QUICK ACTIONS (CMD+K)"))
                             .child(sidebar_btn(
+                                "pal-open",
+                                "Open .storycast…",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.palette_open = false;
+                                    this.open_workspace_dialog(cx);
+                                }),
+                            ))
+                            .child(sidebar_btn(
                                 "pal-fleet",
                                 "Go to Fleet",
                                 false,
@@ -869,6 +634,16 @@ impl Render for StorycastApp {
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     this.view = CenterView::Pipeline;
+                                    this.palette_open = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(sidebar_btn(
+                                "pal-cast",
+                                "Go to Cast Studio",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.view = CenterView::Cast;
                                     this.palette_open = false;
                                     cx.notify();
                                 }),

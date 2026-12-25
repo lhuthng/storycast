@@ -1,6 +1,10 @@
-//! Lightweight audio mini-player controller for voices, SFX, segments, and chapters.
+//! Audio mini-player controller backed by `rodio` on a dedicated thread.
 
+use std::fs::File;
+use std::io::BufReader;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
+use std::thread;
 use std::time::Duration;
 
 /// Playback snapshot shown in the persistent bottom mini-player bar.
@@ -31,10 +35,19 @@ impl Default for PlayerSnapshot {
     }
 }
 
-/// UI-facing player controller. Audio output hooks into `rodio` when a device is
-/// available while keeping state deterministic in headless/test environments.
+enum AudioCmd {
+    PlayFile { path: PathBuf, speed: f32 },
+    Pause,
+    Resume,
+    Stop,
+    Seek(Duration),
+    Speed(f32),
+}
+
+/// UI-facing player controller with lazy `rodio` output thread.
 pub struct PlayerController {
     state: PlayerSnapshot,
+    audio_tx: Option<Sender<AudioCmd>>,
 }
 
 impl Default for PlayerController {
@@ -47,6 +60,7 @@ impl PlayerController {
     pub fn new() -> Self {
         Self {
             state: PlayerSnapshot::default(),
+            audio_tx: None,
         }
     }
 
@@ -54,7 +68,7 @@ impl PlayerController {
         &self.state
     }
 
-    #[allow(dead_code)]
+    /// Loads metadata and (when `path` exists on disk) starts real `rodio` playback.
     pub fn load_track(
         &mut self,
         title: impl Into<String>,
@@ -64,16 +78,34 @@ impl PlayerController {
     ) {
         self.state.title = title.into();
         self.state.subtitle = subtitle.into();
-        self.state.source_path = path;
+        self.state.source_path = path.clone();
         self.state.duration = duration;
         self.state.position = Duration::ZERO;
         self.state.playing = true;
         self.state.error = None;
+
+        if let Some(p) = path {
+            if p.is_file() {
+                self.send_audio(AudioCmd::PlayFile {
+                    path: p,
+                    speed: self.state.speed,
+                });
+            }
+        }
     }
 
     pub fn toggle_play(&mut self) {
-        if self.state.source_path.is_some() {
-            self.state.playing = !self.state.playing;
+        if self.state.source_path.is_none() {
+            return;
+        }
+        self.state.playing = !self.state.playing;
+        let cmd = if self.state.playing {
+            AudioCmd::Resume
+        } else {
+            AudioCmd::Pause
+        };
+        if let Some(tx) = &self.audio_tx {
+            let _ = tx.send(cmd);
         }
     }
 
@@ -81,6 +113,9 @@ impl PlayerController {
     pub fn stop(&mut self) {
         self.state.playing = false;
         self.state.position = Duration::ZERO;
+        if let Some(tx) = &self.audio_tx {
+            let _ = tx.send(AudioCmd::Stop);
+        }
     }
 
     pub fn seek_by_secs(&mut self, delta: i64) {
@@ -90,6 +125,9 @@ impl PlayerController {
             next = next.min(dur.as_secs_f64());
         }
         self.state.position = Duration::from_secs_f64(next);
+        if let Some(tx) = &self.audio_tx {
+            let _ = tx.send(AudioCmd::Seek(self.state.position));
+        }
     }
 
     pub fn cycle_speed(&mut self) {
@@ -98,12 +136,64 @@ impl PlayerController {
             s if (s - 1.25).abs() < 0.01 => 1.5,
             _ => 1.0,
         };
+        if let Some(tx) = &self.audio_tx {
+            let _ = tx.send(AudioCmd::Speed(self.state.speed));
+        }
     }
 
     #[allow(dead_code)]
     pub fn set_error(&mut self, message: impl Into<String>) {
         self.state.playing = false;
         self.state.error = Some(message.into());
+    }
+
+    fn send_audio(&mut self, cmd: AudioCmd) {
+        if self.audio_tx.is_none() {
+            let (tx, rx) = mpsc::channel::<AudioCmd>();
+            let spawned = thread::Builder::new()
+                .name("storycast-audio".to_owned())
+                .spawn(move || run_audio_thread(rx));
+            match spawned {
+                Ok(_) => self.audio_tx = Some(tx),
+                Err(e) => {
+                    self.set_error(format!("Audio thread failed: {e}"));
+                    return;
+                }
+            }
+        }
+        if let Some(tx) = &self.audio_tx {
+            let _ = tx.send(cmd);
+        }
+    }
+}
+
+fn run_audio_thread(rx: mpsc::Receiver<AudioCmd>) {
+    let Ok(sink) = rodio::DeviceSinkBuilder::open_default_sink() else {
+        return;
+    };
+    let mut player = rodio::Player::connect_new(sink.mixer());
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            AudioCmd::PlayFile { path, speed } => {
+                player.stop();
+                player = rodio::Player::connect_new(sink.mixer());
+                player.set_speed(speed);
+                if let Ok(file) = File::open(&path) {
+                    if let Ok(source) = rodio::Decoder::try_from(BufReader::new(file)) {
+                        player.append(source);
+                        player.play();
+                    }
+                }
+            }
+            AudioCmd::Pause => player.pause(),
+            AudioCmd::Resume => player.play(),
+            AudioCmd::Stop => player.stop(),
+            AudioCmd::Seek(pos) => {
+                let _ = player.try_seek(pos);
+            }
+            AudioCmd::Speed(speed) => player.set_speed(speed),
+        }
     }
 }
 
@@ -114,7 +204,12 @@ mod tests {
     #[test]
     fn player_speed_cycles_and_seek_clamps() {
         let mut p = PlayerController::new();
-        p.load_track("Ch 22 · Line 16", "Elena", Some(PathBuf::from("a.mp3")), Some(Duration::from_secs(10)));
+        p.load_track(
+            "Ch 22 · Line 16",
+            "Elena",
+            Some(PathBuf::from("nonexistent-test-clip.mp3")),
+            Some(Duration::from_secs(10)),
+        );
         assert!(p.snapshot().playing);
         p.seek_by_secs(-5);
         assert_eq!(p.snapshot().position, Duration::ZERO);

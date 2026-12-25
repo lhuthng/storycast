@@ -113,6 +113,31 @@ pub fn reveal_in_finder(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Opens a native file picker for selecting a `.storycast` workspace descriptor.
+pub fn pick_storycast_file() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .arg("-e")
+            .arg("POSIX path of (choose file with prompt \"Open Storycast Workspace (.storycast)\")")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if path.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Formats byte counts cleanly for disk usage displays.
 pub fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
