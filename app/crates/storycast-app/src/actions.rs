@@ -93,16 +93,33 @@ impl StorycastApp {
     }
 
     /// Drains any buffered live SSE events into `self.snapshot`.
-    pub(crate) fn drain_sse_events(&mut self) {
+    /// Returns `true` if at least one event was applied.
+    pub(crate) fn drain_sse_events(&mut self) -> bool {
         let Some(rx) = self.sse_rx.as_mut() else {
-            return;
+            return false;
         };
+        let mut changed = false;
         let mut disconnected = false;
         loop {
             match rx.try_recv() {
-                Ok(ev) => match ev {
-                    ControlEvent::RunState { state } => self.snapshot.run_state = state,
+                Ok(ev) => {
+                    changed = true;
+                    match ev {
+                    ControlEvent::RunState { state } => {
+                        if self.snapshot.run_state == "running"
+                            && (state == "idle" || state == "paused" || state == "stopping")
+                        {
+                            launcher::notify_os(
+                                "Storycast",
+                                &format!("Pipeline state changed to {state}"),
+                            );
+                        }
+                        self.snapshot.run_state = state;
+                    }
                     ControlEvent::Log(rec) => {
+                        if rec.kind == "job.fail" {
+                            launcher::notify_os("Storycast — Job Failed", &rec.message);
+                        }
                         self.snapshot.logs.push(rec);
                         if self.snapshot.logs.len() > 200 {
                             let drop_n = self.snapshot.logs.len() - 200;
@@ -124,7 +141,8 @@ impl StorycastApp {
                     ControlEvent::WorkerLeft { worker_id } => {
                         self.snapshot.workers.retain(|w| w.worker_id != worker_id);
                     }
-                },
+                    }
+                }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     disconnected = true;
@@ -135,6 +153,7 @@ impl StorycastApp {
         if disconnected {
             self.sse_rx = None;
         }
+        changed
     }
 
     pub(crate) fn open_workspace_dialog(&mut self, cx: &mut Context<Self>) {
@@ -509,6 +528,25 @@ impl StorycastApp {
                     self.status_message = Some(format!("Priority Chain update failed: {e:#}"));
                 }
             }
+        }
+        cx.notify();
+    }
+
+    /// Clears `<store_dir>/cache` if present and reports status.
+    pub(crate) fn clear_preview_cache(&mut self, cx: &mut Context<Self>) {
+        let cache_dir = self.config.store_dir.join("cache");
+        if cache_dir.exists() {
+            match std::fs::remove_dir_all(&cache_dir) {
+                Ok(()) => {
+                    let _ = std::fs::create_dir_all(&cache_dir);
+                    self.status_message = Some("Preview cache cleared.".to_owned());
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("Failed to clear cache: {e}"));
+                }
+            }
+        } else {
+            self.status_message = Some("Preview cache is already empty.".to_owned());
         }
         cx.notify();
     }

@@ -11,9 +11,11 @@ pub fn render_settings(
     on_cycle_editor: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_toggle_keep_awake: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_reveal_store: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_clear_cache: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let resolved = cfg.resolved_config();
     let bm_path = launcher::find_bm_binary(&cfg.store_dir);
+    let cache_bytes = launcher::dir_size_bytes(&cfg.store_dir.join("cache"));
 
     div()
         .flex_1()
@@ -75,6 +77,23 @@ pub fn render_settings(
             } else {
                 badge("Missing", theme::status_warn())
             },
+        ))
+        .child(setting_row(
+            "Preview Cache",
+            &launcher::format_bytes(cache_bytes),
+            div()
+                .id("settings-clear-cache")
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_strong())
+                .text_size(px(11.0))
+                .text_color(theme::text_primary())
+                .cursor_pointer()
+                .on_click(on_clear_cache)
+                .child("Clear Cache"),
         ))
         .child(section_title("DESKTOP PREFERENCES"))
         .child(

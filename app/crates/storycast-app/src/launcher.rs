@@ -190,6 +190,54 @@ impl Drop for KeepAwakeGuard {
     }
 }
 
+/// Sends a best-effort native desktop notification.
+pub fn notify_os(title: &str, message: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let t = title.replace('"', "'");
+        let m = message.replace('"', "'");
+        let script = format!("display notification \"{m}\" with title \"{t}\"");
+        let _ = Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, message);
+    }
+}
+
+/// Computes shallow-to-bounded directory size in bytes (capped at 50k entries).
+pub fn dir_size_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > 50_000 {
+                return total;
+            }
+            let path = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_dir() {
+                    stack.push(path);
+                } else {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    total
+}
+
 /// Formats byte counts cleanly for disk usage displays.
 pub fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -277,6 +325,17 @@ mod tests {
         };
         stale.write(&dir).unwrap();
         assert_eq!(inspect_lock(&dir), LockStatus::Stale(stale));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_bytes_and_dir_size() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
+        let dir = temp_dir("size");
+        fs::write(dir.join("a.bin"), vec![0u8; 1024]).unwrap();
+        assert_eq!(dir_size_bytes(&dir), 1024);
         let _ = fs::remove_dir_all(&dir);
     }
 }

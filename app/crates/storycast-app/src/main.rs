@@ -514,6 +514,7 @@ impl Render for StorycastApp {
                     }
                     cx.notify();
                 }),
+                cx.listener(|this, _, _, cx| this.clear_preview_cache(cx)),
             ),
         };
 
@@ -693,6 +694,26 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         };
-        let _ = cx.open_window(options, |_window, cx| cx.new(|_| StorycastApp::new()));
+        let _ = cx.open_window(options, |_window, cx| {
+            let entity = cx.new(|_| StorycastApp::new());
+            let weak = entity.downgrade();
+            cx.spawn(async move |cx| loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if this.drain_sse_events() {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            })
+            .detach();
+            entity
+        });
     });
 }
