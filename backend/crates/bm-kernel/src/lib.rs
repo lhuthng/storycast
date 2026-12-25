@@ -29,6 +29,7 @@ mod mix;
 mod ops;
 mod origins;
 mod parts;
+mod paths;
 mod protocol;
 mod provider;
 mod provision;
@@ -81,6 +82,12 @@ pub use ledger::{ArtifactRecord, JobEvent, Ledger, LogEvent, LogKind, Status};
 pub use library::{Index, Library};
 pub use lua::{Context, Fault, Limits, Said, Vm};
 pub use ops::{apply, Mode, Op, OpClass, OpResult, Target};
+pub use bm_protocol::{
+    default_config, find_descriptor, resolve_config, DefaultConfig, MixOutputConfig,
+    MixOutputFormat, ResolvedConfig, StoreConfig, WorkspaceDescriptor, WorkspaceLocation,
+    DESCRIPTOR_EXT, DESCRIPTOR_VERSION,
+};
+pub use paths::StorePaths;
 pub use protocol::{new_secret, secret_matches, Message, INTERFACE};
 pub use provision::{provision, ProvisionOptions};
 pub use setup::setup_engine;

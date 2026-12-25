@@ -107,9 +107,14 @@ pub(crate) fn output_rel_path(ws: &Workspace, chapter: ChapterId) -> Result<Stri
     if parts.is_empty() {
         return Err("the output template names no file".to_owned());
     }
+    let ext = bm_protocol::MixOutputConfig::from_settings_value(ws.settings().get("mix.output"))
+        .map_err(|e| format!("bad mix.output settings: {e:#}"))?
+        .format
+        .ext();
+    let suffix = format!(".{ext}");
     let mut rel = parts.join("/");
-    if !rel.to_ascii_lowercase().ends_with(".mp3") {
-        rel.push_str(".mp3");
+    if !rel.to_ascii_lowercase().ends_with(&suffix) {
+        rel.push_str(&suffix);
     }
     Ok(rel)
 }

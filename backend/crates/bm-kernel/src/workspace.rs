@@ -53,29 +53,42 @@ impl Workspace {
     /// settings under `root/workspaces/`.
     pub fn create_with(root: &Path, name: &str, config: &Value) -> Result<Workspace> {
         check_name(name)?;
+        let final_path = path(root, name);
+        Workspace::create_at(&final_path, name, config)
+    }
+
+    /// Makes a standalone workspace at an arbitrary directory `dir` (which must
+    /// not yet contain a `settings.json`), writing `<name>.storycast` beside it.
+    pub fn create_at(final_path: &Path, name: &str, config: &Value) -> Result<Workspace> {
+        check_name(name)?;
         let config = config
             .as_object()
             .context("the workspace config is a JSON object")?;
-        let final_path = path(root, name);
-        if final_path.exists() {
+        if final_path.join("settings.json").exists() {
             bail!("{} already exists", final_path.display());
         }
-        fs::create_dir_all(
-            final_path
-                .parent()
-                .context("a workspace path has a parent")?,
-        )?;
+        if final_path.exists() && final_path.read_dir()?.next().is_some() {
+            bail!("{} already exists and is not empty", final_path.display());
+        }
+        let parent = final_path
+            .parent()
+            .context("a workspace path has a parent")?;
+        fs::create_dir_all(parent)?;
         // Built beside its final place and moved there at the end, so a failed
         // create leaves no half-made workspace behind.
-        let staging = final_path.with_file_name(format!(".{name}.new-{}", std::process::id()));
+        let staging = parent.join(format!(".{name}.new-{}", std::process::id()));
         if let Err(e) = Self::make(&staging, name, config) {
             let _ = fs::remove_dir_all(&staging);
             bail!("making {name}: {e:#}");
         }
-        fs::rename(&staging, &final_path)
+        if final_path.exists() {
+            fs::remove_dir(final_path)
+                .with_context(|| format!("replacing empty {}", final_path.display()))?;
+        }
+        fs::rename(&staging, final_path)
             .with_context(|| format!("moving {} into place", staging.display()))?;
         // Reopened: the store that was built still points at the staging path.
-        Workspace::open(root, name)
+        Workspace::open_dir(final_path)
     }
 
     fn make(at: &Path, name: &str, config: &Map<String, Value>) -> Result<Workspace> {
@@ -85,6 +98,13 @@ impl Workspace {
         overlay(&mut settings, "", config)?;
         let text = serde_json::to_string_pretty(&settings.to_json())?;
         fs::write(at.join("settings.json"), text)?;
+        let title = settings
+            .get("book.title")
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(name);
+        let desc = bm_protocol::WorkspaceDescriptor::local(name, title);
+        desc.write(&at.join(format!("{name}.{}", bm_protocol::DESCRIPTOR_EXT)))?;
         let mut ledger = Ledger::open(&at.join("ledger.jsonl"))?;
         ledger.append(LogKind::Op {
             class: OpClass::Edit,
@@ -111,10 +131,14 @@ impl Workspace {
         Ok(ws)
     }
 
-    /// Opens an existing workspace.
+    /// Opens an existing workspace under `root/workspaces/<name>`.
     pub fn open(root: &Path, name: &str) -> Result<Workspace> {
         check_name(name)?;
-        let at = path(root, name);
+        Workspace::open_dir(&path(root, name))
+    }
+
+    /// Opens an existing workspace at an arbitrary directory.
+    pub fn open_dir(at: &Path) -> Result<Workspace> {
         if !at.is_dir() {
             bail!("no workspace at {}", at.display());
         }
@@ -123,14 +147,23 @@ impl Workspace {
         )?)?)?;
         let ledger = Ledger::open(&at.join("ledger.jsonl"))?;
         let store = Store::open(&at.join("store"));
-        let secrets = Secrets::open(&at)?;
+        let secrets = Secrets::open(at)?;
         Ok(Workspace {
-            root: at,
+            root: at.to_path_buf(),
             settings,
             secrets,
             ledger,
             store,
         })
+    }
+
+    /// Opens a local workspace from its `.storycast` descriptor file.
+    pub fn open_descriptor(file: &Path) -> Result<Workspace> {
+        let desc = bm_protocol::WorkspaceDescriptor::read(file)?;
+        let dir = desc
+            .resolve_local_dir(file)
+            .with_context(|| format!("{} does not point to a local workspace", file.display()))?;
+        Workspace::open_dir(&dir)
     }
 
     /// The workspace's directory.

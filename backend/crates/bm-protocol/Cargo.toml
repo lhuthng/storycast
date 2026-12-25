@@ -1,0 +1,11 @@
+[package]
+name = "bm-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared DTOs, workspace descriptors, and default config for Storycast"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

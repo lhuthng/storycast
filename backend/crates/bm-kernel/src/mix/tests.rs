@@ -738,3 +738,19 @@ fn line_effects_land_in_each_line_filter_chain_before_padding() {
         .contains("aecho=0.8:0.7:12:0.15,apad=whole_dur=1.000000"));
     assert!(!plan.speech[0].chain.contains("aecho"));
 }
+
+#[test]
+fn output_rel_path_honors_configured_mix_output_format() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://e.com/1", "One", "text");
+    let (mut ws, _) = rig.open();
+    let mut settings = ws.settings().clone();
+    settings
+        .set(
+            "mix.output",
+            json!({ "format": "m4a", "bitrate": "128k", "sample_rate": 44100, "channels": 2 }),
+        )
+        .unwrap();
+    ws.set_settings(settings).unwrap();
+    assert_eq!(output_rel_path(&ws, id).unwrap(), "mybook/1 - One.m4a");
+}

@@ -112,6 +112,7 @@ version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64",
+ "bm-protocol",
  "clap",
  "encoding_rs",
  "flate2",
@@ -128,6 +129,15 @@ dependencies = [
  "tar",
  "tempfile",
  "zip",
+]
+
+[[package]]
+name = "bm-protocol"
+version = "0.2.4"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Kernel of the remade pipeline: contracts, ids, keys, store, ledger, ops"
 
 [dependencies]
+bm-protocol = { path = "../bm-protocol" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

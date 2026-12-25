@@ -17,10 +17,13 @@ struct Cli {
     /// The directory that holds `workspaces/`.
     #[arg(long, global = true, default_value = ".")]
     root: PathBuf,
-    /// The folder that holds the script library; by default `<root>/library`.
+    /// Shared Storycast Store (`STORYCAST_HOME`) for `origins/`, `library/`, and `config.json`.
+    #[arg(long, global = true, env = "STORYCAST_HOME")]
+    home: Option<PathBuf>,
+    /// The folder that holds the script library; by default `<home|root>/library`.
     #[arg(long, global = true)]
     library: Option<PathBuf>,
-    /// The folder that holds model origins; by default `<root>/origins`.
+    /// The folder that holds model origins; by default `<home|root>/origins`.
     #[arg(long, global = true)]
     origins: Option<PathBuf>,
     #[command(subcommand)]
@@ -36,6 +39,9 @@ enum Command {
         /// A JSON object merged over the workspace's default settings.
         #[arg(long)]
         config: PathBuf,
+        /// Create the workspace directly inside this directory instead of `<root>/workspaces/<name>`.
+        #[arg(long)]
+        at: Option<PathBuf>,
     },
     /// Workspaces.
     Ws {
@@ -126,6 +132,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print the resolved global configuration (`config.default.json` + `<home>/config.json` + env).
+    Config,
     /// Show an artifact of a chapter, by the chapter's id or its place in the book.
     Show {
         name: String,
@@ -365,12 +373,18 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     let root = cli.root;
-    let library_path = cli.library.unwrap_or_else(|| root.join("library"));
-    let origins_path = cli.origins.unwrap_or_else(|| root.join("origins"));
+    let store_paths = bm_kernel::StorePaths::from_root_or_home(&root, cli.home.as_deref());
+    let library_path = cli.library.unwrap_or(store_paths.library.clone());
+    let origins_path = cli.origins.unwrap_or(store_paths.origins.clone());
     let mut inductor = Inductor::new(&root, &library_path).origins(&origins_path);
     let result =
         match cli.command {
-            Command::Create { name, config } => {
+            Command::Config => {
+                let resolved = store_paths.config()?;
+                println!("{}", serde_json::to_string_pretty(&resolved)?);
+                return Ok(());
+            }
+            Command::Create { name, config, at } => {
                 let text = std::fs::read_to_string(&config)
                     .with_context(|| format!("reading {}", config.display()))?;
                 let value: Value = serde_json::from_str(&text)
@@ -378,7 +392,10 @@ fn main() -> Result<()> {
                 if !value.is_object() {
                     bail!("{} does not hold a JSON object", config.display());
                 }
-                Workspace::create_with(&root, &name, &value)?;
+                match at {
+                    Some(dir) => Workspace::create_at(&dir, &name, &value)?,
+                    None => Workspace::create_with(&root, &name, &value)?,
+                };
                 println!("{name}");
                 return Ok(());
             }

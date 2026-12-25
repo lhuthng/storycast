@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/bm-protocol",
     "crates/bm-kernel",
 ]
 

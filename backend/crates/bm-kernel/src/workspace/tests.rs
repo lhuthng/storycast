@@ -328,3 +328,23 @@ fn a_new_workspace_starts_with_a_functions_folder_and_no_manifest() {
     assert!(functions.is_dir());
     assert!(!functions.join("manifest.lua").exists());
 }
+
+#[test]
+fn standalone_workspace_writes_and_opens_via_storycast_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("my-standalone-book");
+    let ws = Workspace::create_at(
+        &target,
+        "my-standalone-book",
+        &serde_json::json!({ "book": { "title": "My Standalone Book" } }),
+    )
+    .unwrap();
+    let desc_file = target.join("my-standalone-book.storycast");
+    assert!(desc_file.is_file());
+    let reopened = Workspace::open_descriptor(&desc_file).unwrap();
+    assert_eq!(reopened.dir(), ws.dir());
+    assert_eq!(
+        reopened.settings().get("book.title").and_then(|v| v.as_str()),
+        Some("My Standalone Book")
+    );
+}

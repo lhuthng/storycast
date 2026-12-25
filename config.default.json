@@ -1,0 +1,6 @@
+{
+  "release_repo": "lhuthng/storycast",
+  "registry_url": "https://cdn.storycast.dev",
+  "inductor_port": 9876,
+  "worker_port": 9877
+}

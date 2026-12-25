@@ -66,7 +66,8 @@ fn the_defaults_hold_every_section_with_its_values() {
             },
             "duck": { "threshold": 0.02, "ratio": 6.0, "attack_ms": 20, "release_ms": 400, "head_key": 0.0 },
             "music": { "pause_gain": 1.42, "ramp_s": 0.6 },
-            "tail_gain": 0.1
+            "tail_gain": 0.1,
+            "output": { "format": "mp3", "bitrate": "48k", "sample_rate": 48000, "channels": 1 }
         }))
     );
     assert_eq!(settings.get("digest.nothing"), None);

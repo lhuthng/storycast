@@ -238,9 +238,14 @@ pub(crate) fn render(ws: &Workspace, plan: &MixPlan) -> Result<MixOutput, MixErr
     place(&music_files, &plan.music, &music, plan.total)?;
     let hit = work.join("hit.wav");
     place(&hit_files, &plan.hit, &hit, plan.total)?;
-    // The mix and the mp3.
-    let out = work.join("out.mp3");
-    let args = vec![
+    // The mix and final output encode.
+    let output_cfg = bm_protocol::MixOutputConfig::from_settings_value(
+        ws.settings().get("mix.output"),
+    )
+    .map_err(|e| MixError::failed("mix_failed", format!("bad mix.output settings: {e:#}")))?;
+    let ext = output_cfg.format.ext();
+    let out = work.join(format!("out.{ext}"));
+    let mut args = vec![
         "-y".into(),
         "-v".into(),
         "error".into(),
@@ -257,15 +262,17 @@ pub(crate) fn render(ws: &Workspace, plan: &MixPlan) -> Result<MixOutput, MixErr
         "-map".into(),
         "[out]".into(),
         "-ac".into(),
-        "1".into(),
+        output_cfg.channels.to_string(),
         "-ar".into(),
-        "48000".into(),
+        output_cfg.sample_rate.to_string(),
         "-c:a".into(),
-        "libmp3lame".into(),
-        "-b:a".into(),
-        "48k".into(),
-        s(out.display()),
+        output_cfg.format.ffmpeg_codec().into(),
     ];
+    if output_cfg.format.uses_bitrate() {
+        args.push("-b:a".into());
+        args.push(output_cfg.bitrate.clone());
+    }
+    args.push(s(out.display()));
     run("ffmpeg", &args, "mix_failed")?;
     let probed = probe_decode(&out)?;
     if (probed - plan.total).abs() > 0.25 + 0.02 * plan.total {
@@ -287,7 +294,7 @@ pub(crate) fn render(ws: &Workspace, plan: &MixPlan) -> Result<MixOutput, MixErr
         audio: ChapterAudio {
             chapter,
             audio,
-            format: "mp3".to_owned(),
+            format: ext.to_owned(),
             duration: probed,
         },
         sheet: plan.sheet.clone(),
@@ -306,8 +313,17 @@ fn check_audio_total(ws: &Workspace, unit: &Unit, value: &Value, total: f64) -> 
             audio.chapter
         ));
     }
-    if audio.format != "mp3" {
-        return Err(format!("ChapterAudio format {:?} is not mp3", audio.format));
+    let expected_format = bm_protocol::MixOutputConfig::from_settings_value(
+        ws.settings().get("mix.output"),
+    )
+    .map_err(|e| format!("bad mix.output settings: {e:#}"))?
+    .format
+    .ext();
+    if audio.format != expected_format {
+        return Err(format!(
+            "ChapterAudio format {:?} is not {expected_format}",
+            audio.format
+        ));
     }
     if audio.audio.kind != BlobKind::Audio {
         return Err("ChapterAudio.audio is not an audio blob".to_owned());
