@@ -1,53 +1,53 @@
-//! Antigravity-inspired dark obsidian design tokens and layout constants.
+//! Neutral obsidian design tokens matched to the Antigravity desktop chrome.
 
 use gpui::{rgb, Rgba};
 
-/// Deepest app chrome surface (window background, sidebar).
+/// Deepest neutral obsidian surface (window background, sidebar).
 pub fn bg_base() -> Rgba {
-    rgb(0x0b0d12)
+    rgb(0x0c0d10)
 }
 
 /// Primary elevated surface (cards, nodes, inspector drawer).
 pub fn bg_surface() -> Rgba {
-    rgb(0x11151d)
+    rgb(0x131519)
 }
 
-/// Raised interactive surface (buttons, inputs, active rows, player bar).
+/// Raised interactive surface (active rows, player bar, segmented pills).
 pub fn bg_elevated() -> Rgba {
-    rgb(0x181e29)
+    rgb(0x1c1e23)
 }
 
 /// Subtle hover surface.
 pub fn bg_hover() -> Rgba {
-    rgb(0x202736)
+    rgb(0x23262d)
 }
 
 /// 1px hairline border.
 pub fn border() -> Rgba {
-    rgb(0x232a38)
+    rgb(0x24262c)
 }
 
-/// Stronger focused/selected border.
+/// Stronger outlined control border (matches `+ New Conversation` outline).
 pub fn border_strong() -> Rgba {
-    rgb(0x3a4660)
+    rgb(0x363942)
 }
 
-/// Primary crisp text.
+/// Crisp primary text.
 pub fn text_primary() -> Rgba {
-    rgb(0xe8edf5)
+    rgb(0xedeff2)
 }
 
-/// Secondary muted text.
+/// Secondary readable text.
 pub fn text_secondary() -> Rgba {
-    rgb(0x98a4b8)
+    rgb(0xc3c7cf)
 }
 
-/// Tertiary subtle text (hints, timestamps).
+/// Tertiary muted text (hints, timestamps, section headers).
 pub fn text_muted() -> Rgba {
-    rgb(0x647084)
+    rgb(0x737884)
 }
 
-/// Primary accent (indigo-blue).
+/// Primary accent.
 pub fn accent() -> Rgba {
     rgb(0x6b9cff)
 }
@@ -69,5 +69,5 @@ pub fn status_err() -> Rgba {
 
 /// Neutral offline/disabled slate.
 pub fn status_idle() -> Rgba {
-    rgb(0x5b6475)
+    rgb(0x666b75)
 }

@@ -202,6 +202,7 @@ impl StorycastApp {
                     .child(
                         div()
                             .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::text_primary())
                             .child("Storycast"),
                     )
@@ -358,11 +359,10 @@ impl StorycastApp {
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
-                            .child(sidebar_btn(
+                            .child(sidebar_primary_btn(
                                 "sb-open-ws",
                                 "folder-open",
-                                "Open .storycast",
-                                false,
+                                "Open",
                                 cx.listener(|this, _, _, cx| this.open_workspace_dialog(cx)),
                             ))
                             .child(sidebar_btn(
@@ -409,6 +409,33 @@ impl StorycastApp {
     }
 }
 
+fn sidebar_primary_btn(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(8.0))
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_strong())
+        .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::text_muted()))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .text_size(px(13.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme::text_primary())
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(icon_colored(icon_name, 14.0, theme::text_primary()))
+        .child(label)
+}
+
 fn sidebar_btn(
     id: &'static str,
     icon_name: &'static str,
@@ -418,25 +445,20 @@ fn sidebar_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .px(px(9.0))
+        .px(px(10.0))
         .py(px(6.0))
-        .rounded(px(6.0))
+        .rounded(px(7.0))
         .bg(if active {
             theme::bg_elevated()
         } else {
             theme::bg_base()
         })
-        .border_1()
-        .border_color(if active {
-            theme::border_strong()
-        } else {
-            theme::bg_base()
-        })
-        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+        .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::text_primary()))
         .flex()
         .items_center()
-        .gap(px(8.0))
-        .text_size(px(12.0))
+        .gap(px(9.0))
+        .text_size(px(13.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(if active {
             theme::text_primary()
         } else {
@@ -723,7 +745,7 @@ impl Render for StorycastApp {
                             .child(sidebar_btn(
                                 "pal-open",
                                 "folder-open",
-                                "Open .storycast",
+                                "Open",
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     this.palette_open = false;

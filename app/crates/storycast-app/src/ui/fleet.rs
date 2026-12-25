@@ -32,17 +32,21 @@ pub fn render_fleet(
                     .id("fleet-empty-open")
                     .px(px(14.0))
                     .py(px(7.0))
-                    .rounded(px(6.0))
-                    .bg(theme::accent())
+                    .rounded(px(8.0))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_strong())
+                    .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::text_muted()))
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
-                    .text_size(px(12.0))
-                    .text_color(theme::bg_base())
+                    .gap(px(8.0))
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme::text_primary())
                     .cursor_pointer()
                     .on_click(on_open_workspace)
-                    .child(icon_colored("folder-open", 13.0, theme::bg_base()))
-                    .child("Open .storycast"),
+                    .child(icon_colored("folder-open", 14.0, theme::text_primary()))
+                    .child("Open"),
             )
             .into_any_element();
     };
