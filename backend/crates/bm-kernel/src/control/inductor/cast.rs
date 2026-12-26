@@ -1,0 +1,110 @@
+//! Cast Studio endpoints: character index cache, segments, voice replace, and merge.
+
+use super::*;
+use crate::cast_studio::{self, CharacterIndex};
+use serde::Deserialize;
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct SegmentQuery {
+    #[serde(default)]
+    cursor: usize,
+    #[serde(default = "default_segment_limit")]
+    limit: usize,
+}
+
+fn default_segment_limit() -> usize {
+    50
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct VoiceReplaceRequest {
+    voice: String,
+    #[serde(default = "default_pinned")]
+    pinned: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+fn default_pinned() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CharacterMergeRequest {
+    from: String,
+    into: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+fn get_or_build_character_index(state: &InductorState) -> Result<CharacterIndex> {
+    if let Ok(guard) = state.character_index.read() {
+        if let Some(idx) = guard.as_ref() {
+            return Ok(idx.clone());
+        }
+    }
+    let ws = Workspace::open_dir(&state.workspace_dir)?;
+    let built = CharacterIndex::build(&ws)?;
+    if let Ok(mut guard) = state.character_index.write() {
+        *guard = Some(built.clone());
+    }
+    Ok(built)
+}
+
+pub(super) fn invalidate_character_index(state: &InductorState) {
+    if let Ok(mut guard) = state.character_index.write() {
+        *guard = None;
+    }
+}
+
+pub(super) async fn get_characters(
+    _auth: Authed,
+    State(state): State<InductorState>,
+) -> ApiResult<Json<Vec<cast_studio::CharacterSummary>>> {
+    Ok(Json(get_or_build_character_index(&state)?.characters()))
+}
+
+pub(super) async fn get_character_segments(
+    _auth: Authed,
+    State(state): State<InductorState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<SegmentQuery>,
+) -> ApiResult<Json<cast_studio::SegmentPage>> {
+    Ok(Json(
+        get_or_build_character_index(&state)?.segments(&id, q.cursor, q.limit),
+    ))
+}
+
+pub(super) async fn replace_character_voice(
+    _auth: Authed,
+    State(state): State<InductorState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<VoiceReplaceRequest>,
+) -> ApiResult<Json<cast_studio::ImpactPreview>> {
+    let mut ws = Workspace::open_dir(&state.workspace_dir)?;
+    if req.dry_run {
+        return Ok(Json(CharacterIndex::build(&ws)?.impact_for(&id)));
+    }
+    let impact = cast_studio::apply_voice_replace(&mut ws, &id, &req.voice, req.pinned)
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    invalidate_character_index(&state);
+    Ok(Json(impact))
+}
+
+pub(super) async fn merge_characters(
+    _auth: Authed,
+    State(state): State<InductorState>,
+    Json(req): Json<CharacterMergeRequest>,
+) -> ApiResult<Json<cast_studio::ImpactPreview>> {
+    let mut ws = Workspace::open_dir(&state.workspace_dir)?;
+    if req.dry_run {
+        let idx = CharacterIndex::build(&ws)?;
+        let impact = cast_studio::preview_character_merge(&idx, &req.from, &req.into)
+            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+        return Ok(Json(impact));
+    }
+    let impact = cast_studio::apply_character_merge(&mut ws, &req.from, &req.into)
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    invalidate_character_index(&state);
+    Ok(Json(impact))
+}

@@ -1,14 +1,74 @@
 //! `bm`: the command line of the remade pipeline.
 
 use anyhow::{bail, Context, Result};
-use bm_kernel::{
-    Cache, Ended, Inductor, JoinToken, Listen, LogKind, Op, OpClass, OpResult, ProvisionOptions,
-    Target, Tier, Unit, Worker, Workspace,
-};
+use bm_kernel::{Inductor, Listen, LogKind, Op, OpClass, OpResult, Target, Unit, Workspace};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
+
+pub(crate) mod ctl;
+pub(crate) mod worker;
+
+use ctl::{run_ctl, CtlCmd};
 use std::path::PathBuf;
 use std::time::Duration;
+use worker::{parse_tiers, pin_from_root, serve_worker, worker_command, WorkerCmd, WorkerSettings};
+
+#[derive(Subcommand)]
+enum Bible {
+    /// Show the current bible, or the bible as of one chapter.
+    Show {
+        name: String,
+        /// The chapter, by its id or by its place in the book.
+        #[arg(long)]
+        at: Option<String>,
+    },
+}
+
+#[derive(Args, Debug, Default)]
+struct WorkerRunArgs {
+    /// The inductor, as `host:port`.
+    #[arg(long)]
+    at: Option<String>,
+    /// What the inductor calls this worker.
+    #[arg(long, default_value = "worker")]
+    name: String,
+    /// The join secret; by default the one in the file `--secret-file` names.
+    #[arg(long)]
+    secret: Option<String>,
+    /// A file that holds the join secret.
+    #[arg(long)]
+    secret_file: Option<PathBuf>,
+    /// The inductor's TLS certificate SHA-256 fingerprint (defaults to `<root>/inductor.json`).
+    #[arg(long)]
+    pin: Option<String>,
+    /// Where this worker keeps blobs; by default `<root>/cache`.
+    #[arg(long)]
+    cache: Option<PathBuf>,
+    /// A runtime this worker has, besides the kernel's own steps.
+    #[arg(long)]
+    runtime: Vec<String>,
+    /// A preferred job tier, in priority order: `heavy`, `medium`, `light`, `tiny`.
+    #[arg(long)]
+    prefer: Vec<String>,
+    /// A cap on concurrent jobs.
+    #[arg(long)]
+    max_jobs: Option<u16>,
+    /// A capability to keep off this worker, such as `tts:chatterbox`.
+    #[arg(long)]
+    disable: Vec<String>,
+    /// Apply an inductor's update request (the default).
+    #[arg(long)]
+    auto_update: bool,
+    /// Refuse an inductor's update request instead of applying it.
+    #[arg(long)]
+    no_auto_update: bool,
+    /// Leave when the inductor says goodbye, instead of waiting to join again.
+    #[arg(long)]
+    once: bool,
+    /// How long to wait before joining again after the connection is lost.
+    #[arg(long, default_value_t = 5)]
+    retry_secs: u64,
+}
 
 /// The storycast pipeline: one command runs it, the rest looks or steps in.
 #[derive(Parser)]
@@ -177,152 +237,6 @@ enum Command {
     Bible {
         #[command(subcommand)]
         command: Bible,
-    },
-}
-
-#[derive(Subcommand)]
-enum CtlCmd {
-    /// Print Inductor health and connected workers.
-    Status,
-    /// Start or resume the pipeline run.
-    Run,
-    /// Pause scheduling new jobs (let in-flight finish).
-    Pause,
-    /// Cancel in-flight jobs and return to idle.
-    Stop,
-    /// Gracefully shut down the Inductor (and optionally its workers).
-    Shutdown {
-        #[arg(long)]
-        workers: bool,
-    },
-    /// List live workers.
-    Workers,
-    /// Spawn a local worker connected to this Inductor.
-    SpawnLocal,
-    /// Re-link a standby/disconnected worker into the fleet.
-    Connect { id: String },
-    /// Unlink a worker into standby (stays alive, takes no jobs).
-    Disconnect { id: String },
-    /// Shut down a worker process cleanly.
-    ShutdownWorker { id: String },
-    /// Toggle drain on a worker.
-    Drain { id: String },
-    /// Ask a worker to re-probe its capabilities.
-    Recheck { id: String },
-    /// Print chapter progress and volume groups.
-    Chapters,
-    /// Retry a failed chapter.
-    Retry { chapter_id: String },
-    /// Print recent structured logs.
-    Logs {
-        #[arg(long, default_value_t = 40)]
-        limit: usize,
-    },
-}
-
-#[derive(Subcommand)]
-enum Bible {
-    /// Show the current bible, or the bible as of one chapter.
-    Show {
-        name: String,
-        /// The chapter, by its id or by its place in the book.
-        #[arg(long)]
-        at: Option<String>,
-    },
-}
-
-#[derive(Args, Debug, Default)]
-struct WorkerRunArgs {
-    /// The inductor, as `host:port`.
-    #[arg(long)]
-    at: Option<String>,
-    /// What the inductor calls this worker.
-    #[arg(long, default_value = "worker")]
-    name: String,
-    /// The join secret; by default the one in the file `--secret-file` names.
-    #[arg(long)]
-    secret: Option<String>,
-    /// A file that holds the join secret.
-    #[arg(long)]
-    secret_file: Option<PathBuf>,
-    /// The inductor's TLS certificate SHA-256 fingerprint (defaults to `<root>/inductor.json`).
-    #[arg(long)]
-    pin: Option<String>,
-    /// Where this worker keeps blobs; by default `<root>/cache`.
-    #[arg(long)]
-    cache: Option<PathBuf>,
-    /// A runtime this worker has, besides the kernel's own steps.
-    #[arg(long)]
-    runtime: Vec<String>,
-    /// A preferred job tier, in priority order: `heavy`, `medium`, `light`, `tiny`.
-    #[arg(long)]
-    prefer: Vec<String>,
-    /// A cap on concurrent jobs.
-    #[arg(long)]
-    max_jobs: Option<u16>,
-    /// A capability to keep off this worker, such as `tts:chatterbox`.
-    #[arg(long)]
-    disable: Vec<String>,
-    /// Apply an inductor's update request (the default).
-    #[arg(long)]
-    auto_update: bool,
-    /// Refuse an inductor's update request instead of applying it.
-    #[arg(long)]
-    no_auto_update: bool,
-    /// Leave when the inductor says goodbye, instead of waiting to join again.
-    #[arg(long)]
-    once: bool,
-    /// How long to wait before joining again after the connection is lost.
-    #[arg(long, default_value_t = 5)]
-    retry_secs: u64,
-}
-
-#[derive(Subcommand)]
-enum WorkerCmd {
-    /// Print the join token of the inductor listening under `--root`.
-    Token {
-        /// The GitHub repository the token names.
-        #[arg(long)]
-        repo: Option<String>,
-    },
-    /// Join an inductor from a join token and start working.
-    Join {
-        token: String,
-        /// What the inductor calls this worker; by default the host name.
-        #[arg(long)]
-        name: Option<String>,
-        /// A preferred job tier, in priority order.
-        #[arg(long)]
-        prefer: Vec<String>,
-        /// A cap on concurrent jobs.
-        #[arg(long)]
-        max_jobs: Option<u16>,
-    },
-    /// Install and start a worker on a remote host over SSH.
-    Provision {
-        /// The remote host, as `user@host`.
-        host: String,
-        /// What the inductor calls this worker; defaults to the remote host name.
-        #[arg(long)]
-        name: Option<String>,
-        /// The inductor address the worker joins; defaults to `inductor.json`.
-        #[arg(long)]
-        at: Option<String>,
-        /// The remote directory.
-        #[arg(long, default_value = "~/bm-worker")]
-        dir: String,
-        /// The GitHub repository that publishes releases.
-        #[arg(long, default_value = "lhuthng/storycast")]
-        repo: String,
-        /// Install or restart a user service for the worker.
-        #[arg(long)]
-        service: bool,
-    },
-    /// Check this worker has a TTS engine's models and `bm-tts`.
-    Setup {
-        /// The engine name under `origins/engines`.
-        #[arg(long)]
-        engine: String,
     },
 }
 
@@ -890,253 +804,6 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
-}
-
-fn pin_from_root(root: &std::path::Path) -> Result<String> {
-    let path = root.join("inductor.json");
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("a worker needs --pin (or {} with tls_pin)", path.display()))?;
-    let info: Value = serde_json::from_str(&text)?;
-    Ok(info
-        .get("tls_pin")
-        .and_then(Value::as_str)
-        .context("inductor.json names a tls_pin")?
-        .to_owned())
-}
-
-fn parse_tiers(names: &[String]) -> Result<Vec<Tier>> {
-    names
-        .iter()
-        .map(|name| Tier::parse(name).with_context(|| format!("unknown tier: {name}")))
-        .collect()
-}
-
-fn default_worker_name() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .filter(|name| !name.is_empty())
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|name| name.trim().to_owned())
-                .filter(|name| !name.is_empty())
-        })
-        .unwrap_or_else(|| "worker".to_owned())
-}
-
-struct WorkerSettings {
-    root: PathBuf,
-    origins: PathBuf,
-    at: String,
-    name: String,
-    secret: String,
-    pin: String,
-    cache: Option<PathBuf>,
-    runtime: Vec<String>,
-    prefer: Vec<Tier>,
-    max_jobs: Option<u16>,
-    disable: Vec<String>,
-    once: bool,
-    retry_secs: u64,
-    auto_update: bool,
-}
-
-fn serve_worker(settings: WorkerSettings) -> Result<()> {
-    let cache_dir = settings.cache.unwrap_or_else(|| settings.root.join("cache"));
-    std::fs::create_dir_all(&cache_dir)?;
-    let cache = Cache::open(&cache_dir, u64::MAX);
-    let capabilities = bm_kernel::detect_capabilities(&settings.origins, &[]);
-    let worker = Worker::new(
-        &settings.at,
-        &settings.name,
-        &settings.secret,
-        cache,
-        settings.runtime,
-    )
-    .origins(settings.origins)
-    .pin(&settings.pin)
-    .prefer(settings.prefer)
-    .max_jobs(settings.max_jobs)
-    .capabilities(capabilities)
-    .disable(settings.disable)
-    .auto_update(settings.auto_update);
-    loop {
-        match worker.serve(&mut std::io::stdout().lock())? {
-            Ended::Refused(why) => {
-                eprintln!("refused: {why}");
-                std::process::exit(1);
-            }
-            Ended::Update { tag, repo, why } => {
-                eprintln!("update: {why}; switching to {tag}");
-                bm_kernel::update(&settings.root, Some(&tag), Some(&repo))?;
-                bm_kernel::reexec()?;
-                return Ok(());
-            }
-            Ended::Bye(why) if settings.once || why.starts_with("shutdown") => {
-                eprintln!("bye: {why}");
-                return Ok(());
-            }
-            Ended::Bye(why) => {
-                eprintln!(
-                    "bye: {why}; waiting to join again in {}s",
-                    settings.retry_secs
-                );
-                std::thread::sleep(std::time::Duration::from_secs(settings.retry_secs));
-            }
-            Ended::Lost(why) if settings.once => {
-                eprintln!("lost the inductor: {why}");
-                std::process::exit(1);
-            }
-            Ended::Lost(why) => {
-                eprintln!(
-                    "lost the inductor: {why}; joining again in {}s",
-                    settings.retry_secs
-                );
-                std::thread::sleep(std::time::Duration::from_secs(settings.retry_secs));
-            }
-        }
-    }
-}
-
-fn run_ctl(ws_dir: &std::path::Path, command: CtlCmd) -> Result<()> {
-    let lock = bm_protocol::InductorLock::read(ws_dir)
-        .with_context(|| format!("reading .inductor.lock in {}", ws_dir.display()))?;
-    let base = format!("http://127.0.0.1:{}", lock.port);
-    let token = lock.auth_token;
-    let rt = tokio::runtime::Runtime::new()?;
-    let out: Value = rt.block_on(async move {
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()?;
-        let get = |path: String| {
-            let http = http.clone();
-            let url = format!("{base}{path}");
-            let token = token.clone();
-            async move {
-                let resp = http
-                    .get(url)
-                    .bearer_auth(&token)
-                    .send()
-                    .await?
-                    .error_for_status()?;
-                Ok::<Value, anyhow::Error>(resp.json().await?)
-            }
-        };
-        let post = |path: String, body: Value| {
-            let http = http.clone();
-            let url = format!("{base}{path}");
-            let token = token.clone();
-            async move {
-                let resp = http
-                    .post(url)
-                    .bearer_auth(&token)
-                    .json(&body)
-                    .send()
-                    .await?
-                    .error_for_status()?;
-                Ok::<Value, anyhow::Error>(resp.json().await?)
-            }
-        };
-        match command {
-            CtlCmd::Status => {
-                let health = get("/health".to_owned()).await?;
-                let workers = get("/workers".to_owned()).await?;
-                Ok(json!({ "health": health, "workers": workers }))
-            }
-            CtlCmd::Run => post("/resume".to_owned(), json!({})).await,
-            CtlCmd::Pause => post("/pause".to_owned(), json!({})).await,
-            CtlCmd::Stop => post("/stop".to_owned(), json!({})).await,
-            CtlCmd::Shutdown { workers } => {
-                post("/shutdown".to_owned(), json!({ "shutdown_workers": workers })).await
-            }
-            CtlCmd::Workers => get("/workers".to_owned()).await,
-            CtlCmd::SpawnLocal => post("/workers/local".to_owned(), json!({})).await,
-            CtlCmd::Connect { id } => post(format!("/workers/{id}/connect"), json!({})).await,
-            CtlCmd::Disconnect { id } => post(format!("/workers/{id}/disconnect"), json!({})).await,
-            CtlCmd::ShutdownWorker { id } => {
-                post(format!("/workers/{id}/shutdown"), json!({})).await
-            }
-            CtlCmd::Drain { id } => post(format!("/workers/{id}/drain"), json!({})).await,
-            CtlCmd::Recheck { id } => post(format!("/workers/{id}/recheck"), json!({})).await,
-            CtlCmd::Chapters => get("/chapters".to_owned()).await,
-            CtlCmd::Retry { chapter_id } => {
-                post(format!("/chapters/{chapter_id}/retry"), json!({})).await
-            }
-            CtlCmd::Logs { limit } => get(format!("/logs?limit={limit}")).await,
-        }
-    })?;
-    println!("{}", serde_json::to_string_pretty(&out)?);
-    Ok(())
-}
-
-fn worker_command(
-    command: WorkerCmd,
-    root: &std::path::Path,
-    origins: &std::path::Path,
-) -> Result<()> {
-    match command {
-        WorkerCmd::Token { repo } => {
-            let mut token = JoinToken::from_root(root)?;
-            if let Some(repo) = repo {
-                token.repo = repo;
-            }
-            println!("{}", token.encode());
-            Ok(())
-        }
-        WorkerCmd::Join {
-            token,
-            name,
-            prefer,
-            max_jobs,
-        } => {
-            let token = JoinToken::decode(&token)?;
-            token.write(root)?;
-            let prefer = parse_tiers(&prefer)?;
-            serve_worker(WorkerSettings {
-                root: root.to_path_buf(),
-                origins: origins.to_path_buf(),
-                at: token.at.clone(),
-                name: name.unwrap_or_else(default_worker_name),
-                secret: token.secret.clone(),
-                pin: token.pin.clone(),
-                cache: None,
-                runtime: Vec::new(),
-                prefer,
-                max_jobs,
-                disable: Vec::new(),
-                once: false,
-                retry_secs: 5,
-                auto_update: true,
-            })
-        }
-        WorkerCmd::Provision {
-            host,
-            name,
-            at,
-            dir,
-            repo,
-            service,
-        } => {
-            let report = bm_kernel::provision(&ProvisionOptions {
-                host,
-                name,
-                at,
-                dir,
-                repo,
-                service,
-                identity_file: None,
-                root: root.to_path_buf(),
-            })?;
-            println!("{report}");
-            Ok(())
-        }
-        WorkerCmd::Setup { engine } => {
-            let report = bm_kernel::setup_engine(root, origins, &engine)?;
-            println!("{report}");
-            Ok(())
-        }
-    }
 }
 
 /// Whether a go run failed chapters, or stopped: then the exit code says so.

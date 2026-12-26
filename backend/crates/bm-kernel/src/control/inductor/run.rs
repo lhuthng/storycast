@@ -1,0 +1,350 @@
+//! Pipeline execution lifecycle (`resume`, `pause`, `stop`, `shutdown`) and job log formatting.
+
+use super::*;
+use crate::fleet::{self, FleetEvent, RunControls, Timing};
+use crate::runner::schedule;
+use crate::steps::StepId;
+use serde::Deserialize;
+use std::sync::atomic::Ordering;
+
+pub(super) async fn pause_run(_auth: Authed, State(state): State<InductorState>) -> Json<Value> {
+    state.run_pause.store(true, Ordering::SeqCst);
+    set_run_state_inner(&state, "paused");
+    Json(json!({ "state": "paused" }))
+}
+
+pub(super) async fn resume_run(_auth: Authed, State(state): State<InductorState>) -> Json<Value> {
+    state.run_pause.store(false, Ordering::SeqCst);
+    state.run_stop.store(false, Ordering::SeqCst);
+
+    if state
+        .run_active
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        set_run_state_inner(&state, "running");
+        return Json(json!({ "state": "running" }));
+    }
+
+    set_run_state_inner(&state, "running");
+    let bg = state.clone();
+    std::thread::Builder::new()
+        .name("inductor-run".to_owned())
+        .spawn(move || {
+            struct RunGuard(InductorState);
+            impl Drop for RunGuard {
+                fn drop(&mut self) {
+                    self.0.fleet.detach_run();
+                    self.0.run_active.store(false, Ordering::SeqCst);
+                    self.0.run_pause.store(false, Ordering::SeqCst);
+                    self.0.run_stop.store(false, Ordering::SeqCst);
+                    cast::invalidate_character_index(&self.0);
+                    set_run_state_inner(&self.0, "idle");
+                }
+            }
+            let _guard = RunGuard(bg.clone());
+
+            let store = StorePaths::new(&bg.store_dir);
+            let open_res = schedule::open_dir(&bg.workspace_dir, &store.library, &store.origins);
+            let (mut ws, chain) = match open_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    emit_inductor_log(
+                        &bg,
+                        LogLevel::Error,
+                        "run.fail",
+                        format!("Failed to open workspace/chain: {e:#}"),
+                    );
+                    return;
+                }
+            };
+            emit_inductor_log(
+                &bg,
+                LogLevel::Info,
+                "run.plan",
+                "Planning pipeline…".to_owned(),
+            );
+            let plan = match schedule::plan(&ws, &chain, None, None, StepId::MergeMix) {
+                Ok(p) => p,
+                Err(e) => {
+                    emit_inductor_log(
+                        &bg,
+                        LogLevel::Error,
+                        "run.fail",
+                        format!("Failed to build plan: {e:#}"),
+                    );
+                    return;
+                }
+            };
+            emit_inductor_log(
+                &bg,
+                LogLevel::Info,
+                "run.plan.ok",
+                format!(
+                    "Planned {} jobs across {} chapters",
+                    plan.jobs.len(),
+                    plan.chapters.len()
+                ),
+            );
+            let ordinals: BTreeMap<crate::ids::ChapterId, usize> = ws
+                .tree()
+                .map(|book| {
+                    book.chapters()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, id)| (id, i + 1))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (initial_workers, bridge_rx) = bg.fleet.attach_run();
+            let obs_state = bg.clone();
+            let controls = RunControls {
+                pause: Arc::clone(&bg.run_pause),
+                stop: Arc::clone(&bg.run_stop),
+                on_event: Some(Box::new(move |ev: FleetEvent| match ev {
+                    FleetEvent::Started { worker, unit, step } => {
+                        let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
+                            id: cid.to_string(),
+                            ordinal: ordinals.get(&cid).map(|n| *n as u32),
+                            title: None,
+                        });
+                        // Broadcast live job start for Fleet/Pipeline animations without writing to disk.
+                        let _ = obs_state.events.send(ControlEvent::Log(LogRecord {
+                            seq: 0,
+                            ts: String::new(),
+                            level: LogLevel::Info,
+                            source: LogSource::Inductor,
+                            worker_id: None,
+                            worker_alias: Some(worker),
+                            inductor_id: Some(obs_state.inductor_id.clone()),
+                            chapter: chapter_ref,
+                            step: Some(step.to_string()),
+                            unit: None,
+                            kind: "job.run".to_owned(),
+                            message: String::new(),
+                            meta: Value::Null,
+                        }));
+                    }
+                    FleetEvent::Ok {
+                        worker,
+                        unit,
+                        step,
+                        took_secs,
+                    } => {
+                        if matches!(
+                            step,
+                            StepId::DigestAssemble | StepId::RenderCast | StepId::MergeMix
+                        ) {
+                            cast::invalidate_character_index(&obs_state);
+                        }
+                        let label = format_unit_label(&unit, &ordinals);
+                        let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
+                            id: cid.to_string(),
+                            ordinal: ordinals.get(&cid).map(|n| *n as u32),
+                            title: None,
+                        });
+                        emit_job_log(
+                            &obs_state,
+                            LogLevel::Info,
+                            "job.ok",
+                            Some(worker.clone()),
+                            chapter_ref,
+                            Some(step.to_string()),
+                            format!("@{worker} · {step} · {label} ({took_secs:.1}s)"),
+                        );
+                    }
+                    FleetEvent::Jump {
+                        worker,
+                        unit,
+                        step,
+                        to,
+                        took_secs,
+                    } => {
+                        let label = format_unit_label(&unit, &ordinals);
+                        let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
+                            id: cid.to_string(),
+                            ordinal: ordinals.get(&cid).map(|n| *n as u32),
+                            title: None,
+                        });
+                        emit_job_log(
+                            &obs_state,
+                            LogLevel::Info,
+                            "job.jump",
+                            Some(worker.clone()),
+                            chapter_ref,
+                            Some(step.to_string()),
+                            format!("@{worker} · {step} → {to} · {label} ({took_secs:.1}s)"),
+                        );
+                    }
+                    FleetEvent::Fail {
+                        worker,
+                        unit,
+                        step,
+                        code,
+                        why,
+                        fatal,
+                    } => {
+                        let kind = if fatal { "job.stop" } else { "job.fail" };
+                        let label = format_unit_label(&unit, &ordinals);
+                        let short_why = shorten_failure_reason(&code, &why);
+                        let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
+                            id: cid.to_string(),
+                            ordinal: ordinals.get(&cid).map(|n| *n as u32),
+                            title: None,
+                        });
+                        emit_job_log(
+                            &obs_state,
+                            LogLevel::Error,
+                            kind,
+                            Some(worker.clone()),
+                            chapter_ref,
+                            Some(step.to_string()),
+                            format!("@{worker} · {step} · {label}: {short_why}"),
+                        );
+                    }
+                })),
+            };
+            match fleet::go_with_bridge(
+                &mut ws,
+                &chain,
+                &plan,
+                &Timing::default(),
+                false,
+                initial_workers,
+                bridge_rx,
+                controls,
+            ) {
+                Ok(report) => {
+                    let msg = format!(
+                        "Run finished: {} ran, {} failed{}",
+                        report.ran,
+                        report.failed.len(),
+                        report
+                            .stopped_by
+                            .as_deref()
+                            .map(|s| format!(" (stopped by {s})"))
+                            .unwrap_or_default()
+                    );
+                    emit_inductor_log(&bg, LogLevel::Info, "run.done", msg);
+                }
+                Err(e) => {
+                    emit_inductor_log(
+                        &bg,
+                        LogLevel::Error,
+                        "run.fail",
+                        format!("Run failed: {e:#}"),
+                    );
+                }
+            }
+        })
+        .ok();
+
+    Json(json!({ "state": "running" }))
+}
+
+pub(super) async fn stop_run(_auth: Authed, State(state): State<InductorState>) -> Json<Value> {
+    state.run_pause.store(false, Ordering::SeqCst);
+    state.run_stop.store(true, Ordering::SeqCst);
+    let next = if state.run_active.load(Ordering::SeqCst) {
+        "stopping"
+    } else {
+        "idle"
+    };
+    set_run_state_inner(&state, next);
+    Json(json!({ "state": next }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ShutdownRequest {
+    #[serde(default)]
+    shutdown_workers: bool,
+}
+
+pub(super) async fn shutdown_inductor(
+    _auth: Authed,
+    State(state): State<InductorState>,
+    body: Option<Json<ShutdownRequest>>,
+) -> Json<Value> {
+    let shutdown_workers = body.is_some_and(|Json(r)| r.shutdown_workers);
+    // Stop any running pipeline cleanly first so in-flight jobs cancel and ledger flushes.
+    state.run_pause.store(false, Ordering::SeqCst);
+    state.run_stop.store(true, Ordering::SeqCst);
+    set_run_state_inner(&state, "stopping");
+    let bg = state.clone();
+    tokio::spawn(async move {
+        for _ in 0..30 {
+            if !bg.run_active.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        bg.fleet.shutdown_with_workers(shutdown_workers);
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        bg.shutdown_notify.notify_waiters();
+    });
+    Json(json!({ "ok": true, "shutdown_workers": shutdown_workers }))
+}
+
+fn set_run_state_inner(state: &InductorState, next: &str) {
+    if let Ok(mut cur) = state.run_state.write() {
+        *cur = next.to_owned();
+    }
+    let _ = state.events.send(ControlEvent::RunState {
+        state: next.to_owned(),
+    });
+    emit_inductor_log(
+        state,
+        LogLevel::Info,
+        "run.state",
+        format!("inductor state -> {next}"),
+    );
+}
+
+fn format_unit_label(
+    unit: &crate::ids::Unit,
+    ordinals: &BTreeMap<crate::ids::ChapterId, usize>,
+) -> String {
+    match unit {
+        crate::ids::Unit::Book => "book".to_owned(),
+        crate::ids::Unit::Chapter { id } => ordinals
+            .get(id)
+            .map_or_else(|| "chapter".to_owned(), |n| format!("#{n}")),
+        crate::ids::Unit::Part { id } => ordinals
+            .get(&id.chapter)
+            .map_or_else(|| format!("p{}", id.index), |n| format!("#{n} · p{}", id.index)),
+        crate::ids::Unit::Take { id } => {
+            let ch = ordinals
+                .get(&id.chapter())
+                .map_or_else(|| "ch".to_owned(), |n| format!("#{n}"));
+            match id {
+                crate::ids::TakeId::Title { .. } => format!("{ch} · title"),
+                crate::ids::TakeId::Line { line, .. } => format!("{ch} · line {}", line.n),
+                crate::ids::TakeId::Sound { cue, .. } => format!("{ch} · cue {cue}"),
+            }
+        }
+    }
+}
+
+fn shorten_failure_reason(code: &str, why: &str) -> String {
+    if code == "rate_limited" {
+        if let Some(pos) = why.find("Retry in ") {
+            let tail = &why[pos..];
+            let end = tail.find('.').unwrap_or(tail.len());
+            return format!("Rate limited ({})", &tail[..end]);
+        }
+        return "Rate limited (HTTP 429)".to_owned();
+    }
+    if why.contains("bm-tts") && why.contains("not found") {
+        return "Missing bm-tts binary".to_owned();
+    }
+    let first_line = why.lines().next().unwrap_or(why).trim();
+    if first_line.len() > 80 {
+        let mut s = first_line[..80].to_owned();
+        s.push('…');
+        s
+    } else if first_line.is_empty() {
+        code.to_owned()
+    } else {
+        first_line.to_owned()
+    }
+}
