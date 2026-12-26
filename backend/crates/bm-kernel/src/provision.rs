@@ -24,6 +24,8 @@ pub struct ProvisionOptions {
     pub repo: String,
     /// Install or restart a user service.
     pub service: bool,
+    /// Optional SSH private key path (`-i <path>`).
+    pub identity_file: Option<String>,
     /// The local root that holds `inductor.json` and `join-secret`.
     pub root: PathBuf,
 }
@@ -31,6 +33,22 @@ pub struct ProvisionOptions {
 /// Provisions a worker on `options.host` and says what was done.
 pub fn provision(options: &ProvisionOptions) -> Result<String> {
     let local = JoinToken::from_root(&options.root)?;
+    provision_with_token(options, &local)
+}
+
+/// Provisions a worker on `options.host` using an explicit `JoinToken` (used by
+/// the persistent `bm inductor` control server without needing `inductor.json`).
+pub fn provision_with_token(options: &ProvisionOptions, local: &JoinToken) -> Result<String> {
+    let mut noop = |_step: &str| {};
+    provision_with_token_progress(options, local, &mut noop)
+}
+
+/// Same as `provision_with_token`, emitting a human-readable message as each SSH step begins.
+pub fn provision_with_token_progress(
+    options: &ProvisionOptions,
+    local: &JoinToken,
+    on_step: &mut dyn FnMut(&str),
+) -> Result<String> {
     let at = options.at.clone().unwrap_or(local.at.clone());
     let token = JoinToken::new(
         &at,
@@ -39,7 +57,9 @@ pub fn provision(options: &ProvisionOptions) -> Result<String> {
         &crate::build_info::release_tag().unwrap_or_default(),
         &options.repo,
     );
-    let uname = ssh(&options.host, "uname -sm", None)?;
+    let key = options.identity_file.as_deref();
+    on_step(&format!("Connecting to {} (uname -sm)…", options.host));
+    let uname = ssh(&options.host, key, "uname -sm", None)?;
     let target = parse_uname(&uname)
         .with_context(|| format!("the remote host answered uname {uname:?}"))?;
     if target.starts_with("windows") {
@@ -47,12 +67,15 @@ pub fn provision(options: &ProvisionOptions) -> Result<String> {
     }
     let name = match &options.name {
         Some(name) => name.clone(),
-        None => ssh(&options.host, "hostname", None)?
-            .trim()
-            .split('.')
-            .next()
-            .unwrap_or("worker")
-            .to_owned(),
+        None => {
+            on_step(&format!("Reading hostname from {}…", options.host));
+            ssh(&options.host, key, "hostname", None)?
+                .trim()
+                .split('.')
+                .next()
+                .unwrap_or("worker")
+                .to_owned()
+        }
     };
     let dir = options.dir.clone();
     let tag = crate::build_info::release_tag();
@@ -63,18 +86,36 @@ pub fn provision(options: &ProvisionOptions) -> Result<String> {
             options.repo
         );
         let asset = format!("bm-{target}.tar.gz");
+        on_step(&format!("Checking release {tag} ({asset})…"));
         if asset_exists(&format!("{base}/{asset}")) {
+            on_step(&format!("Downloading {asset} on {}…", options.host));
             let script = release_script(&base, target, &dir);
-            ssh(&options.host, &script, None)?;
+            ssh(&options.host, key, &script, None)?;
             how = Some(format!("release {tag}"));
         }
     }
     if how.is_none() {
-        remote_build(&options.host, &dir, tag.as_deref(), target)?;
-        how = Some("remote build".to_owned());
+        let dest = remote_dir(&dir);
+        let want_prefix = format!("bm {} (", crate::build_info::VERSION);
+        let existing = ssh(
+            &options.host,
+            key,
+            &format!("if [ -x {dest}/bm ]; then {dest}/bm --version 2>/dev/null || true; fi"),
+            None,
+        )
+        .unwrap_or_default();
+        if existing.trim().starts_with(&want_prefix) {
+            on_step(&format!("Using existing bm in {dir}…"));
+            how = Some("existing binary".to_owned());
+        } else {
+            remote_build(&options.host, key, &dir, tag.as_deref(), target, on_step)?;
+            how = Some("remote build".to_owned());
+        }
     }
-    push_files(&options.host, &dir, &token)?;
-    start_worker(&options.host, &dir, &name, &at, &token.pin, target, options.service)?;
+    on_step(&format!("Pushing join credentials to {} ({dir})…", options.host));
+    push_files(&options.host, key, &dir, &token)?;
+    on_step(&format!("Starting @{name} on {}…", options.host));
+    start_worker(&options.host, key, &dir, &name, &at, &token.pin, target, options.service)?;
     Ok(format!(
         "provisioned {name} on {} ({target}) by {} in {dir}",
         options.host,
@@ -108,9 +149,18 @@ fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-fn ssh(host: &str, script: &str, input: Option<&[u8]>) -> Result<String> {
-    let mut child = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", host, script])
+fn ssh_cmd(host: &str, identity_file: Option<&str>, script: &str) -> Command {
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-o", "BatchMode=yes"]);
+    if let Some(key) = identity_file.map(str::trim).filter(|k| !k.is_empty()) {
+        cmd.args(["-i", key]);
+    }
+    cmd.args([host, script]);
+    cmd
+}
+
+fn ssh(host: &str, identity_file: Option<&str>, script: &str, input: Option<&[u8]>) -> Result<String> {
+    let mut child = ssh_cmd(host, identity_file, script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -164,15 +214,21 @@ pub(crate) fn release_script(base: &str, target: &str, dir: &str) -> String {
 }
 
 #[cfg(any(debug_assertions, feature = "dev-provision"))]
-fn remote_build(host: &str, dir: &str, tag: Option<&str>, target: &str) -> Result<()> {
-    let checked = Command::new("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            host,
-            "PATH=\"$HOME/.cargo/bin:$PATH\" command -v cargo >/dev/null 2>&1 && command -v tar >/dev/null 2>&1",
-        ])
-        .status();
+fn remote_build(
+    host: &str,
+    identity_file: Option<&str>,
+    dir: &str,
+    tag: Option<&str>,
+    target: &str,
+    on_step: &mut dyn FnMut(&str),
+) -> Result<()> {
+    on_step(&format!("Checking cargo/tar on {host}…"));
+    let checked = ssh_cmd(
+        host,
+        identity_file,
+        "PATH=\"$HOME/.cargo/bin:$PATH\" command -v cargo >/dev/null 2>&1 && command -v tar >/dev/null 2>&1",
+    )
+    .status();
     if !checked.is_ok_and(|status| status.success()) {
         bail!(
             "no release asset for {} on {target} and the remote host has no cargo/tar; push a dev-* tag to publish one",
@@ -181,9 +237,9 @@ fn remote_build(host: &str, dir: &str, tag: Option<&str>, target: &str) -> Resul
     }
     let dest = remote_dir(dir);
     let src = format!("{dest}/src");
+    on_step(&format!("Uploading backend source to {host} ({dir}/src)…"));
     let script = format!("set -eu\nmkdir -p {src}\ntar -xzf - -C {src}");
-    let mut child = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", host, &script])
+    let mut child = ssh_cmd(host, identity_file, &script)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -207,15 +263,27 @@ fn remote_build(host: &str, dir: &str, tag: Option<&str>, target: &str) -> Resul
         );
     }
     pack?;
+    on_step(&format!("Writing config.default.json on {host}…"));
+    let default_cfg = bm_protocol::DEFAULT_CONFIG_JSON;
+    let write_cfg = format!("set -eu\ncat > {dest}/config.default.json <<'BM_DEFAULT_CFG'\n{default_cfg}\nBM_DEFAULT_CFG\n");
+    ssh(host, identity_file, &write_cfg, None)?;
+    on_step(&format!("Building bm (release) on {host}…"));
     let build = format!(
         "set -eu\nexport PATH=\"$HOME/.cargo/bin:$PATH\"\ncd {src}\ncargo build --release --bin bm >&2\ninstall -m 755 target/release/bm {dest}/bm"
     );
-    ssh(host, &build, None)?;
+    ssh(host, identity_file, &build, None)?;
     Ok(())
 }
 
 #[cfg(not(any(debug_assertions, feature = "dev-provision")))]
-fn remote_build(_host: &str, _dir: &str, tag: Option<&str>, target: &str) -> Result<()> {
+fn remote_build(
+    _host: &str,
+    _identity_file: Option<&str>,
+    _dir: &str,
+    tag: Option<&str>,
+    target: &str,
+    _on_step: &mut dyn FnMut(&str),
+) -> Result<()> {
     bail!(
         "no release asset for {} on {target}; this production build cannot build the worker remotely",
         tag.unwrap_or("this dev build")
@@ -255,7 +323,7 @@ fn add_tree(builder: &mut tar::Builder<impl Write>, root: &std::path::Path, rel:
     Ok(())
 }
 
-fn push_files(host: &str, dir: &str, token: &JoinToken) -> Result<()> {
+fn push_files(host: &str, identity_file: Option<&str>, dir: &str, token: &JoinToken) -> Result<()> {
     let dest = remote_dir(dir);
     let info = serde_json::to_string_pretty(&serde_json::json!({
         "address": token.at,
@@ -265,13 +333,14 @@ fn push_files(host: &str, dir: &str, token: &JoinToken) -> Result<()> {
         "set -eu\nmkdir -p {dest}\ncat > {dest}/inductor.json <<'BM_JSON'\n{info}\nBM_JSON\numask 077\ncat > {dest}/join-secret <<'BM_SECRET'\n{}\nBM_SECRET\n",
         token.secret
     );
-    ssh(host, &script, None)?;
+    ssh(host, identity_file, &script, None)?;
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn start_worker(
     host: &str,
+    identity_file: Option<&str>,
     dir: &str,
     name: &str,
     at: &str,
@@ -311,10 +380,28 @@ fn start_worker(
         service_script(&dest, &shell_args, &raw_args, target)
     } else {
         format!(
-            "set -eu\ncd {dest}\nnohup ./bm {shell_args} > worker.log 2>&1 < /dev/null &\n"
+            "set -eu\n\
+             cd {dest}\n\
+             if [ -f {dest}/worker.pid ]; then\n\
+               old=$(cat {dest}/worker.pid 2>/dev/null || true)\n\
+               if [ -n \"$old\" ]; then kill \"$old\" 2>/dev/null || true; fi\n\
+             fi\n\
+             if [ -z \"${{BM_TTS_BIN:-}}\" ]; then\n\
+               if [ -x {dest}/engines/chatterbox/bm-tts ]; then export BM_TTS_BIN={dest}/engines/chatterbox/bm-tts;\n\
+               elif [ -x {dest}/.bm/bin/bm-tts ]; then export BM_TTS_BIN={dest}/.bm/bin/bm-tts; fi\n\
+             fi\n\
+             if [ -d {dest}/engines/chatterbox ]; then\n\
+               export LD_LIBRARY_PATH={dest}/engines/chatterbox:${{LD_LIBRARY_PATH:-}}\n\
+             fi\n\
+             if [ ! -d {dest}/origins/engines ] && [ -d {dest}/engines ]; then\n\
+               nohup ./bm --origins {dest} {shell_args} > worker.log 2>&1 < /dev/null &\n\
+             else\n\
+               nohup ./bm {shell_args} > worker.log 2>&1 < /dev/null &\n\
+             fi\n\
+             echo $! > {dest}/worker.pid\n"
         )
     };
-    ssh(host, &script, None)?;
+    ssh(host, identity_file, &script, None)?;
     Ok(())
 }
 

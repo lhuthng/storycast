@@ -10,6 +10,7 @@ pub fn render_settings(
     cfg: &AppConfig,
     on_cycle_editor: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_toggle_keep_awake: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_change_store: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_reveal_store: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_clear_cache: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
@@ -18,8 +19,11 @@ pub fn render_settings(
     let cache_bytes = launcher::dir_size_bytes(&cfg.store_dir.join("cache"));
 
     div()
+        .id("settings-scroll")
         .flex_1()
+        .min_h_0()
         .h_full()
+        .overflow_y_scroll()
         .p(px(20.0))
         .flex()
         .flex_col()
@@ -39,6 +43,22 @@ pub fn render_settings(
                 .items_center()
                 .gap(px(6.0))
                 .child(badge("STORYCAST_HOME", theme::accent()))
+                .child(
+                    div()
+                        .id("settings-change-store")
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(theme::bg_elevated())
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .text_size(px(11.0))
+                        .text_color(theme::text_primary())
+                        .cursor_pointer()
+                        .on_click(on_change_store)
+                        .child("Change…"),
+                )
                 .child(
                     div()
                         .id("settings-reveal-store")
@@ -111,13 +131,7 @@ pub fn render_settings(
                             div()
                                 .text_size(px(13.0))
                                 .text_color(theme::text_primary())
-                                .child("External Script Editor"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme::text_secondary())
-                                .child("Used by Open in Editor across Scripts views"),
+                                .child("Script Editor"),
                         ),
                 )
                 .child(
@@ -152,12 +166,6 @@ pub fn render_settings(
                                 .text_size(px(13.0))
                                 .text_color(theme::text_primary())
                                 .child("Keep Awake"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme::text_secondary())
-                                .child("Prevent system sleep while a pipeline run is active"),
                         ),
                 )
                 .child(

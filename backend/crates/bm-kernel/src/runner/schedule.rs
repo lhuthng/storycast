@@ -148,6 +148,12 @@ pub(crate) fn open_for_step(
     open_with_models(root, library, &root.join("origins"), name, models)
 }
 
+/// Opens a standalone workspace directory with its model origins and library.
+pub fn open_dir(ws_dir: &Path, library: &Path, origins: &Path) -> Result<(Workspace, Chain)> {
+    let ws = Workspace::open_dir(ws_dir)?;
+    open_workspace_chain(ws, library, origins, crate::chain::LoadModels::ALL)
+}
+
 fn open_with_models(
     root: &Path,
     library: &Path,
@@ -156,6 +162,15 @@ fn open_with_models(
     models: crate::chain::LoadModels,
 ) -> Result<(Workspace, Chain)> {
     let ws = Workspace::open(root, name)?;
+    open_workspace_chain(ws, library, origins, models)
+}
+
+fn open_workspace_chain(
+    ws: Workspace,
+    library: &Path,
+    origins: &Path,
+    models: crate::chain::LoadModels,
+) -> Result<(Workspace, Chain)> {
     let crawler = ws
         .settings()
         .get("crawl.crawler")

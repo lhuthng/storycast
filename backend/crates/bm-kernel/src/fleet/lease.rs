@@ -4,6 +4,12 @@
 use super::*;
 
 impl Fleet {
+    pub(super) fn emit(&mut self, event: FleetEvent) {
+        if let Some(obs) = self.observer.as_mut() {
+            obs(event);
+        }
+    }
+
     pub(super) fn remote_load(&self, remote_id: usize) -> (u16, usize) {
         let mut used = 0u16;
         let mut count = 0usize;
@@ -32,7 +38,7 @@ impl Fleet {
             .filter_map(|r| r.reserved)
             .collect();
         for remote in &mut self.remotes {
-            if remote.quiet {
+            if remote.quiet || remote.draining {
                 continue;
             }
             let current_rank = remote.reserved.map(|at| {
@@ -87,13 +93,24 @@ impl Fleet {
         let engine = self.speak_engine.clone();
         for id in remote_ids {
             let (used, active) = self.remote_load(id);
-            let Some((quiet, syncing, weights, reserved, runtimes, prefer, priority_chain, disabled_steps)) =
+            let Some((
+                quiet,
+                draining,
+                syncing,
+                weights,
+                reserved,
+                runtimes,
+                prefer,
+                priority_chain,
+                disabled_steps,
+            )) =
                 self.remotes
                     .iter()
                     .find(|r| r.id == id)
                     .map(|r| {
                         (
                             r.quiet,
+                            r.draining,
                             r.syncing,
                             r.weights,
                             r.reserved,
@@ -106,7 +123,7 @@ impl Fleet {
             else {
                 continue;
             };
-            if quiet || syncing.is_some() {
+            if quiet || draining || syncing.is_some() {
                 continue;
             }
             if let Some(at) = reserved {
@@ -194,6 +211,11 @@ impl Fleet {
         remote.beat = Instant::now();
         let name = remote.name.clone();
         eprintln!("[run @{name}]  {step} on {unit}");
+        self.emit(FleetEvent::Started {
+            worker: name.clone(),
+            unit,
+            step,
+        });
         if !want.is_empty() {
             let mut synced = 0u64;
             let outcome: std::io::Result<()> = {
@@ -304,22 +326,59 @@ impl Fleet {
                         .map(|t| t.elapsed().as_secs_f32())
                         .unwrap_or(0.0);
                     match &done.outcome {
-                        Outcome::Next => eprintln!(
-                            "[ok @{name}]   {} on {} ({took:.1}s)",
-                            lease.packet.step, lease.packet.unit
-                        ),
-                        Outcome::Jump { to, scope, .. } => eprintln!(
-                            "[jump @{name}] {} -> {to} ({scope:?}) on {} ({took:.1}s)",
-                            lease.packet.step, lease.packet.unit
-                        ),
-                        Outcome::Fail(failure) if failure.stops_the_run() => eprintln!(
-                            "[stop @{name}] {} on {}: {}: {} ({took:.1}s)",
-                            lease.packet.step, lease.packet.unit, failure.code, failure.why
-                        ),
-                        Outcome::Fail(failure) => eprintln!(
-                            "[fail @{name}] {} on {}: {}: {} ({took:.1}s)",
-                            lease.packet.step, lease.packet.unit, failure.code, failure.why
-                        ),
+                        Outcome::Next => {
+                            eprintln!(
+                                "[ok @{name}]   {} on {} ({took:.1}s)",
+                                lease.packet.step, lease.packet.unit
+                            );
+                            self.emit(FleetEvent::Ok {
+                                worker: name.clone(),
+                                unit: lease.packet.unit,
+                                step: lease.packet.step,
+                                took_secs: took,
+                            });
+                        }
+                        Outcome::Jump { to, scope, .. } => {
+                            eprintln!(
+                                "[jump @{name}] {} -> {to} ({scope:?}) on {} ({took:.1}s)",
+                                lease.packet.step, lease.packet.unit
+                            );
+                            self.emit(FleetEvent::Jump {
+                                worker: name.clone(),
+                                unit: lease.packet.unit,
+                                step: lease.packet.step,
+                                to: *to,
+                                took_secs: took,
+                            });
+                        }
+                        Outcome::Fail(failure) if failure.stops_the_run() => {
+                            eprintln!(
+                                "[stop @{name}] {} on {}: {}: {} ({took:.1}s)",
+                                lease.packet.step, lease.packet.unit, failure.code, failure.why
+                            );
+                            self.emit(FleetEvent::Fail {
+                                worker: name.clone(),
+                                unit: lease.packet.unit,
+                                step: lease.packet.step,
+                                code: failure.code.clone(),
+                                why: failure.why.clone(),
+                                fatal: true,
+                            });
+                        }
+                        Outcome::Fail(failure) => {
+                            eprintln!(
+                                "[fail @{name}] {} on {}: {}: {} ({took:.1}s)",
+                                lease.packet.step, lease.packet.unit, failure.code, failure.why
+                            );
+                            self.emit(FleetEvent::Fail {
+                                worker: name.clone(),
+                                unit: lease.packet.unit,
+                                step: lease.packet.step,
+                                code: failure.code.clone(),
+                                why: failure.why.clone(),
+                                fatal: false,
+                            });
+                        }
                     }
                     let next = matches!(done.outcome, Outcome::Next);
                     land(
@@ -658,9 +717,18 @@ impl Fleet {
     }
 }
 
+fn step_matches_entry(entry: &str, step_name: &str) -> bool {
+    entry == step_name
+        || step_name
+            .strip_prefix(entry)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
 pub(super) fn step_disabled(disabled_steps: &[String], step: StepId) -> bool {
     let name = step.to_string();
-    disabled_steps.iter().any(|d| d == &name)
+    disabled_steps
+        .iter()
+        .any(|d| step_matches_entry(d, &name))
 }
 
 pub(super) fn job_priority_rank(
@@ -671,7 +739,7 @@ pub(super) fn job_priority_rank(
     let name = step.to_string();
     let step_rank = priority_chain
         .iter()
-        .position(|s| s == &name)
+        .position(|s| step_matches_entry(s, &name))
         .unwrap_or(usize::MAX);
     let tier_rank = tier::rank(prefer, Tier::of(step));
     (step_rank, tier_rank)

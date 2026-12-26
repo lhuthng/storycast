@@ -1,39 +1,43 @@
-//! Storycast standalone GPUI desktop studio.
+//! Standalone GPUI desktop studio for Storycast.
 
-pub(crate) mod actions;
-pub(crate) mod app_config;
-pub(crate) mod audio;
-pub(crate) mod client;
-pub(crate) mod icons;
-pub(crate) mod launcher;
-pub(crate) mod state;
-pub(crate) mod theme;
-pub(crate) mod ui;
+mod actions;
+mod app_config;
+mod audio;
+mod client;
+mod dispatch;
+mod entity;
+mod icons;
+mod launcher;
+mod state;
+mod theme;
+mod ui;
 
-use actions::PendingCastOp;
+use actions::{PendingCastOp, StatusTone, UiUpdate};
 use app_config::{AppConfig, ExternalEditor, RecentWorkspace};
 use audio::PlayerController;
-use bm_protocol::ControlEvent;
 use client::{InductorClient, WorkerClient};
+use dispatch::{AppAction, Dispatch};
+use entity::{EntityRef, Inspectable, Overlay};
 use gpui::{
     actions, div, prelude::*, px, AnyElement, App, Application, Bounds, Context, KeyBinding, Menu,
-    MenuItem, Window, WindowBounds, WindowOptions,
+    MenuItem, Render, Window, WindowBounds, WindowOptions,
 };
-use icons::{icon_colored, StorycastAssets};
-
-actions!(storycast, [Quit]);
+use icons::StorycastAssets;
 use launcher::{KeepAwakeGuard, LockStatus};
 use state::{CenterView, InspectorTab, LogFilterLevel, PackSource, WorkspaceSnapshot};
 use std::path::PathBuf;
 use std::sync::Arc;
-use ui::widgets::{badge, section_title, status_dot};
+
+actions!(storycast_app, [Quit]);
 
 struct StorycastApp {
     rt: Arc<tokio::runtime::Runtime>,
     config: AppConfig,
     active_workspace: Option<RecentWorkspace>,
     snapshot: WorkspaceSnapshot,
-    sse_rx: Option<tokio::sync::mpsc::UnboundedReceiver<ControlEvent>>,
+    sse_rx: Option<tokio::sync::mpsc::UnboundedReceiver<bm_protocol::ControlEvent>>,
+    ui_tx: tokio::sync::mpsc::UnboundedSender<UiUpdate>,
+    ui_rx: tokio::sync::mpsc::UnboundedReceiver<UiUpdate>,
     starting_inductor: Option<(std::process::Child, std::time::Instant)>,
     pending_cast_op: Option<PendingCastOp>,
     view: CenterView,
@@ -41,22 +45,40 @@ struct StorycastApp {
     log_filter: LogFilterLevel,
     inspector_open: bool,
     keep_awake_guard: KeepAwakeGuard,
-    selected_worker_id: Option<String>,
+    selected_entity: Option<EntityRef>,
     selected_character_id: Option<String>,
+    cast_picker: Option<state::CastPicker>,
+    collapsed_groups: std::collections::BTreeSet<String>,
+    fleet_feed_open: bool,
+    fleet_feed_tall: bool,
+    fleet_log_filter: state::FleetLogFilter,
+    fleet_log_scroll: gpui::ScrollHandle,
+    fleet_log_unread: usize,
+    overlay: Option<Overlay>,
+    needs_modal_focus: bool,
+    force_quit: bool,
+    fleet_anim: state::FleetAnimState,
     pack_source: PackSource,
     failed_only: bool,
-    palette_open: bool,
+    add_worker: ui::add_worker::AddWorkerForm,
+    modal_focus: gpui::FocusHandle,
+    canvas_offset: gpui::Point<gpui::Pixels>,
+    pan_last: Option<gpui::Point<gpui::Pixels>>,
+    status_tone: StatusTone,
     status_message: Option<String>,
+    pulse_on: bool,
+    player_expanded: bool,
     player: PlayerController,
 }
 
 impl StorycastApp {
-    fn new() -> Self {
+    fn new(cx: &mut Context<Self>) -> Self {
         let rt = Arc::new(
             tokio::runtime::Runtime::new().expect("tokio runtime must start for control plane"),
         );
         let config = AppConfig::load_default();
         let active_workspace = config.recent_workspaces.first().cloned();
+        let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut keep_awake_guard = KeepAwakeGuard::new();
         keep_awake_guard.set_enabled(config.keep_awake);
         let mut app = Self {
@@ -65,6 +87,8 @@ impl StorycastApp {
             active_workspace,
             snapshot: WorkspaceSnapshot::default(),
             sse_rx: None,
+            ui_tx,
+            ui_rx,
             starting_inductor: None,
             pending_cast_op: None,
             view: CenterView::Fleet,
@@ -72,748 +96,570 @@ impl StorycastApp {
             log_filter: LogFilterLevel::All,
             inspector_open: false,
             keep_awake_guard,
-            selected_worker_id: None,
+            selected_entity: None,
             selected_character_id: None,
+            cast_picker: None,
+            collapsed_groups: std::collections::BTreeSet::new(),
+            fleet_feed_open: true,
+            fleet_feed_tall: false,
+            fleet_log_filter: state::FleetLogFilter::All,
+            fleet_log_scroll: gpui::ScrollHandle::new(),
+            fleet_log_unread: 0,
+            overlay: None,
+            needs_modal_focus: false,
+            force_quit: false,
+            fleet_anim: state::FleetAnimState::default(),
             pack_source: PackSource::Local,
             failed_only: false,
-            palette_open: false,
+            add_worker: ui::add_worker::AddWorkerForm::default(),
+            modal_focus: cx.focus_handle(),
+            canvas_offset: gpui::point(px(0.0), px(0.0)),
+            pan_last: None,
+            status_tone: StatusTone::Info,
             status_message: None,
+            pulse_on: true,
+            player_expanded: false,
             player: PlayerController::new(),
         };
         app.refresh_from_lock();
         app
     }
 
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let ws_label = self
-            .active_workspace
-            .as_ref()
-            .map(|w| w.title.clone())
-            .unwrap_or_else(|| "No Workspace".to_owned());
-        let status_color = if self.snapshot.is_running() {
-            theme::status_ok()
-        } else if self.snapshot.inductor_online {
-            theme::status_warn()
-        } else {
-            theme::status_idle()
-        };
-
-        let switcher_views = [
-            (CenterView::Fleet, "network"),
-            (CenterView::Pipeline, "activity"),
-            (CenterView::Cast, "users"),
-            (CenterView::Scripts, "code"),
-        ];
-        let mut switcher = div()
-            .p(px(2.0))
-            .rounded(px(7.0))
-            .bg(theme::bg_surface())
-            .border_1()
-            .border_color(theme::border())
-            .flex()
-            .items_center()
-            .gap(px(2.0));
-        for (v, ico) in switcher_views {
-            let active = self.view == v;
-            switcher = switcher.child(
-                div()
-                    .id(gpui::SharedString::from(format!("nav-{}", v.label())))
-                    .px(px(9.0))
-                    .py(px(4.0))
-                    .rounded(px(5.0))
-                    .bg(if active {
-                        theme::bg_elevated()
-                    } else {
-                        theme::bg_surface()
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_size(px(11.0))
-                    .text_color(if active {
-                        theme::text_primary()
-                    } else {
-                        theme::text_muted()
-                    })
-                    .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.view = v;
-                        cx.notify();
-                    }))
-                    .child(icon_colored(
-                        ico,
-                        13.0,
-                        if active {
-                            theme::text_primary()
-                        } else {
-                            theme::text_muted()
-                        },
-                    ))
-                    .child(v.label()),
-            );
+    pub(crate) fn is_fleet_log_at_bottom(&self) -> bool {
+        let max_y = f32::from(self.fleet_log_scroll.max_offset().height);
+        if max_y <= 4.0 {
+            return true;
         }
-
-        div()
-            .h(px(42.0))
-            .w_full()
-            .px(px(10.0))
-            .bg(theme::bg_base())
-            .border_b_1()
-            .border_color(theme::border())
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("toggle-sidebar")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(5.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(if self.config.sidebar_open {
-                                theme::text_primary()
-                            } else {
-                                theme::text_muted()
-                            })
-                            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.config.sidebar_open = !this.config.sidebar_open;
-                                let _ = this.config.save_default();
-                                cx.notify();
-                            }))
-                            .child(icon_colored(
-                                "panel-left",
-                                15.0,
-                                if self.config.sidebar_open {
-                                    theme::text_primary()
-                                } else {
-                                    theme::text_muted()
-                                },
-                            )),
-                    )
-                    .child(status_dot(theme::accent()))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::text_primary())
-                            .child("Storycast"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme::text_muted())
-                            .child(format!("/ {ws_label}")),
-                    ),
-            )
-            .child(switcher)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("open-palette")
-                            .px(px(8.0))
-                            .h(px(26.0))
-                            .rounded(px(5.0))
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::border())
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(10.0))
-                            .text_color(theme::text_muted())
-                            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.palette_open = !this.palette_open;
-                                cx.notify();
-                            }))
-                            .child(icon_colored("search", 12.0, theme::text_muted()))
-                            .child("⌘K"),
-                    )
-                    .child(badge(self.snapshot.status_label(), status_color))
-                    .child(
-                        div()
-                            .id("toggle-inspector")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(5.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(if self.inspector_open {
-                                theme::text_primary()
-                            } else {
-                                theme::text_muted()
-                            })
-                            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.inspector_open = !this.inspector_open;
-                                cx.notify();
-                            }))
-                            .child(icon_colored(
-                                "panel-right",
-                                15.0,
-                                if self.inspector_open {
-                                    theme::text_primary()
-                                } else {
-                                    theme::text_muted()
-                                },
-                            )),
-                    ),
-            )
-            .into_any_element()
+        let scrolled = -f32::from(self.fleet_log_scroll.offset().y);
+        scrolled >= max_y - 24.0
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut ws_list = div().flex().flex_col().gap(px(4.0));
-        if self.config.recent_workspaces.is_empty() {
-            ws_list = ws_list.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .text_size(px(11.0))
-                    .text_color(theme::text_muted())
-                    .child("No recent workspaces"),
-            );
+    pub(crate) fn handle_close_request(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.force_quit {
+            return true;
+        }
+        let busy = self.snapshot.inductor_online
+            || self.starting_inductor.is_some()
+            || self
+                .snapshot
+                .worker_states
+                .values()
+                .any(|s| *s == state::WorkerVisualState::Provisioning);
+        if !busy {
+            true
         } else {
-            for ws in &self.config.recent_workspaces {
-                let selected = self
-                    .active_workspace
-                    .as_ref()
-                    .is_some_and(|a| a.descriptor_path == ws.descriptor_path);
-                let ws_clone = ws.clone();
-                ws_list = ws_list.child(
-                    div()
-                        .id(gpui::SharedString::from(format!("ws-{}", ws.name)))
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(6.0))
-                        .bg(if selected {
-                            theme::bg_elevated()
-                        } else {
-                            theme::bg_base()
-                        })
-                        .border_1()
-                        .border_color(if selected {
-                            theme::border_strong()
-                        } else {
-                            theme::bg_base()
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.active_workspace = Some(ws_clone.clone());
-                            this.selected_worker_id = None;
-                            this.selected_character_id = None;
-                            this.sse_rx = None;
-                            this.refresh_from_lock();
-                            cx.notify();
-                        }))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .overflow_hidden()
-                        .child(status_dot(if selected && self.snapshot.is_running() {
-                            theme::status_ok()
-                        } else {
-                            theme::status_idle()
-                        }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(12.0))
-                                .text_color(theme::text_primary())
-                                .child(ws.title.clone()),
-                        ),
-                );
+            self.overlay = Some(Overlay::QuitConfirm);
+            cx.notify();
+            false
+        }
+    }
+
+    fn dispatch_action(&mut self, action: AppAction, cx: &mut Context<Self>) {
+        match action {
+            AppAction::OpenWorkspaceDialog => {
+                self.overlay = None;
+                self.open_workspace_dialog(cx);
+            }
+            AppAction::SelectRecentWorkspace(path) => {
+                if let Some(ws) = self
+                    .config
+                    .recent_workspaces
+                    .iter()
+                    .find(|w| w.descriptor_path == path)
+                    .cloned()
+                {
+                    self.active_workspace = Some(ws);
+                    self.selected_entity = None;
+                    self.selected_character_id = None;
+                    self.sse_rx = None;
+                    self.refresh_from_lock();
+                    cx.notify();
+                }
+            }
+            AppAction::RefreshFromLock => {
+                self.refresh_from_lock();
+                cx.notify();
+            }
+            AppAction::SetView(v) => {
+                self.view = v;
+                if matches!(self.overlay, Some(Overlay::CommandPalette)) {
+                    self.overlay = None;
+                }
+                cx.notify();
+            }
+            AppAction::ToggleSidebar => {
+                self.config.sidebar_open = !self.config.sidebar_open;
+                let _ = self.config.save_default();
+                cx.notify();
+            }
+            AppAction::ToggleInspector => {
+                self.inspector_open = !self.inspector_open;
+                cx.notify();
+            }
+            AppAction::SetInspectorTab(tab) => {
+                self.inspector_tab = tab;
+                cx.notify();
+            }
+            AppAction::CloseInspector => {
+                self.inspector_open = false;
+                cx.notify();
+            }
+            AppAction::Inspect(target) => {
+                self.overlay = None;
+                self.inspector_tab = target.inspector_tab();
+                self.selected_entity = Some(target);
+                self.inspector_open = true;
+                cx.notify();
+            }
+            AppAction::OpenContextMenu { target, pos } => {
+                self.overlay = Some(Overlay::ContextMenu { target, pos });
+                cx.notify();
+            }
+            AppAction::CloseOverlay => {
+                self.overlay = None;
+                self.add_worker.open = false;
+                cx.notify();
+            }
+            AppAction::OpenCommandPalette => {
+                self.overlay = if matches!(self.overlay, Some(Overlay::CommandPalette)) {
+                    None
+                } else {
+                    Some(Overlay::CommandPalette)
+                };
+                cx.notify();
+            }
+            AppAction::OpenAddWorker => {
+                let has_local = self.snapshot.workers.iter().any(|w| w.alias == "local");
+                self.add_worker.open_default(has_local);
+                self.overlay = Some(Overlay::AddWorker);
+                self.needs_modal_focus = true;
+                cx.notify();
+            }
+            AppAction::StartInductor => self.start_or_refresh_local(cx),
+            AppAction::ShutdownInductor { shutdown_workers } => {
+                self.shutdown_inductor_action(shutdown_workers, cx);
+            }
+            AppAction::ResumeRun => self.run_inductor_action("resume", cx),
+            AppAction::PauseRun => self.run_inductor_action("pause", cx),
+            AppAction::StopRun => self.run_inductor_action("stop", cx),
+            AppAction::DismissStale => {
+                self.snapshot.stale_ignored = true;
+                cx.notify();
+            }
+            AppAction::ConnectWorker(wid) => self.connect_worker_action(wid, cx),
+            AppAction::DisconnectWorker {
+                worker_id,
+                shutdown,
+            } => self.disconnect_worker_action(worker_id, shutdown, cx),
+            AppAction::ToggleDrainWorker(wid) => self.worker_direct_action(wid, false, cx),
+            AppAction::RecheckWorker(wid) => self.worker_direct_action(wid, true, cx),
+            AppAction::WakeSavedWorker(alias) => self.wake_saved_worker_by_alias(&alias, cx),
+            AppAction::RemoveSavedWorker(alias) => self.remove_saved_worker(alias, cx),
+            AppAction::TuneWorker {
+                worker_id,
+                max_jobs,
+                auto_off,
+            } => self.update_worker_tuning(worker_id, max_jobs, auto_off, cx),
+            AppAction::Chain(ca) => self.apply_chain_action(ca, cx),
+            AppAction::ToggleChapterGroup(group) => {
+                if !self.collapsed_groups.remove(&group) {
+                    self.collapsed_groups.insert(group);
+                }
+                cx.notify();
+            }
+            AppAction::ToggleFailedOnly => {
+                self.failed_only = !self.failed_only;
+                cx.notify();
+            }
+            AppAction::PlayChapter(ch) => self.play_chapter_audio(ch, cx),
+            AppAction::RetryChapter {
+                chapter_id,
+                ordinal,
+            } => self.retry_chapter_action(chapter_id, ordinal, cx),
+            AppAction::SelectCharacter(id) => {
+                self.cast_picker = None;
+                self.load_character_segments(id, cx);
+            }
+            AppAction::PlaySegment(seg) => self.play_segment(seg, cx),
+            AppAction::LoadMoreSegments => self.load_more_segments(cx),
+            AppAction::SetCastPicker(picker) => {
+                self.cast_picker = picker;
+                cx.notify();
+            }
+            AppAction::PreviewVoiceReplace {
+                character_id,
+                voice,
+            } => self.preview_voice_replace(character_id, voice, cx),
+            AppAction::PreviewCharacterMerge { from, into } => {
+                self.preview_character_merge(from, into, cx);
+            }
+            AppAction::ConfirmCastImpact => self.confirm_cast_impact(cx),
+            AppAction::DismissCastImpact => {
+                self.pending_cast_op = None;
+                self.snapshot.pending_impact = None;
+                cx.notify();
+            }
+            AppAction::ToggleFleetLog => {
+                self.fleet_feed_open = !self.fleet_feed_open;
+                cx.notify();
+            }
+            AppAction::ToggleFleetLogTall => {
+                self.fleet_feed_tall = !self.fleet_feed_tall;
+                cx.notify();
+            }
+            AppAction::SetFleetLogFilter(flt) => {
+                self.fleet_log_filter = flt;
+                cx.notify();
+            }
+            AppAction::ScrollFleetLogBottom => {
+                self.fleet_log_scroll.scroll_to_bottom();
+                self.fleet_log_unread = 0;
+                cx.notify();
+            }
+            AppAction::SetInspectorLogFilter(lvl) => {
+                self.log_filter = lvl;
+                cx.notify();
+            }
+            AppAction::OpenScriptsInEditor => self.open_scripts_in_editor(cx),
+            AppAction::SetPackSource(src) => {
+                self.pack_source = src;
+                cx.notify();
+            }
+            AppAction::FetchLivePacks => self.fetch_live_packs(cx),
+            AppAction::CycleEditor => {
+                self.config.editor = match self.config.editor {
+                    ExternalEditor::Zed => ExternalEditor::VsCode,
+                    ExternalEditor::VsCode => ExternalEditor::Zed,
+                    ExternalEditor::Custom(_) => ExternalEditor::Zed,
+                };
+                let _ = self.config.save_default();
+                cx.notify();
+            }
+            AppAction::ToggleKeepAwake => {
+                self.config.keep_awake = !self.config.keep_awake;
+                self.keep_awake_guard.set_enabled(self.config.keep_awake);
+                let _ = self.config.save_default();
+                cx.notify();
+            }
+            AppAction::PlayerToggle => {
+                self.player.toggle_play();
+                cx.notify();
+            }
+            AppAction::PlayerSeekDelta(secs) => {
+                self.player.seek_by_secs(secs);
+                cx.notify();
+            }
+            AppAction::PlayerSeekRatio(ratio) => {
+                self.player.seek_to_ratio(ratio);
+                cx.notify();
+            }
+            AppAction::PlayerCycleSpeed => {
+                self.player.cycle_speed();
+                cx.notify();
+            }
+            AppAction::PlayerToggleExpand => {
+                self.player_expanded = !self.player_expanded;
+                cx.notify();
+            }
+            AppAction::PlayerClose => {
+                self.player_expanded = false;
+                self.player.clear();
+                cx.notify();
+            }
+            AppAction::DismissStatus => {
+                self.status_message = None;
+                cx.notify();
+            }
+            AppAction::QuitKeepRunning => {
+                self.force_quit = true;
+                cx.quit();
+            }
+            AppAction::QuitStopAll => {
+                self.force_quit = true;
+                if let Some(ws) = &self.active_workspace {
+                    if let LockStatus::Running(lock) = launcher::inspect_lock(&ws.dir) {
+                        if let Ok(client) = InductorClient::from_lock(&lock) {
+                            self.rt.block_on(async move {
+                                let _ = client.shutdown_inductor(true).await;
+                            });
+                        }
+                    }
+                }
+                cx.quit();
             }
         }
-
-        div()
-            .w(px(236.0))
-            .h_full()
-            .p(px(10.0))
-            .bg(theme::bg_base())
-            .border_r_1()
-            .border_color(theme::border())
-            .flex()
-            .flex_col()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(sidebar_primary_btn(
-                                "sb-open-ws",
-                                "folder-open",
-                                "Open",
-                                cx.listener(|this, _, _, cx| this.open_workspace_dialog(cx)),
-                            ))
-                            .child(sidebar_btn(
-                                "sb-packs",
-                                "package",
-                                "Packs",
-                                self.view == CenterView::Packs,
-                                cx.listener(|this, _, _, cx| {
-                                    this.view = CenterView::Packs;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(sidebar_btn(
-                                "sb-refresh",
-                                "refresh",
-                                "Refresh",
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.refresh_from_lock();
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(section_title("WORKSPACES"))
-                            .child(ws_list),
-                    ),
-            )
-            .child(sidebar_btn(
-                "sb-settings",
-                "settings",
-                "Settings",
-                self.view == CenterView::Settings,
-                cx.listener(|this, _, _, cx| {
-                    this.view = CenterView::Settings;
-                    cx.notify();
-                }),
-            ))
-            .into_any_element()
     }
-}
 
-fn sidebar_primary_btn(
-    id: &'static str,
-    icon_name: &'static str,
-    label: &'static str,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px(px(10.0))
-        .py(px(7.0))
-        .rounded(px(8.0))
-        .bg(theme::bg_surface())
-        .border_1()
-        .border_color(theme::border_strong())
-        .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::text_muted()))
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .text_size(px(13.0))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(theme::text_primary())
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(icon_colored(icon_name, 14.0, theme::text_primary()))
-        .child(label)
-}
-
-fn sidebar_btn(
-    id: &'static str,
-    icon_name: &'static str,
-    label: &'static str,
-    active: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(7.0))
-        .bg(if active {
-            theme::bg_elevated()
-        } else {
-            theme::bg_base()
+    fn make_dispatch(&self, cx: &Context<Self>) -> Dispatch {
+        let weak = cx.entity().downgrade();
+        Dispatch::new(move |action, app| {
+            let _ = weak.update(app, |this, cx| this.dispatch_action(action, cx));
         })
-        .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::text_primary()))
-        .flex()
-        .items_center()
-        .gap(px(9.0))
-        .text_size(px(13.0))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(if active {
-            theme::text_primary()
-        } else {
-            theme::text_secondary()
-        })
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(icon_colored(
-            icon_name,
-            14.0,
-            if active {
-                theme::text_primary()
-            } else {
-                theme::text_secondary()
-            },
-        ))
-        .child(label)
+    }
 }
 
 impl Render for StorycastApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_sse_events();
+        if self.needs_modal_focus {
+            self.needs_modal_focus = false;
+            self.modal_focus.focus(window);
+        }
+        let dispatch = self.make_dispatch(cx);
         let ws_name = self.active_workspace.as_ref().map(|w| w.title.clone());
-        let ws_dir = self
-            .active_workspace
-            .as_ref()
-            .map(|w| w.dir.display().to_string());
         let registry_url = self.config.resolved_config().registry_url;
-        let selected_worker = self
-            .snapshot
-            .selected_worker(self.selected_worker_id.as_deref())
-            .cloned();
+
+        let selected_chapter_ordinal = match &self.selected_entity {
+            Some(EntityRef::Chapter(ord)) => Some(*ord),
+            _ => None,
+        };
 
         let center: AnyElement = match self.view {
             CenterView::Fleet => ui::fleet::render_fleet(
                 ws_name.as_deref(),
                 &self.snapshot,
-                self.selected_worker_id.as_deref(),
-                cx.listener(|this, _, _, cx| this.open_workspace_dialog(cx)),
-                cx.listener(|this, _, _, cx| this.start_or_refresh_local(cx)),
-                cx.listener(|this, _, _, cx| {
-                    this.inspector_open = true;
-                    this.inspector_tab = InspectorTab::Inductor;
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| this.add_local_worker(cx)),
-                {
-                    let entity = cx.entity().downgrade();
-                    move |worker_id, app| {
-                        let _ = entity.update(app, |this, cx| {
-                            this.selected_worker_id = Some(worker_id);
-                            this.inspector_open = true;
-                            this.inspector_tab = InspectorTab::Worker;
-                            cx.notify();
-                        });
+                &self.fleet_anim,
+                self.selected_entity.as_ref(),
+                self.canvas_offset,
+                self.fleet_feed_open,
+                self.fleet_feed_tall,
+                self.fleet_log_filter,
+                &self.fleet_log_scroll,
+                self.fleet_log_unread,
+                self.is_fleet_log_at_bottom(),
+                &dispatch,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, _, _| {
+                    if this.overlay.is_none() {
+                        this.pan_last = Some(ev.position);
                     }
-                },
+                }),
+                cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                    if this.overlay.is_some() {
+                        this.pan_last = None;
+                        return;
+                    }
+                    if let Some(prev) = this.pan_last {
+                        this.canvas_offset.x += ev.position.x - prev.x;
+                        this.canvas_offset.y += ev.position.y - prev.y;
+                        this.pan_last = Some(ev.position);
+                        cx.notify();
+                    }
+                }),
+                cx.listener(|this, _, _, _| {
+                    this.pan_last = None;
+                }),
             ),
             CenterView::Pipeline => ui::pipeline::render_pipeline(
                 &self.snapshot,
+                selected_chapter_ordinal,
+                &self.collapsed_groups,
                 self.failed_only,
-                cx.listener(|this, _, _, cx| this.run_inductor_action("resume", cx)),
-                cx.listener(|this, _, _, cx| this.run_inductor_action("pause", cx)),
-                cx.listener(|this, _, _, cx| this.run_inductor_action("stop", cx)),
-                cx.listener(|this, _, _, cx| {
-                    this.failed_only = !this.failed_only;
-                    cx.notify();
-                }),
+                &dispatch,
             ),
             CenterView::Cast => {
-                let entity_sel = cx.entity().downgrade();
-                let entity_play = cx.entity().downgrade();
-                let entity_voice = cx.entity().downgrade();
-                let entity_merge = cx.entity().downgrade();
+                let d_sel = dispatch.clone();
+                let d_play = dispatch.clone();
+                let d_pick = dispatch.clone();
+                let d_voice = dispatch.clone();
+                let d_merge = dispatch.clone();
                 ui::cast::render_cast(
                     &self.snapshot,
                     self.selected_character_id.as_deref(),
-                    move |id, app| {
-                        let _ = entity_sel.update(app, |this, cx| {
-                            this.load_character_segments(id, cx);
-                        });
+                    self.cast_picker.as_ref(),
+                    &dispatch,
+                    move |id, app| d_sel.emit(AppAction::SelectCharacter(id), app),
+                    move |seg, app| d_play.emit(AppAction::PlaySegment(seg), app),
+                    dispatch.on_click(AppAction::LoadMoreSegments),
+                    move |p, app| d_pick.emit(AppAction::SetCastPicker(p), app),
+                    move |cid, voice, app| {
+                        d_voice.emit(AppAction::PreviewVoiceReplace { character_id: cid, voice }, app);
                     },
-                    move |seg, app| {
-                        let _ = entity_play.update(app, |this, cx| {
-                            let dur = seg.duration.map(std::time::Duration::from_secs_f64);
-                            this.player.load_track(
-                                format!("Ch {} · {}", seg.chapter_ordinal, seg.line_id),
-                                seg.text,
-                                seg.audio_hash.map(PathBuf::from),
-                                dur,
-                            );
-                            cx.notify();
-                        });
+                    move |from, into, app| {
+                        d_merge.emit(AppAction::PreviewCharacterMerge { from, into }, app);
                     },
-                    move |id, app| {
-                        let _ = entity_voice.update(app, |this, cx| {
-                            this.preview_cast_impact(id, false, cx);
-                        });
-                    },
-                    move |id, app| {
-                        let _ = entity_merge.update(app, |this, cx| {
-                            this.preview_cast_impact(id, true, cx);
-                        });
-                    },
-                    cx.listener(|this, _, _, cx| this.confirm_cast_impact(cx)),
-                    cx.listener(|this, _, _, cx| {
-                        this.pending_cast_op = None;
-                        this.snapshot.pending_impact = None;
-                        cx.notify();
-                    }),
+                    dispatch.on_click(AppAction::ConfirmCastImpact),
+                    dispatch.on_click(AppAction::DismissCastImpact),
                 )
             }
             CenterView::Scripts => ui::scripts::render_scripts(
-                ws_dir.as_deref(),
+                &self.snapshot.scripts,
                 &self.config.editor,
-                cx.listener(|this, _, _, cx| this.open_scripts_in_editor(cx)),
+                dispatch.on_click(AppAction::OpenScriptsInEditor),
             ),
             CenterView::Packs => {
-                let entity_src = cx.entity().downgrade();
+                let d_src = dispatch.clone();
                 ui::packs::render_packs(
                     &registry_url,
                     self.pack_source,
                     &self.snapshot.packs,
                     &self.snapshot.live_packs,
-                    move |src, app| {
-                        let _ = entity_src.update(app, |this, cx| {
-                            this.pack_source = src;
-                            cx.notify();
-                        });
-                    },
-                    cx.listener(|this, _, _, cx| this.fetch_live_packs(cx)),
+                    move |src, app| d_src.emit(AppAction::SetPackSource(src), app),
+                    dispatch.on_click(AppAction::FetchLivePacks),
                 )
             }
             CenterView::Settings => ui::settings::render_settings(
                 &self.config,
+                dispatch.on_click(AppAction::CycleEditor),
+                dispatch.on_click(AppAction::ToggleKeepAwake),
                 cx.listener(|this, _, _, cx| {
-                    this.config.editor = match this.config.editor {
-                        ExternalEditor::Zed => ExternalEditor::VsCode,
-                        ExternalEditor::VsCode => ExternalEditor::Zed,
-                        ExternalEditor::Custom(_) => ExternalEditor::Zed,
-                    };
-                    let _ = this.config.save_default();
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.config.keep_awake = !this.config.keep_awake;
-                    this.keep_awake_guard.set_enabled(this.config.keep_awake);
-                    let _ = this.config.save_default();
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    if let Err(e) = launcher::reveal_in_finder(&this.config.store_dir) {
-                        this.status_message = Some(format!("Reveal failed: {e:#}"));
+                    if let Some(dir) = launcher::pick_store_folder() {
+                        this.config.store_dir = dir;
+                        let _ = this.config.save_default();
+                        this.refresh_from_lock();
+                        cx.notify();
                     }
+                }),
+                cx.listener(|this, _, _, cx| {
+                    let _ = launcher::reveal_in_finder(&this.config.store_dir);
                     cx.notify();
                 }),
                 cx.listener(|this, _, _, cx| this.clear_preview_cache(cx)),
             ),
         };
 
+        let mut center_slot = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(center);
+
+        if self.player.snapshot().title != "Nothing playing" {
+            let d_seek = dispatch.clone();
+            center_slot = center_slot.child(
+                div()
+                    .absolute()
+                    .bottom(px(16.0))
+                    .left(px(16.0))
+                    .right(px(16.0))
+                    .flex()
+                    .justify_center()
+                    .child(ui::player::render_player_bar(
+                        self.player.snapshot(),
+                        self.player_expanded,
+                        dispatch.on_click(AppAction::PlayerToggle),
+                        dispatch.on_click(AppAction::PlayerSeekDelta(-5)),
+                        dispatch.on_click(AppAction::PlayerSeekDelta(5)),
+                        move |ratio, app| d_seek.emit(AppAction::PlayerSeekRatio(ratio), app),
+                        dispatch.on_click(AppAction::PlayerCycleSpeed),
+                        dispatch.on_click(AppAction::PlayerToggleExpand),
+                        dispatch.on_click(AppAction::PlayerClose),
+                    )),
+            );
+        }
+
         let mut middle = div().flex_1().w_full().flex().overflow_hidden();
         if self.config.sidebar_open {
-            middle = middle.child(self.render_sidebar(cx));
+            middle = middle.child(ui::chrome::render_sidebar(
+                &self.config,
+                self.active_workspace.as_ref(),
+                &self.snapshot,
+                self.view,
+                &dispatch,
+            ));
         }
-        middle = middle.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .overflow_hidden()
-                .bg(theme::bg_base())
-                .child(center),
-        );
+        middle = middle.child(center_slot);
         if self.inspector_open {
-            let entity_tab = cx.entity().downgrade();
-            let entity_flt = cx.entity().downgrade();
-            let entity_recheck = cx.entity().downgrade();
-            let entity_drain = cx.entity().downgrade();
-            let entity_chain = cx.entity().downgrade();
             middle = middle.child(ui::inspector::render_inspector(
                 self.inspector_tab,
                 self.log_filter,
                 &self.snapshot,
-                selected_worker.as_ref(),
-                move |tab, app| {
-                    let _ = entity_tab.update(app, |this, cx| {
-                        this.inspector_tab = tab;
-                        cx.notify();
-                    });
-                },
-                move |lvl, app| {
-                    let _ = entity_flt.update(app, |this, cx| {
-                        this.log_filter = lvl;
-                        cx.notify();
-                    });
-                },
-                cx.listener(|this, _, _, cx| {
-                    this.snapshot.stale_ignored = true;
-                    cx.notify();
-                }),
-                move |id, app| {
-                    let _ = entity_recheck.update(app, |this, cx| {
-                        this.worker_direct_action(id, true, cx);
-                    });
-                },
-                move |id, app| {
-                    let _ = entity_drain.update(app, |this, cx| {
-                        this.worker_direct_action(id, false, cx);
-                    });
-                },
-                move |action, app| {
-                    let _ = entity_chain.update(app, |this, cx| {
-                        this.apply_chain_action(action, cx);
-                    });
-                },
-                cx.listener(|this, _, _, cx| {
-                    this.inspector_open = false;
-                    cx.notify();
-                }),
+                self.selected_entity.as_ref(),
+                &dispatch,
             ));
         }
 
         let mut root = div()
+            .relative()
             .size_full()
             .bg(theme::bg_base())
             .text_color(theme::text_primary())
             .flex()
             .flex_col()
-            .child(self.render_top_bar(cx));
+            .child(ui::chrome::render_top_bar(
+                self.active_workspace.as_ref(),
+                &self.snapshot,
+                self.view,
+                self.config.sidebar_open,
+                self.inspector_open,
+                &dispatch,
+            ))
+            .child(middle);
 
         if let Some(msg) = &self.status_message {
-            root = root.child(
-                div()
-                    .px(px(14.0))
-                    .py(px(5.0))
-                    .bg(theme::bg_elevated())
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .text_size(px(11.0))
-                    .text_color(theme::text_secondary())
-                    .child(msg.clone()),
-            );
-        }
-
-        root = root.child(middle);
-        if self.player.snapshot().source_path.is_some() {
-            root = root.child(ui::player::render_player_bar(
-                self.player.snapshot(),
-                cx.listener(|this, _, _, cx| {
-                    this.player.toggle_play();
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.player.seek_by_secs(-5);
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.player.seek_by_secs(5);
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.player.cycle_speed();
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.player.clear();
-                    cx.notify();
-                }),
+            root = root.child(ui::overlays::render_status_bar(
+                msg,
+                self.status_tone,
+                self.pulse_on,
+                &dispatch,
             ));
         }
 
-        if self.palette_open {
-            root = root.child(
-                div()
-                    .absolute()
-                    .top(px(64.0))
-                    .left(px(0.0))
-                    .right(px(0.0))
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w(px(460.0))
-                            .p(px(12.0))
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::border_strong())
-                            .rounded(px(10.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(section_title("QUICK ACTIONS (CMD+K)"))
-                            .child(sidebar_btn(
-                                "pal-open",
-                                "folder-open",
-                                "Open",
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.palette_open = false;
-                                    this.open_workspace_dialog(cx);
-                                }),
-                            ))
-                            .child(sidebar_btn(
-                                "pal-fleet",
-                                "network",
-                                "Fleet",
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.view = CenterView::Fleet;
-                                    this.palette_open = false;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(sidebar_btn(
-                                "pal-pipeline",
-                                "activity",
-                                "Pipeline",
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.view = CenterView::Pipeline;
-                                    this.palette_open = false;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(sidebar_btn(
-                                "pal-cast",
-                                "users",
-                                "Cast Studio",
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.view = CenterView::Cast;
-                                    this.palette_open = false;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(sidebar_btn(
-                                "pal-close",
-                                "x",
-                                "Close",
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.palette_open = false;
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            );
+        match &self.overlay {
+            Some(Overlay::CommandPalette) => {
+                root = root.child(ui::overlays::render_command_palette(&dispatch));
+            }
+            Some(Overlay::ContextMenu { target, pos }) => {
+                root = root.child(ui::overlays::render_context_menu(
+                    target,
+                    *pos,
+                    &self.snapshot,
+                    &dispatch,
+                ));
+            }
+            Some(Overlay::QuitConfirm) => {
+                root = root.child(ui::overlays::render_quit_modal(&self.snapshot, &dispatch));
+            }
+            Some(Overlay::AddWorker) => {
+                let fleet_addr = self
+                    .snapshot
+                    .join_info
+                    .as_ref()
+                    .map(|j| j.fleet_addr.clone())
+                    .unwrap_or_else(|| "Inductor offline".to_owned());
+                let has_local = self.snapshot.workers.iter().any(|w| w.alias == "local");
+                let entity_tab = cx.entity().downgrade();
+                let entity_field = cx.entity().downgrade();
+                root = root.child(ui::add_worker::render_add_worker_modal(
+                    &self.add_worker,
+                    &self.modal_focus,
+                    has_local,
+                    &fleet_addr,
+                    move |tab, app| {
+                        let _ = entity_tab.update(app, |this, cx| {
+                            this.add_worker.tab = tab;
+                            cx.notify();
+                        });
+                    },
+                    move |field, app| {
+                        let _ = entity_field.update(app, |this, cx| {
+                            this.add_worker.field = field;
+                            this.add_worker.selected_all = false;
+                            cx.notify();
+                        });
+                    },
+                    cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                        this.handle_add_worker_key(ev, cx);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        if let Some(path) = launcher::pick_ssh_key_file() {
+                            this.add_worker.key_path = path;
+                            this.add_worker.test_state = None;
+                        }
+                        this.modal_focus.focus(window);
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| this.test_ssh_form(cx)),
+                    cx.listener(|this, _, _, cx| this.submit_ssh_form(cx)),
+                    cx.listener(|this, _, _, cx| this.add_local_worker(cx)),
+                    cx.listener(|this, _, _, cx| this.copy_join_command(cx)),
+                    dispatch.on_click(AppAction::CloseOverlay),
+                ));
+            }
+            None => {}
         }
 
         root
@@ -825,39 +671,79 @@ fn main() {
         .with_assets(StorycastAssets)
         .run(|cx: &mut App| {
             cx.activate(true);
-            cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
             cx.set_menus(vec![Menu {
                 name: "Storycast".into(),
                 items: vec![MenuItem::action("Quit Storycast", Quit)],
             }]);
             let bounds = Bounds::centered(None, gpui::size(px(1280.0), px(800.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            ..Default::default()
-        };
-        let _ = cx.open_window(options, |_window, cx| {
-            let entity = cx.new(|_| StorycastApp::new());
-            let weak = entity.downgrade();
-            cx.spawn(async move |cx| loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(300))
-                    .await;
-                let keep_going = weak
-                    .update(cx, |this, cx| {
-                        let a = this.poll_starting_inductor();
-                        let b = this.drain_sse_events();
-                        if a || b {
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-                if !keep_going {
-                    break;
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            };
+            let app_weak_slot: Arc<std::sync::Mutex<Option<gpui::WeakEntity<StorycastApp>>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let quit_slot = Arc::clone(&app_weak_slot);
+            cx.on_action(move |_: &Quit, cx| {
+                let weak = quit_slot.lock().ok().and_then(|g| g.clone());
+                if let Some(weak) = weak {
+                    let should_quit = weak
+                        .update(cx, |this, cx| this.handle_close_request(cx))
+                        .unwrap_or(true);
+                    if should_quit {
+                        cx.quit();
+                    }
+                } else {
+                    cx.quit();
                 }
-            })
-            .detach();
-            entity
+            });
+            let _ = cx.open_window(options, |window, cx| {
+                let entity = cx.new(StorycastApp::new);
+                let weak = entity.downgrade();
+                let weak_close = entity.downgrade();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    weak_close
+                        .update(cx, |this, cx| this.handle_close_request(cx))
+                        .unwrap_or(true)
+                });
+                if let Ok(mut slot) = app_weak_slot.lock() {
+                    *slot = Some(weak.clone());
+                }
+                cx.spawn(async move |cx| {
+                    let mut fast_mode = false;
+                    let mut tick_count: u64 = 0;
+                    loop {
+                        let delay_ms = if fast_mode { 16 } else { 150 };
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(delay_ms))
+                            .await;
+                        tick_count = tick_count.wrapping_add(1);
+                        let res = weak.update(cx, |this, cx| {
+                            let a = this.poll_starting_inductor();
+                            let b = this.drain_sse_events();
+                            let c = this.drain_ui_updates();
+                            let playing_tick = this.player.tick();
+                            let workers_busy = !this.snapshot.worker_active_stage.is_empty();
+                            let animating = this.fleet_anim.tick() || workers_busy;
+                            let pulsing = this.status_message.is_some()
+                                && this.status_tone == StatusTone::Working
+                                && tick_count.is_multiple_of(if animating { 18 } else { 2 });
+                            if pulsing {
+                                this.pulse_on = !this.pulse_on;
+                            }
+                            if a || b || c || playing_tick || animating || pulsing {
+                                cx.notify();
+                            }
+                            animating || this.player.snapshot().playing
+                        });
+                        match res {
+                            Ok(active) => fast_mode = active,
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .detach();
+                entity
+            });
         });
-    });
 }

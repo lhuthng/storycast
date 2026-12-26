@@ -2,19 +2,26 @@
 //! playback trigger, and dry-run impact preview for Replace Voice / Merge.
 
 use crate::client::SegmentItem;
-use crate::state::WorkspaceSnapshot;
+use crate::dispatch::{AppAction, Dispatch};
+use crate::entity::EntityRef;
+use crate::icons::icon_colored;
+use crate::state::{CastPicker, WorkspaceSnapshot};
 use crate::theme;
 use crate::ui::widgets::{badge, chip, empty_state, panel_card, section_title};
-use gpui::{div, prelude::*, px, AnyElement};
+use gpui::{div, prelude::*, px, AnyElement, MouseButton};
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_cast(
     snap: &WorkspaceSnapshot,
     selected_character_id: Option<&str>,
+    picker: Option<&CastPicker>,
+    dispatch: &Dispatch,
     on_select_character: impl Fn(String, &mut gpui::App) + 'static,
     on_play_segment: impl Fn(SegmentItem, &mut gpui::App) + 'static,
-    on_preview_voice: impl Fn(String, &mut gpui::App) + 'static,
-    on_preview_merge: impl Fn(String, &mut gpui::App) + 'static,
+    on_load_more: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_open_picker: impl Fn(Option<CastPicker>, &mut gpui::App) + 'static,
+    on_pick_voice: impl Fn(String, String, &mut gpui::App) + 'static,
+    on_pick_merge: impl Fn(String, String, &mut gpui::App) + 'static,
     on_confirm_impact: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_dismiss_impact: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
@@ -55,10 +62,21 @@ pub fn render_cast(
     }
 
     let on_sel = std::rc::Rc::new(on_select_character);
-    let mut roster = div().w(px(260.0)).flex().flex_col().gap(px(6.0)).child(section_title("CHARACTERS"));
+    let mut roster = div()
+        .id("cast-roster-scroll")
+        .w(px(260.0))
+        .h_full()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(section_title("CHARACTERS"));
     for ch in &snap.characters {
         let selected = selected_character_id == Some(ch.id.as_str());
         let id = ch.id.clone();
+        let id_ctx = ch.id.clone();
+        let d_ctx = dispatch.clone();
         let cb = on_sel.clone();
         roster = roster.child(
             panel_card()
@@ -71,6 +89,15 @@ pub fn render_cast(
                 })
                 .cursor_pointer()
                 .on_click(move |_, _, app| cb(id.clone(), app))
+                .on_mouse_down(MouseButton::Right, move |ev, _, app| {
+                    d_ctx.emit(
+                        AppAction::OpenContextMenu {
+                            target: EntityRef::Character(id_ctx.clone()),
+                            pos: ev.position,
+                        },
+                        app,
+                    );
+                })
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -97,7 +124,16 @@ pub fn render_cast(
     }
 
     let selected = selected_character_id.and_then(|id| snap.characters.iter().find(|c| c.id == id));
-    let mut detail = div().flex_1().flex().flex_col().gap(px(12.0));
+    let mut detail = div()
+        .id("cast-detail-scroll")
+        .flex_1()
+        .h_full()
+        .min_h_0()
+        .min_w_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(12.0));
 
     if let Some((action, impact)) = &snap.pending_impact {
         detail = detail.child(
@@ -161,9 +197,12 @@ pub fn render_cast(
         );
     }
 
+    let on_picker = std::rc::Rc::new(on_open_picker);
     if let Some(ch) = selected {
         let id_voice = ch.id.clone();
         let id_merge = ch.id.clone();
+        let cb_v = on_picker.clone();
+        let cb_m = on_picker.clone();
         detail = detail.child(
             panel_card()
                 .p(px(14.0))
@@ -186,10 +225,10 @@ pub fn render_cast(
                                 .text_size(px(11.0))
                                 .text_color(theme::text_muted())
                                 .child(format!(
-                                    "{} segments · {} chapters · voice: {}",
+                                    "{} segs · {} chs · {}",
                                     ch.segment_count,
                                     ch.chapter_count,
-                                    ch.voice.as_deref().unwrap_or("none")
+                                    ch.voice.as_deref().unwrap_or("unassigned")
                                 )),
                         ),
                 )
@@ -206,11 +245,19 @@ pub fn render_cast(
                                 .bg(theme::bg_elevated())
                                 .border_1()
                                 .border_color(theme::accent())
+                                .hover(|s| s.bg(theme::bg_hover()))
                                 .text_size(px(11.0))
                                 .text_color(theme::accent())
                                 .cursor_pointer()
-                                .on_click(move |_, _, app| on_preview_voice(id_voice.clone(), app))
-                                .child("Replace Voice (Preview)"),
+                                .on_click(move |_, _, app| {
+                                    cb_v(
+                                        Some(CastPicker::Voice {
+                                            character_id: id_voice.clone(),
+                                        }),
+                                        app,
+                                    )
+                                })
+                                .child("Replace Voice"),
                         )
                         .child(
                             div()
@@ -221,14 +268,133 @@ pub fn render_cast(
                                 .bg(theme::bg_elevated())
                                 .border_1()
                                 .border_color(theme::border_strong())
+                                .hover(|s| s.bg(theme::bg_hover()))
                                 .text_size(px(11.0))
                                 .text_color(theme::text_secondary())
                                 .cursor_pointer()
-                                .on_click(move |_, _, app| on_preview_merge(id_merge.clone(), app))
-                                .child("Merge (Preview)"),
+                                .on_click(move |_, _, app| {
+                                    cb_m(
+                                        Some(CastPicker::Merge {
+                                            from_id: id_merge.clone(),
+                                        }),
+                                        app,
+                                    )
+                                })
+                                .child("Merge Into…"),
                         ),
                 ),
         );
+    }
+
+    if let Some(active_picker) = picker {
+        let cb_close = on_picker.clone();
+        match active_picker {
+            CastPicker::Voice { character_id } => {
+                let on_pv = std::rc::Rc::new(on_pick_voice);
+                let mut voice_grid = div().flex().flex_wrap().gap(px(6.0));
+                if snap.voices.is_empty() {
+                    voice_grid = voice_grid.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme::text_muted())
+                            .child("No voice packs found in store."),
+                    );
+                } else {
+                    for v in &snap.voices {
+                        let cid = character_id.clone();
+                        let v_name = v.clone();
+                        let cb = on_pv.clone();
+                        voice_grid = voice_grid.child(
+                            div()
+                                .id(gpui::SharedString::from(format!("pick-v-{v}")))
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(theme::bg_elevated())
+                                .border_1()
+                                .border_color(theme::border_strong())
+                                .hover(|s| s.bg(theme::bg_hover()).border_color(theme::accent()))
+                                .text_size(px(11.0))
+                                .text_color(theme::text_primary())
+                                .cursor_pointer()
+                                .on_click(move |_, _, app| cb(cid.clone(), v_name.clone(), app))
+                                .child(v.clone()),
+                        );
+                    }
+                }
+                detail = detail.child(
+                    panel_card()
+                        .p(px(12.0))
+                        .border_color(theme::accent())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(section_title("CHOOSE VOICE"))
+                                .child(
+                                    div()
+                                        .id("cast-picker-close")
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, app| cb_close(None, app))
+                                        .child(icon_colored("x", 13.0, theme::text_muted())),
+                                ),
+                        )
+                        .child(voice_grid),
+                );
+            }
+            CastPicker::Merge { from_id } => {
+                let on_pm = std::rc::Rc::new(on_pick_merge);
+                let mut target_grid = div().flex().flex_wrap().gap(px(6.0));
+                for c in snap.characters.iter().filter(|c| &c.id != from_id) {
+                    let fid = from_id.clone();
+                    let tid = c.id.clone();
+                    let cb = on_pm.clone();
+                    target_grid = target_grid.child(
+                        div()
+                            .id(gpui::SharedString::from(format!("pick-m-{}", c.id)))
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(theme::bg_elevated())
+                            .border_1()
+                            .border_color(theme::border_strong())
+                            .hover(|s| s.bg(theme::bg_hover()).border_color(theme::status_warn()))
+                            .text_size(px(11.0))
+                            .text_color(theme::text_primary())
+                            .cursor_pointer()
+                            .on_click(move |_, _, app| cb(fid.clone(), tid.clone(), app))
+                            .child(c.name.clone()),
+                    );
+                }
+                detail = detail.child(
+                    panel_card()
+                        .p(px(12.0))
+                        .border_color(theme::status_warn())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(section_title("MERGE INTO CHARACTER"))
+                                .child(
+                                    div()
+                                        .id("cast-picker-close-m")
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, app| cb_close(None, app))
+                                        .child(icon_colored("x", 13.0, theme::text_muted())),
+                                ),
+                        )
+                        .child(target_grid),
+                );
+            }
+        }
     }
 
     detail = detail.child(section_title("SEGMENTS"));
@@ -238,10 +404,16 @@ pub fn render_cast(
         } else {
             let on_play = std::rc::Rc::new(on_play_segment);
             let mut list = div().flex().flex_col().gap(px(6.0));
-            for seg in page.items.iter().take(40) {
+            for seg in &page.items {
                 let seg_play = seg.clone();
                 let cb = on_play.clone();
-                let label = format!("Ch {} · {}", seg.chapter_ordinal, seg.line_id);
+                let line_num = seg.line_id.rsplit(':').next().unwrap_or(&seg.line_id);
+                let label = if seg.chapter_title.is_empty() {
+                    format!("#{} · Line {line_num}", seg.chapter_ordinal)
+                } else {
+                    format!("#{} {} · Line {line_num}", seg.chapter_ordinal, seg.chapter_title)
+                };
+                let has_audio = seg.audio_hash.is_some();
                 list = list.child(
                     panel_card()
                         .p(px(10.0))
@@ -252,6 +424,7 @@ pub fn render_cast(
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.0))
@@ -285,16 +458,51 @@ pub fn render_cast(
                                     "play-{}-{}",
                                     seg.chapter_id, seg.line_id
                                 )))
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(5.0))
-                                .bg(theme::accent())
-                                .text_size(px(11.0))
-                                .text_color(theme::bg_base())
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .flex_shrink_0()
+                                .rounded(px(14.0))
+                                .bg(if has_audio {
+                                    theme::accent()
+                                } else {
+                                    theme::bg_elevated()
+                                })
+                                .hover(|s| s.opacity(0.88))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .cursor_pointer()
                                 .on_click(move |_, _, app| cb(seg_play.clone(), app))
-                                .child("Play"),
+                                .child(icon_colored(
+                                    "play",
+                                    12.0,
+                                    if has_audio {
+                                        theme::bg_base()
+                                    } else {
+                                        theme::text_muted()
+                                    },
+                                )),
                         ),
+                );
+            }
+            if page.next_cursor.is_some() {
+                list = list.child(
+                    div()
+                        .id("cast-load-more")
+                        .py(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .hover(|s| s.bg(theme::bg_elevated()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .text_color(theme::text_secondary())
+                        .cursor_pointer()
+                        .on_click(on_load_more)
+                        .child(format!("Load more ({}/{})", page.items.len(), page.total)),
                 );
             }
             detail = detail.child(list);
@@ -311,6 +519,15 @@ pub fn render_cast(
         .flex_col()
         .gap(px(16.0))
         .child(header)
-        .child(div().flex_1().flex().gap(px(16.0)).child(roster).child(detail))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .gap(px(16.0))
+                .child(roster)
+                .child(detail),
+        )
         .into_any_element()
 }

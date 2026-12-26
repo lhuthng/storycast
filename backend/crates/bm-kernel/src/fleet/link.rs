@@ -26,6 +26,7 @@ impl Fleet {
             job: 0,
             inductor_file: None,
             speak_engine: None,
+            observer: None,
         };
         if let Some(listen) = listen {
             let identity = crate::tls::Identity::generate()?;
@@ -252,6 +253,7 @@ impl Fleet {
             stream,
             beat: Instant::now(),
             quiet: false,
+            draining: false,
             taken: 0,
         });
         if let Some(remote) = self.remotes.iter_mut().find(|remote| remote.id == id) {

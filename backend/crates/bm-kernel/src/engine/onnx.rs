@@ -460,6 +460,10 @@ fn find_bm_tts(model_dir: &Path) -> Option<PathBuf> {
     if on_path.is_file() {
         return Some(on_path);
     }
+    let direct = model_dir.join("bm-tts");
+    if direct.is_file() {
+        return Some(direct);
+    }
     let legacy = model_dir.join("runtime/bm-tts");
     if legacy.is_file() {
         return Some(legacy);

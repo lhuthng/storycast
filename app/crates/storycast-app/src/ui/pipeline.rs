@@ -1,171 +1,394 @@
-//! Pipeline view: overall controls, failed filter, and chapter list matrix.
+//! Virtualized hierarchical Chapters view: collapsible Volumes/Sections with
+//! rolled-up progress bars and 1-state chapter pills (scales to 1500+ chapters).
 
+use crate::client::ChapterSummary;
+use crate::dispatch::{AppAction, Dispatch};
+use crate::entity::EntityRef;
+use crate::icons::icon_colored;
 use crate::state::WorkspaceSnapshot;
 use crate::theme;
-use crate::ui::widgets::{badge, chip, empty_state, panel_card, section_title};
-use gpui::{div, prelude::*, px, AnyElement};
+use crate::ui::widgets::{empty_state, status_dot};
+use gpui::{div, prelude::*, px, uniform_list, AnyElement, MouseButton, Rgba};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone)]
+enum FlatRow {
+    Group {
+        name: String,
+        collapsed: bool,
+        done: usize,
+        total: usize,
+        active: bool,
+        failed: bool,
+    },
+    Chapter {
+        chapter: ChapterSummary,
+        status: (&'static str, Rgba),
+    },
+}
 
 pub fn render_pipeline(
     snap: &WorkspaceSnapshot,
+    selected_chapter_ordinal: Option<usize>,
+    collapsed_groups: &BTreeSet<String>,
     failed_only: bool,
-    on_resume: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-    on_pause: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-    on_stop: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-    on_toggle_failed: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    dispatch: &Dispatch,
 ) -> AnyElement {
-    let failed_count = snap
-        .logs
-        .iter()
-        .filter(|l| l.kind == "job.fail")
-        .count();
+    let failed_count = snap.chapter_failures.len();
+    let done_count = snap.chapters.iter().filter(|c| c.mixed).count();
+    let total = snap.chapters.len();
 
     let header = div()
         .flex()
         .items_center()
         .justify_between()
+        .flex_shrink_0()
+        .pb(px(12.0))
+        .border_b_1()
+        .border_color(theme::border())
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .items_center()
+                .gap(px(10.0))
                 .child(
                     div()
-                        .text_size(px(16.0))
+                        .text_size(px(15.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
-                        .child("Pipeline"),
+                        .child("Chapters"),
                 )
                 .child(
                     div()
                         .text_size(px(11.0))
                         .text_color(theme::text_muted())
-                        .child(format!(
-                            "{} · {} chapters",
-                            snap.status_label(),
-                            snap.chapters.len()
-                        )),
+                        .child(format!("{done_count}/{total}")),
                 ),
         )
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .id("pipe-failed-filter")
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .bg(if failed_only {
-                            theme::status_err()
-                        } else {
-                            theme::bg_elevated()
-                        })
-                        .border_1()
-                        .border_color(if failed_only || failed_count > 0 {
-                            theme::status_err()
-                        } else {
-                            theme::border()
-                        })
-                        .text_size(px(11.0))
-                        .text_color(if failed_only {
-                            theme::bg_base()
-                        } else {
-                            theme::text_primary()
-                        })
-                        .cursor_pointer()
-                        .on_click(on_toggle_failed)
-                        .child(format!("Failed ({failed_count})")),
-                )
-                .child(action_btn("pipe-run", "Run", theme::status_ok(), on_resume))
-                .child(action_btn("pipe-pause", "Pause", theme::status_warn(), on_pause))
-                .child(action_btn("pipe-stop", "Stop", theme::status_err(), on_stop)),
+                .id("pipe-failed-filter")
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(if failed_only {
+                    theme::status_err()
+                } else {
+                    theme::bg_elevated()
+                })
+                .border_1()
+                .border_color(if failed_only || failed_count > 0 {
+                    theme::status_err()
+                } else {
+                    theme::border()
+                })
+                .text_size(px(11.0))
+                .text_color(if failed_only {
+                    theme::bg_base()
+                } else {
+                    theme::text_secondary()
+                })
+                .cursor_pointer()
+                .on_click(dispatch.on_click(AppAction::ToggleFailedOnly))
+                .child(format!("Failed ({failed_count})")),
         );
 
-    let body: AnyElement = if snap.chapters.is_empty() {
-        empty_state("activity", "No chapters")
-            .into_any_element()
+    let filtered: Vec<&ChapterSummary> = if failed_only {
+        snap.chapters
+            .iter()
+            .filter(|ch| snap.chapter_failures.contains_key(&ch.ordinal))
+            .collect()
     } else {
-        let mut list = div().flex().flex_col().gap(px(6.0));
-        for ch in &snap.chapters {
-            if failed_only {
-                let has_fail = snap
-                    .logs
-                    .iter()
-                    .any(|l| l.kind == "job.fail" && l.chapter.as_ref().is_some_and(|c| c.ordinal == Some(ch.ordinal as u32)));
-                if !has_fail {
-                    continue;
+        snap.chapters.iter().collect()
+    };
+
+    // Group chapters in reading order by enclosing Volume/Section.
+    let has_groups = filtered.iter().any(|c| c.group.is_some());
+    let mut flat_rows: Vec<FlatRow> = Vec::new();
+    if has_groups {
+        let mut order: Vec<String> = Vec::new();
+        let mut buckets: BTreeMap<String, Vec<ChapterSummary>> = BTreeMap::new();
+        for ch in filtered {
+            let key = ch
+                .group
+                .clone()
+                .unwrap_or_else(|| "Chapters".to_owned());
+            if !buckets.contains_key(&key) {
+                order.push(key.clone());
+            }
+            buckets.entry(key).or_default().push(ch.clone());
+        }
+        for name in order {
+            let Some(list) = buckets.remove(&name) else {
+                continue;
+            };
+            let g_total = list.len();
+            let g_done = list.iter().filter(|c| c.mixed).count();
+            let g_active = list
+                .iter()
+                .any(|c| snap.chapter_active_stage.contains_key(&c.ordinal));
+            let g_failed = list
+                .iter()
+                .any(|c| snap.chapter_failures.contains_key(&c.ordinal));
+            let collapsed = !failed_only && collapsed_groups.contains(&name);
+            flat_rows.push(FlatRow::Group {
+                name: name.clone(),
+                collapsed,
+                done: g_done,
+                total: g_total,
+                active: g_active,
+                failed: g_failed,
+            });
+            if !collapsed {
+                for ch in list {
+                    let status = snap.chapter_status(&ch);
+                    flat_rows.push(FlatRow::Chapter { chapter: ch, status });
                 }
             }
-            let title = if ch.title.is_empty() {
-                format!("Chapter {}", ch.ordinal)
-            } else {
-                format!("Ch {} · {}", ch.ordinal, ch.title)
-            };
-            list = list.child(
-                panel_card()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
+        }
+    } else {
+        for ch in filtered {
+            let status = snap.chapter_status(ch);
+            flat_rows.push(FlatRow::Chapter {
+                chapter: ch.clone(),
+                status,
+            });
+        }
+    }
+
+    let d_list = dispatch.clone();
+
+    let body: AnyElement = if flat_rows.is_empty() {
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(empty_state(
+                "activity",
+                if failed_only {
+                    "No failed chapters"
+                } else {
+                    "No chapters"
+                },
+            ))
+            .into_any_element()
+    } else {
+        let count = flat_rows.len();
+        uniform_list("pipeline-list", count, move |range, _window, _cx| {
+            range
+                .map(|ix| match &flat_rows[ix] {
+                    FlatRow::Group {
+                        name,
+                        collapsed,
+                        done,
+                        total,
+                        active,
+                        failed,
+                    } => {
+                        let pct = if *total > 0 {
+                            (*done as f32 / *total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let dot_col = if *active {
+                            theme::status_warn()
+                        } else if *failed {
+                            theme::status_err()
+                        } else if *done == *total && *total > 0 {
+                            theme::status_ok()
+                        } else {
+                            theme::text_muted()
+                        };
                         div()
-                            .text_size(px(12.0))
-                            .text_color(theme::text_primary())
-                            .child(title),
-                    )
-                    .child(
-                        div()
+                            .id(gpui::SharedString::from(format!("grp-{ix}")))
+                            .h(px(36.0))
+                            .w_full()
+                            .px(px(8.0))
+                            .bg(theme::bg_surface())
+                            .border_b_1()
+                            .border_color(theme::border())
+                            .hover(|s| s.bg(theme::bg_elevated()))
+                            .cursor_pointer()
+                            .on_click(d_list.on_click(AppAction::ToggleChapterGroup(name.clone())))
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(chip("crawl"))
-                            .child(chip("digest"))
-                            .child(chip("speak"))
-                            .child(chip("mix"))
-                            .child(badge("Ready", theme::status_idle())),
-                    ),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(section_title("CHAPTERS"))
-            .child(list)
-            .into_any_element()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon_colored(
+                                        if *collapsed {
+                                            "chevron-right"
+                                        } else {
+                                            "chevron-down"
+                                        },
+                                        13.0,
+                                        theme::text_muted(),
+                                    ))
+                                    .child(status_dot(dot_col))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child(name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .w(px(64.0))
+                                            .h(px(4.0))
+                                            .rounded_full()
+                                            .bg(theme::border_strong())
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(px(pct * 64.0))
+                                                    .rounded_full()
+                                                    .bg(dot_col),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(42.0))
+                                            .text_right()
+                                            .text_size(px(10.0))
+                                            .text_color(theme::text_muted())
+                                            .child(format!("{done}/{total}")),
+                                    ),
+                            )
+                    }
+                    FlatRow::Chapter { chapter: ch, status } => {
+                        let ord = ch.ordinal;
+                        let selected = selected_chapter_ordinal == Some(ord);
+                        let title = if ch.title.is_empty() {
+                            "Untitled".to_owned()
+                        } else {
+                            ch.title.clone()
+                        };
+                        let state_pill = if status.0 == "Pending" {
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .child(status_dot(theme::border_strong()))
+                                .into_any_element()
+                        } else {
+                            state_chip(status.0, status.1)
+                        };
+                        let d_ctx = d_list.clone();
+                        div()
+                            .id(gpui::SharedString::from(format!("pipe-ch-{ord}")))
+                            .h(px(36.0))
+                            .w_full()
+                            .pl(if has_groups { px(26.0) } else { px(8.0) })
+                            .pr(px(8.0))
+                            .border_b_1()
+                            .border_color(theme::border())
+                            .bg(if selected {
+                                theme::bg_elevated()
+                            } else {
+                                theme::bg_base()
+                            })
+                            .hover(|s| s.bg(theme::bg_surface()))
+                            .cursor_pointer()
+                            .on_click(d_list.on_click(AppAction::Inspect(EntityRef::Chapter(ord))))
+                            .on_mouse_down(MouseButton::Right, move |ev, _, app| {
+                                d_ctx.emit(
+                                    AppAction::OpenContextMenu {
+                                        target: EntityRef::Chapter(ord),
+                                        pos: ev.position,
+                                    },
+                                    app,
+                                );
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w(px(36.0))
+                                            .flex_shrink_0()
+                                            .text_size(px(11.0))
+                                            .text_color(theme::text_muted())
+                                            .child(format!("#{ord}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(12.0))
+                                            .text_color(theme::text_primary())
+                                            .child(title),
+                                    ),
+                            )
+                            .child(state_pill)
+                    }
+                })
+                .collect()
+        })
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .into_any_element()
     };
 
     div()
         .flex_1()
+        .min_w_0()
         .h_full()
-        .p(px(20.0))
+        .px(px(20.0))
+        .pt(px(16.0))
+        .pb(px(12.0))
+        .overflow_hidden()
         .flex()
         .flex_col()
-        .gap(px(16.0))
         .child(header)
         .child(body)
         .into_any_element()
 }
 
-fn action_btn(
-    id: &'static str,
-    label: &'static str,
-    color: gpui::Rgba,
-    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
+fn state_chip(label: &'static str, color: Rgba) -> AnyElement {
     div()
-        .id(id)
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
-        .bg(theme::bg_elevated())
+        .flex_shrink_0()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(4.0))
+        .bg(theme::bg_surface())
         .border_1()
         .border_color(color)
-        .text_size(px(11.0))
-        .text_color(color)
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(label)
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .child(status_dot(color))
+        .child(div().text_size(px(10.0)).text_color(color).child(label))
+        .into_any_element()
 }

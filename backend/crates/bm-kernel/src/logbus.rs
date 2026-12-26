@@ -83,10 +83,23 @@ impl LogBus {
             max_file_bytes: max_file_bytes.max(1),
             max_files: max_files.max(1),
         };
+        let mut ring = VecDeque::with_capacity(ring_cap.min(512));
+        let mut last_seq = 0u64;
+        if let Ok(text) = std::fs::read_to_string(&sink.path) {
+            for line in text.lines() {
+                if let Ok(rec) = serde_json::from_str::<LogRecord>(line) {
+                    last_seq = last_seq.max(rec.seq);
+                    ring.push_back(rec);
+                    while ring.len() > ring_cap {
+                        ring.pop_front();
+                    }
+                }
+            }
+        }
         Ok(LogBus(Arc::new(Mutex::new(Inner {
-            ring: VecDeque::new(),
+            ring,
             ring_cap,
-            last_seq: 0,
+            last_seq,
             file: Some(sink),
             subscribers: Vec::new(),
         }))))
@@ -115,16 +128,31 @@ impl LogBus {
     }
 
     /// Returns records from the ring matching `filter`, honoring `limit`.
+    /// When `since_seq` is `None`, returns the most recent `limit` matches in
+    /// chronological order; when `since_seq` is `Some(_)`, returns forward from it.
     pub fn query(&self, filter: &LogFilter) -> Vec<LogRecord> {
         let inner = self.lock();
         let limit = filter.limit.unwrap_or(usize::MAX);
-        inner
+        if filter.after_seq.is_some() {
+            return inner
+                .ring
+                .iter()
+                .filter(|record| filter.matches(record))
+                .take(limit)
+                .cloned()
+                .collect();
+        }
+        let mut matched: Vec<LogRecord> = inner
             .ring
             .iter()
             .filter(|record| filter.matches(record))
-            .take(limit)
             .cloned()
-            .collect()
+            .collect();
+        if matched.len() > limit {
+            let drop_n = matched.len() - limit;
+            matched.drain(..drop_n);
+        }
+        matched
     }
 
     /// Registers a live subscriber for records emitted after this call.

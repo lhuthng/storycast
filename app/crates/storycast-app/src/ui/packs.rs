@@ -1,5 +1,6 @@
 //! Packs browser: switch between Local/Workspace Store packs and Live R2 catalog.
 
+use crate::icons::icon_colored;
 use crate::launcher::format_bytes;
 use crate::state::PackSource;
 use crate::theme;
@@ -78,24 +79,25 @@ pub fn render_packs(
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(pill("packs-src-local", "Local / Store", PackSource::Local))
+                .child(pill("packs-src-local", "Store", PackSource::Local))
                 .child(pill("packs-src-live", "Live R2", PackSource::LiveR2))
                 .child(
                     div()
                         .id("packs-refresh-live")
-                        .px(px(10.0))
-                        .py(px(4.0))
+                        .w(px(28.0))
+                        .h(px(28.0))
                         .rounded(px(5.0))
                         .bg(theme::bg_elevated())
                         .border_1()
                         .border_color(theme::border_strong())
-                        .text_size(px(11.0))
-                        .text_color(theme::text_primary())
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
                         .on_click(on_refresh_live)
-                        .child("Fetch Catalog"),
-                )
-                .child(badge("Read-only v1", theme::status_ok())),
+                        .child(icon_colored("refresh", 13.0, theme::text_primary())),
+                ),
         );
 
     let body: AnyElement = if active_list.is_empty() {
@@ -155,6 +157,10 @@ pub fn render_packs(
             );
         }
         div()
+            .id("packs-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(8.0))

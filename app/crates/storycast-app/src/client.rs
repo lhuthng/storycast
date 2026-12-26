@@ -3,8 +3,8 @@
 
 use anyhow::{bail, Context, Result};
 use bm_protocol::{
-    CatalogEntry, ControlEvent, GrantScope, HealthResponse, InductorLock, LogFilter, LogRecord,
-    RegistryIndex, WorkerGrantResponse, WorkerPolicyPatch, WorkerSummary,
+    CatalogEntry, ConfiguredWorker, ControlEvent, GrantScope, HealthResponse, InductorLock,
+    LogFilter, LogRecord, RegistryIndex, WorkerGrantResponse, WorkerPolicyPatch, WorkerSummary,
 };
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -14,12 +14,46 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Chapter summary returned by `GET /chapters`.
+/// Fleet join info returned by `GET /join`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinInfo {
+    pub fleet_addr: String,
+    pub local_addr: String,
+    pub tls_pin: String,
+    pub join_token: String,
+    pub command: String,
+}
+
+/// Chapter summary returned by `GET /chapters`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChapterSummary {
     pub id: String,
     pub ordinal: usize,
     pub title: String,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub crawled: bool,
+    #[serde(default)]
+    pub digested: bool,
+    #[serde(default)]
+    pub spoken: bool,
+    #[serde(default)]
+    pub mixed: bool,
+    #[serde(default)]
+    pub audio_hash: Option<String>,
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub status: String,
+}
+
+/// Script/package layer entry returned by `GET /scripts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptEntry {
+    pub name: String,
+    pub version: String,
+    pub layer: String,
 }
 
 /// Summary of one character returned by `GET /characters`.
@@ -148,12 +182,69 @@ impl InductorClient {
         Ok(data.chapters)
     }
 
+    pub async fn retry_chapter(&self, id: &str) -> Result<()> {
+        let _: Value = self
+            .post_json(&format!("/chapters/{id}/retry"), &json!({}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn voices(&self) -> Result<Vec<String>> {
+        let v: Value = self.get_json("/voices").await?;
+        Ok(v.get("voices")
+            .and_then(|a| serde_json::from_value(a.clone()).ok())
+            .unwrap_or_default())
+    }
+
+    pub async fn scripts(&self) -> Result<Vec<ScriptEntry>> {
+        let v: Value = self.get_json("/scripts").await?;
+        Ok(v.get("scripts")
+            .and_then(|a| serde_json::from_value(a.clone()).ok())
+            .unwrap_or_default())
+    }
+
+    pub async fn fetch_media_blob(&self, kind: &str, hash: &str) -> Result<Vec<u8>> {
+        let resp = self
+            .http
+            .get(format!("{}/media/blob/{kind}/{hash}", self.base_url))
+            .bearer_auth(&self.auth_token)
+            .send()
+            .await
+            .context("fetching media blob")?
+            .error_for_status()?;
+        Ok(resp.bytes().await?.to_vec())
+    }
+
+    pub async fn join_info(&self) -> Result<JoinInfo> {
+        self.get_json("/join").await
+    }
+
     pub async fn workers(&self) -> Result<Vec<WorkerSummary>> {
         self.get_json("/workers").await
     }
 
-    pub async fn register_local_worker(&self) -> Result<WorkerSummary> {
-        self.post_json("/workers/local", &json!({})).await
+    pub async fn configured_workers(&self) -> Result<Vec<ConfiguredWorker>> {
+        self.get_json("/workers/configured").await
+    }
+
+    pub async fn spawn_local_worker(&self) -> Result<()> {
+        let _: Value = self.post_json("/workers/local", &json!({})).await?;
+        Ok(())
+    }
+
+    pub async fn provision_ssh_worker(
+        &self,
+        host: &str,
+        alias: Option<&str>,
+        identity_file: Option<&str>,
+    ) -> Result<()> {
+        let body = json!({
+            "host": host,
+            "alias": alias,
+            "identity_file": identity_file,
+        });
+        let _: Value = self.post_json("/workers/provision", &body).await?;
+        Ok(())
     }
 
     pub async fn mint_worker_token(
@@ -174,6 +265,49 @@ impl InductorClient {
     ) -> Result<WorkerSummary> {
         self.post_json(&format!("/workers/{worker_id_or_alias}/policy"), patch)
             .await
+    }
+
+    pub async fn recheck_worker(&self, worker_id_or_alias: &str) -> Result<WorkerSummary> {
+        self.post_json(&format!("/workers/{worker_id_or_alias}/recheck"), &json!({}))
+            .await
+    }
+
+    pub async fn drain_worker(&self, worker_id_or_alias: &str) -> Result<WorkerSummary> {
+        self.post_json(&format!("/workers/{worker_id_or_alias}/drain"), &json!({}))
+            .await
+    }
+
+    pub async fn connect_worker(&self, worker_id: &str) -> Result<()> {
+        let _: Value = self
+            .post_json(&format!("/workers/{worker_id}/connect"), &json!({}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn disconnect_worker(&self, worker_id: &str, shutdown: bool) -> Result<()> {
+        let action = if shutdown { "shutdown" } else { "disconnect" };
+        let _: Value = self
+            .post_json(&format!("/workers/{worker_id}/{action}"), &json!({}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_configured_worker(&self, alias: &str) -> Result<Vec<ConfiguredWorker>> {
+        let resp = self
+            .http
+            .delete(format!("{}/workers/configured/{alias}", self.base_url))
+            .bearer_auth(&self.auth_token)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn shutdown_inductor(&self, shutdown_workers: bool) -> Result<()> {
+        let _: Value = self
+            .post_json("/shutdown", &json!({ "shutdown_workers": shutdown_workers }))
+            .await?;
+        Ok(())
     }
 
     pub async fn logs(&self, filter: &LogFilter) -> Result<Vec<LogRecord>> {

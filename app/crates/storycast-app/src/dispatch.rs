@@ -1,0 +1,119 @@
+//! Central UI command bus (`AppAction`) and cloneable `Dispatch` handle.
+
+use crate::client::{ChapterSummary, SegmentItem};
+use crate::entity::EntityRef;
+use crate::state::{CastPicker, CenterView, FleetLogFilter, InspectorTab, LogFilterLevel, PackSource};
+use crate::ui::inspector::ChainAction;
+use bm_protocol::AutoOffPolicy;
+use gpui::{ClickEvent, Point, Pixels, Window};
+use std::rc::Rc;
+
+/// Every user-initiated action emitted by views, menus, toolbars, and shortcuts.
+#[derive(Debug, Clone)]
+pub enum AppAction {
+    // Workspace & navigation
+    OpenWorkspaceDialog,
+    SelectRecentWorkspace(std::path::PathBuf),
+    RefreshFromLock,
+    SetView(CenterView),
+    ToggleSidebar,
+    ToggleInspector,
+    SetInspectorTab(InspectorTab),
+    CloseInspector,
+
+    // Entity selection & context menu
+    Inspect(EntityRef),
+    OpenContextMenu {
+        target: EntityRef,
+        pos: Point<Pixels>,
+    },
+    CloseOverlay,
+    OpenCommandPalette,
+    OpenAddWorker,
+
+    // Inductor & pipeline transport
+    StartInductor,
+    ShutdownInductor { shutdown_workers: bool },
+    ResumeRun,
+    PauseRun,
+    StopRun,
+    DismissStale,
+
+    // Workers
+    ConnectWorker(String),
+    DisconnectWorker { worker_id: String, shutdown: bool },
+    ToggleDrainWorker(String),
+    RecheckWorker(String),
+    WakeSavedWorker(String),
+    RemoveSavedWorker(String),
+    TuneWorker {
+        worker_id: String,
+        max_jobs: Option<u16>,
+        auto_off: Option<AutoOffPolicy>,
+    },
+    Chain(ChainAction),
+
+    // Chapters
+    ToggleChapterGroup(String),
+    ToggleFailedOnly,
+    PlayChapter(ChapterSummary),
+    RetryChapter { chapter_id: String, ordinal: usize },
+
+    // Cast Studio
+    SelectCharacter(String),
+    PlaySegment(SegmentItem),
+    LoadMoreSegments,
+    SetCastPicker(Option<CastPicker>),
+    PreviewVoiceReplace { character_id: String, voice: String },
+    PreviewCharacterMerge { from: String, into: String },
+    ConfirmCastImpact,
+    DismissCastImpact,
+
+    // Fleet log & inspector log
+    ToggleFleetLog,
+    ToggleFleetLogTall,
+    SetFleetLogFilter(FleetLogFilter),
+    ScrollFleetLogBottom,
+    SetInspectorLogFilter(LogFilterLevel),
+
+    // Scripts, packs, settings, player, quit
+    OpenScriptsInEditor,
+    SetPackSource(PackSource),
+    FetchLivePacks,
+    CycleEditor,
+    ToggleKeepAwake,
+    PlayerToggle,
+    PlayerSeekDelta(i64),
+    PlayerSeekRatio(f64),
+    PlayerCycleSpeed,
+    PlayerToggleExpand,
+    PlayerClose,
+    DismissStatus,
+    QuitKeepRunning,
+    QuitStopAll,
+}
+
+type DispatchFn = dyn Fn(AppAction, &mut gpui::App);
+
+/// Cloneable handle passed into views instead of dozens of per-action closures.
+#[derive(Clone)]
+pub struct Dispatch(Rc<DispatchFn>);
+
+impl Dispatch {
+    pub fn new(f: impl Fn(AppAction, &mut gpui::App) + 'static) -> Self {
+        Self(Rc::new(f))
+    }
+
+    pub fn emit(&self, action: AppAction, app: &mut gpui::App) {
+        (self.0)(action, app);
+    }
+
+    /// Returns a GPUI click listener that emits a cloned `AppAction`.
+    pub fn on_click(
+        &self,
+        action: AppAction,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static {
+        let d = self.clone();
+        move |_, _, app| d.emit(action.clone(), app)
+    }
+}

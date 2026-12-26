@@ -1,0 +1,121 @@
+//! Inductor inspector detail pane.
+
+use crate::dispatch::{AppAction, Dispatch};
+use crate::entity::Tone;
+use crate::state::WorkspaceSnapshot;
+use crate::theme;
+use crate::ui::widgets::{action_btn, badge, chip, panel_card, section_title};
+use gpui::{div, prelude::*, px, AnyElement};
+
+pub fn render(snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement {
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(section_title("INDUCTOR STATUS"))
+        .child(
+            panel_card()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme::text_primary())
+                                .child(snap.status_label()),
+                        )
+                        .child(chip(format!("{} workers", snap.active_worker_count()))),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme::text_muted())
+                        .child(
+                            snap.inductor_url
+                                .clone()
+                                .unwrap_or_else(|| "Detached".to_owned()),
+                        ),
+                ),
+        );
+
+    if snap.inductor_online {
+        col = col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(action_btn(
+                    "insp-ind-stop",
+                    "power",
+                    "Stop Inductor",
+                    Tone::Warn,
+                    dispatch,
+                    AppAction::ShutdownInductor {
+                        shutdown_workers: false,
+                    },
+                ))
+                .child(action_btn(
+                    "insp-ind-stop-all",
+                    "power",
+                    "Stop All",
+                    Tone::Err,
+                    dispatch,
+                    AppAction::ShutdownInductor {
+                        shutdown_workers: true,
+                    },
+                )),
+        );
+    } else if !snap.inductor_connecting {
+        col = col.child(
+            div().flex().items_center().gap(px(6.0)).child(action_btn(
+                "insp-ind-start",
+                "play",
+                "Start Inductor",
+                Tone::Ok,
+                dispatch,
+                AppAction::StartInductor,
+            )),
+        );
+    }
+
+    if let Some(notice) = &snap.stale_notice {
+        if !snap.stale_ignored {
+            col = col.child(
+                panel_card()
+                    .p(px(12.0))
+                    .border_color(theme::status_warn())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(badge("Stale Detected", theme::status_warn()))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme::text_secondary())
+                            .child(notice.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("insp-dismiss-stale")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(theme::bg_elevated())
+                            .text_size(px(11.0))
+                            .text_color(theme::text_primary())
+                            .cursor_pointer()
+                            .on_click(dispatch.on_click(AppAction::DismissStale))
+                            .child("Ignore"),
+                    ),
+            );
+        }
+    }
+
+    col.into_any_element()
+}

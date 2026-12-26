@@ -350,6 +350,7 @@ fn a_result_from_a_worker_that_holds_no_lease_is_refused() {
         stream: Outbound(out_tx),
         beat: Instant::now(),
         quiet: false,
+        draining: false,
         taken: 0,
     });
     drop(server);

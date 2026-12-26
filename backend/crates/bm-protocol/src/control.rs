@@ -143,6 +143,28 @@ pub struct WorkerPolicyPatch {
     pub auto_off: Option<AutoOffPolicy>,
 }
 
+/// How a saved workspace worker is spawned or reached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum WorkerKind {
+    Local,
+    Ssh {
+        host: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dir: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity_file: Option<String>,
+    },
+}
+
+/// Worker configured in a workspace's `settings.json` so Fleet shows it even offline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfiguredWorker {
+    pub alias: String,
+    #[serde(flatten)]
+    pub kind: WorkerKind,
+}
+
 /// Event pushed over the control stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]

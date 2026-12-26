@@ -1,6 +1,8 @@
 //! Shared Antigravity-inspired obsidian UI primitives.
 
-use crate::icons::icon;
+use crate::dispatch::{AppAction, Dispatch};
+use crate::entity::Tone;
+use crate::icons::{icon, icon_colored};
 use crate::theme;
 use gpui::{div, prelude::*, px, Rgba, SharedString};
 
@@ -87,4 +89,92 @@ pub fn empty_state(icon_name: &'static str, title: impl Into<SharedString>) -> g
                 .text_color(theme::text_secondary())
                 .child(title.into()),
         )
+}
+
+/// Compact bordered button with icon + label wired to `Dispatch`.
+pub fn action_btn(
+    id: impl Into<SharedString>,
+    ico: &'static str,
+    label: impl Into<SharedString>,
+    tone: Tone,
+    dispatch: &Dispatch,
+    action: AppAction,
+) -> impl IntoElement {
+    let col = tone.color();
+    div()
+        .id(id.into())
+        .px(px(9.0))
+        .py(px(5.0))
+        .rounded(px(5.0))
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::border_strong())
+        .hover(move |s| s.bg(theme::bg_hover()).border_color(col))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(11.0))
+        .text_color(col)
+        .cursor_pointer()
+        .on_click(dispatch.on_click(action))
+        .child(icon_colored(ico, 12.0, col))
+        .child(label.into())
+}
+
+/// Compact square icon-only button wired to `Dispatch`.
+pub fn icon_btn(
+    id: impl Into<SharedString>,
+    ico: &'static str,
+    size: f32,
+    tone: Tone,
+    dispatch: &Dispatch,
+    action: AppAction,
+) -> impl IntoElement {
+    let col = tone.color();
+    div()
+        .id(id.into())
+        .w(px(size))
+        .h(px(size))
+        .rounded(px(5.0))
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::border())
+        .hover(move |s| s.bg(theme::bg_hover()).border_color(col))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(dispatch.on_click(action))
+        .child(icon_colored(ico, (size * 0.5).clamp(11.0, 15.0), col))
+}
+
+/// Single clickable row inside a right-click context menu.
+pub fn menu_row(
+    id: &'static str,
+    ico: &'static str,
+    label: &'static str,
+    tone: Tone,
+    dispatch: &Dispatch,
+    action: AppAction,
+) -> impl IntoElement {
+    let col = tone.color();
+    let d = dispatch.clone();
+    div()
+        .id(id)
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(5.0))
+        .hover(|s| s.bg(theme::bg_hover()))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .text_size(px(11.0))
+        .text_color(col)
+        .cursor_pointer()
+        .on_click(move |_, _, app| {
+            d.emit(AppAction::CloseOverlay, app);
+            d.emit(action.clone(), app);
+        })
+        .child(icon_colored(ico, 13.0, col))
+        .child(label)
 }

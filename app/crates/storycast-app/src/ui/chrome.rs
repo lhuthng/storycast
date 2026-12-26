@@ -1,0 +1,456 @@
+//! Top navigation bar and left workspace sidebar, driven by `Dispatch`.
+
+use crate::app_config::{AppConfig, RecentWorkspace};
+use crate::dispatch::{AppAction, Dispatch};
+use crate::entity::Tone;
+use crate::icons::icon_colored;
+use crate::state::{CenterView, WorkspaceSnapshot};
+use crate::theme;
+use crate::ui::widgets::{badge, icon_btn, section_title, status_dot};
+use gpui::{div, prelude::*, px, AnyElement};
+
+pub fn render_top_bar(
+    active_workspace: Option<&RecentWorkspace>,
+    snap: &WorkspaceSnapshot,
+    view: CenterView,
+    sidebar_open: bool,
+    inspector_open: bool,
+    dispatch: &Dispatch,
+) -> AnyElement {
+    let ws_label = active_workspace
+        .map(|w| w.title.clone())
+        .unwrap_or_else(|| "No Workspace".to_owned());
+    let status_color = if snap.is_running() {
+        theme::status_ok()
+    } else if snap.inductor_online {
+        theme::status_warn()
+    } else {
+        theme::status_idle()
+    };
+
+    let switcher_views = [
+        (CenterView::Fleet, "network"),
+        (CenterView::Pipeline, "activity"),
+        (CenterView::Cast, "users"),
+        (CenterView::Scripts, "code"),
+    ];
+    let mut switcher = div()
+        .p(px(2.0))
+        .rounded(px(7.0))
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border())
+        .flex()
+        .items_center()
+        .gap(px(2.0));
+    for (v, ico) in switcher_views {
+        let active = view == v;
+        switcher = switcher.child(
+            div()
+                .id(gpui::SharedString::from(format!("nav-{}", v.label())))
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(if active {
+                    theme::bg_elevated()
+                } else {
+                    theme::bg_surface()
+                })
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(11.0))
+                .text_color(if active {
+                    theme::text_primary()
+                } else {
+                    theme::text_muted()
+                })
+                .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                .cursor_pointer()
+                .on_click(dispatch.on_click(AppAction::SetView(v)))
+                .child(icon_colored(
+                    ico,
+                    13.0,
+                    if active {
+                        theme::text_primary()
+                    } else {
+                        theme::text_muted()
+                    },
+                ))
+                .child(v.label()),
+        );
+    }
+
+    let is_running = snap.is_running();
+    let is_paused = snap.inductor_online && snap.run_state == "paused";
+    let mut right_bar = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(6.0));
+    if snap.inductor_online {
+        if is_running {
+            right_bar = right_bar
+                .child(icon_btn(
+                    "top-pause",
+                    "pause",
+                    26.0,
+                    Tone::Warn,
+                    dispatch,
+                    AppAction::PauseRun,
+                ))
+                .child(icon_btn(
+                    "top-stop",
+                    "stop",
+                    26.0,
+                    Tone::Err,
+                    dispatch,
+                    AppAction::StopRun,
+                ));
+        } else {
+            right_bar = right_bar.child(icon_btn(
+                "top-play",
+                "play",
+                26.0,
+                Tone::Ok,
+                dispatch,
+                AppAction::ResumeRun,
+            ));
+            if is_paused {
+                right_bar = right_bar.child(icon_btn(
+                    "top-stop",
+                    "stop",
+                    26.0,
+                    Tone::Err,
+                    dispatch,
+                    AppAction::StopRun,
+                ));
+            }
+        }
+    }
+    right_bar = right_bar
+        .child(
+            div()
+                .id("open-palette")
+                .px(px(8.0))
+                .h(px(26.0))
+                .rounded(px(5.0))
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border())
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(10.0))
+                .text_color(theme::text_muted())
+                .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                .cursor_pointer()
+                .on_click(dispatch.on_click(AppAction::OpenCommandPalette))
+                .child(icon_colored("search", 12.0, theme::text_muted()))
+                .child("⌘K"),
+        )
+        .child(badge(snap.status_label(), status_color))
+        .child(
+            div()
+                .id("toggle-inspector")
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(if inspector_open {
+                    theme::text_primary()
+                } else {
+                    theme::text_muted()
+                })
+                .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                .cursor_pointer()
+                .on_click(dispatch.on_click(AppAction::ToggleInspector))
+                .child(icon_colored(
+                    "panel-right",
+                    15.0,
+                    if inspector_open {
+                        theme::text_primary()
+                    } else {
+                        theme::text_muted()
+                    },
+                )),
+        );
+
+    div()
+        .h(px(42.0))
+        .w_full()
+        .px(px(10.0))
+        .bg(theme::bg_base())
+        .border_b_1()
+        .border_color(theme::border())
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_start()
+                .gap(px(8.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("toggle-sidebar")
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .flex_shrink_0()
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(if sidebar_open {
+                            theme::text_primary()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                        .cursor_pointer()
+                        .on_click(dispatch.on_click(AppAction::ToggleSidebar))
+                        .child(icon_colored(
+                            "panel-left",
+                            15.0,
+                            if sidebar_open {
+                                theme::text_primary()
+                            } else {
+                                theme::text_muted()
+                            },
+                        )),
+                )
+                .child(status_dot(theme::accent()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child("Storycast"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.0))
+                        .text_color(theme::text_muted())
+                        .child(format!("/ {ws_label}")),
+                ),
+        )
+        .child(div().flex_shrink_0().child(switcher))
+        .child(right_bar)
+        .into_any_element()
+}
+
+pub fn render_sidebar(
+    config: &AppConfig,
+    active_workspace: Option<&RecentWorkspace>,
+    snap: &WorkspaceSnapshot,
+    view: CenterView,
+    dispatch: &Dispatch,
+) -> AnyElement {
+    let mut ws_list = div().flex().flex_col().gap(px(4.0));
+    if config.recent_workspaces.is_empty() {
+        ws_list = ws_list.child(
+            div()
+                .px(px(8.0))
+                .py(px(6.0))
+                .text_size(px(11.0))
+                .text_color(theme::text_muted())
+                .child("No recent workspaces"),
+        );
+    } else {
+        for ws in &config.recent_workspaces {
+            let selected = active_workspace
+                .is_some_and(|a| a.descriptor_path == ws.descriptor_path);
+            ws_list = ws_list.child(
+                div()
+                    .id(gpui::SharedString::from(format!("ws-{}", ws.name)))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        theme::bg_elevated()
+                    } else {
+                        theme::bg_base()
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        theme::border_strong()
+                    } else {
+                        theme::bg_base()
+                    })
+                    .cursor_pointer()
+                    .on_click(
+                        dispatch.on_click(AppAction::SelectRecentWorkspace(
+                            ws.descriptor_path.clone(),
+                        )),
+                    )
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .overflow_hidden()
+                    .child(status_dot(if selected && snap.is_running() {
+                        theme::status_ok()
+                    } else {
+                        theme::status_idle()
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.0))
+                            .text_color(theme::text_primary())
+                            .child(ws.title.clone()),
+                    ),
+            );
+        }
+    }
+
+    div()
+        .w(px(236.0))
+        .h_full()
+        .p(px(10.0))
+        .bg(theme::bg_base())
+        .border_r_1()
+        .border_color(theme::border())
+        .flex()
+        .flex_col()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(sidebar_primary_btn(
+                            "sb-open-ws",
+                            "folder-open",
+                            "Open",
+                            dispatch,
+                            AppAction::OpenWorkspaceDialog,
+                        ))
+                        .child(sidebar_btn(
+                            "sb-packs",
+                            "package",
+                            "Packs",
+                            view == CenterView::Packs,
+                            dispatch,
+                            AppAction::SetView(CenterView::Packs),
+                        ))
+                        .child(sidebar_btn(
+                            "sb-refresh",
+                            "refresh",
+                            "Refresh",
+                            false,
+                            dispatch,
+                            AppAction::RefreshFromLock,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(section_title("WORKSPACES"))
+                        .child(ws_list),
+                ),
+        )
+        .child(sidebar_btn(
+            "sb-settings",
+            "settings",
+            "Settings",
+            view == CenterView::Settings,
+            dispatch,
+            AppAction::SetView(CenterView::Settings),
+        ))
+        .into_any_element()
+}
+
+pub fn sidebar_primary_btn(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    dispatch: &Dispatch,
+    action: AppAction,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(8.0))
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_strong())
+        .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::text_muted()))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .text_size(px(13.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme::text_primary())
+        .cursor_pointer()
+        .on_click(dispatch.on_click(action))
+        .child(icon_colored(icon_name, 14.0, theme::text_primary()))
+        .child(label)
+}
+
+pub fn sidebar_btn(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    active: bool,
+    dispatch: &Dispatch,
+    action: AppAction,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .bg(if active {
+            theme::bg_elevated()
+        } else {
+            theme::bg_base()
+        })
+        .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::text_primary()))
+        .flex()
+        .items_center()
+        .gap(px(9.0))
+        .text_size(px(13.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(if active {
+            theme::text_primary()
+        } else {
+            theme::text_secondary()
+        })
+        .cursor_pointer()
+        .on_click(dispatch.on_click(action))
+        .child(icon_colored(
+            icon_name,
+            14.0,
+            if active {
+                theme::text_primary()
+            } else {
+                theme::text_secondary()
+            },
+        ))
+        .child(label)
+}

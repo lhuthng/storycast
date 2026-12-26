@@ -68,6 +68,101 @@ impl Default for Timing {
     }
 }
 
+/// Events emitted by a running scheduler for live UI/SSE streaming.
+#[derive(Debug, Clone)]
+pub enum FleetEvent {
+    #[allow(dead_code)]
+    Started {
+        worker: String,
+        unit: Unit,
+        step: StepId,
+    },
+    Ok {
+        worker: String,
+        unit: Unit,
+        step: StepId,
+        took_secs: f32,
+    },
+    Jump {
+        worker: String,
+        unit: Unit,
+        step: StepId,
+        to: StepId,
+        took_secs: f32,
+    },
+    Fail {
+        worker: String,
+        unit: Unit,
+        step: StepId,
+        code: String,
+        why: String,
+        fatal: bool,
+    },
+}
+
+/// Worker events forwarded into `go_with_bridge` by `control::FleetBridge`.
+pub enum BridgeWorkerEvent {
+    Joined {
+        worker_id: String,
+        alias: String,
+        runtimes: Vec<String>,
+        max_jobs: Option<u16>,
+        prefer: Vec<Tier>,
+        priority_chain: Vec<String>,
+        disabled_steps: Vec<String>,
+        outbound: Sender<Vec<u8>>,
+    },
+    Answer {
+        worker_id: String,
+        want: Vec<String>,
+    },
+    Beat {
+        worker_id: String,
+    },
+    Cancelled {
+        worker_id: String,
+        job: u64,
+    },
+    Capabilities {
+        worker_id: String,
+        runtimes: Vec<String>,
+        capabilities: Vec<String>,
+    },
+    Result {
+        worker_id: String,
+        job: u64,
+        result: std::result::Result<(Done, Vec<Carried>), String>,
+    },
+    Gone {
+        worker_id: String,
+        why: String,
+    },
+    Policy {
+        worker_id: String,
+        priority_chain: Option<Vec<String>>,
+        disabled_steps: Option<Vec<String>>,
+        max_jobs: Option<u16>,
+        draining: Option<bool>,
+    },
+}
+
+/// Cooperative pause/stop flags and live event hook for a bridge-backed run.
+pub struct RunControls {
+    pub pause: Arc<AtomicBool>,
+    pub stop: Arc<AtomicBool>,
+    pub on_event: Option<Box<dyn FnMut(FleetEvent) + Send>>,
+}
+
+impl Default for RunControls {
+    fn default() -> Self {
+        Self {
+            pause: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+            on_event: None,
+        }
+    }
+}
+
 /// What the reader of a connection hands the run.
 enum Incoming {
     Connection {
@@ -147,6 +242,8 @@ struct Remote {
     beat: Instant,
     /// It lost a lease by falling silent: offered nothing until it beats.
     quiet: bool,
+    /// User asked to drain: offered no new jobs while in-flight jobs finish.
+    draining: bool,
     /// The jobs it ran to a published result.
     taken: usize,
 }
@@ -220,6 +317,8 @@ struct Fleet {
     inductor_file: Option<PathBuf>,
     /// The TTS engine name the workspace uses, for `render.speak` matching.
     speak_engine: Option<String>,
+    /// Optional observer for live UI/SSE streaming.
+    observer: Option<Box<dyn FnMut(FleetEvent) + Send>>,
 }
 
 /// What the inductor answers a hello with.
@@ -317,7 +416,208 @@ pub fn go(
     let source = job::AtHand::with_origins(ws, chain.library_root(), chain.origins_root());
     let mut fleet = Fleet::open(ws, listen, source)?;
     fleet.speak_engine = chain.engine().map(|engine| engine.name.clone());
-    let wait = listen.map_or(Duration::ZERO, |l| l.wait);
+    run_loop(
+        ws,
+        chain,
+        plan,
+        &mut fleet,
+        report,
+        listen.map(|l| l.wait),
+        timing,
+        stale,
+        None,
+        None,
+        false,
+    )
+}
+
+/// Runs what is due using workers already connected to `control::FleetBridge`,
+/// keeping their TLS sessions alive when the run finishes or stops.
+#[allow(clippy::too_many_arguments)]
+pub fn go_with_bridge(
+    ws: &mut Workspace,
+    chain: &Chain,
+    plan: &Plan,
+    timing: &Timing,
+    stale: bool,
+    initial_workers: Vec<BridgeWorkerEvent>,
+    bridge_rx: mpsc::Receiver<BridgeWorkerEvent>,
+    mut controls: RunControls,
+) -> Result<Report> {
+    let mut plan = plan.clone();
+    let mut report = Report::default();
+    if plan.outline.as_ref().is_some_and(|job| {
+        job.state != State::Current && (job.state != State::Stale || stale)
+    }) {
+        match outline::read(ws, chain, timing)? {
+            outline::Read::Done(logs) => {
+                report.ran += 1;
+                report.logs.extend(logs);
+            }
+            outline::Read::Failed(unit, failure) if failure.stops_the_run() => {
+                report.stopped = Some((unit, failure));
+                return Ok(report);
+            }
+            outline::Read::Failed(unit, failure) => {
+                report.failed.push((unit, failure));
+                return Ok(report);
+            }
+        }
+        let (chapters, jobs) = schedule::chapters(
+            ws,
+            chain,
+            plan.first.as_deref(),
+            plan.last.as_deref(),
+            plan.until,
+        )?;
+        plan.chapters = chapters;
+        plan.jobs = jobs;
+    }
+    let source = job::AtHand::with_origins(ws, chain.library_root(), chain.origins_root());
+    let mut fleet = Fleet::open(ws, None, source)?;
+    fleet.speak_engine = chain.engine().map(|engine| engine.name.clone());
+    fleet.observer = controls.on_event.take();
+
+    let mut bridge_state = BridgeState::default();
+    for ev in initial_workers {
+        bridge_state.register(&mut fleet, ev);
+    }
+
+    run_loop(
+        ws,
+        chain,
+        plan,
+        &mut fleet,
+        report,
+        Some(Duration::from_secs(2)),
+        timing,
+        stale,
+        Some((bridge_rx, bridge_state)),
+        Some(controls),
+        true,
+    )
+}
+
+#[derive(Default)]
+struct BridgeState {
+    next_id: usize,
+    id_map: BTreeMap<String, usize>,
+}
+
+impl BridgeState {
+    fn register(&mut self, fleet: &mut Fleet, ev: BridgeWorkerEvent) -> Option<Incoming> {
+        match ev {
+            BridgeWorkerEvent::Joined {
+                worker_id,
+                alias,
+                runtimes,
+                max_jobs,
+                prefer,
+                priority_chain,
+                disabled_steps,
+                outbound,
+            } => {
+                let id = *self.id_map.entry(worker_id.clone()).or_insert_with(|| {
+                    self.next_id += 1;
+                    self.next_id
+                });
+                fleet.remotes.retain(|r| r.id != id);
+                fleet.remotes.push(Remote {
+                    id,
+                    worker_id,
+                    name: alias,
+                    runtimes,
+                    weights: Weights::default().normalized(max_jobs),
+                    prefer,
+                    priority_chain,
+                    disabled_steps,
+                    reserved: None,
+                    syncing: None,
+                    stream: Outbound(outbound),
+                    beat: Instant::now(),
+                    quiet: false,
+                    draining: false,
+                    taken: 0,
+                });
+                None
+            }
+            BridgeWorkerEvent::Answer { worker_id, want } => {
+                self.id_map
+                    .get(&worker_id)
+                    .map(|&id| Incoming::Answer { id, want })
+            }
+            BridgeWorkerEvent::Beat { worker_id } => {
+                self.id_map.get(&worker_id).map(|&id| Incoming::Beat { id })
+            }
+            BridgeWorkerEvent::Cancelled { worker_id, job } => self
+                .id_map
+                .get(&worker_id)
+                .map(|&id| Incoming::Cancelled { id, job }),
+            BridgeWorkerEvent::Capabilities {
+                worker_id,
+                runtimes,
+                capabilities,
+            } => self.id_map.get(&worker_id).map(|&id| Incoming::Capabilities {
+                id,
+                runtimes,
+                capabilities,
+            }),
+            BridgeWorkerEvent::Result {
+                worker_id,
+                job,
+                result,
+            } => self
+                .id_map
+                .get(&worker_id)
+                .map(|&id| Incoming::Result { id, job, result }),
+            BridgeWorkerEvent::Gone { worker_id, why } => self
+                .id_map
+                .remove(&worker_id)
+                .map(|id| Incoming::Gone { id, why }),
+            BridgeWorkerEvent::Policy {
+                worker_id,
+                priority_chain,
+                disabled_steps,
+                max_jobs,
+                draining,
+            } => {
+                if let Some(&id) = self.id_map.get(&worker_id) {
+                    if let Some(remote) = fleet.remotes.iter_mut().find(|r| r.id == id) {
+                        if let Some(order) = priority_chain {
+                            remote.priority_chain = order;
+                        }
+                        if let Some(disabled) = disabled_steps {
+                            remote.disabled_steps = disabled;
+                        }
+                        if let Some(mj) = max_jobs {
+                            remote.weights = Weights::default().normalized(Some(mj));
+                        }
+                        if let Some(d) = draining {
+                            remote.draining = d;
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_loop(
+    ws: &mut Workspace,
+    chain: &Chain,
+    mut plan: Plan,
+    fleet: &mut Fleet,
+    report: Report,
+    listen_wait: Option<Duration>,
+    timing: &Timing,
+    stale: bool,
+    mut bridge: Option<(mpsc::Receiver<BridgeWorkerEvent>, BridgeState)>,
+    controls: Option<RunControls>,
+    keep_workers: bool,
+) -> Result<Report> {
+    let wait = listen_wait.unwrap_or(Duration::ZERO);
     // Which chapter each job belongs to.
     let mut owners: Vec<usize> = plan
         .jobs
@@ -340,17 +640,34 @@ pub fn go(
             .collect(),
         track: vec![Track::default(); plan.jobs.len()],
         stop: false,
-        patient: listen.is_some(),
+        patient: listen_wait.is_some(),
         idle_since: None,
         timing: timing.clone(),
     };
-    let tick = timing.expiry / 4;
+    let tick = timing.expiry.min(Duration::from_secs(1)) / 4;
+    let tick = tick.max(Duration::from_millis(100));
+    let mut cancelled_sent = false;
     loop {
+        if let Some(ctrl) = controls.as_ref() {
+            if ctrl.stop.load(Ordering::SeqCst) {
+                run.stop = true;
+            }
+        }
         loop {
             let Ok(incoming) = fleet.rx.try_recv() else {
                 break;
             };
             fleet.hear(ws, chain, &mut run, &mut plan, &mut owners, incoming)?;
+        }
+        if let Some((ref rx, ref mut bstate)) = bridge {
+            loop {
+                let Ok(ev) = rx.try_recv() else {
+                    break;
+                };
+                if let Some(incoming) = bstate.register(fleet, ev) {
+                    fleet.hear(ws, chain, &mut run, &mut plan, &mut owners, incoming)?;
+                }
+            }
         }
         for failure in fleet.expired(&run) {
             fleet.lost(ws, chain, &mut run, &mut plan, &mut owners, failure.0, failure.1)?;
@@ -360,8 +677,18 @@ pub fn go(
                 chapter.open = false;
             }
             run.idle_since = None;
+            if run.stop && !cancelled_sent && controls.is_some() {
+                cancelled_sent = true;
+                let jobs: Vec<u64> = fleet.leases.iter().map(|l| l.job).collect();
+                for job in jobs {
+                    fleet.cancel_lease(&mut run, job, "stopped by user");
+                }
+            }
         }
-        if !run.stop && run.report.stopped.is_none() {
+        let paused = controls
+            .as_ref()
+            .is_some_and(|c| c.pause.load(Ordering::SeqCst));
+        if !run.stop && !paused && run.report.stopped.is_none() {
             let wants_cast = matches!(
                 plan.until.stage(),
                 crate::steps::Stage::Render | crate::steps::Stage::Merge
@@ -371,6 +698,11 @@ pub fn go(
                 let cast_due = plan.cast.as_ref().is_some_and(|job| due(job, stale));
                 if cast_due {
                     eprintln!("[run @local]  render.cast on book");
+                    fleet.emit(FleetEvent::Started {
+                        worker: "local".to_owned(),
+                        unit: Unit::Book,
+                        step: StepId::RenderCast,
+                    });
                     let started = Instant::now();
                     let (outcome, logs, _) =
                         schedule::run_here(ws, chain, &Unit::Book, StepId::RenderCast)?;
@@ -379,6 +711,12 @@ pub fn go(
                     match outcome {
                         Outcome::Next => {
                             eprintln!("[ok @local]   render.cast on book ({took:.1}s)");
+                            fleet.emit(FleetEvent::Ok {
+                                worker: "local".to_owned(),
+                                unit: Unit::Book,
+                                step: StepId::RenderCast,
+                                took_secs: took,
+                            });
                             run.report.ran += 1;
                             for owner in 0..run.chapters.len() {
                                 relayout(ws, chain, &mut run, &mut plan, &mut owners, owner)?;
@@ -387,11 +725,27 @@ pub fn go(
                         }
                         Outcome::Fail(failure) if failure.stops_the_run() => {
                             eprintln!("[stop @local] render.cast on book: {} ({took:.1}s)", failure.code);
+                            fleet.emit(FleetEvent::Fail {
+                                worker: "local".to_owned(),
+                                unit: Unit::Book,
+                                step: StepId::RenderCast,
+                                code: failure.code.clone(),
+                                why: failure.why.clone(),
+                                fatal: true,
+                            });
                             run.report.stopped = Some((Unit::Book, failure));
                             continue;
                         }
                         Outcome::Fail(failure) => {
                             eprintln!("[fail @local] render.cast on book: {} ({took:.1}s)", failure.code);
+                            fleet.emit(FleetEvent::Fail {
+                                worker: "local".to_owned(),
+                                unit: Unit::Book,
+                                step: StepId::RenderCast,
+                                code: failure.code.clone(),
+                                why: failure.why.clone(),
+                                fatal: false,
+                            });
                             run.report.failed.push((Unit::Book, failure));
                             continue;
                         }
@@ -416,25 +770,61 @@ pub fn go(
                     let (unit, step) = (plan.jobs[at].unit, plan.jobs[at].step);
                     run.track[at].tries += 1;
                     eprintln!("[run @local]  {step} on {unit}");
+                    fleet.emit(FleetEvent::Started {
+                        worker: "local".to_owned(),
+                        unit,
+                        step,
+                    });
                     let started = Instant::now();
                     let (outcome, logs, key) = schedule::run_here(ws, chain, &unit, step)?;
                     let took = started.elapsed().as_secs_f32();
                     match &outcome {
-                        Outcome::Next => eprintln!("[ok @local]   {step} on {unit} ({took:.1}s)"),
+                        Outcome::Next => {
+                            eprintln!("[ok @local]   {step} on {unit} ({took:.1}s)");
+                            fleet.emit(FleetEvent::Ok {
+                                worker: "local".to_owned(),
+                                unit,
+                                step,
+                                took_secs: took,
+                            });
+                        }
                         Outcome::Jump { to, scope, .. } => {
-                            eprintln!("[jump @local] {step} -> {to} ({scope:?}) on {unit} ({took:.1}s)")
+                            eprintln!("[jump @local] {step} -> {to} ({scope:?}) on {unit} ({took:.1}s)");
+                            fleet.emit(FleetEvent::Jump {
+                                worker: "local".to_owned(),
+                                unit,
+                                step,
+                                to: *to,
+                                took_secs: took,
+                            });
                         }
                         Outcome::Fail(failure) if failure.stops_the_run() => {
                             eprintln!(
                                 "[stop @local] {step} on {unit}: {}: {} ({took:.1}s)",
                                 failure.code, failure.why
-                            )
+                            );
+                            fleet.emit(FleetEvent::Fail {
+                                worker: "local".to_owned(),
+                                unit,
+                                step,
+                                code: failure.code.clone(),
+                                why: failure.why.clone(),
+                                fatal: true,
+                            });
                         }
                         Outcome::Fail(failure) => {
                             eprintln!(
                                 "[fail @local] {step} on {unit}: {}: {} ({took:.1}s)",
                                 failure.code, failure.why
-                            )
+                            );
+                            fleet.emit(FleetEvent::Fail {
+                                worker: "local".to_owned(),
+                                unit,
+                                step,
+                                code: failure.code.clone(),
+                                why: failure.why.clone(),
+                                fatal: false,
+                            });
                         }
                     }
                     land(
@@ -454,14 +844,26 @@ pub fn go(
                 run.idle_since = None;
             }
         }
-        if fleet.leases.is_empty() && !busy(&run, &plan, &owners, Instant::now(), wait, stale) {
+        if !paused
+            && fleet.leases.is_empty()
+            && !busy(&run, &plan, &owners, Instant::now(), wait, stale)
+        {
             break;
         }
-        if let Ok(incoming) = fleet.rx.recv_timeout(next_wake(&run, tick)) {
+        let sleep_for = next_wake(&run, tick);
+        if let Some((ref rx, ref mut bstate)) = bridge {
+            if let Ok(ev) = rx.recv_timeout(sleep_for) {
+                if let Some(incoming) = bstate.register(fleet, ev) {
+                    fleet.hear(ws, chain, &mut run, &mut plan, &mut owners, incoming)?;
+                }
+            }
+        } else if let Ok(incoming) = fleet.rx.recv_timeout(sleep_for) {
             fleet.hear(ws, chain, &mut run, &mut plan, &mut owners, incoming)?;
         }
     }
-    fleet.close();
+    if !keep_workers {
+        fleet.close();
+    }
     if run.stop {
         run.report.stopped_by = Some("stop".to_owned());
     }

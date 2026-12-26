@@ -73,7 +73,10 @@ impl CharacterIndex {
         let mut idx = Self::default();
         let book = ws.tree()?;
         let bible: Bible = ws.get(&Unit::Book, None)?.unwrap_or_else(Bible::empty);
-        let cast: Cast = ws.get(&Unit::Book, None)?.unwrap_or_else(Cast::empty);
+        let cast: Cast = ws
+            .get(&Unit::Book, Some(StepId::RenderCast))?
+            .or(ws.get(&Unit::Book, None)?)
+            .unwrap_or_else(Cast::empty);
 
         let cast_map: BTreeMap<String, &CastEntry> = cast
             .entries
@@ -140,7 +143,10 @@ impl CharacterIndex {
     }
 
     fn index_chapter(&mut self, ws: &Workspace, chapter: ChapterId) -> Result<()> {
-        let Some(script) = ws.get::<Script>(&Unit::Chapter { id: chapter }, None)? else {
+        let Some(script) = ws
+            .get::<Script>(&Unit::Chapter { id: chapter }, Some(StepId::DigestAssemble))?
+            .or(ws.get::<Script>(&Unit::Chapter { id: chapter }, None)?)
+        else {
             return Ok(());
         };
         let (ordinal, title) = self

@@ -5,7 +5,7 @@ use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Playback snapshot shown in the persistent bottom mini-player bar.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +48,7 @@ enum AudioCmd {
 pub struct PlayerController {
     state: PlayerSnapshot,
     audio_tx: Option<Sender<AudioCmd>>,
+    last_tick: Instant,
 }
 
 impl Default for PlayerController {
@@ -61,6 +62,7 @@ impl PlayerController {
         Self {
             state: PlayerSnapshot::default(),
             audio_tx: None,
+            last_tick: Instant::now(),
         }
     }
 
@@ -83,6 +85,7 @@ impl PlayerController {
         self.state.position = Duration::ZERO;
         self.state.playing = true;
         self.state.error = None;
+        self.last_tick = Instant::now();
 
         if let Some(p) = path {
             if p.is_file() {
@@ -99,6 +102,7 @@ impl PlayerController {
             return;
         }
         self.state.playing = !self.state.playing;
+        self.last_tick = Instant::now();
         let cmd = if self.state.playing {
             AudioCmd::Resume
         } else {
@@ -120,6 +124,39 @@ impl PlayerController {
     pub fn clear(&mut self) {
         self.stop();
         self.state = PlayerSnapshot::default();
+    }
+
+    /// Advances the visible playback clock while playing. Returns `true` when updated.
+    pub fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick);
+        self.last_tick = now;
+        if !self.state.playing || self.state.source_path.is_none() {
+            return false;
+        }
+        let step = dt.as_secs_f64() * (self.state.speed as f64);
+        let next = self.state.position.as_secs_f64() + step;
+        if let Some(dur) = self.state.duration {
+            if next >= dur.as_secs_f64() {
+                self.state.position = dur;
+                self.state.playing = false;
+                return true;
+            }
+        }
+        self.state.position = Duration::from_secs_f64(next);
+        true
+    }
+
+    pub fn seek_to_ratio(&mut self, ratio: f64) {
+        let Some(dur) = self.state.duration else {
+            return;
+        };
+        let target = Duration::from_secs_f64(dur.as_secs_f64() * ratio.clamp(0.0, 1.0));
+        self.state.position = target;
+        self.last_tick = Instant::now();
+        if let Some(tx) = &self.audio_tx {
+            let _ = tx.send(AudioCmd::Seek(target));
+        }
     }
 
     pub fn seek_by_secs(&mut self, delta: i64) {

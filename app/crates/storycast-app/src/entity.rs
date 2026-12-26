@@ -1,0 +1,320 @@
+//! Unified entity references, `Inspectable` / `Actionable` traits, and exclusive overlays.
+
+use crate::dispatch::{AppAction, Dispatch};
+use crate::state::{InspectorTab, WorkspaceSnapshot};
+use crate::theme;
+use gpui::{AnyElement, Point, Pixels, Rgba};
+
+/// Semantic visual tone shared by status banners, badges, buttons, and menu rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Neutral,
+    Muted,
+    Accent,
+    Ok,
+    Warn,
+    Err,
+}
+
+impl Tone {
+    pub fn color(self) -> Rgba {
+        match self {
+            Tone::Neutral => theme::text_primary(),
+            Tone::Muted => theme::text_muted(),
+            Tone::Accent => theme::accent(),
+            Tone::Ok => theme::status_ok(),
+            Tone::Warn => theme::status_warn(),
+            Tone::Err => theme::status_err(),
+        }
+    }
+}
+
+/// Stable reference to any selectable/inspectable studio entity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntityRef {
+    Inductor,
+    Worker(String),
+    SavedWorker(String),
+    Chapter(usize),
+    Character(String),
+}
+
+/// Single entry inside a right-click context menu.
+#[derive(Debug, Clone)]
+pub struct ContextMenuItem {
+    pub id: &'static str,
+    pub icon: &'static str,
+    pub label: &'static str,
+    pub tone: Tone,
+    pub action: AppAction,
+}
+
+/// Exclusive floating overlay state (only one modal or menu open at a time).
+#[derive(Debug, Clone)]
+pub enum Overlay {
+    ContextMenu {
+        target: EntityRef,
+        pos: Point<Pixels>,
+    },
+    AddWorker,
+    CommandPalette,
+    QuitConfirm,
+}
+
+/// Any studio entity that can present a right-click context menu.
+pub trait Actionable {
+    fn menu_title(&self, snap: &WorkspaceSnapshot) -> String;
+    fn context_menu(&self, snap: &WorkspaceSnapshot) -> Vec<ContextMenuItem>;
+}
+
+/// Any studio entity that can render its detail pane in the right Inspector.
+pub trait Inspectable {
+    fn inspector_tab(&self) -> InspectorTab;
+    fn render_details(&self, snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement;
+}
+
+impl Actionable for EntityRef {
+    fn menu_title(&self, snap: &WorkspaceSnapshot) -> String {
+        match self {
+            EntityRef::Inductor => "Inductor".to_owned(),
+            EntityRef::Worker(id) => snap
+                .workers
+                .iter()
+                .find(|w| w.worker_id == *id)
+                .map(|w| format!("@{}", w.alias))
+                .unwrap_or_else(|| id.clone()),
+            EntityRef::SavedWorker(alias) => format!("@{alias}"),
+            EntityRef::Chapter(ord) => snap
+                .chapters
+                .iter()
+                .find(|c| c.ordinal == *ord)
+                .map(|c| {
+                    if c.title.is_empty() {
+                        format!("#{ord}")
+                    } else {
+                        format!("#{ord} · {}", c.title)
+                    }
+                })
+                .unwrap_or_else(|| format!("#{ord}")),
+            EntityRef::Character(cid) => snap
+                .characters
+                .iter()
+                .find(|c| c.id == *cid)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| cid.clone()),
+        }
+    }
+
+    fn context_menu(&self, snap: &WorkspaceSnapshot) -> Vec<ContextMenuItem> {
+        match self {
+            EntityRef::Inductor => {
+                if snap.inductor_online {
+                    vec![
+                        ContextMenuItem {
+                            id: "ctx-ind-stop",
+                            icon: "power",
+                            label: "Stop Inductor",
+                            tone: Tone::Warn,
+                            action: AppAction::ShutdownInductor {
+                                shutdown_workers: false,
+                            },
+                        },
+                        ContextMenuItem {
+                            id: "ctx-ind-stop-all",
+                            icon: "power",
+                            label: "Stop All",
+                            tone: Tone::Err,
+                            action: AppAction::ShutdownInductor {
+                                shutdown_workers: true,
+                            },
+                        },
+                    ]
+                } else if !snap.inductor_connecting {
+                    vec![ContextMenuItem {
+                        id: "ctx-ind-start",
+                        icon: "play",
+                        label: "Start Inductor",
+                        tone: Tone::Ok,
+                        action: AppAction::StartInductor,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            EntityRef::Worker(wid) => {
+                let Some(w) = snap.workers.iter().find(|w| w.worker_id == *wid) else {
+                    return Vec::new();
+                };
+                if w.online {
+                    vec![
+                        ContextMenuItem {
+                            id: "ctx-disconnect",
+                            icon: "unplug",
+                            label: "Disconnect",
+                            tone: Tone::Warn,
+                            action: AppAction::DisconnectWorker {
+                                worker_id: wid.clone(),
+                                shutdown: false,
+                            },
+                        },
+                        ContextMenuItem {
+                            id: "ctx-drain",
+                            icon: "pause",
+                            label: if w.draining { "Resume" } else { "Drain" },
+                            tone: Tone::Neutral,
+                            action: AppAction::ToggleDrainWorker(wid.clone()),
+                        },
+                        ContextMenuItem {
+                            id: "ctx-recheck",
+                            icon: "refresh",
+                            label: "Re-check Caps",
+                            tone: Tone::Muted,
+                            action: AppAction::RecheckWorker(wid.clone()),
+                        },
+                        ContextMenuItem {
+                            id: "ctx-shutdown",
+                            icon: "power",
+                            label: "Shutdown",
+                            tone: Tone::Err,
+                            action: AppAction::DisconnectWorker {
+                                worker_id: wid.clone(),
+                                shutdown: true,
+                            },
+                        },
+                    ]
+                } else {
+                    vec![
+                        ContextMenuItem {
+                            id: "ctx-connect",
+                            icon: "play",
+                            label: "Connect",
+                            tone: Tone::Ok,
+                            action: AppAction::ConnectWorker(wid.clone()),
+                        },
+                        ContextMenuItem {
+                            id: "ctx-shutdown-sb",
+                            icon: "power",
+                            label: "Shutdown",
+                            tone: Tone::Err,
+                            action: AppAction::DisconnectWorker {
+                                worker_id: wid.clone(),
+                                shutdown: true,
+                            },
+                        },
+                        ContextMenuItem {
+                            id: "ctx-remove-sb",
+                            icon: "trash",
+                            label: "Remove",
+                            tone: Tone::Muted,
+                            action: AppAction::RemoveSavedWorker(w.alias.clone()),
+                        },
+                    ]
+                }
+            }
+            EntityRef::SavedWorker(alias) => vec![
+                ContextMenuItem {
+                    id: "ctx-wake",
+                    icon: "play",
+                    label: "Wake / Connect",
+                    tone: Tone::Ok,
+                    action: AppAction::WakeSavedWorker(alias.clone()),
+                },
+                ContextMenuItem {
+                    id: "ctx-remove-off",
+                    icon: "trash",
+                    label: "Remove",
+                    tone: Tone::Err,
+                    action: AppAction::RemoveSavedWorker(alias.clone()),
+                },
+            ],
+            EntityRef::Chapter(ord) => {
+                let mut items = vec![ContextMenuItem {
+                    id: "ctx-ch-inspect",
+                    icon: "activity",
+                    label: "Inspect",
+                    tone: Tone::Neutral,
+                    action: AppAction::Inspect(EntityRef::Chapter(*ord)),
+                }];
+                if let Some(ch) = snap.chapters.iter().find(|c| c.ordinal == *ord) {
+                    if ch.audio_hash.is_some() {
+                        items.push(ContextMenuItem {
+                            id: "ctx-ch-play",
+                            icon: "play",
+                            label: "Play Audio",
+                            tone: Tone::Accent,
+                            action: AppAction::PlayChapter(ch.clone()),
+                        });
+                    }
+                    if snap.chapter_failures.contains_key(ord) {
+                        items.push(ContextMenuItem {
+                            id: "ctx-ch-retry",
+                            icon: "refresh",
+                            label: "Retry",
+                            tone: Tone::Warn,
+                            action: AppAction::RetryChapter {
+                                chapter_id: ch.id.clone(),
+                                ordinal: *ord,
+                            },
+                        });
+                    }
+                }
+                items
+            }
+            EntityRef::Character(cid) => vec![
+                ContextMenuItem {
+                    id: "ctx-char-voice",
+                    icon: "volume-2",
+                    label: "Replace Voice",
+                    tone: Tone::Accent,
+                    action: AppAction::SetCastPicker(Some(
+                        crate::state::CastPicker::Voice {
+                            character_id: cid.clone(),
+                        },
+                    )),
+                },
+                ContextMenuItem {
+                    id: "ctx-char-merge",
+                    icon: "users",
+                    label: "Merge Into…",
+                    tone: Tone::Neutral,
+                    action: AppAction::SetCastPicker(Some(
+                        crate::state::CastPicker::Merge {
+                            from_id: cid.clone(),
+                        },
+                    )),
+                },
+            ],
+        }
+    }
+}
+
+impl Inspectable for EntityRef {
+    fn inspector_tab(&self) -> InspectorTab {
+        match self {
+            EntityRef::Inductor => InspectorTab::Inductor,
+            EntityRef::Worker(_) | EntityRef::SavedWorker(_) => InspectorTab::Worker,
+            EntityRef::Chapter(_) => InspectorTab::Chapter,
+            EntityRef::Character(_) => InspectorTab::Inductor,
+        }
+    }
+
+    fn render_details(&self, snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement {
+        match self {
+            EntityRef::Inductor | EntityRef::Character(_) => {
+                crate::ui::inspector::inductor::render(snap, dispatch)
+            }
+            EntityRef::Worker(wid) => {
+                let worker = snap.workers.iter().find(|w| w.worker_id == *wid);
+                crate::ui::inspector::worker::render(worker, dispatch)
+            }
+            EntityRef::SavedWorker(alias) => {
+                let worker = snap.workers.iter().find(|w| w.alias == *alias);
+                crate::ui::inspector::worker::render(worker, dispatch)
+            }
+            EntityRef::Chapter(ord) => {
+                let ch = snap.chapters.iter().find(|c| c.ordinal == *ord);
+                crate::ui::inspector::chapter::render(snap, ch, dispatch)
+            }
+        }
+    }
+}

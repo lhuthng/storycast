@@ -63,8 +63,8 @@ pub fn spawn_local_inductor(
     if let LockStatus::Stale(_) = inspect_lock(workspace_dir) {
         InductorLock::remove(workspace_dir);
     }
-    Command::new(bm_bin)
-        .arg("--home")
+    let mut cmd = Command::new(bm_bin);
+    cmd.arg("--home")
         .arg(store_dir)
         .arg("inductor")
         .arg("--workspace")
@@ -73,8 +73,14 @@ pub fn spawn_local_inductor(
         .arg("127.0.0.1:0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    // Detach into its own process group so quitting/Ctrl-C on the app leaves Inductor running.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn()
         .with_context(|| format!("spawning {} inductor", bm_bin.display()))
 }
 
@@ -111,6 +117,79 @@ pub fn reveal_in_finder(path: &Path) -> Result<()> {
         .spawn()
         .with_context(|| format!("revealing {}", path.display()))?;
     Ok(())
+}
+
+/// Tests whether `host` is reachable over non-interactive SSH (`ConnectTimeout=5`).
+pub fn test_ssh_host(host: &str, identity_file: Option<&str>) -> Result<String> {
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+    ]);
+    if let Some(key) = identity_file.map(str::trim).filter(|k| !k.is_empty()) {
+        cmd.args(["-i", key]);
+    }
+    let out = cmd
+        .args([host, "uname -sm"])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running ssh to {host}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        bail!("{}", if err.is_empty() { "unreachable".to_owned() } else { err })
+    }
+}
+
+/// Opens a native file picker for choosing an SSH private key file.
+pub fn pick_ssh_key_file() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .arg("-e")
+            .arg("POSIX path of (choose file with prompt \"Select SSH Private Key\" default location (POSIX file (POSIX path of (path to home folder) & \".ssh\")))")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if path.is_empty() { None } else { Some(path) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Opens a native folder picker for selecting the shared Store directory.
+pub fn pick_store_folder() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .arg("-e")
+            .arg("POSIX path of (choose folder with prompt \"Select Shared Resource Root (Store)\")")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if path.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 /// Opens a native file picker for selecting a `.storycast` workspace descriptor.
@@ -187,6 +266,30 @@ impl KeepAwakeGuard {
 impl Drop for KeepAwakeGuard {
     fn drop(&mut self) {
         self.set_enabled(false);
+    }
+}
+
+/// Copies text to the OS clipboard (`pbcopy` on macOS).
+pub fn copy_to_clipboard(text: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        let mut child = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("spawning pbcopy")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+        let _ = child.wait();
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        bail!("clipboard copy not implemented on this OS")
     }
 }
 

@@ -1,6 +1,7 @@
 //! HTTP/JSON + SSE control plane servers for both the persistent per-workspace
 //! Inductor and direct Worker inspection/control.
 
+mod fleet_bridge;
 mod inductor;
 mod media;
 mod worker;
