@@ -151,7 +151,18 @@ fn shell_quote(text: &str) -> String {
 
 fn ssh_cmd(host: &str, identity_file: Option<&str>, script: &str) -> Command {
     let mut cmd = Command::new("ssh");
-    cmd.args(["-o", "BatchMode=yes"]);
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=2",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+    ]);
     if let Some(key) = identity_file.map(str::trim).filter(|k| !k.is_empty()) {
         cmd.args(["-i", key]);
     }

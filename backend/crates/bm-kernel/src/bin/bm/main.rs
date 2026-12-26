@@ -194,8 +194,9 @@ enum Command {
     },
     /// Print the resolved global configuration (`config.default.json` + `<home>/config.json` + env).
     Config,
-    /// Run a persistent HTTP/JSON + SSE inductor daemon for one workspace directory.
-    Inductor {
+    /// Run a persistent HTTP/JSON + SSE conductor daemon for one workspace directory.
+    #[command(visible_alias = "inductor")]
+    Conductor {
         /// Path to the workspace directory (or a `.storycast` descriptor file).
         #[arg(long)]
         workspace: PathBuf,
@@ -203,7 +204,7 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:0")]
         bind: String,
     },
-    /// Control a running workspace Inductor over `.inductor.lock` (full CLI parity with the app).
+    /// Control a running workspace Conductor over `.inductor.lock` (full CLI parity with the app).
     Ctl {
         /// Workspace directory containing `.inductor.lock`.
         #[arg(long)]
@@ -355,7 +356,7 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&resolved)?);
                 return Ok(());
             }
-            Command::Inductor { workspace, bind } => {
+            Command::Conductor { workspace, bind } => {
                 let ws_dir = if workspace.is_file() {
                     let desc = bm_kernel::WorkspaceDescriptor::read(&workspace)?;
                     desc.resolve_local_dir(&workspace)

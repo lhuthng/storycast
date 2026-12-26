@@ -4,36 +4,50 @@ use super::{lerp_rgba, TILE_SIZE};
 use crate::dispatch::{AppAction, Dispatch};
 use crate::entity::EntityRef;
 use crate::icons::icon_colored;
-use crate::state::{TaskStage, WorkerVisualState};
+use crate::state::WorkerVisualState;
 use crate::theme;
 use bm_protocol::{ConfiguredWorker, WorkerSummary};
 use gpui::{canvas, div, point, prelude::*, px, BoxShadow, Hsla, MouseButton, PathBuilder, Rgba};
 
+/// Deterministically assigns an orchestra instrument icon to each musician alias.
+fn instrument_icon_for(alias: &str) -> &'static str {
+    const INSTRUMENTS: [&str; 5] = [
+        "inst-violin",
+        "inst-trumpet",
+        "inst-piano",
+        "inst-guitar",
+        "inst-drum",
+    ];
+    let hash = alias
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    INSTRUMENTS[hash % INSTRUMENTS.len()]
+}
+
 pub(super) fn render_offline_worker_node(
     worker: &ConfiguredWorker,
     visual: Option<WorkerVisualState>,
+    fill: Rgba,
     dispatch: &Dispatch,
 ) -> impl IntoElement {
-    let (fill, border_col, icon_col, label_col) = match visual {
+    let (border_col, icon_col, label_col) = match visual {
         Some(WorkerVisualState::Provisioning) => (
-            theme::status_warn(),
             theme::status_warn(),
             theme::bg_base(),
             theme::bg_base(),
         ),
         Some(WorkerVisualState::Failed) => (
             theme::status_err(),
-            theme::status_err(),
             theme::bg_base(),
             theme::bg_base(),
         ),
         None => (
-            theme::bg_surface(),
             theme::border_strong(),
             theme::text_muted(),
             theme::text_muted(),
         ),
     };
+    let inst_icon = instrument_icon_for(&worker.alias);
     let is_provisioning = visual == Some(WorkerVisualState::Provisioning);
     let target = EntityRef::SavedWorker(worker.alias.clone());
     let mut node = div()
@@ -80,7 +94,7 @@ pub(super) fn render_offline_worker_node(
             .items_center()
             .justify_center()
             .gap(px(5.0))
-            .child(icon_colored("instrument", 22.0, icon_col))
+            .child(icon_colored(inst_icon, 22.0, icon_col))
             .child(
                 div()
                     .w_full()
@@ -99,33 +113,34 @@ pub(super) fn render_offline_worker_node(
 pub(super) fn render_worker_node(
     worker: &WorkerSummary,
     selected: bool,
-    active_stage: Option<TaskStage>,
+    fill: Rgba,
+    ring: Option<(Rgba, f32)>,
     squash: (f32, f32),
     clock_secs: f64,
     dispatch: &Dispatch,
 ) -> impl IntoElement {
     let online = worker.online;
-    let standby_fill = gpui::rgb(0x1b2636);
     let standby_border = gpui::rgb(0x60a5fa);
-    let state_color = if !online {
-        standby_fill
-    } else if worker.draining {
-        theme::status_warn()
-    } else {
-        theme::status_ok()
-    };
-    let glow_color = active_stage.map(|s| s.color());
-    let border_col = if let Some(gc) = glow_color {
-        Rgba {
-            r: gc.r,
-            g: gc.g,
-            b: gc.b,
-            a: 0.25,
-        }
+    let inst_icon = instrument_icon_for(&worker.alias);
+    let border_col = if let Some((gc, ring_alpha)) = ring {
+        lerp_rgba(
+            if selected {
+                theme::text_primary()
+            } else {
+                fill
+            },
+            Rgba {
+                r: gc.r,
+                g: gc.g,
+                b: gc.b,
+                a: 0.35,
+            },
+            ring_alpha,
+        )
     } else if selected {
         theme::text_primary()
     } else if online {
-        state_color
+        fill
     } else {
         standby_border
     };
@@ -135,7 +150,7 @@ pub(super) fn render_worker_node(
         .h(px(TILE_SIZE - dh))
         .px(px(6.0))
         .rounded(px(14.0))
-        .bg(state_color)
+        .bg(fill)
         .border_2()
         .border_color(border_col)
         .hover(|s| {
@@ -151,7 +166,7 @@ pub(super) fn render_worker_node(
         .justify_center()
         .gap(px(5.0))
         .child(icon_colored(
-            "instrument",
+            inst_icon,
             22.0,
             if online {
                 theme::bg_base()
@@ -176,12 +191,12 @@ pub(super) fn render_worker_node(
                 .child(format!("@{}", worker.alias)),
         );
 
-    if let Some(gc) = glow_color {
+    if let Some((gc, ring_alpha)) = ring {
         let glow_hsla: Hsla = Rgba {
             r: gc.r,
             g: gc.g,
             b: gc.b,
-            a: 0.35,
+            a: 0.35 * ring_alpha,
         }
         .into();
         tile = tile.shadow(vec![BoxShadow {
@@ -217,7 +232,7 @@ pub(super) fn render_worker_node(
         })
         .child(tile);
 
-    if let Some(gc) = glow_color {
+    if let Some((gc, ring_alpha)) = ring {
         let head_angle = (clock_secs * 3.4).rem_euclid(std::f64::consts::TAU) as f32;
         let ring_w = TILE_SIZE + dw;
         let ring_h = TILE_SIZE - dh;
@@ -241,7 +256,7 @@ pub(super) fn render_worker_node(
                         continue;
                     }
                     let u = 1.0 - (diff / sweep);
-                    let intensity = u * u;
+                    let intensity = u * u * ring_alpha;
                     let col = if u > 0.82 {
                         lerp_rgba(gc, white, (u - 0.82) / 0.18)
                     } else {

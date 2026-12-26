@@ -1,110 +1,14 @@
 //! Exclusive floating overlays: generic `Actionable` context menu, command palette,
-//! smart quit modal, and bottom status banner.
+//! and smart quit modal.
 
-use crate::actions::StatusTone;
 use crate::dispatch::{AppAction, Dispatch};
 use crate::entity::{Actionable, EntityRef};
 use crate::icons::icon_colored;
-use crate::launcher;
 use crate::state::{CenterView, WorkerVisualState, WorkspaceSnapshot};
 use crate::theme;
 use crate::ui::chrome::sidebar_btn;
-use crate::ui::widgets::{menu_row, section_title, status_dot};
+use crate::ui::widgets::{menu_row, section_title};
 use gpui::{div, prelude::*, px, AnyElement, MouseButton, Pixels, Point};
-
-pub fn render_status_bar(
-    msg: &str,
-    tone: StatusTone,
-    pulse_on: bool,
-    dispatch: &Dispatch,
-) -> AnyElement {
-    let (tone_color, bg_tint) = match tone {
-        StatusTone::Error => (theme::status_err(), gpui::rgb(0x2a1414)),
-        StatusTone::Working => (theme::status_warn(), gpui::rgb(0x261f10)),
-        StatusTone::Ok => (theme::status_ok(), gpui::rgb(0x11241b)),
-        StatusTone::Info => (theme::accent(), theme::bg_elevated()),
-    };
-    let first_line = msg.lines().next().unwrap_or(msg).to_owned();
-    let full_msg = msg.to_owned();
-    let dot_alpha = if tone == StatusTone::Working && !pulse_on {
-        theme::text_muted()
-    } else {
-        tone_color
-    };
-    div()
-        .absolute()
-        .bottom_0()
-        .left_0()
-        .right_0()
-        .px(px(14.0))
-        .py(px(7.0))
-        .bg(bg_tint)
-        .border_t_1()
-        .border_color(tone_color)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(status_dot(dot_alpha))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(11.0))
-                        .text_color(tone_color)
-                        .child(first_line),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .id("status-copy")
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(theme::bg_surface())
-                        .border_1()
-                        .border_color(theme::border_strong())
-                        .hover(|s| s.bg(theme::bg_hover()))
-                        .text_size(px(10.0))
-                        .text_color(theme::text_secondary())
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| {
-                            let _ = launcher::copy_to_clipboard(&full_msg);
-                        })
-                        .child("Copy"),
-                )
-                .child(
-                    div()
-                        .id("status-dismiss")
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .rounded(px(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme::bg_hover()))
-                        .cursor_pointer()
-                        .on_click(dispatch.on_click(AppAction::DismissStatus))
-                        .child(icon_colored("x", 12.0, theme::text_muted())),
-                ),
-        )
-        .into_any_element()
-}
 
 pub fn render_command_palette(dispatch: &Dispatch) -> AnyElement {
     div()
@@ -249,7 +153,7 @@ pub fn render_quit_modal(snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyEl
     } else if is_provisioning {
         ("Provisioning in progress", "Keep Running & Close", false)
     } else {
-        ("Inductor is running", "Close App", true)
+        ("Conductor is running", "Close App", true)
     };
     let mut btn_row = div()
         .flex()

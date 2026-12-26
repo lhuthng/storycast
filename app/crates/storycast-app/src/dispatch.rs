@@ -2,7 +2,7 @@
 
 use crate::client::{ChapterSummary, SegmentItem};
 use crate::entity::EntityRef;
-use crate::state::{CastPicker, CenterView, FleetLogFilter, InspectorTab, LogFilterLevel, PackSource};
+use crate::state::{CastPicker, CenterView, FleetLogFilter, PackSource};
 use crate::ui::inspector::ChainAction;
 use bm_protocol::AutoOffPolicy;
 use gpui::{ClickEvent, Point, Pixels, Window};
@@ -18,7 +18,6 @@ pub enum AppAction {
     SetView(CenterView),
     ToggleSidebar,
     ToggleInspector,
-    SetInspectorTab(InspectorTab),
     CloseInspector,
 
     // Entity selection & context menu
@@ -74,7 +73,6 @@ pub enum AppAction {
     ToggleFleetLogTall,
     SetFleetLogFilter(FleetLogFilter),
     ScrollFleetLogBottom,
-    SetInspectorLogFilter(LogFilterLevel),
 
     // Scripts, packs, settings, player, quit
     OpenScriptsInEditor,
@@ -88,7 +86,6 @@ pub enum AppAction {
     PlayerCycleSpeed,
     PlayerToggleExpand,
     PlayerClose,
-    DismissStatus,
     QuitKeepRunning,
     QuitStopAll,
 }

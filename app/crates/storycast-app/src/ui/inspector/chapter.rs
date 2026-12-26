@@ -1,13 +1,48 @@
-//! Chapter inspector detail pane: stage progress, failure diagnostics, playback, retry.
+//! Chapter inspector detail pane: stage progress, clean diagnostics, playback, retry.
 
 use crate::client::ChapterSummary;
 use crate::dispatch::{AppAction, Dispatch};
 use crate::entity::Tone;
-use crate::state::WorkspaceSnapshot;
+use crate::state::{TaskStage, WorkspaceSnapshot};
 use crate::theme;
-use crate::ui::widgets::{action_btn, badge, panel_card, section_title, status_dot};
+use crate::ui::widgets::{action_btn, badge, section_title, status_dot};
 use bm_protocol::LogLevel;
 use gpui::{div, prelude::*, px, AnyElement};
+
+/// Strips internal 32-hex chapter hashes and noisy `step on chapter <hash>` prefixes.
+fn clean_chapter_message(raw: &str) -> String {
+    let mut words: Vec<&str> = Vec::new();
+    let mut skip_next_chapter_word = false;
+    for tok in raw.split_whitespace() {
+        let stripped = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let is_hex32 = stripped.len() == 32 && stripped.chars().all(|c| c.is_ascii_hexdigit());
+        if is_hex32 {
+            if words.last().is_some_and(|w| w.eq_ignore_ascii_case("chapter")) {
+                words.pop();
+            }
+            if words.last().is_some_and(|w| w.eq_ignore_ascii_case("on")) {
+                words.pop();
+            }
+            continue;
+        }
+        if skip_next_chapter_word {
+            skip_next_chapter_word = false;
+            continue;
+        }
+        words.push(tok);
+    }
+    words.join(" ").trim().to_owned()
+}
+
+fn friendly_stage_name(step: Option<&str>) -> &'static str {
+    match step.and_then(TaskStage::from_step) {
+        Some(TaskStage::Crawl) => "Crawl",
+        Some(TaskStage::Digest) => "Digest",
+        Some(TaskStage::Speak) => "Speak",
+        Some(TaskStage::Mix) => "Mix",
+        None => "Pipeline",
+    }
+}
 
 pub fn render(
     snap: &WorkspaceSnapshot,
@@ -23,29 +58,33 @@ pub fn render(
     };
     let ord = ch.ordinal;
     let failure = snap.chapter_failures.get(&ord);
+    let active_stage = snap.chapter_active_stage.get(&ord).copied();
+    let failed_stage = ch.failed_step.as_deref().and_then(TaskStage::from_step);
     let (status_label, status_color) = snap.chapter_status(ch);
 
     let stages = [
-        ("Crawl", ch.crawled),
-        ("Digest", ch.digested),
-        ("Speak", ch.spoken),
-        ("Mix", ch.mixed),
+        (TaskStage::Crawl, "Crawl", ch.crawled),
+        (TaskStage::Digest, "Digest", ch.digested),
+        (TaskStage::Speak, "Speak", ch.spoken),
+        (TaskStage::Mix, "Mix", ch.mixed),
     ];
-    let mut stage_col = div().flex().flex_col().gap(px(5.0));
-    for (name, done) in stages {
-        let col = if done {
-            theme::status_ok()
+    let mut stage_col = div().flex().flex_col().gap(px(4.0));
+    for (stage_kind, name, done) in stages {
+        let (label, col) = if active_stage == Some(stage_kind) {
+            (stage_kind.active_label(), theme::status_warn())
+        } else if failure.is_some() && failed_stage == Some(stage_kind) {
+            ("Failed", theme::status_err())
+        } else if done {
+            ("Done", theme::status_ok())
         } else {
-            theme::text_muted()
+            ("—", theme::text_muted())
         };
         stage_col = stage_col.child(
             div()
                 .px(px(10.0))
                 .py(px(6.0))
-                .rounded(px(5.0))
+                .rounded(px(6.0))
                 .bg(theme::bg_elevated())
-                .border_1()
-                .border_color(theme::border())
                 .flex()
                 .items_center()
                 .justify_between()
@@ -61,12 +100,7 @@ pub fn render(
                         .items_center()
                         .gap(px(5.0))
                         .child(status_dot(col))
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(col)
-                                .child(if done { "Done" } else { "—" }),
-                        ),
+                        .child(div().text_size(px(10.0)).text_color(col).child(label)),
                 ),
         );
     }
@@ -88,14 +122,11 @@ pub fn render(
                         .text_size(px(13.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
-                        .child(format!(
-                            "#{ord} · {}",
-                            if ch.title.is_empty() {
-                                "Untitled"
-                            } else {
-                                ch.title.as_str()
-                            }
-                        )),
+                        .child(if ch.title.is_empty() {
+                            format!("Chapter #{ord}")
+                        } else {
+                            ch.title.clone()
+                        }),
                 )
                 .child(badge(status_label, status_color)),
         );
@@ -113,35 +144,52 @@ pub fn render(
             ));
         }
         if failure.is_some() {
-            action_row = action_row.child(action_btn(
-                "insp-ch-retry",
-                "refresh",
-                "Retry",
-                Tone::Warn,
-                dispatch,
-                AppAction::RetryChapter {
-                    chapter_id: ch.id.clone(),
-                    ordinal: ord,
-                },
-            ));
+            let retrying = snap.retrying_chapters.contains(&ord);
+            if retrying {
+                action_row = action_row.child(badge("Retrying…", theme::status_warn()));
+            } else {
+                action_row = action_row.child(action_btn(
+                    "insp-ch-retry",
+                    "refresh",
+                    "Retry",
+                    Tone::Warn,
+                    dispatch,
+                    AppAction::RetryChapter {
+                        chapter_id: ch.id.clone(),
+                        ordinal: ord,
+                    },
+                ));
+            }
         }
         col = col.child(action_row);
     }
 
     if let Some(err) = failure {
+        let stage_name = friendly_stage_name(ch.failed_step.as_deref());
+        let raw_reason = ch.failed_reason.as_deref().unwrap_or(err.as_str());
+        let clean = clean_chapter_message(raw_reason);
         col = col.child(
-            panel_card()
+            div()
                 .p(px(10.0))
-                .border_color(theme::status_err())
+                .rounded(px(6.0))
+                .bg(gpui::rgb(0x241416))
+                .border_1()
+                .border_color(gpui::rgb(0x5c262a))
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .child(badge("Error", theme::status_err()))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::status_err())
+                        .child(format!("{stage_name} failed")),
+                )
                 .child(
                     div()
                         .text_size(px(11.0))
                         .text_color(theme::text_primary())
-                        .child(err.clone()),
+                        .child(clean),
                 ),
         );
     }
@@ -158,34 +206,65 @@ pub fn render(
                 .and_then(|c| c.ordinal)
                 .is_some_and(|o| o as usize == ord)
         })
-        .take(8)
+        .take(6)
         .collect();
     if !ch_logs.is_empty() {
-        let mut log_col = div().flex().flex_col().gap(px(4.0));
+        let mut log_col = div().flex().flex_col().gap(px(2.0));
         for rec in ch_logs {
             let dot = match rec.level {
                 LogLevel::Error => theme::status_err(),
                 LogLevel::Warn => theme::status_warn(),
-                _ => theme::accent(),
+                _ => theme::status_ok(),
             };
+            let stage_name = friendly_stage_name(rec.step.as_deref());
+            let who = rec
+                .worker_alias
+                .as_deref()
+                .map(|a| format!("@{a}"))
+                .unwrap_or_else(|| "conductor".to_owned());
+            let detail = rec
+                .message
+                .rsplit_once('(')
+                .and_then(|(_, rest)| rest.strip_suffix(')'))
+                .map(|dur| format!("{stage_name} · {dur}"))
+                .unwrap_or_else(|| {
+                    if rec.level == LogLevel::Error {
+                        format!("{stage_name} failed")
+                    } else {
+                        stage_name.to_owned()
+                    }
+                });
             log_col = log_col.child(
-                panel_card()
-                    .p(px(8.0))
+                div()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(4.0))
                     .flex()
-                    .items_start()
-                    .gap(px(6.0))
-                    .child(div().pt(px(3.0)).child(status_dot(dot)))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(status_dot(dot))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme::text_primary())
+                                    .child(detail),
+                            ),
+                    )
+                    .child(
+                        div()
                             .text_size(px(10.0))
-                            .text_color(theme::text_secondary())
-                            .child(rec.message.clone()),
+                            .text_color(theme::text_muted())
+                            .child(who),
                     ),
             );
         }
-        col = col.child(section_title("ACTIVITY")).child(log_col);
+        col = col.child(section_title("RECENT")).child(log_col);
     }
 
     col.into_any_element()

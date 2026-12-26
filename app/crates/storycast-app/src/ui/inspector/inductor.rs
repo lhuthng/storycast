@@ -53,7 +53,7 @@ pub fn render(snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement {
                 .child(action_btn(
                     "insp-ind-stop",
                     "power",
-                    "Stop Inductor",
+                    "Stop Conductor",
                     Tone::Warn,
                     dispatch,
                     AppAction::ShutdownInductor {
@@ -76,7 +76,7 @@ pub fn render(snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement {
             div().flex().items_center().gap(px(6.0)).child(action_btn(
                 "insp-ind-start",
                 "play",
-                "Start Inductor",
+                "Start Conductor",
                 Tone::Ok,
                 dispatch,
                 AppAction::StartInductor,

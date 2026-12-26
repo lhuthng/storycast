@@ -144,10 +144,28 @@ fn lookup_svg(name: &str) -> Option<&'static str> {
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>"#
         }
         "inductor" => {
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 24" width="48" height="24" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 14h6a4 4 0 0 1 8 0 4 4 0 0 1 8 0 4 4 0 0 1 8 0 4 4 0 0 1 8 0h6"/></svg>"#
+            // Orchestra conductor baton with conducting beat arcs
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l3.5-3.5" stroke-width="3.2"/><path d="M7.5 16.5L19 5"/><path d="M5 10c1.8-3.5 5.8-5.5 10-4.5"/><path d="M13.5 18.5c3.5-.8 6-3.8 6-7.5"/></svg>"#
         }
-        "instrument" => {
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h3l2-6 4 12 3-8 2 4 2-2h4"/></svg>"#
+        "instrument" | "inst-violin" => {
+            // Violin silhouette with bridge & neck
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18.5 3.5l2 2-5.5 5.5c1.5 1.5 1.2 4-.5 5.7-1.9 1.9-5 2.4-7.2.2s-1.7-5.3.2-7.2c1.7-1.7 4.2-2 5.7-.5L18.5 3.5z"/><path d="M9.5 14.5l4-4"/><path d="M7 17l-2 2"/></svg>"#
+        }
+        "inst-trumpet" => {
+            // Brass trumpet with bell and valves
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13h11l6-5v10l-6-5"/><path d="M3 11v4"/><path d="M7 13v2a2 2 0 0 0 2 2h3a2 2 0 0 0 2-2v-2"/><path d="M9 10v3"/><path d="M12 10v3"/></svg>"#
+        }
+        "inst-piano" => {
+            // Piano keyboard
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7.5 5v8.5"/><path d="M12 5v8.5"/><path d="M16.5 5v8.5"/><path d="M9.5 13.5V19"/><path d="M14.5 13.5V19"/></svg>"#
+        }
+        "inst-drum" => {
+            // Snare drum with crossed drumsticks
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="11" rx="8" ry="3"/><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/><path d="M7 4l6 5"/><path d="M17 4l-6 5"/></svg>"#
+        }
+        "inst-guitar" => {
+            // Acoustic guitar
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15.5 8.5L20 4"/><path d="M18.5 3.5l2 2"/><path d="M14.5 9.5c-1.8-1.2-4.2-1-5.7.5-.7.7-1.1 1.6-1.2 2.5-.9.3-1.8.8-2.4 1.5-1.6 1.6-1.6 4.2 0 5.8s4.2 1.6 5.8 0c.7-.7 1.2-1.5 1.5-2.4.9-.1 1.8-.5 2.5-1.2 1.5-1.5 1.7-3.9.5-5.7z"/><circle cx="10.2" cy="13.8" r="1.3"/></svg>"#
         }
         "plus" => {
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>"#

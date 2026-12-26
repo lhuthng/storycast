@@ -8,7 +8,7 @@ use super::*;
 use bm_protocol::{ControlEvent, WorkspaceDescriptor};
 use std::future::Future;
 
-/// Visual tone for the status bar.
+/// Severity tone for client-side log messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatusTone {
     Info,
@@ -19,6 +19,8 @@ pub(crate) enum StatusTone {
 
 /// Full snapshot fetched off the UI thread.
 pub(crate) struct FetchedSnapshot {
+    pub epoch: u64,
+    pub workers_seq: u64,
     pub health: Option<bm_protocol::HealthResponse>,
     pub join_info: Option<crate::client::JoinInfo>,
     pub workers: Vec<bm_protocol::WorkerSummary>,
@@ -37,11 +39,13 @@ pub(crate) struct FetchedSnapshot {
 /// Async result delivered back to the GPUI UI thread without blocking.
 pub(crate) enum UiUpdate {
     HostTest(ui::add_worker::HostTestState),
+    LoadingStep(u64, String),
     Status(StatusTone, String),
     ProvisionFailed {
         alias: String,
         msg: String,
     },
+    RetryFinished(usize),
     RefreshConfigured,
     SnapshotLoaded(Box<FetchedSnapshot>),
     RunState(String),
@@ -61,6 +65,13 @@ pub(crate) enum UiUpdate {
         path: PathBuf,
         duration: Option<std::time::Duration>,
     },
+}
+
+/// In-memory cache of a previously opened workspace so switching back is instant.
+pub(crate) struct CachedWorkspace {
+    snapshot: WorkspaceSnapshot,
+    selected_entity: Option<EntityRef>,
+    selected_character_id: Option<String>,
 }
 
 /// Pending cast mutation confirmed by the user after viewing dry-run impact.
@@ -133,13 +144,17 @@ impl StorycastApp {
             }
         });
         if !started {
-            self.set_status(StatusTone::Error, "Inductor is offline.");
+            self.set_status(StatusTone::Error, "Conductor is offline.");
         }
         cx.notify();
     }
 
     pub(crate) fn refresh_from_lock(&mut self) {
         let Some(ws) = self.active_workspace.clone() else {
+            self.refresh_epoch = self.refresh_epoch.wrapping_add(1);
+            self.snapshot_in_flight = false;
+            self.workspace_loading = false;
+            self.loading_step = None;
             self.snapshot = WorkspaceSnapshot::default();
             self.sse_rx = None;
             return;
@@ -147,17 +162,40 @@ impl StorycastApp {
         match launcher::inspect_lock(&ws.dir) {
             LockStatus::Running(lock) => {
                 self.snapshot.inductor_connecting = !self.snapshot.inductor_online;
+                if self.snapshot_in_flight {
+                    return;
+                }
                 if let Ok(client) = InductorClient::from_lock(&lock) {
                     let tx = self.ui_tx.clone();
                     let sse_client = client.clone();
                     let selected_char = self.selected_character_id.clone();
+                    let epoch = self.refresh_epoch;
+                    let workers_seq = self.workers_sse_seq;
+                    self.snapshot_in_flight = true;
+                    let step_tx = tx.clone();
+                    let step = move |msg: &str| {
+                        let _ = step_tx.send(UiUpdate::LoadingStep(epoch, msg.to_owned()));
+                    };
                     self.rt.spawn(async move {
+                        step("Connecting to Conductor…");
                         let health = client.health().await.ok();
                         let join_info = client.join_info().await.ok();
+                        step("Reading workers…");
                         let workers = client.workers().await.unwrap_or_default();
                         let configured_workers =
                             client.configured_workers().await.unwrap_or_default();
-                        let chapters = client.chapters().await.unwrap_or_default();
+                        step("Reading chapters…");
+                        let chapters = match client.chapters().await {
+                            Ok(list) => list,
+                            Err(e) => {
+                                let _ = tx.send(UiUpdate::Status(
+                                    StatusTone::Error,
+                                    format!("Failed to read chapters: {e:#}"),
+                                ));
+                                Vec::new()
+                            }
+                        };
+                        step("Reading logs…");
                         let logs = client
                             .logs(&bm_protocol::LogFilter {
                                 limit: Some(200),
@@ -165,18 +203,25 @@ impl StorycastApp {
                             })
                             .await
                             .unwrap_or_default();
+                        step("Reading packs & scripts…");
                         let packs = client.registry_packs().await.unwrap_or_default();
+                        let scripts = client.scripts().await.unwrap_or_default();
+                        step("Reading cast…");
                         let characters = client.characters().await.unwrap_or_default();
                         let voices = client.voices().await.unwrap_or_default();
-                        let scripts = client.scripts().await.unwrap_or_default();
                         let target_cid = selected_char
                             .or_else(|| characters.first().map(|c| c.id.clone()));
                         let segments = match target_cid {
-                            Some(cid) => client.character_segments(&cid, 0, 50).await.ok(),
+                            Some(cid) => {
+                                step("Reading segments…");
+                                client.character_segments(&cid, 0, 50).await.ok()
+                            }
                             None => None,
                         };
                         let url = client.base_url().to_owned();
                         let _ = tx.send(UiUpdate::SnapshotLoaded(Box::new(FetchedSnapshot {
+                            epoch,
+                            workers_seq,
                             health,
                             join_info,
                             workers,
@@ -197,6 +242,8 @@ impl StorycastApp {
             LockStatus::Stale(_) => {
                 self.snapshot.inductor_online = false;
                 self.snapshot.inductor_connecting = false;
+                self.workspace_loading = false;
+                self.loading_step = None;
                 self.sse_rx = None;
                 self.snapshot.stale_notice = Some(
                     "Found a stale .inductor.lock from an exited process. Right-click Inductor or open its details to start."
@@ -206,6 +253,8 @@ impl StorycastApp {
             LockStatus::Absent => {
                 self.snapshot.inductor_online = false;
                 self.snapshot.inductor_connecting = false;
+                self.workspace_loading = false;
+                self.loading_step = None;
                 self.snapshot.inductor_url = None;
                 self.sse_rx = None;
                 if self.snapshot.packs.is_empty() {
@@ -216,6 +265,12 @@ impl StorycastApp {
     }
 
     fn apply_fetched_snapshot(&mut self, data: FetchedSnapshot) {
+        self.snapshot_in_flight = false;
+        if data.epoch != self.refresh_epoch {
+            return;
+        }
+        self.workspace_loading = false;
+        self.loading_step = None;
         self.snapshot.inductor_online = data.health.is_some();
         self.snapshot.inductor_connecting = false;
         self.snapshot.run_state = data
@@ -226,9 +281,22 @@ impl StorycastApp {
         self.snapshot.inductor_version = data.health.map(|h| h.version);
         self.snapshot.inductor_url = Some(data.url);
         self.snapshot.join_info = data.join_info;
-        self.snapshot.workers = data.workers;
+        // Preserve newer SSE worker updates when a snapshot started before them.
+        if data.workers_seq == self.workers_sse_seq {
+            self.snapshot.workers = data.workers;
+        }
         self.snapshot.configured_workers = data.configured_workers;
         self.snapshot.chapters = data.chapters;
+        self.snapshot.chapter_failures.clear();
+        for ch in &self.snapshot.chapters {
+            if ch.status == "failed" {
+                let step = ch.failed_step.as_deref().unwrap_or("pipeline");
+                let why = ch.failed_reason.as_deref().unwrap_or("failed");
+                self.snapshot
+                    .chapter_failures
+                    .insert(ch.ordinal, format!("{step}: {why}"));
+            }
+        }
 
         let was_at_bottom = self.is_fleet_log_at_bottom();
         let mut added = 0usize;
@@ -286,9 +354,6 @@ impl StorycastApp {
             self.selected_character_id =
                 self.snapshot.characters.first().map(|c| c.id.clone());
         }
-        if self.status_tone == StatusTone::Info {
-            self.status_message = None;
-        }
         if self.snapshot.inductor_online && self.sse_rx.is_none() {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let sse_client = data.sse_client;
@@ -312,6 +377,7 @@ impl StorycastApp {
                     match ev {
                         ControlEvent::RunState { state } => {
                             if state != "running" {
+                                self.snapshot.inductor_planning = false;
                                 self.snapshot.worker_active_stage.clear();
                                 self.snapshot.chapter_active_stage.clear();
                             }
@@ -370,7 +436,12 @@ impl StorycastApp {
                                         .chapter_failures
                                         .insert(ord, rec.message.clone());
                                 }
+                            } else if rec.kind == "run.plan" || rec.kind == "run.retry" {
+                                self.snapshot.inductor_planning = true;
+                            } else if rec.kind == "run.plan.ok" || rec.kind == "run.fail" {
+                                self.snapshot.inductor_planning = false;
                             } else if rec.kind == "run.done" {
+                                self.snapshot.inductor_planning = false;
                                 launcher::notify_os("Storycast", &rec.message);
                             }
                             if rec.kind == "worker.provision.start"
@@ -382,11 +453,14 @@ impl StorycastApp {
                                         state::WorkerVisualState::Provisioning,
                                     );
                                 }
-                                self.status_tone = StatusTone::Working;
-                                self.status_message = Some(rec.message.clone());
                             } else if rec.kind == "worker.provision.ok" {
-                                self.status_tone = StatusTone::Ok;
-                                self.status_message = Some(rec.message.clone());
+                                if let Some(alias) = &rec.worker_alias {
+                                    if self.snapshot.worker_states.get(alias)
+                                        == Some(&state::WorkerVisualState::Provisioning)
+                                    {
+                                        self.snapshot.worker_states.remove(alias);
+                                    }
+                                }
                             } else if rec.kind == "worker.provision.fail" {
                                 if let Some(alias) = &rec.worker_alias {
                                     self.snapshot.worker_states.insert(
@@ -394,8 +468,6 @@ impl StorycastApp {
                                         state::WorkerVisualState::Failed,
                                     );
                                 }
-                                self.status_tone = StatusTone::Error;
-                                self.status_message = Some(rec.message.clone());
                             }
                             let max_y = f32::from(self.fleet_log_scroll.max_offset().height);
                             let cur_y = -f32::from(self.fleet_log_scroll.offset().y);
@@ -413,6 +485,7 @@ impl StorycastApp {
                             }
                         }
                         ControlEvent::WorkerUpdated(summary) => {
+                            self.workers_sse_seq = self.workers_sse_seq.wrapping_add(1);
                             self.snapshot.worker_states.remove(&summary.alias);
                             if let Some(slot) = self
                                 .snapshot
@@ -426,16 +499,9 @@ impl StorycastApp {
                                     Some(entity::EntityRef::Worker(summary.worker_id.clone()));
                                 self.snapshot.workers.push(summary);
                             }
-                            if !self
-                                .snapshot
-                                .worker_states
-                                .values()
-                                .any(|s| *s == state::WorkerVisualState::Provisioning)
-                            {
-                                self.status_message = None;
-                            }
                         }
                         ControlEvent::WorkerLeft { worker_id } => {
+                            self.workers_sse_seq = self.workers_sse_seq.wrapping_add(1);
                             self.snapshot.workers.retain(|w| w.worker_id != worker_id);
                         }
                     }
@@ -454,8 +520,55 @@ impl StorycastApp {
     }
 
     pub(crate) fn set_status(&mut self, tone: StatusTone, msg: impl Into<String>) {
-        self.status_tone = tone;
-        self.status_message = Some(msg.into());
+        let message = msg.into();
+        if self
+            .snapshot
+            .logs
+            .last()
+            .is_some_and(|last| last.message == message)
+        {
+            return;
+        }
+        let level = match tone {
+            StatusTone::Error => bm_protocol::LogLevel::Error,
+            StatusTone::Info | StatusTone::Working | StatusTone::Ok => bm_protocol::LogLevel::Info,
+        };
+        self.local_log_seq = self.local_log_seq.wrapping_add(1);
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let h = (secs / 3600) % 24;
+        let m = (secs / 60) % 60;
+        let s = secs % 60;
+        let ts = format!("1970-01-01T{h:02}:{m:02}:{s:02}Z");
+        let rec = bm_protocol::LogRecord {
+            seq: u64::MAX.saturating_sub(self.local_log_seq),
+            ts,
+            level,
+            source: bm_protocol::LogSource::System,
+            worker_id: None,
+            worker_alias: None,
+            inductor_id: None,
+            chapter: None,
+            step: None,
+            unit: None,
+            kind: "app.status".to_owned(),
+            message,
+            meta: serde_json::Value::Null,
+        };
+        let was_at_bottom = self.is_fleet_log_at_bottom();
+        self.snapshot.logs.push(rec);
+        if self.snapshot.logs.len() > 500 {
+            let drop_n = self.snapshot.logs.len() - 500;
+            self.snapshot.logs.drain(..drop_n);
+        }
+        if was_at_bottom {
+            self.fleet_log_scroll.scroll_to_bottom();
+            self.fleet_log_unread = 0;
+        } else {
+            self.fleet_log_unread = self.fleet_log_unread.saturating_add(1);
+        }
     }
 
     pub(crate) fn drain_ui_updates(&mut self) -> bool {
@@ -464,12 +577,20 @@ impl StorycastApp {
             changed = true;
             match upd {
                 UiUpdate::HostTest(state) => self.add_worker.test_state = Some(state),
+                UiUpdate::LoadingStep(epoch, msg) => {
+                    if epoch == self.refresh_epoch && self.workspace_loading {
+                        self.loading_step = Some(msg);
+                    }
+                }
                 UiUpdate::Status(tone, msg) => self.set_status(tone, msg),
                 UiUpdate::ProvisionFailed { alias, msg } => {
                     self.snapshot
                         .worker_states
                         .insert(alias, state::WorkerVisualState::Failed);
                     self.set_status(StatusTone::Error, msg);
+                }
+                UiUpdate::RetryFinished(ordinal) => {
+                    self.snapshot.retrying_chapters.remove(&ordinal);
                 }
                 UiUpdate::RefreshConfigured => self.refresh_from_lock(),
                 UiUpdate::SnapshotLoaded(data) => self.apply_fetched_snapshot(*data),
@@ -532,6 +653,44 @@ impl StorycastApp {
         changed
     }
 
+    pub(crate) fn activate_workspace(&mut self, entry: RecentWorkspace) {
+        if self
+            .active_workspace
+            .as_ref()
+            .is_some_and(|cur| cur.descriptor_path == entry.descriptor_path)
+        {
+            return;
+        }
+        if let Some(prev) = self.active_workspace.take() {
+            self.workspace_cache.insert(
+                prev.descriptor_path,
+                CachedWorkspace {
+                    snapshot: std::mem::take(&mut self.snapshot),
+                    selected_entity: self.selected_entity.take(),
+                    selected_character_id: self.selected_character_id.take(),
+                },
+            );
+        }
+        self.refresh_epoch = self.refresh_epoch.wrapping_add(1);
+        self.snapshot_in_flight = false;
+        self.sse_rx = None;
+        if let Some(cached) = self.workspace_cache.remove(&entry.descriptor_path) {
+            self.snapshot = cached.snapshot;
+            self.selected_entity = cached.selected_entity;
+            self.selected_character_id = cached.selected_character_id;
+            self.workspace_loading = false;
+            self.loading_step = None;
+        } else {
+            self.snapshot = WorkspaceSnapshot::default();
+            self.selected_entity = None;
+            self.selected_character_id = None;
+            self.workspace_loading = true;
+            self.loading_step = Some("Checking workspace…".to_owned());
+        }
+        self.active_workspace = Some(entry);
+        self.refresh_from_lock();
+    }
+
     pub(crate) fn open_workspace_dialog(&mut self, cx: &mut Context<Self>) {
         let Some(path) = launcher::pick_storycast_file() else {
             return;
@@ -549,15 +708,11 @@ impl StorycastApp {
                 };
                 self.config.add_workspace(entry.clone());
                 let _ = self.config.save_default();
-                self.active_workspace = Some(entry);
-                self.selected_entity = None;
-                self.selected_character_id = None;
-                self.sse_rx = None;
-                self.refresh_from_lock();
+                self.activate_workspace(entry);
                 self.view = CenterView::Fleet;
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to open .storycast: {e:#}"));
+                self.set_status(StatusTone::Error, format!("Failed to open .storycast: {e:#}"));
             }
         }
         cx.notify();
@@ -589,14 +744,14 @@ impl StorycastApp {
             match std::fs::remove_dir_all(&cache_dir) {
                 Ok(()) => {
                     let _ = std::fs::create_dir_all(&cache_dir);
-                    self.status_message = Some("Preview cache cleared.".to_owned());
+                    self.set_status(StatusTone::Ok, "Preview cache cleared.");
                 }
                 Err(e) => {
-                    self.status_message = Some(format!("Failed to clear cache: {e}"));
+                    self.set_status(StatusTone::Error, format!("Failed to clear cache: {e}"));
                 }
             }
         } else {
-            self.status_message = Some("Preview cache is already empty.".to_owned());
+            self.set_status(StatusTone::Info, "Preview cache is already empty.");
         }
         cx.notify();
     }
@@ -608,7 +763,7 @@ impl StorycastApp {
             .map(|w| w.dir.join("scripts"))
             .unwrap_or_else(|| PathBuf::from("."));
         if let Err(e) = launcher::open_in_editor(&self.config.editor, &target) {
-            self.status_message = Some(format!("Could not open editor: {e:#}"));
+            self.set_status(StatusTone::Error, format!("Could not open editor: {e:#}"));
         }
         cx.notify();
     }

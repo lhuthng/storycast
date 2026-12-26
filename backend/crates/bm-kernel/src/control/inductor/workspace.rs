@@ -56,6 +56,37 @@ pub(super) async fn get_chapters(
     let ws = Workspace::open_dir(&state.workspace_dir)?;
     let book = ws.tree()?;
     let ledger = ws.ledger();
+    // Track the latest unresolved failure per chapter from the append-only ledger.
+    let mut active_failures: BTreeMap<crate::ids::ChapterId, (String, String)> = BTreeMap::new();
+    for ev in ledger.events() {
+        match &ev.kind {
+            crate::ledger::LogKind::Failed { failure, unit, .. } => {
+                if let Some(cid) = unit.chapter() {
+                    active_failures.insert(cid, (failure.blame.to_string(), failure.why.clone()));
+                }
+            }
+            crate::ledger::LogKind::Op {
+                op: crate::ops::Op::Redo { units, .. },
+                ..
+            } => {
+                for u in units {
+                    if let Some(cid) = u.chapter() {
+                        active_failures.remove(&cid);
+                    }
+                }
+            }
+            crate::ledger::LogKind::Artifact { record } => {
+                if let (Some(cid), Some(rec_step)) = (record.unit.chapter(), record.step) {
+                    if let Some((step, _)) = active_failures.get(&cid) {
+                        if step == &rec_step.to_string() {
+                            active_failures.remove(&cid);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     // Map each chapter ID to its reading-order ordinal and enclosing volume/section label.
     let mut ordinal_map: BTreeMap<crate::ids::ChapterId, (usize, Option<String>)> = BTreeMap::new();
     let mut next_ord = 1usize;
@@ -119,7 +150,10 @@ pub(super) async fn get_chapters(
             let audio_hash = mixed_audio.as_ref().map(|a| a.audio.hash.to_string());
             let duration = mixed_audio.as_ref().map(|a| a.duration);
             let spoken = mixed || ledger.current("TakeSpec", &unit).is_some();
-            let status = if mixed {
+            let failure = active_failures.get(&id);
+            let status = if failure.is_some() {
+                "failed"
+            } else if mixed {
                 "done"
             } else if spoken || digested || crawled {
                 "in_progress"
@@ -138,6 +172,8 @@ pub(super) async fn get_chapters(
                 "audio_hash": audio_hash,
                 "duration": duration,
                 "status": status,
+                "failed_step": failure.map(|(s, _)| s.as_str()),
+                "failed_reason": failure.map(|(_, r)| r.as_str()),
             })
         })
         .collect();
@@ -145,20 +181,95 @@ pub(super) async fn get_chapters(
 }
 
 pub(super) async fn retry_chapter(
-    auth: Authed,
+    _auth: Authed,
     State(state): State<InductorState>,
     AxumPath(id): AxumPath<String>,
-) -> Json<Value> {
+) -> ApiResult<Json<Value>> {
+    use crate::ledger::{at_or_after, covers, LogKind};
+    use crate::ops::{Op, OpClass};
+
+    if state.run_active.load(Ordering::SeqCst) {
+        state.run_pause.store(false, Ordering::SeqCst);
+        state.run_stop.store(true, Ordering::SeqCst);
+        for _ in 0..60 {
+            if !state.run_active.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if state.run_active.load(Ordering::SeqCst) {
+            return Err(ApiError::conflict(
+                "Pipeline is still stopping — try Retry again in a moment",
+            ));
+        }
+    }
+    let mut ws = Workspace::open_dir(&state.workspace_dir)?;
+    let ch_id = ws
+        .chapter(&id)
+        .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
+    let unit = crate::ids::Unit::Chapter { id: ch_id };
+    let (from, waits_for_inputs) = ws
+        .ledger()
+        .events()
+        .iter()
+        .rev()
+        .find_map(|ev| match &ev.kind {
+            LogKind::Failed {
+                failure, unit: at, ..
+            } if *at == unit => Some((failure.blame, failure.why.contains("waits for what it reads"))),
+            _ => None,
+        })
+        .ok_or_else(|| ApiError::bad_request(format!("chapter {id} has no failure to retry")))?;
+
+    let units = vec![unit];
+    let mut stale: Vec<String> = Vec::new();
+    for (at, event) in ws.ledger().events().iter().enumerate() {
+        let (ev_unit, step) = match &event.kind {
+            LogKind::Artifact { record } => (record.unit, record.step),
+            LogKind::Failed { failure, unit, .. } => (*unit, Some(failure.blame)),
+            _ => continue,
+        };
+        let Some(step) = step else {
+            continue;
+        };
+        if !covers(&units, &ev_unit)
+            || !at_or_after(step, from)
+            || ws.ledger().redone(at, &ev_unit, step)
+        {
+            continue;
+        }
+        let line = format!("{ev_unit} at {step}");
+        if !stale.contains(&line) {
+            stale.push(line);
+        }
+    }
+    let op = Op::Redo {
+        workspace: state.workspace_name.clone(),
+        from,
+        units,
+    };
+    ws.ledger_mut().append(LogKind::Op {
+        class: OpClass::Redo,
+        op,
+        result: json!({ "stale": stale.clone() }),
+    })?;
+    let _ = crate::bible::rebuild(&mut ws);
+
     emit_inductor_log(
         &state,
         LogLevel::Info,
         "chapter.retry",
-        format!("Retrying chapter {id}"),
+        format!("Retrying chapter {id} from {from} (cleared {} record(s))", stale.len()),
     );
     if !state.run_active.load(Ordering::SeqCst) {
-        return run::resume_run(auth, State(state)).await;
+        let _ = run::resume_run_inner(state, waits_for_inputs, Some(ch_id.to_string()));
     }
-    Json(json!({ "ok": true, "state": "running" }))
+    Ok(Json(json!({
+        "ok": true,
+        "from": from.to_string(),
+        "cleared": stale.len(),
+        "state": "running",
+    })))
 }
 
 pub(super) async fn get_voices(

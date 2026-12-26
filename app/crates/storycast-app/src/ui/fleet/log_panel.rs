@@ -204,7 +204,7 @@ pub(super) fn render_log_panel(
                 .worker_alias
                 .as_deref()
                 .map(|a| format!("@{a}"))
-                .unwrap_or_else(|| "inductor".to_owned());
+                .unwrap_or_else(|| "conductor".to_owned());
             let detail = rec
                 .message
                 .strip_prefix(&format!("{actor} · "))

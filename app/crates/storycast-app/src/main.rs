@@ -12,19 +12,19 @@ mod state;
 mod theme;
 mod ui;
 
-use actions::{PendingCastOp, StatusTone, UiUpdate};
+use actions::{PendingCastOp, UiUpdate};
 use app_config::{AppConfig, ExternalEditor, RecentWorkspace};
 use audio::PlayerController;
 use client::{InductorClient, WorkerClient};
 use dispatch::{AppAction, Dispatch};
-use entity::{EntityRef, Inspectable, Overlay};
+use entity::{EntityRef, Overlay};
 use gpui::{
     actions, div, prelude::*, px, AnyElement, App, Application, Bounds, Context, KeyBinding, Menu,
     MenuItem, Render, Window, WindowBounds, WindowOptions,
 };
 use icons::StorycastAssets;
 use launcher::{KeepAwakeGuard, LockStatus};
-use state::{CenterView, InspectorTab, LogFilterLevel, PackSource, WorkspaceSnapshot};
+use state::{CenterView, PackSource, WorkspaceSnapshot};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -39,10 +39,16 @@ struct StorycastApp {
     ui_tx: tokio::sync::mpsc::UnboundedSender<UiUpdate>,
     ui_rx: tokio::sync::mpsc::UnboundedReceiver<UiUpdate>,
     starting_inductor: Option<(std::process::Child, std::time::Instant)>,
+    last_start_poll: Option<std::time::Instant>,
+    refresh_epoch: u64,
+    snapshot_in_flight: bool,
+    workspace_loading: bool,
+    loading_step: Option<String>,
+    workspace_cache: std::collections::HashMap<PathBuf, actions::CachedWorkspace>,
+    workers_sse_seq: u64,
+    local_log_seq: u64,
     pending_cast_op: Option<PendingCastOp>,
     view: CenterView,
-    inspector_tab: InspectorTab,
-    log_filter: LogFilterLevel,
     inspector_open: bool,
     keep_awake_guard: KeepAwakeGuard,
     selected_entity: Option<EntityRef>,
@@ -64,9 +70,6 @@ struct StorycastApp {
     modal_focus: gpui::FocusHandle,
     canvas_offset: gpui::Point<gpui::Pixels>,
     pan_last: Option<gpui::Point<gpui::Pixels>>,
-    status_tone: StatusTone,
-    status_message: Option<String>,
-    pulse_on: bool,
     player_expanded: bool,
     player: PlayerController,
 }
@@ -77,23 +80,28 @@ impl StorycastApp {
             tokio::runtime::Runtime::new().expect("tokio runtime must start for control plane"),
         );
         let config = AppConfig::load_default();
-        let active_workspace = config.recent_workspaces.first().cloned();
         let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut keep_awake_guard = KeepAwakeGuard::new();
         keep_awake_guard.set_enabled(config.keep_awake);
-        let mut app = Self {
+        Self {
             rt,
             config,
-            active_workspace,
+            active_workspace: None,
             snapshot: WorkspaceSnapshot::default(),
             sse_rx: None,
             ui_tx,
             ui_rx,
             starting_inductor: None,
+            last_start_poll: None,
+            refresh_epoch: 0,
+            snapshot_in_flight: false,
+            workspace_loading: false,
+            loading_step: None,
+            workspace_cache: std::collections::HashMap::new(),
+            workers_sse_seq: 0,
+            local_log_seq: 0,
             pending_cast_op: None,
             view: CenterView::Fleet,
-            inspector_tab: InspectorTab::Inductor,
-            log_filter: LogFilterLevel::All,
             inspector_open: false,
             keep_awake_guard,
             selected_entity: None,
@@ -115,14 +123,9 @@ impl StorycastApp {
             modal_focus: cx.focus_handle(),
             canvas_offset: gpui::point(px(0.0), px(0.0)),
             pan_last: None,
-            status_tone: StatusTone::Info,
-            status_message: None,
-            pulse_on: true,
             player_expanded: false,
             player: PlayerController::new(),
-        };
-        app.refresh_from_lock();
-        app
+        }
     }
 
     pub(crate) fn is_fleet_log_at_bottom(&self) -> bool {
@@ -168,11 +171,7 @@ impl StorycastApp {
                     .find(|w| w.descriptor_path == path)
                     .cloned()
                 {
-                    self.active_workspace = Some(ws);
-                    self.selected_entity = None;
-                    self.selected_character_id = None;
-                    self.sse_rx = None;
-                    self.refresh_from_lock();
+                    self.activate_workspace(ws);
                     cx.notify();
                 }
             }
@@ -196,17 +195,12 @@ impl StorycastApp {
                 self.inspector_open = !self.inspector_open;
                 cx.notify();
             }
-            AppAction::SetInspectorTab(tab) => {
-                self.inspector_tab = tab;
-                cx.notify();
-            }
             AppAction::CloseInspector => {
                 self.inspector_open = false;
                 cx.notify();
             }
             AppAction::Inspect(target) => {
                 self.overlay = None;
-                self.inspector_tab = target.inspector_tab();
                 self.selected_entity = Some(target);
                 self.inspector_open = true;
                 cx.notify();
@@ -316,10 +310,6 @@ impl StorycastApp {
                 self.fleet_log_unread = 0;
                 cx.notify();
             }
-            AppAction::SetInspectorLogFilter(lvl) => {
-                self.log_filter = lvl;
-                cx.notify();
-            }
             AppAction::OpenScriptsInEditor => self.open_scripts_in_editor(cx),
             AppAction::SetPackSource(src) => {
                 self.pack_source = src;
@@ -364,10 +354,6 @@ impl StorycastApp {
             AppAction::PlayerClose => {
                 self.player_expanded = false;
                 self.player.clear();
-                cx.notify();
-            }
-            AppAction::DismissStatus => {
-                self.status_message = None;
                 cx.notify();
             }
             AppAction::QuitKeepRunning => {
@@ -417,6 +403,12 @@ impl Render for StorycastApp {
         let center: AnyElement = match self.view {
             CenterView::Fleet => ui::fleet::render_fleet(
                 ws_name.as_deref(),
+                if self.workspace_loading {
+                    self.loading_step.as_deref().or(Some("Loading workspace…"))
+                } else {
+                    None
+                },
+                self.starting_inductor.is_some(),
                 &self.snapshot,
                 &self.fleet_anim,
                 self.selected_entity.as_ref(),
@@ -564,8 +556,6 @@ impl Render for StorycastApp {
         middle = middle.child(center_slot);
         if self.inspector_open {
             middle = middle.child(ui::inspector::render_inspector(
-                self.inspector_tab,
-                self.log_filter,
                 &self.snapshot,
                 self.selected_entity.as_ref(),
                 &dispatch,
@@ -589,15 +579,6 @@ impl Render for StorycastApp {
             ))
             .child(middle);
 
-        if let Some(msg) = &self.status_message {
-            root = root.child(ui::overlays::render_status_bar(
-                msg,
-                self.status_tone,
-                self.pulse_on,
-                &dispatch,
-            ));
-        }
-
         match &self.overlay {
             Some(Overlay::CommandPalette) => {
                 root = root.child(ui::overlays::render_command_palette(&dispatch));
@@ -619,7 +600,7 @@ impl Render for StorycastApp {
                     .join_info
                     .as_ref()
                     .map(|j| j.fleet_addr.clone())
-                    .unwrap_or_else(|| "Inductor offline".to_owned());
+                    .unwrap_or_else(|| "Conductor offline".to_owned());
                 let has_local = self.snapshot.workers.iter().any(|w| w.alias == "local");
                 let entity_tab = cx.entity().downgrade();
                 let entity_field = cx.entity().downgrade();
@@ -711,27 +692,20 @@ fn main() {
                 }
                 cx.spawn(async move |cx| {
                     let mut fast_mode = false;
-                    let mut tick_count: u64 = 0;
                     loop {
                         let delay_ms = if fast_mode { 16 } else { 150 };
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(delay_ms))
                             .await;
-                        tick_count = tick_count.wrapping_add(1);
                         let res = weak.update(cx, |this, cx| {
                             let a = this.poll_starting_inductor();
                             let b = this.drain_sse_events();
                             let c = this.drain_ui_updates();
                             let playing_tick = this.player.tick();
-                            let workers_busy = !this.snapshot.worker_active_stage.is_empty();
-                            let animating = this.fleet_anim.tick() || workers_busy;
-                            let pulsing = this.status_message.is_some()
-                                && this.status_tone == StatusTone::Working
-                                && tick_count.is_multiple_of(if animating { 18 } else { 2 });
-                            if pulsing {
-                                this.pulse_on = !this.pulse_on;
-                            }
-                            if a || b || c || playing_tick || animating || pulsing {
+                            let animating = this
+                                .fleet_anim
+                                .tick(&this.snapshot, this.starting_inductor.is_some());
+                            if a || b || c || playing_tick || animating {
                                 cx.notify();
                             }
                             animating || this.player.snapshot().playing

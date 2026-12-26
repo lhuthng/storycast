@@ -66,7 +66,7 @@ pub fn spawn_local_inductor(
     let mut cmd = Command::new(bm_bin);
     cmd.arg("--home")
         .arg(store_dir)
-        .arg("inductor")
+        .arg("conductor")
         .arg("--workspace")
         .arg(workspace_dir)
         .arg("--bind")

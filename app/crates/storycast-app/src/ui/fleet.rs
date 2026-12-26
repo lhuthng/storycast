@@ -29,6 +29,8 @@ const STEM_H: f32 = 18.0;
 #[allow(clippy::too_many_arguments)]
 pub fn render_fleet(
     workspace_name: Option<&str>,
+    loading_step: Option<&str>,
+    starting_inductor: bool,
     snap: &WorkspaceSnapshot,
     anim: &FleetAnimState,
     selected_entity: Option<&EntityRef>,
@@ -44,7 +46,7 @@ pub fn render_fleet(
     on_pan_move: impl Fn(&MouseMoveEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_pan_end: impl Fn(&MouseUpEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let Some(_ws_name) = workspace_name else {
+    let Some(ws_name) = workspace_name else {
         return div()
             .flex_1()
             .min_w_0()
@@ -80,23 +82,57 @@ pub fn render_fleet(
             .into_any_element();
     };
 
+    if let Some(step) = loading_step {
+        return div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .p(px(24.0))
+            .child(
+                div()
+                    .w(px(56.0))
+                    .h(px(56.0))
+                    .rounded(px(14.0))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_strong())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon_colored("inductor", 32.0, theme::accent())),
+            )
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme::text_primary())
+                    .child(ws_name.to_owned()),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme::text_muted())
+                    .child(step.to_owned()),
+            )
+            .into_any_element();
+    }
+
     let now = Instant::now();
     let clock_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
     let ind_active = snap.inductor_online;
-    let ind_connecting = snap.inductor_connecting;
+    let ind_connecting = snap.inductor_connecting || starting_inductor;
+    let ind_busy_fill = ind_active || ind_connecting || snap.inductor_planning;
     let has_local = snap.workers.iter().any(|w| w.alias == "local");
-    let ind_color = if snap.is_running() {
-        theme::status_ok()
-    } else if ind_connecting {
-        theme::status_warn()
-    } else if ind_active {
-        theme::accent()
-    } else {
-        theme::text_muted()
-    };
+    let ind_target = snap.conductor_target_color(starting_inductor);
+    let ind_fill = anim.blended_color(FleetAnimState::CONDUCTOR_KEY, ind_target);
 
     let (ind_dw, ind_dh) = squash_deltas(anim.inductor_squash, now, 8.0, 5.0);
     let mut inductor_node = div()
@@ -125,19 +161,15 @@ pub fn render_fleet(
             .w(px(120.0 + ind_dw))
             .h(px(76.0 - ind_dh))
             .rounded(px(16.0))
-            .bg(if ind_active {
-                ind_color
-            } else {
-                theme::bg_surface()
-            })
+            .bg(ind_fill)
             .border_1()
-            .border_color(if ind_active {
-                ind_color
+            .border_color(if ind_busy_fill {
+                ind_fill
             } else {
                 theme::border_strong()
             })
             .hover(|s| {
-                if ind_active {
+                if ind_busy_fill {
                     s.opacity(0.9)
                 } else {
                     s.bg(theme::bg_elevated()).border_color(theme::accent())
@@ -150,8 +182,8 @@ pub fn render_fleet(
             .gap(px(4.0))
             .child(icon_colored(
                 "inductor",
-                48.0,
-                if ind_active {
+                30.0,
+                if ind_busy_fill {
                     theme::bg_base()
                 } else {
                     theme::text_secondary()
@@ -161,12 +193,12 @@ pub fn render_fleet(
                 div()
                     .text_size(px(10.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if ind_active {
+                    .text_color(if ind_busy_fill {
                         theme::bg_base()
                     } else {
                         theme::text_secondary()
                     })
-                    .child("Inductor"),
+                    .child("Conductor"),
             ),
     );
 
@@ -204,11 +236,29 @@ pub fn render_fleet(
                 ),
         );
 
-    let offline_saved: Vec<&ConfiguredWorker> = snap
-        .configured_workers
+    enum OrderedWorker<'a> {
+        Live(&'a bm_protocol::WorkerSummary),
+        Offline(&'a ConfiguredWorker),
+    }
+
+    // Keep worker slot positions stable regardless of online/offline state.
+    let mut ordered_workers: Vec<OrderedWorker<'_>> = Vec::new();
+    for cw in &snap.configured_workers {
+        if let Some(live) = snap.workers.iter().find(|w| w.alias == cw.alias) {
+            ordered_workers.push(OrderedWorker::Live(live));
+        } else {
+            ordered_workers.push(OrderedWorker::Offline(cw));
+        }
+    }
+    let mut extras: Vec<&bm_protocol::WorkerSummary> = snap
+        .workers
         .iter()
-        .filter(|cw| !snap.workers.iter().any(|w| w.alias == cw.alias))
+        .filter(|w| !snap.configured_workers.iter().any(|cw| cw.alias == w.alias))
         .collect();
+    extras.sort_by(|a, b| a.alias.cmp(&b.alias));
+    for w in extras {
+        ordered_workers.push(OrderedWorker::Live(w));
+    }
 
     struct SlotMeta {
         alias: Option<String>,
@@ -217,35 +267,39 @@ pub fn render_fleet(
         broken_link: bool,
     }
     let mut slots: Vec<SlotMeta> = Vec::new();
-    for w in &snap.workers {
-        let flash = if w.online {
-            flash_color_for(anim, &w.alias, now)
-        } else {
-            None
-        };
-        slots.push(SlotMeta {
-            alias: Some(w.alias.clone()),
-            lit_color: if w.online {
-                Some(flash.unwrap_or_else(theme::accent))
-            } else {
-                None
-            },
-            flash_color: flash,
-            broken_link: !w.online,
-        });
-    }
-    for saved in &offline_saved {
-        let lit = match snap.worker_states.get(&saved.alias).copied() {
-            Some(WorkerVisualState::Provisioning) => Some(theme::status_warn()),
-            Some(WorkerVisualState::Failed) => Some(theme::status_err()),
-            None => None,
-        };
-        slots.push(SlotMeta {
-            alias: Some(saved.alias.clone()),
-            lit_color: lit,
-            flash_color: None,
-            broken_link: false,
-        });
+    for entry in &ordered_workers {
+        match entry {
+            OrderedWorker::Live(w) => {
+                let flash = if w.online {
+                    flash_color_for(anim, &w.alias, now)
+                } else {
+                    None
+                };
+                slots.push(SlotMeta {
+                    alias: Some(w.alias.clone()),
+                    lit_color: if w.online {
+                        Some(flash.unwrap_or_else(theme::accent))
+                    } else {
+                        None
+                    },
+                    flash_color: flash,
+                    broken_link: !w.online,
+                });
+            }
+            OrderedWorker::Offline(saved) => {
+                let lit = match snap.worker_states.get(&saved.alias).copied() {
+                    Some(WorkerVisualState::Provisioning) => Some(theme::status_warn()),
+                    Some(WorkerVisualState::Failed) => Some(theme::status_err()),
+                    None => None,
+                };
+                slots.push(SlotMeta {
+                    alias: Some(saved.alias.clone()),
+                    lit_color: lit,
+                    flash_color: None,
+                    broken_link: false,
+                });
+            }
+        }
     }
     slots.push(SlotMeta {
         alias: None,
@@ -289,34 +343,63 @@ pub fn render_fleet(
                     .bg(spine_color),
             );
 
+        let span_color_for = |range: std::ops::RangeInclusive<usize>| -> Rgba {
+            let mut col = theme::border_strong();
+            for j in range {
+                if let Some(fc) = slots[j].flash_color {
+                    return fc;
+                }
+                if let Some(c) = slots[j].lit_color {
+                    col = c;
+                }
+            }
+            col
+        };
+
         for i in 0..node_count.saturating_sub(1) {
             let x0 = slot_x(i);
             let x1 = slot_x(i + 1);
-            let mid = (x0 + x1) * 0.5;
-            let outward_range = if mid < center_x {
-                0..=i
+            // When an even number of nodes straddles center_x, split into left/right halves
+            // so each branch lights independently from the center spine.
+            if x0 < center_x && x1 > center_x {
+                let left_col = span_color_for(0..=i);
+                let right_col = span_color_for((i + 1)..=(node_count - 1));
+                harness = harness
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(x0 - 1.0))
+                            .top(px(SPINE_H - 1.0))
+                            .w(px((center_x - x0) + 2.0))
+                            .h(px(2.0))
+                            .bg(left_col),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(center_x - 1.0))
+                            .top(px(SPINE_H - 1.0))
+                            .w(px((x1 - center_x) + 2.0))
+                            .h(px(2.0))
+                            .bg(right_col),
+                    );
             } else {
-                (i + 1)..=(node_count - 1)
-            };
-            let mut span_col = theme::border_strong();
-            for j in outward_range {
-                if let Some(fc) = slots[j].flash_color {
-                    span_col = fc;
-                    break;
-                }
-                if let Some(c) = slots[j].lit_color {
-                    span_col = c;
-                }
+                let mid = (x0 + x1) * 0.5;
+                let span_col = if mid < center_x {
+                    span_color_for(0..=i)
+                } else {
+                    span_color_for((i + 1)..=(node_count - 1))
+                };
+                harness = harness.child(
+                    div()
+                        .absolute()
+                        .left(px(x0 - 1.0))
+                        .top(px(SPINE_H - 1.0))
+                        .w(px((x1 - x0) + 2.0))
+                        .h(px(2.0))
+                        .bg(span_col),
+                );
             }
-            harness = harness.child(
-                div()
-                    .absolute()
-                    .left(px(x0 - 1.0))
-                    .top(px(SPINE_H - 1.0))
-                    .w(px((x1 - x0) + 2.0))
-                    .h(px(2.0))
-                    .bg(span_col),
-            );
         }
 
         for (i, slot) in slots.iter().enumerate() {
@@ -410,32 +493,47 @@ pub fn render_fleet(
             .flex()
             .items_start()
             .justify_between();
-        for worker in &snap.workers {
-            let selected = selected_entity
-                .is_some_and(|e| matches!(e, EntityRef::Worker(id) if id == &worker.worker_id));
-            let active_stage = if worker.online {
-                snap.worker_active_stage.get(&worker.alias).copied()
-            } else {
-                None
-            };
-            let squash = squash_deltas(
-                anim.worker_squash.get(&worker.alias).copied(),
-                now,
-                6.0,
-                4.0,
-            );
-            row = row.child(nodes::render_worker_node(
-                worker,
-                selected,
-                active_stage,
-                squash,
-                clock_secs,
-                dispatch,
-            ));
-        }
-        for saved in offline_saved {
-            let vstate = snap.worker_states.get(&saved.alias).copied();
-            row = row.child(nodes::render_offline_worker_node(saved, vstate, dispatch));
+        for entry in ordered_workers {
+            match entry {
+                OrderedWorker::Live(worker) => {
+                    let selected = selected_entity.is_some_and(
+                        |e| matches!(e, EntityRef::Worker(id) if id == &worker.worker_id),
+                    );
+                    let target_fill = snap.live_worker_target_color(worker);
+                    let blended_fill = anim.blended_color(&worker.alias, target_fill);
+                    let ring = if worker.online {
+                        anim.ring_for(&worker.alias)
+                    } else {
+                        None
+                    };
+                    let squash = squash_deltas(
+                        anim.worker_squash.get(&worker.alias).copied(),
+                        now,
+                        6.0,
+                        4.0,
+                    );
+                    row = row.child(nodes::render_worker_node(
+                        worker,
+                        selected,
+                        blended_fill,
+                        ring,
+                        squash,
+                        clock_secs,
+                        dispatch,
+                    ));
+                }
+                OrderedWorker::Offline(saved) => {
+                    let vstate = snap.worker_states.get(&saved.alias).copied();
+                    let target_fill = snap.offline_worker_target_color(&saved.alias);
+                    let blended_fill = anim.blended_color(&saved.alias, target_fill);
+                    row = row.child(nodes::render_offline_worker_node(
+                        saved,
+                        vstate,
+                        blended_fill,
+                        dispatch,
+                    ));
+                }
+            }
         }
         row = row.child(add_worker_tile);
 

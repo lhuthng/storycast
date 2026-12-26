@@ -89,15 +89,28 @@ impl StorycastApp {
         ordinal: usize,
         cx: &mut Context<Self>,
     ) {
-        self.snapshot.chapter_failures.remove(&ordinal);
-        self.spawn_inductor_task(move |client, tx| async move {
-            if let Err(e) = client.retry_chapter(&ch_id).await {
-                let _ = tx.send(UiUpdate::Status(
-                    StatusTone::Error,
-                    format!("Retry failed: {e:#}"),
-                ));
+        if !self.snapshot.retrying_chapters.insert(ordinal) {
+            return;
+        }
+        let started = self.spawn_inductor_task(move |client, tx| async move {
+            match client.retry_chapter(&ch_id).await {
+                Ok(()) => {
+                    let _ = tx.send(UiUpdate::RetryFinished(ordinal));
+                    let _ = tx.send(UiUpdate::RefreshConfigured);
+                }
+                Err(e) => {
+                    let _ = tx.send(UiUpdate::RetryFinished(ordinal));
+                    let _ = tx.send(UiUpdate::Status(
+                        StatusTone::Error,
+                        format!("Retry #{ordinal} failed: {e:#}"),
+                    ));
+                }
             }
         });
+        if !started {
+            self.snapshot.retrying_chapters.remove(&ordinal);
+            self.set_status(StatusTone::Error, "Conductor is offline.");
+        }
         cx.notify();
     }
 

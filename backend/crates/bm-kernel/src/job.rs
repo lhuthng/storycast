@@ -294,35 +294,48 @@ pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Resul
     } else {
         None
     };
+    let active_parts: Option<Vec<crate::ids::PartId>> = if row.all_parts {
+        unit.chapter()
+            .and_then(|ch| crate::parts::current_parts(ws, chain, ch).all().map(|s| s.to_vec()))
+    } else {
+        None
+    };
     let events: Vec<LogKind> = ws
         .ledger()
         .events()
         .iter()
         .filter_map(|event| match &event.kind {
             LogKind::Artifact { record }
-                if record.unit == *unit
-                    || record.unit == Unit::Book
-                    || (row.all_parts
-                        && crate::ledger::covers(std::slice::from_ref(unit), &record.unit))
-                    || take_unit_of(unit, step, &record.unit)
-                    || (step == StepId::DigestAttribution
-                        && record.contract == "BibleChange"
-                        && record.unit.chapter() == unit.chapter())
-                    || (step == StepId::DigestBible
-                        && (record.contract == "BibleChange"
-                            || (bible_prev.is_some()
-                                && record.unit.chapter() == bible_prev
-                                && matches!(
-                                    record.contract.as_str(),
-                                    "ChapterText" | "SourceText" | "PreparedPart"
-                                ))))
-                    || (step == StepId::RenderCast
-                        && record.contract == "Script"
-                        && record.unit.chapter().is_some())
-                    || (step == StepId::MergeMix
-                        && merge_chapter.is_some()
-                        && record.unit.chapter() == merge_chapter
-                        && matches!(record.contract.as_str(), "Take" | "SoundTake")) =>
+                if {
+                    let excluded_stale_part = record.contract == "PreparedPart"
+                        && active_parts.as_ref().is_some_and(|allowed| {
+                            matches!(record.unit, Unit::Part { id } if !allowed.contains(&id))
+                        });
+                    !excluded_stale_part
+                        && (record.unit == *unit
+                            || record.unit == Unit::Book
+                            || (row.all_parts
+                                && crate::ledger::covers(std::slice::from_ref(unit), &record.unit))
+                            || take_unit_of(unit, step, &record.unit)
+                            || (step == StepId::DigestAttribution
+                                && record.contract == "BibleChange"
+                                && record.unit.chapter() == unit.chapter())
+                            || (step == StepId::DigestBible
+                                && (record.contract == "BibleChange"
+                                    || (bible_prev.is_some()
+                                        && record.unit.chapter() == bible_prev
+                                        && matches!(
+                                            record.contract.as_str(),
+                                            "ChapterText" | "SourceText" | "PreparedPart"
+                                        ))))
+                            || (step == StepId::RenderCast
+                                && record.contract == "Script"
+                                && record.unit.chapter().is_some())
+                            || (step == StepId::MergeMix
+                                && merge_chapter.is_some()
+                                && record.unit.chapter() == merge_chapter
+                                && matches!(record.contract.as_str(), "Take" | "SoundTake")))
+                } =>
             {
                 Some(event.kind.clone())
             }

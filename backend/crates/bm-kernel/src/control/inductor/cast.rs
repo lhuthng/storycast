@@ -85,6 +85,11 @@ pub(super) async fn replace_character_voice(
     if req.dry_run {
         return Ok(Json(CharacterIndex::build(&ws)?.impact_for(&id)));
     }
+    if state.run_active.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError::conflict(
+            "Cannot modify cast while pipeline is running — stop the run first",
+        ));
+    }
     let impact = cast_studio::apply_voice_replace(&mut ws, &id, &req.voice, req.pinned)
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     invalidate_character_index(&state);
@@ -102,6 +107,11 @@ pub(super) async fn merge_characters(
         let impact = cast_studio::preview_character_merge(&idx, &req.from, &req.into)
             .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
         return Ok(Json(impact));
+    }
+    if state.run_active.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError::conflict(
+            "Cannot modify cast while pipeline is running — stop the run first",
+        ));
     }
     let impact = cast_studio::apply_character_merge(&mut ws, &req.from, &req.into)
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;

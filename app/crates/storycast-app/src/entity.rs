@@ -1,7 +1,7 @@
 //! Unified entity references, `Inspectable` / `Actionable` traits, and exclusive overlays.
 
 use crate::dispatch::{AppAction, Dispatch};
-use crate::state::{InspectorTab, WorkspaceSnapshot};
+use crate::state::WorkspaceSnapshot;
 use crate::theme;
 use gpui::{AnyElement, Point, Pixels, Rgba};
 
@@ -69,14 +69,15 @@ pub trait Actionable {
 
 /// Any studio entity that can render its detail pane in the right Inspector.
 pub trait Inspectable {
-    fn inspector_tab(&self) -> InspectorTab;
+    fn inspector_icon(&self) -> &'static str;
+    fn inspector_title(&self, snap: &WorkspaceSnapshot) -> String;
     fn render_details(&self, snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement;
 }
 
 impl Actionable for EntityRef {
     fn menu_title(&self, snap: &WorkspaceSnapshot) -> String {
         match self {
-            EntityRef::Inductor => "Inductor".to_owned(),
+            EntityRef::Inductor => "Conductor".to_owned(),
             EntityRef::Worker(id) => snap
                 .workers
                 .iter()
@@ -113,7 +114,7 @@ impl Actionable for EntityRef {
                         ContextMenuItem {
                             id: "ctx-ind-stop",
                             icon: "power",
-                            label: "Stop Inductor",
+                            label: "Stop Conductor",
                             tone: Tone::Warn,
                             action: AppAction::ShutdownInductor {
                                 shutdown_workers: false,
@@ -133,7 +134,7 @@ impl Actionable for EntityRef {
                     vec![ContextMenuItem {
                         id: "ctx-ind-start",
                         icon: "play",
-                        label: "Start Inductor",
+                        label: "Start Conductor",
                         tone: Tone::Ok,
                         action: AppAction::StartInductor,
                     }]
@@ -289,13 +290,17 @@ impl Actionable for EntityRef {
 }
 
 impl Inspectable for EntityRef {
-    fn inspector_tab(&self) -> InspectorTab {
+    fn inspector_icon(&self) -> &'static str {
         match self {
-            EntityRef::Inductor => InspectorTab::Inductor,
-            EntityRef::Worker(_) | EntityRef::SavedWorker(_) => InspectorTab::Worker,
-            EntityRef::Chapter(_) => InspectorTab::Chapter,
-            EntityRef::Character(_) => InspectorTab::Inductor,
+            EntityRef::Inductor => "inductor",
+            EntityRef::Worker(_) | EntityRef::SavedWorker(_) => "instrument",
+            EntityRef::Chapter(_) => "scroll-text",
+            EntityRef::Character(_) => "users",
         }
+    }
+
+    fn inspector_title(&self, snap: &WorkspaceSnapshot) -> String {
+        self.menu_title(snap)
     }
 
     fn render_details(&self, snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement {

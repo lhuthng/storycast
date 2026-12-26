@@ -46,6 +46,10 @@ pub struct ChapterSummary {
     pub duration: Option<f64>,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub failed_step: Option<String>,
+    #[serde(default)]
+    pub failed_reason: Option<String>,
 }
 
 /// Script/package layer entry returned by `GET /scripts`.
@@ -404,8 +408,8 @@ impl InductorClient {
             .bearer_auth(&self.auth_token)
             .send()
             .await
-            .with_context(|| format!("GET {path}"))?
-            .error_for_status()?;
+            .with_context(|| format!("GET {path}"))?;
+        let resp = check_status(resp).await?;
         Ok(resp.json().await?)
     }
 
@@ -421,10 +425,31 @@ impl InductorClient {
             .json(body)
             .send()
             .await
-            .with_context(|| format!("POST {path}"))?
-            .error_for_status()?;
+            .with_context(|| format!("POST {path}"))?;
+        let resp = check_status(resp).await?;
         Ok(resp.json().await?)
     }
+}
+
+async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    let detail = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .or_else(|| v.get("message"))
+                .and_then(|s| s.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| body.trim().to_owned());
+    if detail.is_empty() {
+        bail!("HTTP {}", status.as_u16());
+    }
+    bail!("{detail}");
 }
 
 /// Direct HTTP/SSE client for a Worker node using an Inductor-minted Worker Grant.
@@ -634,6 +659,20 @@ mod tests {
                 state: "paused".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn parse_sse_worker_updated_matches_live_inductor_shape() {
+        let line = r#"data: {"event":"worker_updated","worker_id":"w_local","alias":"local","online":true,"draining":false,"capabilities":["ffmpeg","bm-tts"],"priority_chain":{"entries":[{"step":"digest","state":{"state":"active"}}]},"active_jobs":0,"auto_off":{"mode":"never","grace_secs":600},"version":"0.2.4"}"#;
+        let ev = parse_sse_data_line(line).expect("worker_updated must deserialize");
+        match ev {
+            ControlEvent::WorkerUpdated(w) => {
+                assert_eq!(w.worker_id, "w_local");
+                assert_eq!(w.alias, "local");
+                assert!(w.online);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 
     #[test]

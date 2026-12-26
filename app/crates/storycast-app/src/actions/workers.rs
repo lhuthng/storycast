@@ -56,17 +56,20 @@ impl StorycastApp {
     pub(crate) fn add_local_worker(&mut self, cx: &mut Context<Self>) {
         let started = self.spawn_inductor_task(move |client, tx| async move {
             if let Err(e) = client.spawn_local_worker().await {
-                let _ = tx.send(UiUpdate::Status(
-                    StatusTone::Error,
-                    format!("Failed to start local worker: {e:#}"),
-                ));
+                let _ = tx.send(UiUpdate::ProvisionFailed {
+                    alias: "local".to_owned(),
+                    msg: format!("Failed to start local worker: {e:#}"),
+                });
             }
         });
         if !started {
-            self.set_status(StatusTone::Error, "Inductor is offline.");
+            self.set_status(StatusTone::Error, "Conductor is offline.");
             cx.notify();
             return;
         }
+        self.snapshot
+            .worker_states
+            .insert("local".to_owned(), state::WorkerVisualState::Provisioning);
         self.add_worker.clear();
         self.overlay = None;
         self.set_status(StatusTone::Working, "Starting local worker…");
@@ -232,9 +235,7 @@ impl StorycastApp {
                 .provision_ssh_worker(&host_clone, alias.as_deref(), identity_file.as_deref())
                 .await
             {
-                Ok(()) => {
-                    let _ = tx.send(UiUpdate::RefreshConfigured);
-                }
+                Ok(()) => {}
                 Err(e) => {
                     let msg = format!("{e:#}");
                     if msg.contains("409") || msg.contains("already provisioning") {
@@ -249,7 +250,7 @@ impl StorycastApp {
             }
         });
         if !started {
-            self.set_status(StatusTone::Error, "Inductor is offline.");
+            self.set_status(StatusTone::Error, "Conductor is offline.");
             cx.notify();
             return;
         }
@@ -265,16 +266,18 @@ impl StorycastApp {
 
     pub(crate) fn copy_join_command(&mut self, cx: &mut Context<Self>) {
         let Some(info) = &self.snapshot.join_info else {
-            self.status_message = Some("No join token yet — restart Inductor.".to_owned());
+            self.set_status(StatusTone::Error, "No join token yet — restart Conductor.");
             cx.notify();
             return;
         };
         match launcher::copy_to_clipboard(&info.command) {
             Ok(()) => {
-                self.status_message =
-                    Some(format!("Copied join command ({})", info.fleet_addr));
+                self.set_status(
+                    StatusTone::Ok,
+                    format!("Copied join command ({})", info.fleet_addr),
+                );
             }
-            Err(e) => self.status_message = Some(format!("Copy failed: {e:#}")),
+            Err(e) => self.set_status(StatusTone::Error, format!("Copy failed: {e:#}")),
         }
         cx.notify();
     }

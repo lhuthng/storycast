@@ -13,7 +13,26 @@ pub(super) async fn pause_run(_auth: Authed, State(state): State<InductorState>)
     Json(json!({ "state": "paused" }))
 }
 
-pub(super) async fn resume_run(_auth: Authed, State(state): State<InductorState>) -> Json<Value> {
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ResumeRequest {
+    #[serde(default)]
+    pub(super) stale: bool,
+}
+
+pub(super) async fn resume_run(
+    _auth: Authed,
+    State(state): State<InductorState>,
+    body: Option<Json<ResumeRequest>>,
+) -> Json<Value> {
+    let run_stale = body.is_some_and(|Json(r)| r.stale);
+    resume_run_inner(state, run_stale, None)
+}
+
+pub(super) fn resume_run_inner(
+    state: InductorState,
+    run_stale: bool,
+    only_chapter: Option<String>,
+) -> Json<Value> {
     state.run_pause.store(false, Ordering::SeqCst);
     state.run_stop.store(false, Ordering::SeqCst);
 
@@ -64,7 +83,8 @@ pub(super) async fn resume_run(_auth: Authed, State(state): State<InductorState>
                 "run.plan",
                 "Planning pipeline…".to_owned(),
             );
-            let plan = match schedule::plan(&ws, &chain, None, None, StepId::MergeMix) {
+            let first_last = only_chapter.as_deref();
+            let mut plan = match schedule::plan(&ws, &chain, first_last, first_last, StepId::MergeMix) {
                 Ok(p) => p,
                 Err(e) => {
                     emit_inductor_log(
@@ -76,6 +96,74 @@ pub(super) async fn resume_run(_auth: Authed, State(state): State<InductorState>
                     return;
                 }
             };
+            let has_runnable = |p: &schedule::Plan| -> bool {
+                p.jobs.iter().any(|j| match j.state {
+                    schedule::State::Missing => true,
+                    schedule::State::Stale => {
+                        run_stale
+                            || matches!(
+                                j.step.stage(),
+                                crate::steps::Stage::Render | crate::steps::Stage::Merge
+                            )
+                    }
+                    _ => false,
+                })
+            };
+            // When nothing is runnable only because previous runs left Failed records,
+            // clear those Failed records once so hitting Play actually resumes work.
+            if !has_runnable(&plan) {
+                let mut failed_by_step: BTreeMap<StepId, Vec<crate::ids::Unit>> = BTreeMap::new();
+                for job in &plan.jobs {
+                    if job.state == schedule::State::Failed {
+                        failed_by_step.entry(job.step).or_default().push(job.unit);
+                    }
+                }
+                if !failed_by_step.is_empty() {
+                    let failed_total: usize = failed_by_step.values().map(Vec::len).sum();
+                    let mut cleared = 0usize;
+                    let ws_name = ws.name().to_owned();
+                    for (step, units) in failed_by_step {
+                        let stale_list: Vec<String> = ws
+                            .ledger()
+                            .events()
+                            .iter()
+                            .filter_map(|ev| match &ev.kind {
+                                crate::ledger::LogKind::Failed { failure, unit, .. }
+                                    if crate::ledger::covers(&units, unit)
+                                        && crate::ledger::at_or_after(failure.blame, step) =>
+                                {
+                                    Some(format!("{unit} at {}", failure.blame))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        cleared += stale_list.len();
+                        let _ = ws.ledger_mut().append(crate::ledger::LogKind::Op {
+                            class: crate::ops::OpClass::Redo,
+                            op: crate::ops::Op::Redo {
+                                workspace: ws_name.clone(),
+                                from: step,
+                                units,
+                            },
+                            result: json!({ "stale": stale_list }),
+                        });
+                    }
+                    let _ = crate::bible::rebuild(&mut ws);
+                    emit_inductor_log(
+                        &bg,
+                        LogLevel::Info,
+                        "run.retry",
+                        format!(
+                            "Cleared {failed_total} failed job(s) ({cleared} record(s)); re-planning…"
+                        ),
+                    );
+                    if let Ok(next_plan) =
+                        schedule::plan(&ws, &chain, first_last, first_last, StepId::MergeMix)
+                    {
+                        plan = next_plan;
+                    }
+                }
+            }
             emit_inductor_log(
                 &bg,
                 LogLevel::Info,
@@ -98,6 +186,9 @@ pub(super) async fn resume_run(_auth: Authed, State(state): State<InductorState>
                 .unwrap_or_default();
             let (initial_workers, bridge_rx) = bg.fleet.attach_run();
             let obs_state = bg.clone();
+            let fail_emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let fail_emitted_cb = Arc::clone(&fail_emitted);
+            let ordinals_cb = ordinals.clone();
             let controls = RunControls {
                 pause: Arc::clone(&bg.run_pause),
                 stop: Arc::clone(&bg.run_stop),
@@ -105,7 +196,7 @@ pub(super) async fn resume_run(_auth: Authed, State(state): State<InductorState>
                     FleetEvent::Started { worker, unit, step } => {
                         let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
                             id: cid.to_string(),
-                            ordinal: ordinals.get(&cid).map(|n| *n as u32),
+                            ordinal: ordinals_cb.get(&cid).map(|n| *n as u32),
                             title: None,
                         });
                         // Broadcast live job start for Fleet/Pipeline animations without writing to disk.
@@ -137,10 +228,10 @@ pub(super) async fn resume_run(_auth: Authed, State(state): State<InductorState>
                         ) {
                             cast::invalidate_character_index(&obs_state);
                         }
-                        let label = format_unit_label(&unit, &ordinals);
+                        let label = format_unit_label(&unit, &ordinals_cb);
                         let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
                             id: cid.to_string(),
-                            ordinal: ordinals.get(&cid).map(|n| *n as u32),
+                            ordinal: ordinals_cb.get(&cid).map(|n| *n as u32),
                             title: None,
                         });
                         emit_job_log(
@@ -160,10 +251,10 @@ pub(super) async fn resume_run(_auth: Authed, State(state): State<InductorState>
                         to,
                         took_secs,
                     } => {
-                        let label = format_unit_label(&unit, &ordinals);
+                        let label = format_unit_label(&unit, &ordinals_cb);
                         let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
                             id: cid.to_string(),
-                            ordinal: ordinals.get(&cid).map(|n| *n as u32),
+                            ordinal: ordinals_cb.get(&cid).map(|n| *n as u32),
                             title: None,
                         });
                         emit_job_log(
@@ -184,12 +275,13 @@ pub(super) async fn resume_run(_auth: Authed, State(state): State<InductorState>
                         why,
                         fatal,
                     } => {
+                        fail_emitted_cb.fetch_add(1, Ordering::SeqCst);
                         let kind = if fatal { "job.stop" } else { "job.fail" };
-                        let label = format_unit_label(&unit, &ordinals);
+                        let label = format_unit_label(&unit, &ordinals_cb);
                         let short_why = shorten_failure_reason(&code, &why);
                         let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
                             id: cid.to_string(),
-                            ordinal: ordinals.get(&cid).map(|n| *n as u32),
+                            ordinal: ordinals_cb.get(&cid).map(|n| *n as u32),
                             title: None,
                         });
                         emit_job_log(
@@ -209,12 +301,58 @@ pub(super) async fn resume_run(_auth: Authed, State(state): State<InductorState>
                 &chain,
                 &plan,
                 &Timing::default(),
-                false,
+                run_stale,
                 initial_workers,
                 bridge_rx,
                 controls,
             ) {
                 Ok(report) => {
+                    if !report.failed.is_empty() && fail_emitted.load(Ordering::SeqCst) == 0 {
+                        for (unit, failure) in &report.failed {
+                            let label = format_unit_label(unit, &ordinals);
+                            let short_why = shorten_failure_reason(&failure.code, &failure.why);
+                            let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
+                                id: cid.to_string(),
+                                ordinal: ordinals.get(&cid).map(|n| *n as u32),
+                                title: None,
+                            });
+                            emit_job_log(
+                                &bg,
+                                LogLevel::Error,
+                                "job.fail",
+                                None,
+                                chapter_ref,
+                                Some(failure.blame.to_string()),
+                                format!("{} · {label}: {short_why}", failure.blame),
+                            );
+                        }
+                    }
+                    if report.ran == 0
+                        && report.failed.is_empty()
+                        && report.stopped_by.is_none()
+                    {
+                        let mut failed_n = 0usize;
+                        let mut stale_n = 0usize;
+                        let mut waiting_n = 0usize;
+                        for job in &plan.jobs {
+                            match job.state {
+                                schedule::State::Failed => failed_n += 1,
+                                schedule::State::Stale => stale_n += 1,
+                                schedule::State::Waiting => waiting_n += 1,
+                                _ => {}
+                            }
+                        }
+                        if failed_n > 0 || stale_n > 0 || waiting_n > 0 {
+                            emit_inductor_log(
+                                &bg,
+                                LogLevel::Warn,
+                                "run.blocked",
+                                format!(
+                                    "No runnable jobs: {failed_n} failed, {stale_n} stale, {waiting_n} waiting"
+                                ),
+                            );
+                        }
+                    }
                     let msg = format!(
                         "Run finished: {} ran, {} failed{}",
                         report.ran,
@@ -296,7 +434,7 @@ fn set_run_state_inner(state: &InductorState, next: &str) {
         state,
         LogLevel::Info,
         "run.state",
-        format!("inductor state -> {next}"),
+        format!("conductor state -> {next}"),
     );
 }
 

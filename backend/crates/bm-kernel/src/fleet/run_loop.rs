@@ -40,6 +40,7 @@ pub(super) fn run_loop(
         stop: false,
         patient: listen_wait.is_some(),
         idle_since: None,
+        cast_dirty: false,
         timing: timing.clone(),
     };
     let tick = timing.expiry.min(Duration::from_secs(1)) / 4;
@@ -91,10 +92,17 @@ pub(super) fn run_loop(
                 plan.until.stage(),
                 crate::steps::Stage::Render | crate::steps::Stage::Merge
             );
-            if wants_cast && fleet.leases.is_empty() {
-                plan.cast = schedule::cast_job(ws, chain);
+            if wants_cast
+                && fleet.leases.is_empty()
+                && (run.cast_dirty || plan.cast.as_ref().is_some_and(|job| due(job, stale)))
+            {
+                if run.cast_dirty {
+                    plan.cast = schedule::cast_job(ws, chain);
+                    run.cast_dirty = false;
+                }
                 let cast_due = plan.cast.as_ref().is_some_and(|job| due(job, stale));
                 if cast_due {
+                    plan.cast = None;
                     eprintln!("[run @local]  render.cast on book");
                     fleet.emit(FleetEvent::Started {
                         worker: "local".to_owned(),
@@ -462,7 +470,21 @@ pub(super) fn settled(
     match outcome {
         Outcome::Next => {
             run.report.ran += 1;
-            relayout(ws, chain, run, plan, owners, owner)?;
+            if matches!(step, StepId::DigestAssemble | StepId::DigestBible) {
+                run.cast_dirty = true;
+            }
+            // Individual render.speak takes do not change chapter job layout until the
+            // last take in the chapter finishes, so skip expensive per-take relayout.
+            let more_takes_left = step == StepId::RenderSpeak
+                && plan.jobs.iter().enumerate().any(|(i, j)| {
+                    owners[i] == owner
+                        && j.step == StepId::RenderSpeak
+                        && !run.track[i].done
+                        && !run.track[i].excluded
+                });
+            if !more_takes_left {
+                relayout(ws, chain, run, plan, owners, owner)?;
+            }
             if step == StepId::DigestBible && owner + 1 < run.chapters.len() {
                 relayout(ws, chain, run, plan, owners, owner + 1)?;
             }

@@ -294,6 +294,8 @@ struct Run {
     patient: bool,
     /// Since when a job has been ready with no worker to take it.
     idle_since: Option<Instant>,
+    /// Set when an upstream digest/bible step finishes so `render.cast` is re-checked once.
+    cast_dirty: bool,
     timing: Timing,
 }
 

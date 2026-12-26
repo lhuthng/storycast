@@ -409,6 +409,15 @@ fn serve_peer(
     };
 
     if !protocol::secret_matches(&secret, &expected_secret) {
+        emit_log(
+            &log_bus,
+            &events,
+            &inductor_id,
+            None,
+            Some(&name),
+            "worker.refused",
+            format!("@{name} refused: invalid join secret"),
+        );
         let _ = send_raw(
             &out_tx,
             &Message::Refused {
@@ -418,6 +427,15 @@ fn serve_peer(
         return;
     }
     if interface != INTERFACE {
+        emit_log(
+            &log_bus,
+            &events,
+            &inductor_id,
+            None,
+            Some(&name),
+            "worker.refused",
+            format!("@{name} refused: interface {interface} != {INTERFACE}"),
+        );
         let _ = send_raw(
             &out_tx,
             &Message::Refused {
@@ -688,7 +706,7 @@ fn serve_peer(
         &active_tx,
         BridgeWorkerEvent::Gone {
             worker_id: wid.clone(),
-            why: gone_why,
+            why: gone_why.clone(),
         },
     );
     if let Ok(mut map) = links.write() {
@@ -710,7 +728,7 @@ fn serve_peer(
         Some(&wid),
         Some(&name),
         "worker.leave",
-        format!("@{name} disconnected"),
+        format!("@{name} disconnected ({gone_why})"),
     );
 }
 
@@ -721,8 +739,9 @@ pub(super) fn build_priority_chain(capabilities: &[String]) -> PriorityChain {
             .any(|c| c == needle || c.starts_with(needle))
     };
     let steps: &[(&str, Option<(&str, &str)>)] = &[
-        ("render.speak", Some(("tts:", "No TTS engine"))),
         ("merge.mix", Some(("ffmpeg", "Missing ffmpeg"))),
+        ("render.sound", Some(("ffmpeg", "Missing ffmpeg"))),
+        ("render.speak", Some(("tts:", "No TTS engine"))),
         ("render.lines", None),
         ("digest", None),
         ("crawl", None),

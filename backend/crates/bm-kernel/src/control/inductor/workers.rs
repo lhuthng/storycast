@@ -273,6 +273,16 @@ pub(super) async fn spawn_local_worker(
             kind: WorkerKind::Local,
         },
     );
+    let log_path = state.workspace_dir.join("logs").join("worker-local.log");
+    let _ = std::fs::create_dir_all(state.workspace_dir.join("logs"));
+    let stderr_stdio = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null());
+
     let token = state.fleet.local_token().to_owned();
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--home")
@@ -284,14 +294,49 @@ pub(super) async fn spawn_local_worker(
         .arg("local")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let child = cmd
+        .stderr(stderr_stdio);
+    let mut child = cmd
         .spawn()
         .map_err(|e| ApiError::internal(format!("spawning local worker: {e:#}")))?;
     let pid = child.id();
     if let Ok(mut slot) = state.local_worker_pid.write() {
         *slot = Some(pid);
     }
+    emit_job_log(
+        &state,
+        LogLevel::Info,
+        "worker.spawn.start",
+        Some("local".to_owned()),
+        None,
+        None,
+        format!("Starting @local (pid {pid})…"),
+    );
+    let bg = state.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Ok(status) = child.wait() {
+            let tail = std::fs::read_to_string(&log_path)
+                .ok()
+                .and_then(|s| s.lines().rev().find(|l| !l.trim().is_empty()).map(str::to_owned));
+            let msg = match tail {
+                Some(line) => format!("@local exited ({status}): {line}"),
+                None => format!("@local exited ({status})"),
+            };
+            let level = if status.success() {
+                LogLevel::Info
+            } else {
+                LogLevel::Error
+            };
+            emit_job_log(
+                &bg,
+                level,
+                "worker.spawn.exit",
+                Some("local".to_owned()),
+                None,
+                None,
+                msg,
+            );
+        }
+    });
     Ok(Json(json!({ "ok": true, "pid": pid })))
 }
 
