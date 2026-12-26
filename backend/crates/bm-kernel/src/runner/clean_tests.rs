@@ -117,6 +117,23 @@ fn the_boundary_tidies_shape_and_leaves_site_words_alone() {
 }
 
 #[test]
+fn superscript_footnote_digits_are_stripped() {
+    assert_eq!(
+        cleaned("Footnote¹ here. Two² three³. Last⁴⁵⁶⁷⁸⁹⁰."),
+        ["Footnote here. Two three. Last."]
+    );
+    assert_eq!(result("Title¹", "en", "").title, "Title");
+}
+
+#[test]
+fn japanese_quote_brackets_become_curly_quotes() {
+    assert_eq!(
+        cleaned("「おはよう」と『元気？』"),
+        ["“おはよう”と“元気？”"]
+    );
+}
+
+#[test]
 fn a_spaced_end_mark_run_folds_into_one_mark_of_each_kind() {
     assert_eq!(cleaned("Vậy thì. . ."), ["Vậy thì…"]);
     assert_eq!(cleaned("ngươi đây là. . . ?"), ["ngươi đây là…?"]);

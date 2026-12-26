@@ -99,6 +99,14 @@ local function is_end_mark(c)
   return c == 46 or c == 33 or c == 63 or c == 0x2026
 end
 
+local function is_superscript(c)
+  return c == 0xB9
+    or c == 0xB2
+    or c == 0xB3
+    or c == 0x2070
+    or (c >= 0x2074 and c <= 0x2079)
+end
+
 local function is_decorative(c)
   return c == 0xAD
     or (c >= 0x200B and c <= 0x200D)
@@ -106,7 +114,15 @@ local function is_decorative(c)
     or c == 0xFEFF
     or c == 0x305
     or (c >= 0x332 and c <= 0x338)
+    or is_superscript(c)
 end
+
+local BRACKETS = {
+  [0x300C] = 0x201C,
+  [0x300E] = 0x201C,
+  [0x300D] = 0x201D,
+  [0x300F] = 0x201D,
+}
 
 local function cps(text)
   local list = {}
@@ -201,7 +217,9 @@ end
 local function tidy(list)
   local out = {}
   for _, c in ipairs(list) do
-    if not is_decorative(c) then
+    if BRACKETS[c] then
+      out[#out + 1] = BRACKETS[c]
+    elseif not is_decorative(c) then
       out[#out + 1] = c
     end
   end

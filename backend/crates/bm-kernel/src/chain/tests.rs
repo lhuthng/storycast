@@ -480,3 +480,69 @@ fn an_explicit_adapter_that_is_missing_is_named_in_the_error() {
     assert!(err.contains("no adapter manifest"), "{err}");
     assert!(err.contains("fantasy-missing"), "{err}");
 }
+
+#[test]
+fn shipped_vi_vn_and_xianxia_adapters_load_cleanly_in_chain() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let library = Library::open(&root.join("library"));
+    let origins = root.join("origins");
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("settings.json"),
+        r#"{"language":{"source":"vi","target":"vi-VN","adapter":["vi-VN","xianxia-vi-VN","system-vi-VN"]}}"#,
+    )
+    .unwrap();
+    let chain = Chain::resolve_with_models(
+        &library,
+        &origins,
+        workspace.path(),
+        None,
+        &json!([]),
+        &json!({}),
+        LoadModels {
+            llm: false,
+            engine: false,
+            voices: false,
+        },
+    )
+    .unwrap();
+    let at = |text: &str| ids(&chain, &point(text));
+    assert_eq!(
+        at("digest.repair.prompt"),
+        ["core/repair", "adapter:vi-VN/repair"]
+    );
+    assert_eq!(
+        at("digest.bible.prompt"),
+        [
+            "core/bible",
+            "adapter:vi-VN/bible",
+            "adapter:xianxia-vi-VN/bible",
+            "adapter:system-vi-VN/bible"
+        ]
+    );
+    assert_eq!(
+        at("digest.attribution.prompt"),
+        [
+            "core/attribution",
+            "adapter:vi-VN/attribution",
+            "adapter:system-vi-VN/attribution"
+        ]
+    );
+    assert_eq!(
+        at("digest.staging.prompt"),
+        [
+            "core/staging",
+            "adapter:vi-VN/staging",
+            "adapter:xianxia-vi-VN/staging",
+            "adapter:system-vi-VN/staging"
+        ]
+    );
+    assert_eq!(
+        at("digest.sound.prompt"),
+        ["core/sound", "adapter:xianxia-vi-VN/sound"]
+    );
+    assert!(chain
+        .profiles()
+        .iter()
+        .any(|profile| profile == "female+young"));
+}

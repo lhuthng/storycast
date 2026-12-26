@@ -61,6 +61,30 @@ local function salt_of(settings, line_id)
   return 0
 end
 
+local function line_marks(script, line_id, text)
+  local marks = {}
+  local chars = utf8.len(text) or #text
+  for i, cue in ipairs(script.cues or {}) do
+    local anchor = cue.anchor or {}
+    if anchor.at == "line"
+      and anchor.line == line_id
+      and type(anchor.pos) == "number"
+    then
+      local offset = anchor.pos
+      if offset > 0 and offset < chars then
+        marks[#marks + 1] = { cue = i, offset = offset }
+      end
+    end
+  end
+  table.sort(marks, function(a, b)
+    if a.offset ~= b.offset then
+      return a.offset < b.offset
+    end
+    return a.cue < b.cue
+  end)
+  return marks
+end
+
 local function voice_for(chapter, script, cast, speaker, ranks, mode)
   local kind = speaker.kind
   if kind == "entity" then
@@ -180,20 +204,23 @@ return {
         tokens = {},
         controls = { moods = {} },
         salt = 0,
+        marks = {},
       }
     end
     for _, line in ipairs(script.lines or {}) do
       if is_speakable(line.text) then
         local speaker = line.speaker or {}
         local voice = voice_for(chapter, script, cast, speaker, ranks, mode)
+        local text = line.text or ""
         takes[#takes + 1] = {
           id = line.id,
           speaker = speaker,
           voice = voice,
-          text = line.text or "",
+          text = text,
           tokens = line.tokens or {},
           controls = { moods = line.mood or {} },
           salt = salt_of(settings, line.id),
+          marks = line_marks(script, line.id, text),
         }
       end
     end

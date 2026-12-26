@@ -1,5 +1,7 @@
 //! The typed shapes passed between steps (spec §6). Every one is plain data.
 
+use std::collections::BTreeMap;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -284,12 +286,37 @@ pub struct StagedPart {
     pub dropped: Vec<Dropped>,
 }
 
+/// A line edge: before the first character or after the last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Edge {
+    Start,
+    End,
+}
+
+/// Where on a line a cue sits: at an edge or at a character offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LinePos {
+    Edge(Edge),
+    Offset(usize),
+}
+
+fn line_end() -> LinePos {
+    LinePos::Edge(Edge::End)
+}
+
 /// Where a cue sits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "at", rename_all = "snake_case")]
 pub enum Anchor {
     Start,
-    After { line: LineId },
+    #[serde(alias = "after")]
+    Line {
+        line: LineId,
+        #[serde(default = "line_end")]
+        pos: LinePos,
+    },
     End,
 }
 
@@ -340,6 +367,13 @@ pub struct Script {
     pub anonymous: Vec<Anonymous>,
 }
 
+/// One marked cue in a take: its 1-based cue index and char offset in the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeMark {
+    pub cue: u32,
+    pub offset: usize,
+}
+
 /// What one take says and how it should sound, for any engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TakeSpec {
@@ -351,6 +385,9 @@ pub struct TakeSpec {
     /// The line's moods and what the chains add; always an object.
     pub controls: Value,
     pub salt: u32,
+    /// Where the chapter's marked sound cues land in `text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<TakeMark>,
 }
 
 /// Speech that was made: the audio itself is a blob in the store.
@@ -361,6 +398,9 @@ pub struct Take {
     pub format: String,
     /// In seconds.
     pub duration: f64,
+    /// Each marked cue's exact seconds from the take's start, by cue index.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub marks: BTreeMap<u32, f64>,
 }
 
 /// A prepared sound file, and the pack asset it came from.

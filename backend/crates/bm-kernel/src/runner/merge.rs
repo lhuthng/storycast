@@ -69,9 +69,13 @@ fn active_bed_for_lines(
         let start = match &cue.anchor {
             crate::contracts::Anchor::Start => 0,
             crate::contracts::Anchor::End => lines.len(),
-            crate::contracts::Anchor::After { line } => {
+            crate::contracts::Anchor::Line { line, pos } => {
                 let id = format!("{}:{}", input["Script"]["chapter"].as_str().unwrap_or(""), line.n);
-                line_index.get(id.as_str()).map(|i| i + 1).unwrap_or(0)
+                match line_index.get(id.as_str()).copied() {
+                    Some(i) if matches!(pos, crate::contracts::LinePos::Edge(crate::contracts::Edge::End)) => i + 1,
+                    Some(i) => i,
+                    None => 0,
+                }
             }
         };
         let fx = r

@@ -367,6 +367,7 @@ fn a_result_from_a_worker_that_holds_no_lease_is_refused() {
         patient: false,
         idle_since: None,
         cast_dirty: false,
+        refresh: false,
         timing: Timing::default(),
     };
     let packet = job::packet(&ws, &pool, &unit(id), StepId::CrawlClean).unwrap();

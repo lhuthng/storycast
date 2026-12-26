@@ -73,9 +73,10 @@ pub use chain::Chain;
 pub use contracts::{fits, version};
 pub use contracts::{
     Anchor, Anonymous, Attribution, Cast, CastEntry, ChapterAudio, ChapterText, Contract,
-    CrawlResult, Cue, CueKind, CueSheet, Dropped, Edit, EditBy, Event, EventType, Finding,
-    Judgment, Line, Page, PreparedPart, RawPage, Script, Slot, SoundCues, SoundTake, SourceText,
-    SpeakerCall, StagedPart, Take, TakeSpec, TextSlice, TimedCue, Token, TranslatedText, Warning,
+    CrawlResult, Cue, CueKind, CueSheet, Dropped, Edge, Edit, EditBy, Event, EventType, Finding,
+    Judgment, Line, LinePos, Page, PreparedPart, RawPage, Script, Slot, SoundCues, SoundTake,
+    SourceText, SpeakerCall, StagedPart, Take, TakeMark, TakeSpec, TextSlice, TimedCue, Token,
+    TranslatedText, Warning,
 };
 pub use decl::{decl, Decl};
 pub use failure::{Action, Failure, FailureKind, Verdict};
@@ -127,7 +128,7 @@ pub use wire::{
     Frame,
 };
 pub use worker::{Ended, Worker};
-pub use workspace::Workspace;
+pub use workspace::{reset, ResetOptions, ResetSummary, Workspace};
 
 use anyhow::Result;
 use std::path::Path;

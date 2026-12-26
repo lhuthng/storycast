@@ -41,6 +41,7 @@ pub(super) fn run_loop(
         patient: listen_wait.is_some(),
         idle_since: None,
         cast_dirty: false,
+        refresh: false,
         timing: timing.clone(),
     };
     let tick = timing.expiry.min(Duration::from_secs(1)) / 4;
@@ -88,6 +89,10 @@ pub(super) fn run_loop(
             .as_ref()
             .is_some_and(|c| c.pause.load(Ordering::SeqCst));
         if !run.stop && !paused && run.report.stopped.is_none() {
+            if run.refresh && fleet.leases.is_empty() {
+                refresh_chapters(ws, chain, &mut run, &mut plan, &mut owners)?;
+                run.refresh = false;
+            }
             let wants_cast = matches!(
                 plan.until.stage(),
                 crate::steps::Stage::Render | crate::steps::Stage::Merge
@@ -473,6 +478,9 @@ pub(super) fn settled(
             if matches!(step, StepId::DigestAssemble | StepId::DigestBible) {
                 run.cast_dirty = true;
             }
+            if step == StepId::MergeMix {
+                run.refresh = true;
+            }
             // Individual render.speak takes do not change chapter job layout until the
             // last take in the chapter finishes, so skip expensive per-take relayout.
             let more_takes_left = step == StepId::RenderSpeak
@@ -566,7 +574,15 @@ fn relayout(
         .map(|(job, _)| job.step)
         .collect();
     let chapter = plan.chapters[owner];
-    let jobs = schedule::chapter_jobs(ws, chain, chapter, owner as u32 + 1, plan.until)?;
+    let cutoff = schedule::cutoff_for(ws, plan)?;
+    let jobs = schedule::chapter_jobs_at(
+        ws,
+        chain,
+        chapter,
+        plan.first_ordinal + owner as u32,
+        plan.until,
+        cutoff,
+    )?;
     let new_len = jobs.len();
     let mut marks: BTreeMap<(Unit, StepId), Track> = plan
         .jobs
@@ -599,4 +615,63 @@ fn relayout(
     run.chapters[owner].open = true;
     run.chapters[owner].next = (new_len > 0).then_some(start);
     Ok(start)
+}
+
+/// Rebuilds every chapter's jobs after the mixed watermark moved, keeping
+/// done marks by `(unit, step)`. Only called with no leases in flight.
+fn refresh_chapters(
+    ws: &mut Workspace,
+    chain: &Chain,
+    run: &mut Run,
+    plan: &mut Plan,
+    owners: &mut Vec<usize>,
+) -> Result<()> {
+    let cutoff = schedule::cutoff_for(ws, plan)?;
+    let old_tracks = std::mem::take(&mut run.track);
+    let mut marks: BTreeMap<(Unit, StepId), Track> = plan
+        .jobs
+        .iter()
+        .zip(old_tracks)
+        .map(|(job, track)| ((job.unit, job.step), track))
+        .collect();
+    let failed: BTreeSet<crate::ids::ChapterId> = run
+        .report
+        .failed
+        .iter()
+        .filter_map(|(unit, _)| unit.chapter())
+        .collect();
+    let stopped = run.report.stopped.is_some();
+    let mut new_jobs = Vec::new();
+    let mut new_owners = Vec::new();
+    let mut starts = Vec::with_capacity(plan.chapters.len());
+    let mut counts = Vec::with_capacity(plan.chapters.len());
+    for (owner, &chapter) in plan.chapters.iter().enumerate() {
+        let jobs = schedule::chapter_jobs_at(
+            ws,
+            chain,
+            chapter,
+            plan.first_ordinal + owner as u32,
+            plan.until,
+            cutoff,
+        )?;
+        starts.push(new_jobs.len());
+        counts.push(jobs.len());
+        new_owners.extend(std::iter::repeat_n(owner, jobs.len()));
+        new_jobs.extend(jobs);
+    }
+    plan.jobs = new_jobs;
+    *owners = new_owners;
+    run.track = plan
+        .jobs
+        .iter()
+        .map(|job| marks.remove(&(job.unit, job.step)).unwrap_or_default())
+        .collect();
+    for owner in 0..run.chapters.len() {
+        let open = !stopped && !failed.contains(&plan.chapters[owner]);
+        run.chapters[owner] = Chapter {
+            next: (counts[owner] > 0).then_some(starts[owner]),
+            open,
+        };
+    }
+    Ok(())
 }

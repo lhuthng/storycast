@@ -296,6 +296,8 @@ struct Run {
     idle_since: Option<Instant>,
     /// Set when an upstream digest/bible step finishes so `render.cast` is re-checked once.
     cast_dirty: bool,
+    /// Set when a chapter was mixed so the crawl-ahead gate is re-applied.
+    refresh: bool,
     timing: Timing,
 }
 
@@ -409,15 +411,7 @@ fn prepare_outline(
             return Ok(true);
         }
     }
-    let (chapters, jobs) = schedule::chapters(
-        ws,
-        chain,
-        plan.first.as_deref(),
-        plan.last.as_deref(),
-        plan.until,
-    )?;
-    plan.chapters = chapters;
-    plan.jobs = jobs;
+    schedule::fill_chapters(ws, chain, plan)?;
     Ok(false)
 }
 

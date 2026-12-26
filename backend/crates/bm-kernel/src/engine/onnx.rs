@@ -56,7 +56,7 @@ impl OnnxDriver {
     pub(super) fn exchange(&self, op: &str, body: &Value) -> Result<Value, DriverError> {
         match op {
             "describe" => Ok(self.describe()),
-            "voices" => Ok(json!({ "ok": true, "voices": [] })),
+            "voices" => Ok(self.list_voices()),
             "prepare" => self.prepare(body),
             "status" => Ok(json!({
                 "ok": true,
@@ -99,18 +99,82 @@ impl OnnxDriver {
         self.cache_dir.join("refs")
     }
 
-    fn load_presets(&self) -> BTreeMap<String, Value> {
-        let path = self.voices_file();
+    fn list_voices(&self) -> Value {
+        let path = self.model_dir.join("voices_tags.json");
+        let mut listed = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let mut seen: BTreeSet<String> = listed
+            .iter()
+            .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        for (id, entry) in self.load_model_presets() {
+            if id.contains('/') {
+                continue;
+            }
+            if seen.insert(id.clone()) {
+                let mut tags = Vec::new();
+                if let Some(gender) = entry
+                    .get("gender")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|g| !g.is_empty())
+                {
+                    tags.push(gender.to_owned());
+                }
+                listed.push(json!({ "id": id, "name": id, "tags": tags }));
+            }
+        }
+        json!({ "ok": true, "voices": listed })
+    }
+
+    fn load_model_presets(&self) -> BTreeMap<String, Value> {
+        let models_dir = self.model_dir.join("models");
+        let path = models_dir.join("voices.json");
         let Ok(bytes) = fs::read(&path) else {
             return BTreeMap::new();
         };
         let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
             return BTreeMap::new();
         };
-        doc.get("presets")
-            .and_then(Value::as_object)
-            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default()
+        let mut out = BTreeMap::new();
+        if let Some(map) = doc.get("presets").and_then(Value::as_object) {
+            for (k, v) in map {
+                let mut entry = v.clone();
+                if let Some(rel) = entry.get("file").and_then(Value::as_str) {
+                    let p = Path::new(rel);
+                    if p.is_relative() {
+                        let full = models_dir.join(p);
+                        let abs = fs::canonicalize(&full).unwrap_or(full);
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.insert(
+                                "file".to_owned(),
+                                Value::String(abs.to_string_lossy().into_owned()),
+                            );
+                        }
+                    }
+                }
+                out.insert(k.clone(), entry);
+            }
+        }
+        out
+    }
+
+    fn load_presets(&self) -> BTreeMap<String, Value> {
+        let mut presets = self.load_model_presets();
+        let path = self.voices_file();
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(map) = doc.get("presets").and_then(Value::as_object) {
+                    for (k, v) in map {
+                        presets.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        presets
     }
 
     fn save_presets(&self, presets: &BTreeMap<String, Value>) -> Result<(), String> {
@@ -264,7 +328,8 @@ impl OnnxDriver {
         *guard = None;
         let presets = self.load_presets();
         let loaded: BTreeSet<String> = presets.keys().cloned().collect();
-        let voices_path = if !presets.is_empty() {
+        let voices_path = if self.voices_file().is_file() {
+            let _ = self.save_presets(&presets);
             self.voices_file()
         } else {
             self.model_dir.join("models/voices.json")
@@ -381,7 +446,7 @@ impl OnnxDriver {
             "voice": voice,
             "temperature": temperature,
         });
-        if let Some(seed) = body.get("seed").and_then(Value::as_i64) {
+        if let Some(seed) = body.get("seed").and_then(Value::as_u64) {
             req["seed"] = json!(seed);
         }
         if let Some(expr) = controls

@@ -335,6 +335,7 @@ pub enum CastPicker {
 /// Live workspace snapshot synced from its Inductor (or empty when detached).
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceSnapshot {
+    pub settings: serde_json::Value,
     pub run_state: String,
     pub inductor_online: bool,
     pub inductor_connecting: bool,

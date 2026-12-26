@@ -1,7 +1,7 @@
 use super::fixtures::*;
 use super::*;
 
-use crate::contracts::{Anchor, Cue, CueKind, Script, SoundCues, SoundTake};
+use crate::contracts::{Anchor, Cue, CueKind, Edge, LinePos, Script, SoundCues, SoundTake};
 use crate::failure::FailureKind;
 use crate::ids::{ChapterId, Speaker, TakeId};
 use crate::keys::sha256;
@@ -134,7 +134,15 @@ fn render_sound_picks_by_tags_and_variety_and_prepares_each_take() {
     let e1 = event(chapter, 1);
     let cues = vec![
         cue(Anchor::Start, CueKind::Bed, &["forest"], &[]),
-        cue(Anchor::After { line: e1 }, CueKind::Bed, &["forest"], &[]),
+        cue(
+            Anchor::Line {
+                line: e1,
+                pos: LinePos::Edge(Edge::End),
+            },
+            CueKind::Bed,
+            &["forest"],
+            &[],
+        ),
         cue(Anchor::End, CueKind::Hit, &["sword"], &[]),
         cue(Anchor::End, CueKind::Bed, &["cave", "river"], &["drip"]),
     ];

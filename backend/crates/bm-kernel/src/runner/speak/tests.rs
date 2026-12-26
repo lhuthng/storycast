@@ -1,6 +1,9 @@
 #[allow(unused_imports)]
 use super::*;
 
+mod attempt;
+mod marks;
+
 use serde_json::{json, Value};
 
 use crate::bible::{Bible, BibleChange, EntityChange, EntityKind, HintChange};
@@ -569,6 +572,10 @@ fn vieneu_engine_function_rewrites_written_sounds_in_speak_requests() {
         ("Aha, ra vậy!", "Aha, ra vậy!"),
         ("Mọi người hô to.", "Mọi người hô to."),
         ("cách xưng hô của ngươi.", "cách xưng hô của ngươi."),
+        ("KHỤ KHỤ, thôi!", "[hắng giọng] thôi!"),
+        ("THỞ DÀI một tiếng.", "[thở dài]"),
+        ("HẮC HẮC!", "[cười]"),
+        ("HÔ HÔ!", "[cười]"),
     ];
     let mut lines = Vec::new();
     for (at, (text, _)) in cases.iter().enumerate() {

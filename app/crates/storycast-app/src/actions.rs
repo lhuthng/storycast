@@ -2,84 +2,15 @@
 
 mod cast;
 mod inductor;
+mod settings;
+mod types;
 mod workers;
+
+pub(crate) use types::*;
 
 use super::*;
 use bm_protocol::{ControlEvent, WorkspaceDescriptor};
 use std::future::Future;
-
-/// Severity tone for client-side log messages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StatusTone {
-    Info,
-    Working,
-    Ok,
-    Error,
-}
-
-/// Full snapshot fetched off the UI thread.
-pub(crate) struct FetchedSnapshot {
-    pub epoch: u64,
-    pub workers_seq: u64,
-    pub health: Option<bm_protocol::HealthResponse>,
-    pub join_info: Option<crate::client::JoinInfo>,
-    pub workers: Vec<bm_protocol::WorkerSummary>,
-    pub configured_workers: Vec<bm_protocol::ConfiguredWorker>,
-    pub chapters: Vec<crate::client::ChapterSummary>,
-    pub logs: Vec<bm_protocol::LogRecord>,
-    pub packs: Vec<bm_protocol::CatalogEntry>,
-    pub characters: Vec<crate::client::CharacterSummary>,
-    pub voices: Vec<String>,
-    pub scripts: Vec<crate::client::ScriptEntry>,
-    pub segments: Option<crate::client::SegmentPage>,
-    pub url: String,
-    pub sse_client: InductorClient,
-}
-
-/// Async result delivered back to the GPUI UI thread without blocking.
-pub(crate) enum UiUpdate {
-    HostTest(ui::add_worker::HostTestState),
-    LoadingStep(u64, String),
-    Status(StatusTone, String),
-    ProvisionFailed {
-        alias: String,
-        msg: String,
-    },
-    RetryFinished(usize),
-    RefreshConfigured,
-    SnapshotLoaded(Box<FetchedSnapshot>),
-    RunState(String),
-    WorkerUpdated(bm_protocol::WorkerSummary),
-    SegmentsLoaded(crate::client::SegmentPage),
-    SegmentsAppended(crate::client::SegmentPage),
-    ImpactReady {
-        label: String,
-        op: PendingCastOp,
-        impact: crate::client::ImpactPreview,
-    },
-    CastApplied(String),
-    LivePacksLoaded(Vec<bm_protocol::CatalogEntry>),
-    AudioReady {
-        title: String,
-        subtitle: String,
-        path: PathBuf,
-        duration: Option<std::time::Duration>,
-    },
-}
-
-/// In-memory cache of a previously opened workspace so switching back is instant.
-pub(crate) struct CachedWorkspace {
-    snapshot: WorkspaceSnapshot,
-    selected_entity: Option<EntityRef>,
-    selected_character_id: Option<String>,
-}
-
-/// Pending cast mutation confirmed by the user after viewing dry-run impact.
-#[derive(Debug, Clone)]
-pub(crate) enum PendingCastOp {
-    ReplaceVoice { character_id: String, voice: String },
-    Merge { from: String, into: String },
-}
 
 impl StorycastApp {
     /// Resolves the active workspace's running Inductor client and spawns an async task.
@@ -184,6 +115,10 @@ impl StorycastApp {
                         let workers = client.workers().await.unwrap_or_default();
                         let configured_workers =
                             client.configured_workers().await.unwrap_or_default();
+                        let settings = client
+                            .settings()
+                            .await
+                            .unwrap_or(serde_json::Value::Null);
                         step("Reading chapters…");
                         let chapters = match client.chapters().await {
                             Ok(list) => list,
@@ -226,6 +161,7 @@ impl StorycastApp {
                             join_info,
                             workers,
                             configured_workers,
+                            settings,
                             chapters,
                             logs,
                             packs,
@@ -286,6 +222,10 @@ impl StorycastApp {
             self.snapshot.workers = data.workers;
         }
         self.snapshot.configured_workers = data.configured_workers;
+        self.snapshot.settings = data.settings;
+        if self.ws_form.field.is_none() && !self.ws_form.dirty {
+            self.ws_form.sync(&self.snapshot.settings);
+        }
         self.snapshot.chapters = data.chapters;
         self.snapshot.chapter_failures.clear();
         for ch in &self.snapshot.chapters {
@@ -594,6 +534,11 @@ impl StorycastApp {
                 }
                 UiUpdate::RefreshConfigured => self.refresh_from_lock(),
                 UiUpdate::SnapshotLoaded(data) => self.apply_fetched_snapshot(*data),
+                UiUpdate::SettingsSaved(settings) => {
+                    self.snapshot.settings = settings;
+                    self.ws_form.sync(&self.snapshot.settings);
+                    self.set_status(StatusTone::Ok, "Workspace settings saved.");
+                }
                 UiUpdate::RunState(next) => self.snapshot.run_state = next,
                 UiUpdate::WorkerUpdated(updated) => {
                     if let Some(slot) = self
@@ -678,6 +623,8 @@ impl StorycastApp {
             self.snapshot = cached.snapshot;
             self.selected_entity = cached.selected_entity;
             self.selected_character_id = cached.selected_character_id;
+            self.ws_form = ui::settings::WorkspaceSettingsForm::default();
+            self.ws_form.sync(&self.snapshot.settings);
             self.workspace_loading = false;
             self.loading_step = None;
         } else {
@@ -686,6 +633,7 @@ impl StorycastApp {
             self.selected_character_id = None;
             self.workspace_loading = true;
             self.loading_step = Some("Checking workspace…".to_owned());
+            self.ws_form = ui::settings::WorkspaceSettingsForm::default();
         }
         self.active_workspace = Some(entry);
         self.refresh_from_lock();

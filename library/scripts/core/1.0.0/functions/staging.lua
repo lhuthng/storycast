@@ -57,6 +57,7 @@ local function prompt(ctx)
 Group consecutive events into lines by speaker.
 Answer with one JSON value: {"lines": [{"sources": ["<event id>", "..."]}], "dropped": [{"event": "<event id>", "reason": "..."}]} and nothing else.
 Each line is spoken by ONE speaker: its sources must be consecutive events with the same speaker, as shown before the colon in the user message. Never mix speakers in one line, including narration with dialogue or thought; put each change of speaker in a new line. Keep the events' text unchanged.
+Each line must be about one sentence (aim for 220 characters or fewer). Never glue several narration paragraphs or many sentences into one line; when consecutive events are each a full sentence, give each its own line.
 Each line may also have "mood": ["..."], and "tokens": [{"class": "...", "phrase": "...", "start": 0, "end": 4, "reason": "..."}]. Omit either field when you do not need it.
 Include a token only when you are sure of its exact span. A token's phrase must equal the line's text from start to end; start counts characters from 0 and end is exclusive. Spans must not overlap. If you are not sure, omit tokens or use [].
 Say why each dropped event is dropped.
@@ -65,7 +66,15 @@ Say why each dropped event is dropped.
   }
 end
 
+local function list_of(value)
+  if type(value) == "table" and (value[1] ~= nil or next(value) == nil) then
+    return value
+  end
+  return {}
+end
+
 local function post(ctx, raw)
+  raw = type(raw) == "table" and raw or {}
   local input = ctx.input or {}
   local part = input.PreparedPart or {}
   local attribution = input.Attribution or {}
@@ -79,66 +88,52 @@ local function post(ctx, raw)
   end
   local lines = {}
   local dropped = {}
-  for _, line in ipairs(raw.lines or {}) do
-    local raw_sources = {}
-    for _, id in ipairs(line.sources or {}) do
-      raw_sources[#raw_sources + 1] = id
+  for _, raw_line in ipairs(list_of(raw.lines)) do
+    local line = type(raw_line) == "table" and raw_line or {}
+    local sources = {}
+    for _, id in ipairs(list_of(line.sources)) do
+      sources[#sources + 1] = id
     end
-    local runs = {}
-    for _, id in ipairs(raw_sources) do
-      local who = key(speakers[id])
-      local last = runs[#runs]
-      if not last or (who ~= nil and last.who ~= nil and who ~= last.who) then
-        runs[#runs + 1] = { who = who, sources = { id } }
-      else
-        if last.who == nil then
-          last.who = who
-        end
-        last.sources[#last.sources + 1] = id
-      end
+    local offsets = {}
+    local at = 0
+    for _, id in ipairs(sources) do
+      local event = events[id]
+      local text = event and (event.text or "") or ""
+      local n = #chars(text)
+      offsets[id] = { at = at, n = n }
+      at = at + n
     end
-    local split_multi = #runs > 1
-    for _, run in ipairs(runs) do
-      local sources = run.sources
-      local text = ""
-      for _, id in ipairs(sources) do
-        local event = events[id]
-        if event then
-          text = text .. (event.text or "")
-        end
-      end
+    for _, id in ipairs(sources) do
+      local event = events[id]
+      local text = event and (event.text or "") or ""
       if not is_speakable(text) then
-        for _, id in ipairs(sources) do
-          dropped[#dropped + 1] = { event = id, reason = "no speakable content" }
-        end
+        dropped[#dropped + 1] = { event = id, reason = "no speakable content" }
       else
-        local speaker = nil
-        for _, id in ipairs(sources) do
-          if speakers[id] then
-            speaker = speakers[id]
-            break
-          end
-        end
         local mood = {}
-        for _, item in ipairs(line.mood or {}) do
+        for _, item in ipairs(list_of(line.mood)) do
           mood[#mood + 1] = item
         end
         local tokens = {}
-        if not split_multi then
-          for _, token in ipairs(line.tokens or {}) do
+        local span = offsets[id]
+        for _, raw_token in ipairs(list_of(line.tokens)) do
+          local token = type(raw_token) == "table" and raw_token or {}
+          local start = token.start
+          local stop = token["end"]
+          local whole = type(start) == "number" and type(stop) == "number"
+          if span and whole and start >= span.at and stop <= span.at + span.n then
             tokens[#tokens + 1] = {
               class = token.class,
               phrase = token.phrase,
-              start = token.start,
-              ["end"] = token["end"],
+              start = start - span.at,
+              ["end"] = stop - span.at,
               reason = token.reason,
             }
           end
         end
         lines[#lines + 1] = {
-          id = sources[1],
-          sources = sources,
-          speaker = speaker,
+          id = id,
+          sources = { id },
+          speaker = speakers[id],
           text = text,
           mood = mood,
           tokens = tokens,
@@ -146,8 +141,11 @@ local function post(ctx, raw)
       end
     end
   end
-  for _, entry in ipairs(raw.dropped or {}) do
-    dropped[#dropped + 1] = { event = entry.event, reason = entry.reason }
+  for _, raw_entry in ipairs(list_of(raw.dropped)) do
+    local entry = type(raw_entry) == "table" and raw_entry or {}
+    if entry.event ~= nil then
+      dropped[#dropped + 1] = { event = entry.event, reason = entry.reason }
+    end
   end
   return { part = part.id, lines = lines, dropped = dropped }
 end

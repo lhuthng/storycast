@@ -38,6 +38,10 @@ fn the_defaults_hold_every_section_with_its_values() {
         Some(&serde_json::json!(3))
     );
     assert_eq!(
+        settings.get("crawl.max_ahead"),
+        Some(&serde_json::json!(5))
+    );
+    assert_eq!(
         settings.get("budget.asks").unwrap()[3],
         serde_json::json!({ "step": "digest.bible", "asks": 2 })
     );
@@ -48,7 +52,7 @@ fn the_defaults_hold_every_section_with_its_values() {
     assert_eq!(
         settings.get("mix"),
         Some(&serde_json::json!({
-            "levels": { "speech": 1.0, "bed": 0.5, "hit": 1.0, "music": 0.06 },
+            "levels": { "speech": 1.0, "bed": 0.5, "hit": 1.6, "music": 0.06 },
             "pauses": {
                 "line_gap_s": 0.3,
                 "before": { "bed": 1.5, "hit": 0.0, "music": 0.0 },
@@ -61,7 +65,7 @@ fn the_defaults_hold_every_section_with_its_values() {
                 "voice_s": 0.1,
                 "bed_in_s": 0.3, "bed_out_s": 0.3, "bed_end_s": 3.0,
                 "music_in_s": 3.0, "music_out_s": 3.0, "music_xfade_s": 2.0,
-                "hit_s": 0.3, "hit_stop_s": 3.0, "hit_tail_s": 1.0,
+                "hit_s": 0.015, "hit_stop_s": 3.0, "hit_tail_s": 0.25,
                 "loop_xfade_s": 0.25, "oneshot_out_s": 0.4
             },
             "duck": { "threshold": 0.02, "ratio": 6.0, "attack_ms": 20, "release_ms": 400, "head_key": 0.0 },

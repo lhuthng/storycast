@@ -4,7 +4,7 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 use crate::contracts::{
-    Anchor, CueKind, Event, EventType, PreparedPart, Script, SoundCues, Warning,
+    Anchor, CueKind, Edge, Event, EventType, LinePos, PreparedPart, Script, SoundCues, Warning,
 };
 use crate::ids::{PartId, Speaker};
 use crate::ledger::{LogKind, Status};
@@ -82,7 +82,10 @@ fn digest_sound_asks_once_with_every_staged_line_and_fills_cues_from_the_pack_vo
         [
             cue(Anchor::Start, CueKind::Bed, &["forest", "day"], &["night"]),
             Cue {
-                anchor: Anchor::After { line: e2 },
+                anchor: Anchor::Line {
+                    line: e2,
+                    pos: LinePos::Edge(Edge::End),
+                },
                 kind: CueKind::Music,
                 tags: vec!["calm".to_owned()],
                 negative_tags: Vec::new(),
@@ -341,7 +344,10 @@ fn digest_sound_invariants_refuse_unknown_tags_unknown_anchors_and_unmatched_cue
     let other = event(chapter, 9);
     assert_eq!(
         check(vec![cue(
-            Anchor::After { line: other },
+            Anchor::Line {
+                line: other,
+                pos: LinePos::Edge(Edge::End),
+            },
             CueKind::Bed,
             &["forest"],
             &[]
@@ -393,7 +399,10 @@ fn digest_sound_invariants_refuse_unknown_tags_unknown_anchors_and_unmatched_cue
     let other = event(chapter, 9);
     assert_eq!(
         check_script(vec![cue(
-            Anchor::After { line: other },
+            Anchor::Line {
+                line: other,
+                pos: LinePos::Edge(Edge::End),
+            },
             CueKind::Bed,
             &["forest"],
             &[]
@@ -479,6 +488,201 @@ fn assemble_copies_sound_cues_and_sound_warnings_into_the_script() {
             code: "dropped_cue".to_owned(),
             text: "Cue 2 (hit): matches no pool entry".to_owned(),
         }]
+    );
+}
+
+#[test]
+fn digest_sound_accepts_inline_markers_and_snaps_unspeakable_edges() {
+    let rig = Rig::new();
+    let chapter = rig.chapter("https://e.com/1", "One", "One.");
+    forest_pool(&rig);
+    let e1 = event(chapter, 1);
+    let e2 = event(chapter, 2);
+    let e3 = event(chapter, 3);
+    seed_part(
+        &rig,
+        chapter,
+        1,
+        vec![
+            line(e1, Speaker::Narrator, "The forest wakes."),
+            line(e2, Speaker::Narrator, "\"Watch out!\""),
+            line(e3, Speaker::Narrator, "\"Take this!\""),
+        ],
+    );
+    let answer = json!({
+        "cues": [
+            { "id": 1, "kind": "bed", "tags": ["forest"], "at": "start" },
+            { "id": 2, "kind": "hit", "tags": ["sword"] },
+            { "id": 3, "kind": "hit", "tags": ["sword"] },
+            { "id": 4, "kind": "hit", "tags": ["sword"] },
+            { "id": 5, "kind": "music", "tags": ["calm"], "at": "end" }
+        ],
+        "lines": [
+            { "id": e1.to_string(), "text": "The <c2> forest wakes." },
+            { "id": e2.to_string(), "text": "\"<c3> Watch out!\"" },
+            { "id": e3.to_string(), "text": "\"Take this! <c4>\"" }
+        ]
+    });
+    let (server, _) = capture_server(answer);
+    with_sound(&rig, &server, &["sound"]);
+    let (mut ws, pool) = rig.open();
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::DigestSound, &unit(chapter))
+        .unwrap();
+    assert_eq!(outcome, Outcome::Next);
+    let record = ws
+        .ledger()
+        .latest("SoundCues", &unit(chapter), Some(StepId::DigestSound))
+        .unwrap();
+    let cues: SoundCues = ws.store().get_json(&record.hash).unwrap();
+    assert_eq!(
+        cues.cues.iter().map(|cue| cue.anchor).collect::<Vec<_>>(),
+        [
+            Anchor::Start,
+            Anchor::Line {
+                line: e1,
+                pos: LinePos::Offset(4),
+            },
+            Anchor::Line {
+                line: e2,
+                pos: LinePos::Edge(Edge::Start),
+            },
+            Anchor::Line {
+                line: e3,
+                pos: LinePos::Edge(Edge::End),
+            },
+            Anchor::End,
+        ]
+    );
+}
+
+#[test]
+fn digest_sound_retries_malformed_cues_and_lines_lists() {
+    let rig = Rig::new();
+    let chapter = rig.chapter("https://e.com/1", "One", "One.");
+    forest_pool(&rig);
+    let e1 = event(chapter, 1);
+    seed_part(
+        &rig,
+        chapter,
+        1,
+        vec![line(e1, Speaker::Narrator, "The forest wakes.")],
+    );
+    let bad = json!({ "cues": "not-a-list", "lines": "also-not-a-list" });
+    let good = json!({
+        "cues": [{ "anchor": "start", "kind": "bed", "tags": ["forest"] }]
+    });
+    let server = Server::responding(move |hit, request| {
+        let system = request["messages"][0]["content"].as_str().unwrap_or("");
+        let content = if system.contains("sound cues") {
+            if hit == 1 {
+                bad.to_string()
+            } else {
+                good.to_string()
+            }
+        } else {
+            json!({}).to_string()
+        };
+        vec![replying(&content)]
+    });
+    with_sound(&rig, &server, &["sound"]);
+    rig.setting(
+        "budget.asks",
+        json!([{ "step": "digest.sound", "asks": 2 }]),
+    );
+    let (mut ws, pool) = rig.open();
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::DigestSound, &unit(chapter))
+        .unwrap();
+    assert_eq!(outcome, Outcome::Next);
+    assert_eq!(server.hits(), 2);
+}
+
+#[test]
+fn digest_sound_retries_unplaced_and_rewritten_inline_cues_with_feedback() {
+    let rig = Rig::new();
+    let chapter = rig.chapter("https://e.com/1", "One", "One.");
+    forest_pool(&rig);
+    let e1 = event(chapter, 1);
+    seed_part(
+        &rig,
+        chapter,
+        1,
+        vec![line(e1, Speaker::Narrator, "The forest wakes.")],
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let unplaced = json!({
+        "cues": [{ "id": 1, "kind": "bed", "tags": ["forest"] }]
+    });
+    let rewritten = json!({
+        "cues": [{ "id": 1, "kind": "bed", "tags": ["forest"] }],
+        "lines": [{ "id": e1.to_string(), "text": "The <c1> dark forest wakes." }]
+    });
+    let good = json!({
+        "cues": [{ "id": 1, "kind": "bed", "tags": ["forest"] }],
+        "lines": [{ "id": e1.to_string(), "text": "The <c1> forest wakes." }]
+    });
+    let server = Server::responding(move |hit, request| {
+        let system = request["messages"][0]["content"]
+            .as_str()
+            .unwrap_or("");
+        let user = request["messages"][1]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        log.lock().unwrap().push((system.to_owned(), user));
+        let content = if system.contains("sound cues") {
+            match hit {
+                1 => unplaced.to_string(),
+                2 => rewritten.to_string(),
+                _ => good.to_string(),
+            }
+        } else {
+            json!({}).to_string()
+        };
+        vec![replying(&content)]
+    });
+    with_sound(&rig, &server, &["sound"]);
+    rig.setting(
+        "budget.asks",
+        json!([{ "step": "digest.sound", "asks": 3 }]),
+    );
+    let (mut ws, pool) = rig.open();
+    let outcome = Runner::new(&mut ws, &pool)
+        .unwrap()
+        .run(StepId::DigestSound, &unit(chapter))
+        .unwrap();
+    assert_eq!(outcome, Outcome::Next);
+    assert_eq!(server.hits(), 3);
+    {
+        let seen = seen.lock().unwrap();
+        assert!(seen[1].1.contains("not placed"), "{}", seen[1].1);
+        assert!(seen[2].1.contains("verbatim"), "{}", seen[2].1);
+    }
+    let events = ws.ledger().events();
+    for code in ["bad_placement", "text_mismatch"] {
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                LogKind::Verdict { code: Some(found), by: Some(_), .. } if found == code
+            )),
+            "a Lua gate logged {code}"
+        );
+    }
+    let record = ws
+        .ledger()
+        .latest("SoundCues", &unit(chapter), Some(StepId::DigestSound))
+        .unwrap();
+    let cues: SoundCues = ws.store().get_json(&record.hash).unwrap();
+    assert_eq!(
+        cues.cues[0].anchor,
+        Anchor::Line {
+            line: e1,
+            pos: LinePos::Offset(4),
+        }
     );
 }
 

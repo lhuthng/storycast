@@ -67,6 +67,7 @@ struct StorycastApp {
     pack_source: PackSource,
     failed_only: bool,
     add_worker: ui::add_worker::AddWorkerForm,
+    ws_form: ui::settings::WorkspaceSettingsForm,
     modal_focus: gpui::FocusHandle,
     canvas_offset: gpui::Point<gpui::Pixels>,
     pan_last: Option<gpui::Point<gpui::Pixels>>,
@@ -120,6 +121,7 @@ impl StorycastApp {
             pack_source: PackSource::Local,
             failed_only: false,
             add_worker: ui::add_worker::AddWorkerForm::default(),
+            ws_form: ui::settings::WorkspaceSettingsForm::default(),
             modal_focus: cx.focus_handle(),
             canvas_offset: gpui::point(px(0.0), px(0.0)),
             pan_last: None,
@@ -489,8 +491,23 @@ impl Render for StorycastApp {
                     dispatch.on_click(AppAction::FetchLivePacks),
                 )
             }
-            CenterView::Settings => ui::settings::render_settings(
+            CenterView::Settings => {
+                let entity_field = cx.entity().downgrade();
+                ui::settings::render_settings(
                 &self.config,
+                &self.ws_form,
+                self.active_workspace.is_some(),
+                self.snapshot.inductor_online,
+                &self.modal_focus,
+                move |field, window, app| {
+                    let _ = entity_field.update(app, |this, cx| {
+                        this.focus_workspace_field(field, window, cx);
+                    });
+                },
+                cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                    this.handle_workspace_settings_key(ev, cx);
+                }),
+                cx.listener(|this, _, _, cx| this.save_workspace_settings(cx)),
                 dispatch.on_click(AppAction::CycleEditor),
                 dispatch.on_click(AppAction::ToggleKeepAwake),
                 cx.listener(|this, _, _, cx| {
@@ -506,7 +523,8 @@ impl Render for StorycastApp {
                     cx.notify();
                 }),
                 cx.listener(|this, _, _, cx| this.clear_preview_cache(cx)),
-            ),
+            )
+            }
         };
 
         let mut center_slot = div()

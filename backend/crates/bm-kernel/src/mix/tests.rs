@@ -1,10 +1,12 @@
 use super::*;
 
+mod anchors;
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::book::{Book, Node, NodeId, NodeKind};
-use crate::contracts::{Anchor, Cue, CueKind, CueSheet, Line, Script, SoundTake, Take};
+use crate::contracts::{Anchor, Cue, CueKind, CueSheet, Edge, Line, LinePos, Script, SoundTake, Take};
 use crate::ids::{ChapterId, EventId, Speaker, TakeId, Unit};
 use crate::keys::sha256;
 use crate::store::{BlobKind, BlobRef};
@@ -25,6 +27,7 @@ fn speech_take(id: TakeId, duration: f64) -> Take {
         audio: audio(),
         format: "wav".to_owned(),
         duration,
+        marks: Default::default(),
     }
 }
 
@@ -35,6 +38,7 @@ fn sound_take(chapter: ChapterId, cue: u32, duration: f64) -> SoundTake {
             audio: audio(),
             format: "wav".to_owned(),
             duration,
+            marks: Default::default(),
         },
         asset: sha256(b"clip"),
         level: 1.0,
@@ -51,6 +55,13 @@ fn cue(anchor: Anchor, kind: CueKind, hold: Option<f64>) -> Cue {
         negative_tags: Vec::new(),
         hold,
         level: None,
+    }
+}
+
+fn after(line: EventId) -> Anchor {
+    Anchor::Line {
+        line,
+        pos: LinePos::Edge(Edge::End),
     }
 }
 
@@ -182,8 +193,8 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
         chapter,
         3,
         vec![
-            cue(Anchor::After { line: l2 }, CueKind::Bed, Some(0.2)),
-            cue(Anchor::After { line: l3 }, CueKind::Hit, Some(0.2)),
+            cue(after(l2), CueKind::Bed, Some(0.2)),
+            cue(after(l3), CueKind::Hit, Some(0.2)),
         ],
     );
     let takes = vec![
@@ -230,8 +241,8 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
         chapter,
         2,
         vec![
-            cue(Anchor::After { line: l1 }, CueKind::Bed, Some(0.1)),
-            cue(Anchor::After { line: l2 }, CueKind::Bed, Some(0.1)),
+            cue(after(l1), CueKind::Bed, Some(0.1)),
+            cue(after(l2), CueKind::Bed, Some(0.1)),
         ],
     );
     let takes = vec![
@@ -263,8 +274,8 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
         chapter,
         2,
         vec![
-            cue(Anchor::After { line: l1 }, CueKind::Bed, Some(0.1)),
-            cue(Anchor::After { line: l2 }, CueKind::Bed, Some(0.1)),
+            cue(after(l1), CueKind::Bed, Some(0.1)),
+            cue(after(l2), CueKind::Bed, Some(0.1)),
         ],
     );
     let takes = vec![
@@ -327,10 +338,10 @@ fn cue_times_follow_their_anchors_and_kinds_and_the_cue_sheet_is_fresh() {
             cue(Anchor::End, CueKind::Hit, None),
             cue(Anchor::Start, CueKind::Bed, None),
             cue(Anchor::End, CueKind::Bed, None),
-            cue(Anchor::After { line: l2 }, CueKind::Hit, Some(0.2)),
+            cue(after(l2), CueKind::Hit, Some(0.2)),
             cue(Anchor::Start, CueKind::Music, None),
-            cue(Anchor::After { line: l1 }, CueKind::Music, None),
-            cue(Anchor::After { line: l2 }, CueKind::Music, None),
+            cue(after(l1), CueKind::Music, None),
+            cue(after(l2), CueKind::Music, None),
             cue(Anchor::End, CueKind::Music, Some(0.5)),
         ],
     );
@@ -357,8 +368,8 @@ fn cue_times_follow_their_anchors_and_kinds_and_the_cue_sheet_is_fresh() {
     assert_eq!(c[0].track, CueKind::Hit);
     assert!((c[0].start - speech_end).abs() < 1e-9);
     assert!((c[0].dur - 0.8).abs() < 1e-9);
-    assert_eq!(c[0].fade_in, 0.3);
-    assert_eq!(c[0].fade_out, 1.0);
+    assert_eq!(c[0].fade_in, 0.015);
+    assert_eq!(c[0].fade_out, 0.25);
     assert_eq!(c[1].track, CueKind::Bed);
     assert_eq!(c[1].start, 0.0);
     assert!((c[1].dur - speech_end).abs() < 1e-9);
@@ -593,7 +604,7 @@ fn the_mix_graph_ducks_under_the_voice_lifts_music_and_limits_the_peak() {
         chapter,
         2,
         vec![
-            cue(Anchor::After { line: l1 }, CueKind::Bed, None),
+            cue(after(l1), CueKind::Bed, None),
             cue(Anchor::Start, CueKind::Music, None),
         ],
     );

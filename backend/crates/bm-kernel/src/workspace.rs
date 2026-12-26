@@ -16,6 +16,10 @@ use crate::settings::Settings;
 use crate::steps::StepId;
 use crate::store::{BlobKind, Store};
 
+mod reset;
+
+pub use reset::{reset, ResetOptions, ResetSummary};
+
 impl Workspace {
     /// Every workspace under a root directory, by name.
     pub fn list(root: &Path) -> Result<Vec<String>> {

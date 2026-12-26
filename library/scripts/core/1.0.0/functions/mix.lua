@@ -2,7 +2,7 @@
 -- clock, builds the cue sheet, and plans the ffmpeg slices and graphs.
 
 local DEFAULTS = {
-  levels = { speech = 1.0, bed = 0.5, hit = 1.0, music = 0.06 },
+  levels = { speech = 1.0, bed = 0.5, hit = 1.6, music = 0.06 },
   line_gap_s = 0.3,
   before = { bed = 1.5, hit = 0.0, music = 0.0 },
   max_beats = 1,
@@ -17,9 +17,9 @@ local DEFAULTS = {
     music_in_s = 3.0,
     music_out_s = 3.0,
     music_xfade_s = 2.0,
-    hit_s = 0.3,
+    hit_s = 0.015,
     hit_stop_s = 3.0,
-    hit_tail_s = 1.0,
+    hit_tail_s = 0.25,
     loop_xfade_s = 0.25,
     oneshot_out_s = 0.4,
   },
@@ -422,7 +422,9 @@ return {
     local beat_for = {}
     for _, cue in ipairs(script_cues) do
       local anchor = cue.anchor or {}
-      if anchor.at == "after" then
+      local at_end = (anchor.at == "line" or anchor.at == "after")
+        and (anchor.pos == "end" or anchor.pos == nil)
+      if at_end then
         local idx = line_pos[anchor.line]
         if idx ~= nil and idx + 1 < #takes then
           local pause = mix.before[cue.kind] or 0.0
@@ -481,24 +483,26 @@ return {
       beats[#beats + 1] = { pair[1] / speed, pair[2] / speed }
     end
 
-    local function at_of(anchor)
-      if anchor.at == "start" then
-        return 0.0
-      elseif anchor.at == "end" then
-        return speech_end
-      elseif anchor.at == "after" then
-        local idx = line_pos[anchor.line]
-        if idx ~= nil and speech[idx + 1] ~= nil then
-          return speech[idx + 1]["end"]
-        end
-        return speech_end
-      end
-      return 0.0
+    local function at_of(anchor, cue_index)
+      if anchor.at == "start" then return 0.0 end
+      if anchor.at == "end" then return speech_end end
+      if anchor.at ~= "line" and anchor.at ~= "after" then return 0.0 end
+      local idx = line_pos[anchor.line]
+      local item = idx ~= nil and speech[idx + 1] or nil
+      if item == nil then return speech_end end
+      local pos = anchor.pos or "end"
+      if pos == "start" then return item.start end
+      if pos == "end" then return item["end"] end
+      if type(pos) ~= "number" then return item.start end
+      local marks = type(item.take) == "table" and item.take.marks or nil
+      local mark = type(marks) == "table" and (marks[tostring(cue_index)] or marks[cue_index]) or nil
+      if not finite(mark) then return item.start end
+      return math.max(item.start, math.min(item["end"], item.start + mark / speed))
     end
 
     local ats = {}
     for i, cue in ipairs(script_cues) do
-      ats[i] = at_of(cue.anchor or {})
+      ats[i] = at_of(cue.anchor or {}, i)
     end
     local cues = {}
     for i, cue in ipairs(script_cues) do
@@ -626,7 +630,7 @@ return {
       for _, cue in ipairs(cues) do
         if cue.cue.kind == "hit" then
           for _, item in ipairs(speech) do
-            if item.start >= cue.at - 1e-9 then
+            if item.start > cue.at + 0.05 - 1e-9 then
               local cut = item.start - cue.at
               if cut < cue["end"] - cue.at - 1e-9 then
                 cue.tail_from = math.max(cut, 0.0)

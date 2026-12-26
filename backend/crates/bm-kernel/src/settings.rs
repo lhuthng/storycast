@@ -21,7 +21,7 @@ impl Settings {
             "models": { "engine": "", "llm": "" },
             "context": { "window": "auto", "reserve_out": "auto", "reserve_reasoning": "auto" },
             "digest": { "part_chars": "auto", "progress_chapters": 10 },
-            "crawl": { "crawler": "", "site": "", "params": {} },
+            "crawl": { "crawler": "", "site": "", "params": {}, "max_ahead": 5 },
             "casting": {
                 "voice_packs": [],
                 "policy": {},
@@ -39,14 +39,14 @@ impl Settings {
                     { "step": "digest.attribution", "asks": 2 },
                     { "step": "digest.staging", "asks": 2 },
                     { "step": "digest.sound", "asks": 5 },
-                    { "step": "render.speak", "asks": 2 }
+                    { "step": "render.speak", "asks": 4 }
                 ],
                 "cost_cap_per_chapter": null,
                 "cost_cap_per_book": null
             },
             "storage": { "take_tier": "wav", "worker_cache_gb": null },
             "mix": {
-                "levels": { "speech": 1.0, "bed": 0.5, "hit": 1.0, "music": 0.06 },
+                "levels": { "speech": 1.0, "bed": 0.5, "hit": 1.6, "music": 0.06 },
                 "pauses": {
                     "line_gap_s": 0.3,
                     "before": { "bed": 1.5, "hit": 0.0, "music": 0.0 },
@@ -59,7 +59,7 @@ impl Settings {
                     "voice_s": 0.1,
                     "bed_in_s": 0.3, "bed_out_s": 0.3, "bed_end_s": 3.0,
                     "music_in_s": 3.0, "music_out_s": 3.0, "music_xfade_s": 2.0,
-                    "hit_s": 0.3, "hit_stop_s": 3.0, "hit_tail_s": 1.0,
+                    "hit_s": 0.015, "hit_stop_s": 3.0, "hit_tail_s": 0.25,
                     "loop_xfade_s": 0.25, "oneshot_out_s": 0.4
                 },
                 "duck": { "threshold": 0.02, "ratio": 6.0, "attack_ms": 20, "release_ms": 400, "head_key": 0.0 },

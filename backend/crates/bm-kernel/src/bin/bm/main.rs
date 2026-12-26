@@ -245,6 +245,16 @@ enum Command {
 enum Ws {
     /// List the workspaces.
     Ls,
+    /// Reset a workspace: clear its ledger, store, output and logs, keeping settings and scripts.
+    Reset {
+        name: String,
+        /// Keep the latest Cast artifact so render.cast keeps its voices.
+        #[arg(long)]
+        keep_cast: bool,
+        /// Keep the crawled Book and text artifacts and their store blobs.
+        #[arg(long)]
+        keep_crawl: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -409,12 +419,30 @@ fn main() -> Result<()> {
                 println!("{name}");
                 return Ok(());
             }
-            Command::Ws { command: Ws::Ls } => {
-                for name in Workspace::list(&root)? {
-                    println!("{name}");
+            Command::Ws { command } => match command {
+                Ws::Ls => {
+                    for name in Workspace::list(&root)? {
+                        println!("{name}");
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
+                Ws::Reset {
+                    name,
+                    keep_cast,
+                    keep_crawl,
+                } => {
+                    let summary = bm_kernel::reset(
+                        &root,
+                        &name,
+                        bm_kernel::ResetOptions {
+                            keep_cast,
+                            keep_crawl,
+                        },
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&summary)?);
+                    return Ok(());
+                }
+            },
             Command::Status { name } => inductor.apply(
                 &Op::Read {
                     workspace: name,

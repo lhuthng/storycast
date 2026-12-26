@@ -13,7 +13,10 @@ Fix typos and make exaggerated, translated, or decorative text speakable by a TT
 - Rewrite non-English, anime-style, or stretched interjections and vocalizations into natural spoken English equivalents a voice actor would say (for example, "-Uwaah-" or "Uwaah" -> "Whoa!", "Aahyaa" -> "Ah!", "Theeen" -> "Then", "Kyah" -> "Eek!").
 - Smooth awkward hyphenated stutters that TTS trips on into natural spoken words (for example, "Hu-huh" -> "Huh", "Th-there" -> "There", "No-no" -> "No, no").
 - Normalize fullwidth punctuation (for example, "：" -> ":").
-- Close any clearly unbalanced quotation marks, and keep curly quotation marks unchanged so dialogue boundaries remain intact.
+- Remove a stray leading comma at the start of a sentence or paragraph (", Her highness..." -> "Her highness...").
+- Remove a stray comma before a period or exclamation mark (", ." -> ".", ", !" -> "!").
+- Strip footnote superscript digits (¹²³⁰⁴⁵⁶⁷⁸⁹).
+- Close any clearly unbalanced quotation marks, and keep curly quotation marks unchanged so dialogue boundaries remain intact. Keep paragraph breaks unchanged.
 Answer with one JSON value: {"text": "...", "edits": [{"start", "end", "before", "after"}]}.
 The offsets are byte offsets into the text sent.
 ]],
@@ -41,12 +44,26 @@ The offsets are byte offsets into the text sent.
         why = "the repaired text is outside 0.8 to 1.25 of the input's length",
       }
     end
+    if output.edits ~= nil and type(output.edits) ~= "table" then
+      return {
+        action = "retry",
+        code = "bad_edits",
+        feedback = "Answer with edits as a list of {start, end, before, after}.",
+        why = "the edits are not a list",
+      }
+    end
     for _, edit in ipairs(output.edits or {}) do
-      if input:sub(edit.start + 1, edit["end"]) ~= edit.before then
+      local whole = type(edit) == "table" and type(edit.start) == "number"
+        and type(edit["end"]) == "number" and type(edit.before) == "string"
+      if not whole
+        or edit.start < 0 or edit.start ~= math.floor(edit.start)
+        or edit["end"] < edit.start or edit["end"] ~= math.floor(edit["end"])
+        or input:sub(edit.start + 1, edit["end"]) ~= edit.before
+      then
         return {
           action = "retry",
           code = "bad_edits",
-          feedback = "Each edit's before must be the input text at its byte offsets.",
+          feedback = "Each edit's start and end are byte offsets into the input, and its before is the input text at those byte offsets.",
           why = "an edit's before is not the text at its offsets",
         }
       end

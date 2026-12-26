@@ -3,9 +3,11 @@ use super::*;
 
 use std::process::Command;
 
+use serde_json::json;
+
 use crate::contracts::{
-    Anchor, ChapterAudio, Cue, CueKind, Event, EventType, Line, PreparedPart, Script, SoundCues,
-    SoundTake, StagedPart, Take,
+    Anchor, ChapterAudio, Cue, CueKind, Edge, Event, EventType, Line, LinePos, PreparedPart,
+    Script, SoundCues, SoundTake, StagedPart, Take,
 };
 use crate::ids::{ChapterId, EventId, PartId, Speaker, TakeId, Unit};
 use crate::job;
@@ -105,6 +107,7 @@ fn seed_take(ws: &mut Workspace, id: TakeId, bytes: &[u8], duration: f64) -> Tak
         audio: audio(ws, bytes),
         format: "wav".to_owned(),
         duration,
+        marks: Default::default(),
     };
     ws.seed(StepId::RenderSpeak, &Unit::Take { id }, &take)
         .unwrap();
@@ -124,6 +127,7 @@ fn seed_sound(
         audio: audio(ws, bytes),
         format: "wav".to_owned(),
         duration,
+        marks: Default::default(),
     };
     let sound = SoundTake {
         take,
@@ -603,4 +607,64 @@ return {
         .ledger()
         .current("ChapterAudio", &unit(chapter))
         .is_some());
+}
+
+#[test]
+fn active_bed_for_lines_applies_line_anchors_at_start_offset_and_end() {
+    let rig = Rig::new();
+    let chapter = rig.chapter("https://e.com/1", "One", "One. Two. Three.");
+    let hash = sha256(b"clip");
+    let lua = format!(
+        "return {{ {{ id = \"forest\", mode = \"bed\", tags = {{ \"x\" }}, voice_fx = {{ tail_s = 0.5 }}, files = {{ {{ hash = \"{hash}\", duration = 1 }} }} }} }}\n"
+    );
+    rig.pack("sound", &[("assets/sounds.lua", lua.as_str())]);
+    rig.setting("sound.packs", json!(["sound"]));
+    let l2 = EventId { chapter, n: 2 };
+    let lines = vec![
+        line(chapter, 1, "One."),
+        line(chapter, 2, "Two."),
+        line(chapter, 3, "Three."),
+    ];
+    let active = |anchor: Anchor| {
+        let script = Script {
+            chapter,
+            lines: lines.clone(),
+            cues: vec![cue(anchor, CueKind::Bed)],
+            dropped: Vec::new(),
+            warnings: Vec::new(),
+            anonymous: Vec::new(),
+        };
+        let script_value = serde_json::to_value(&script).unwrap();
+        let lines_value = script_value["lines"].as_array().unwrap().clone();
+        let input = json!({ "Script": script_value });
+        let (mut ws, pool) = rig.open();
+        let runner = Runner::new(&mut ws, &pool).unwrap();
+        super::active_bed_for_lines(&runner, &input, &lines_value)
+            .into_iter()
+            .map(|slot| slot.is_some())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(active(Anchor::Start), [true, true, true]);
+    assert_eq!(
+        active(Anchor::Line {
+            line: l2,
+            pos: LinePos::Edge(Edge::Start),
+        }),
+        [false, true, true]
+    );
+    assert_eq!(
+        active(Anchor::Line {
+            line: l2,
+            pos: LinePos::Offset(2),
+        }),
+        [false, true, true]
+    );
+    assert_eq!(
+        active(Anchor::Line {
+            line: l2,
+            pos: LinePos::Edge(Edge::End),
+        }),
+        [false, false, true]
+    );
+    assert_eq!(active(Anchor::End), [false, false, false]);
 }

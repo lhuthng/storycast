@@ -558,25 +558,7 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
 /// The chapters `render.cast` reads, in reading order: all of them, or the
 /// range `settings.range` names.
 fn cast_chapters(ws: &Workspace, book: &Book) -> Result<Vec<ChapterId>> {
-    let all = book.chapters();
-    let place = |name: &str| -> Result<usize> {
-        let id = ws.chapter(name).map_err(anyhow::Error::msg)?;
-        all.iter()
-            .position(|chapter| *chapter == id)
-            .ok_or_else(|| anyhow::anyhow!("chapter {name} is not in the book"))
-    };
-    let first = match ws.settings().get("range.first").and_then(Value::as_str) {
-        Some(name) if !name.is_empty() => place(name)?,
-        _ => 0,
-    };
-    let last = match ws.settings().get("range.last").and_then(Value::as_str) {
-        Some(name) if !name.is_empty() => place(name)?,
-        _ => all.len().saturating_sub(1),
-    };
-    if all.is_empty() || first > last || first >= all.len() {
-        return Ok(Vec::new());
-    }
-    Ok(all[first..=last.min(all.len() - 1)].to_vec())
+    super::schedule::settings_chapters(ws, book)
 }
 
 /// The chapter's node in the Book, as `ctx.input.chapter`.

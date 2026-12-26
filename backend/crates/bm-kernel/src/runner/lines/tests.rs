@@ -3,7 +3,10 @@ use super::*;
 
 use serde_json::json;
 
-use crate::contracts::{Anonymous, Cast, CastEntry, Line, Script, Slot, TakeSpec, Token};
+use crate::contracts::{
+    Anchor, Anonymous, Cast, CastEntry, Cue, CueKind, Edge, Line, LinePos, Script, Slot, TakeMark,
+    TakeSpec, Token,
+};
 use crate::ids::{ChapterId, EntityId, EventId, LineId, Speaker, TakeId, Unit};
 use crate::runner::{Outcome, Runner};
 use crate::steps::StepId;
@@ -443,4 +446,119 @@ fn a_changed_voice_rekeys_only_that_speakers_line() {
         assert_eq!(after[at].0, before[at].0, "unit {}", units[at]);
         assert_eq!(after[at].1, before[at].1, "unit {}", units[at]);
     }
+}
+
+#[test]
+fn render_lines_marks_cues_inside_each_line_sorted_by_offset() {
+    let rig = Rig::new();
+    setup(&rig);
+    let chapter = rig.chapter("https://e.com/1", "One", "Hello world. Second line.");
+    let l1 = LineId { chapter, n: 1 };
+    let l2 = LineId { chapter, n: 2 };
+    let cue = |kind: CueKind, anchor: Anchor| Cue {
+        anchor,
+        kind,
+        tags: vec!["x".to_owned()],
+        negative_tags: Vec::new(),
+        hold: None,
+        level: None,
+    };
+    let script = Script {
+        chapter,
+        lines: vec![
+            line(chapter, 1, Speaker::Narrator, "Hello world.", &[], Vec::new()),
+            line(chapter, 2, Speaker::Narrator, "Second line.", &[], Vec::new()),
+        ],
+        cues: vec![
+            cue(
+                CueKind::Bed,
+                Anchor::Line {
+                    line: l1,
+                    pos: LinePos::Offset(5),
+                },
+            ),
+            cue(
+                CueKind::Hit,
+                Anchor::Line {
+                    line: l1,
+                    pos: LinePos::Offset(2),
+                },
+            ),
+            cue(
+                CueKind::Bed,
+                Anchor::Line {
+                    line: l1,
+                    pos: LinePos::Edge(Edge::End),
+                },
+            ),
+            cue(
+                CueKind::Hit,
+                Anchor::Line {
+                    line: l2,
+                    pos: LinePos::Offset(3),
+                },
+            ),
+            cue(
+                CueKind::Bed,
+                Anchor::Line {
+                    line: l1,
+                    pos: LinePos::Offset(0),
+                },
+            ),
+            cue(
+                CueKind::Bed,
+                Anchor::Line {
+                    line: l1,
+                    pos: LinePos::Offset(12),
+                },
+            ),
+        ],
+        dropped: Vec::new(),
+        warnings: Vec::new(),
+        anonymous: Vec::new(),
+    };
+    seed_script(&rig, chapter, &script);
+    seed_cast(
+        &rig,
+        &base_cast(
+            Vec::new(),
+            vec![Slot {
+                profile: "Narrator".to_owned(),
+                n: 1,
+                voice: "narrator".to_owned(),
+            }],
+        ),
+    );
+    let (mut ws, pool) = rig.open();
+    assert_eq!(
+        Runner::new(&mut ws, &pool)
+            .unwrap()
+            .run(StepId::RenderLines, &unit(chapter))
+            .unwrap(),
+        Outcome::Next
+    );
+    let (title, _) = spec_of(&ws, &take_unit(TakeId::Title { chapter }));
+    assert!(title.marks.is_empty());
+    let (spec1, _) = spec_of(
+        &ws,
+        &take_unit(TakeId::Line {
+            chapter,
+            line: l1,
+        }),
+    );
+    assert_eq!(
+        spec1.marks,
+        [
+            TakeMark { cue: 2, offset: 2 },
+            TakeMark { cue: 1, offset: 5 },
+        ]
+    );
+    let (spec2, _) = spec_of(
+        &ws,
+        &take_unit(TakeId::Line {
+            chapter,
+            line: l2,
+        }),
+    );
+    assert_eq!(spec2.marks, [TakeMark { cue: 4, offset: 3 }]);
 }

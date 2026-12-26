@@ -168,7 +168,7 @@ impl SoundPools {
                 return Some(format!("has unknown tag {tag:?}"));
             }
         }
-        if let (Some(lines), Anchor::After { line }) = (lines, cue.anchor) {
+        if let (Some(lines), Anchor::Line { line, .. }) = (lines, cue.anchor) {
             if !lines.contains(&line) {
                 return Some(format!("names line {line}, which is not in this chapter"));
             }
@@ -223,6 +223,7 @@ impl SoundPools {
                 audio,
                 format: file.format.clone(),
                 duration: file.duration,
+                marks: BTreeMap::new(),
             },
             asset: file.hash,
             level,

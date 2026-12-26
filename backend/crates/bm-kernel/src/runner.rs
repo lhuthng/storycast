@@ -312,9 +312,14 @@ impl<'a> Runner<'a> {
     fn attempt(&mut self, frame: &Frame<'_>, act: &Act) -> Result<Tried> {
         self.net.borrow_mut().begin(frame.step, frame.attempt);
         let said: SaidBy = Rc::new(RefCell::new(Said::default()));
-        let mapped = match self.maps(frame, Hook::Pre, frame.input.clone(), &said) {
-            Ok(mapped) => mapped,
-            Err(failure) => return self.stopped(frame, &said, failure),
+        // A driver splits its text before pre hooks so hook edits cannot move marks.
+        let mapped = if matches!(act, Act::Driver) {
+            frame.input.clone()
+        } else {
+            match self.maps(frame, Hook::Pre, frame.input.clone(), &said) {
+                Ok(mapped) => mapped,
+                Err(failure) => return self.stopped(frame, &said, failure),
+            }
         };
         if let Some(contract) = frame.contract {
             if let Err(why) = fits(contract, &mapped) {

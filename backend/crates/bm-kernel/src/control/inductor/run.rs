@@ -84,7 +84,7 @@ pub(super) fn resume_run_inner(
                 "Planning pipeline…".to_owned(),
             );
             let first_last = only_chapter.as_deref();
-            let mut plan = match schedule::plan(&ws, &chain, first_last, first_last, StepId::MergeMix) {
+            let mut plan = match schedule::plan_retry(&ws, &chain, first_last, StepId::MergeMix) {
                 Ok(p) => p,
                 Err(e) => {
                     emit_inductor_log(
@@ -158,7 +158,7 @@ pub(super) fn resume_run_inner(
                         ),
                     );
                     if let Ok(next_plan) =
-                        schedule::plan(&ws, &chain, first_last, first_last, StepId::MergeMix)
+                        schedule::plan_retry(&ws, &chain, first_last, StepId::MergeMix)
                     {
                         plan = next_plan;
                     }

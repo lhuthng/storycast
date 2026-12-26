@@ -49,7 +49,10 @@ fn a_script_round_trips_and_keeps_its_json_shape() {
         }],
     };
     let cue = Cue {
-        anchor: Anchor::After { line: event(0) },
+        anchor: Anchor::Line {
+            line: event(0),
+            pos: LinePos::Edge(Edge::End),
+        },
         kind: CueKind::Bed,
         tags: vec!["rain".to_owned()],
         negative_tags: vec!["thunder".to_owned()],
@@ -86,7 +89,7 @@ fn a_script_round_trips_and_keeps_its_json_shape() {
     );
     assert_eq!(
         json["cues"][0]["anchor"],
-        serde_json::json!({ "at": "after", "line": event(0).to_string() })
+        serde_json::json!({ "at": "line", "line": event(0).to_string(), "pos": "end" })
     );
     assert_eq!(
         json["cues"][0]["negative_tags"],
@@ -163,6 +166,7 @@ fn audio_contracts_carry_a_blob_reference() {
         audio,
         format: "wav".to_owned(),
         duration: 1.5,
+        marks: BTreeMap::new(),
     };
     let sound = SoundTake {
         take: take.clone(),
@@ -258,6 +262,7 @@ fn a_take_spec_keeps_its_controls_as_given() {
         tokens: Vec::new(),
         controls: serde_json::json!({ "mood": ["calm"], "exaggeration": 0.4, "cfg_weight": 0.3 }),
         salt: 7,
+        marks: Vec::new(),
     };
     let json = serde_json::to_value(&spec).unwrap();
     assert_eq!(
@@ -271,6 +276,65 @@ fn a_take_spec_keeps_its_controls_as_given() {
     assert_eq!(json["controls"]["exaggeration"], serde_json::json!(0.4));
     assert!(json["controls"].is_object());
     round_trip(spec);
+}
+
+#[test]
+fn legacy_line_anchors_and_take_marks_round_trip() {
+    let legacy = serde_json::json!({ "at": "after", "line": event(3).to_string() });
+    let anchor: Anchor = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        anchor,
+        Anchor::Line {
+            line: event(3),
+            pos: LinePos::Edge(Edge::End),
+        }
+    );
+    let offset: Anchor = serde_json::from_value(serde_json::json!({
+        "at": "line",
+        "line": event(3).to_string(),
+        "pos": 4
+    }))
+    .unwrap();
+    assert_eq!(
+        offset,
+        Anchor::Line {
+            line: event(3),
+            pos: LinePos::Offset(4),
+        }
+    );
+    let spec = TakeSpec {
+        id: TakeId::Line {
+            chapter: chapter(),
+            line: event(0),
+        },
+        speaker: Speaker::Narrator,
+        voice: "a-voice".to_owned(),
+        text: "Hello world.".to_owned(),
+        tokens: Vec::new(),
+        controls: serde_json::json!({ "moods": [] }),
+        salt: 0,
+        marks: vec![TakeMark { cue: 2, offset: 6 }],
+    };
+    let json = serde_json::to_value(&spec).unwrap();
+    assert_eq!(json["marks"], serde_json::json!([{ "cue": 2, "offset": 6 }]));
+    round_trip(spec);
+    let take = Take {
+        id: TakeId::Line {
+            chapter: chapter(),
+            line: event(0),
+        },
+        audio: BlobRef {
+            kind: BlobKind::Audio,
+            hash: sha256(b"audio"),
+            size: 5,
+        },
+        format: "wav".to_owned(),
+        duration: 2.0,
+        marks: BTreeMap::from([(2, 0.75)]),
+    };
+    let json = serde_json::to_value(&take).unwrap();
+    assert_eq!(json["marks"]["2"], serde_json::json!(0.75));
+    round_trip(take);
 }
 
 #[test]

@@ -1,6 +1,8 @@
 //! `render.speak`: one driver call to the TTS engine, and the take it makes
 //! (spec §4, §6, §12, §22).
 
+use std::collections::BTreeMap;
+
 use anyhow::{bail, Result};
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -15,6 +17,8 @@ use crate::steps::Hook;
 use crate::steps::StepId;
 use crate::store::BlobKind;
 use crate::workspace::Workspace;
+
+pub(crate) mod stitch;
 
 /// The key `settings.takes.pinned` uses for a take: `<chapter>:<line>` or
 /// `<chapter>:#title`.
@@ -203,6 +207,35 @@ pub fn call(engine: &Engine, request: &Value) -> Result<Synthesized, Failure> {
     })
 }
 
+fn retry_engine(
+    r: &mut Runner<'_>,
+    frame: &Frame<'_>,
+    said: &SaidBy,
+    why: &str,
+) -> Result<Tried> {
+    let feedback = format!("The engine did not return audio: {why}");
+    r.ws.ledger_mut().append(crate::ledger::LogKind::Verdict {
+        unit: *frame.unit,
+        step: frame.step,
+        attempt: frame.attempt,
+        key: frame.key,
+        action: Action::Retry,
+        code: Some("engine".to_owned()),
+        why: Some(why.to_owned()),
+        by: None,
+    })?;
+    r.take_logs(frame, said);
+    Ok(Tried::Again(Some(feedback)))
+}
+
+fn attempt_seed(frame: &Frame<'_>) -> u64 {
+    let seed = crate::runner::seed(frame.key);
+    if frame.attempt <= 1 {
+        return seed;
+    }
+    seed.wrapping_add(u64::from(frame.attempt - 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
 /// One `render.speak` attempt: `pre` ran before, so this does the request,
 /// the call, `post`, the gate, the invariant and the keep.
 pub(super) fn step(
@@ -238,46 +271,97 @@ pub(super) fn step(
     let Some(engine) = r.chain.engine().cloned() else {
         bail!("{} has no engine", frame.step);
     };
-    let defaults = json!({
-        "voice": spec.voice,
-        "text": spec.text,
-        "tokens": spec.tokens,
-        "controls": spec.controls,
-        "seed": crate::runner::seed(frame.key),
-        "format": engine.describe.format,
-    });
-    let request = match r.maps(frame, Hook::Request, defaults, said) {
-        Ok(value) => value,
-        Err(failure) => return r.stopped(frame, said, failure),
-    };
-    let found = match call(&engine, &request) {
-        Ok(found) => found,
-        Err(failure) if failure.kind == FailureKind::Content => {
-            let feedback = format!("The engine did not return audio: {}", failure.why);
-            r.ws.ledger_mut().append(crate::ledger::LogKind::Verdict {
-                unit: *frame.unit,
-                step: frame.step,
-                attempt: frame.attempt,
-                key: frame.key,
-                action: Action::Retry,
-                code: Some("engine".to_owned()),
-                why: Some(failure.why),
-                by: None,
-            })?;
-            r.take_logs(frame, said);
-            return Ok(Tried::Again(Some(feedback)));
+    let seed = attempt_seed(frame);
+    let request_format = engine.describe.format.clone();
+    let take_input = mapped.clone();
+    let (bytes, format, duration, take_marks) = if spec.marks.is_empty() {
+        let pre = match r.maps(frame, Hook::Pre, take_input, said) {
+            Ok(value) => value,
+            Err(failure) => return r.stopped(frame, said, failure),
+        };
+        let defaults = json!({
+            "voice": pre.get("voice").cloned().unwrap_or_else(|| json!(spec.voice)),
+            "text": pre.get("text").cloned().unwrap_or_else(|| json!(spec.text)),
+            "tokens": pre.get("tokens").cloned().unwrap_or_else(|| json!(spec.tokens)),
+            "controls": pre.get("controls").cloned().unwrap_or_else(|| json!(spec.controls)),
+            "seed": seed,
+            "format": request_format,
+        });
+        let request = match r.maps(frame, Hook::Request, defaults, said) {
+            Ok(value) => value,
+            Err(failure) => return r.stopped(frame, said, failure),
+        };
+        let found = match call(&engine, &request) {
+            Ok(found) => found,
+            Err(failure) if failure.kind == FailureKind::Content => {
+                return retry_engine(r, frame, said, &failure.why);
+            }
+            Err(failure) => return r.stopped(frame, said, failure),
+        };
+        (found.bytes, found.format, found.duration, BTreeMap::new())
+    } else {
+        let plan = stitch::plan(&spec.text, &spec.marks);
+        let mut spoken = Vec::new();
+        for chunk in &plan.chunks {
+            if !chunk.speakable {
+                continue;
+            }
+            let mut chunk_input = take_input.clone();
+            chunk_input["text"] = json!(chunk.text);
+            let pre = match r.maps(frame, Hook::Pre, chunk_input, said) {
+                Ok(value) => value,
+                Err(failure) => return r.stopped(frame, said, failure),
+            };
+            let defaults = json!({
+                "voice": pre.get("voice").cloned().unwrap_or_else(|| json!(spec.voice)),
+                "text": pre.get("text").cloned().unwrap_or_else(|| json!(chunk.text)),
+                "tokens": pre.get("tokens").cloned().unwrap_or_else(|| json!(spec.tokens)),
+                "controls": pre.get("controls").cloned().unwrap_or_else(|| json!(spec.controls)),
+                "seed": seed,
+                "format": request_format.clone(),
+            });
+            let request = match r.maps(frame, Hook::Request, defaults, said) {
+                Ok(value) => value,
+                Err(failure) => return r.stopped(frame, said, failure),
+            };
+            let found = match call(&engine, &request) {
+                Ok(found) => found,
+                Err(failure) if failure.kind == FailureKind::Content => {
+                    return retry_engine(r, frame, said, &failure.why);
+                }
+                Err(failure) => return r.stopped(frame, said, failure),
+            };
+            spoken.push(stitch::Spoken {
+                start: chunk.start,
+                wav: found.bytes,
+            });
         }
-        Err(failure) => return r.stopped(frame, said, failure),
+        let stitched = match stitch::stitch(spoken) {
+            Ok(stitched) => stitched,
+            Err(why) => return retry_engine(r, frame, said, &why),
+        };
+        let mut marks = BTreeMap::new();
+        for (cue, offset) in &plan.marks {
+            let time = stitched
+                .starts
+                .iter()
+                .find(|(start, _)| *start >= *offset)
+                .map(|(_, time)| *time)
+                .unwrap_or(stitched.duration);
+            marks.insert(*cue, time);
+        }
+        (stitched.bytes, "wav".to_owned(), stitched.duration, marks)
     };
     let audio =
         r.ws.store()
-            .put(BlobKind::Audio, &found.bytes)
+            .put(BlobKind::Audio, &bytes)
             .map_err(|e| anyhow::anyhow!("{e:#}"))?;
     let raw = serde_json::to_value(Take {
         id: take_id,
         audio,
-        format: found.format,
-        duration: found.duration,
+        format,
+        duration,
+        marks: take_marks,
     })?;
     let output = match r.maps(frame, Hook::Post, raw, said) {
         Ok(value) => value,
