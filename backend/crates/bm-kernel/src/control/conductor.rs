@@ -36,6 +36,13 @@ use crate::protocol::{self, INTERFACE};
 use crate::workspace::Workspace;
 
 #[derive(Clone)]
+struct InFlightJob {
+    worker: String,
+    unit: crate::ids::Unit,
+    step: crate::steps::StepId,
+}
+
+#[derive(Clone)]
 struct ConductorState {
     workspace_dir: PathBuf,
     store_dir: PathBuf,
@@ -49,6 +56,7 @@ struct ConductorState {
     run_pause: Arc<AtomicBool>,
     run_stop: Arc<AtomicBool>,
     workers: Arc<RwLock<BTreeMap<String, WorkerSummary>>>,
+    in_flight: Arc<RwLock<Vec<InFlightJob>>>,
     local_worker_pid: Arc<RwLock<Option<u32>>>,
     provisioning: Arc<RwLock<BTreeSet<String>>>,
     character_index: Arc<RwLock<Option<CharacterIndex>>>,
@@ -264,6 +272,7 @@ impl ConductorServer {
             run_pause: Arc::new(AtomicBool::new(false)),
             run_stop: Arc::new(AtomicBool::new(false)),
             workers,
+            in_flight: Arc::new(RwLock::new(Vec::new())),
             local_worker_pid: Arc::new(RwLock::new(None)),
             provisioning: Arc::new(RwLock::new(BTreeSet::new())),
             character_index: Arc::new(RwLock::new(None)),

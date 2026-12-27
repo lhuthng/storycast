@@ -162,6 +162,47 @@ impl StorycastApp {
             self.ws_form.sync(&self.snapshot.settings);
         }
         self.snapshot.chapters = data.chapters;
+        // Hydrate in-flight worker and chapter stages so fresh connections immediately
+        // reflect running work instead of waiting for the next SSE job event.
+        if self.snapshot.is_running() {
+            if data.workers_seq == self.workers_sse_seq {
+                self.snapshot.worker_active_stage.clear();
+                self.snapshot.worker_active_counts.clear();
+                for w in &self.snapshot.workers {
+                    if w.online && w.active_jobs > 0 {
+                        let st = w
+                            .active_step
+                            .as_deref()
+                            .and_then(state::TaskStage::from_step)
+                            .unwrap_or(state::TaskStage::Speak);
+                        self.snapshot.worker_active_stage.insert(w.alias.clone(), st);
+                        self.snapshot
+                            .worker_active_counts
+                            .insert(w.alias.clone(), w.active_jobs);
+                    }
+                }
+            }
+            self.snapshot.chapter_active_stage.clear();
+            self.snapshot.chapter_active_counts.clear();
+            for ch in &self.snapshot.chapters {
+                if ch.active_jobs > 0 {
+                    let st = ch
+                        .active_step
+                        .as_deref()
+                        .and_then(state::TaskStage::from_step)
+                        .unwrap_or(state::TaskStage::Speak);
+                    self.snapshot.chapter_active_stage.insert(ch.ordinal, st);
+                    self.snapshot
+                        .chapter_active_counts
+                        .insert(ch.ordinal, ch.active_jobs);
+                }
+            }
+        } else {
+            self.snapshot.worker_active_stage.clear();
+            self.snapshot.worker_active_counts.clear();
+            self.snapshot.chapter_active_stage.clear();
+            self.snapshot.chapter_active_counts.clear();
+        }
         self.snapshot.chapter_failures.clear();
         for ch in &self.snapshot.chapters {
             if ch.status == "failed" {
@@ -182,6 +223,9 @@ impl StorycastApp {
         self.snapshot
             .retrying_chapters
             .retain(|ord| failed_ordinals.contains(ord));
+        self.snapshot
+            .chapter_retry_errors
+            .retain(|ord, _| failed_ordinals.contains(ord));
 
         let was_at_bottom = self.is_fleet_log_at_bottom();
         let mut added = 0usize;

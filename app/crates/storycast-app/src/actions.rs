@@ -94,6 +94,7 @@ impl StorycastApp {
         };
         let mut changed = false;
         let mut disconnected = false;
+        let mut should_refresh = false;
         loop {
             match rx.try_recv() {
                 Ok(ev) => {
@@ -103,7 +104,9 @@ impl StorycastApp {
                             if state != "running" {
                                 self.snapshot.conductor_planning = false;
                                 self.snapshot.worker_active_stage.clear();
+                                self.snapshot.worker_active_counts.clear();
                                 self.snapshot.chapter_active_stage.clear();
+                                self.snapshot.chapter_active_counts.clear();
                             }
                             self.snapshot.run_state = state;
                         }
@@ -118,43 +121,139 @@ impl StorycastApp {
 
                             if rec.kind == "job.run" {
                                 if let (Some(alias), Some(st)) = (&rec.worker_alias, stage) {
+                                    *self
+                                        .snapshot
+                                        .worker_active_counts
+                                        .entry(alias.clone())
+                                        .or_insert(0) += 1;
                                     self.snapshot.worker_active_stage.insert(alias.clone(), st);
                                     self.fleet_anim.trigger_assign(alias.clone(), st);
                                 }
                                 if let (Some(ord), Some(st)) = (ch_ord, stage) {
+                                    *self
+                                        .snapshot
+                                        .chapter_active_counts
+                                        .entry(ord)
+                                        .or_insert(0) += 1;
                                     self.snapshot.chapter_active_stage.insert(ord, st);
                                     self.snapshot.retrying_chapters.remove(&ord);
                                 }
                                 continue;
                             } else if rec.kind == "job.ok" || rec.kind == "job.jump" {
                                 if let Some(alias) = &rec.worker_alias {
-                                    self.snapshot.worker_active_stage.remove(alias);
+                                    let left = self
+                                        .snapshot
+                                        .worker_active_counts
+                                        .get_mut(alias)
+                                        .map(|n| {
+                                            *n = n.saturating_sub(1);
+                                            *n
+                                        })
+                                        .unwrap_or(0);
+                                    if left == 0 {
+                                        self.snapshot.worker_active_counts.remove(alias);
+                                        self.snapshot.worker_active_stage.remove(alias);
+                                    }
                                     self.fleet_anim.trigger_finish(alias.clone(), stage, false);
                                 }
                                 if let Some(ord) = ch_ord {
-                                    self.snapshot.chapter_active_stage.remove(&ord);
+                                    let left = self
+                                        .snapshot
+                                        .chapter_active_counts
+                                        .get_mut(&ord)
+                                        .map(|n| {
+                                            *n = n.saturating_sub(1);
+                                            *n
+                                        })
+                                        .unwrap_or(0);
+                                    if left == 0 {
+                                        self.snapshot.chapter_active_counts.remove(&ord);
+                                        self.snapshot.chapter_active_stage.remove(&ord);
+                                    }
                                     self.snapshot.retrying_chapters.remove(&ord);
+                                    let mut needs_refresh = false;
                                     if let Some(ch) =
                                         self.snapshot.chapters.iter_mut().find(|c| c.ordinal == ord)
                                     {
                                         match stage {
                                             Some(state::TaskStage::Crawl) => ch.crawled = true,
                                             Some(state::TaskStage::Digest) => ch.digested = true,
+                                            Some(state::TaskStage::Speak) => {
+                                                let step = rec.step.as_deref();
+                                                if step == Some("render.speak") {
+                                                    if ch.total_takes > 0 {
+                                                        ch.spoken_takes = (ch.spoken_takes + 1)
+                                                            .min(ch.total_takes);
+                                                        if ch.spoken_takes >= ch.total_takes
+                                                            && ch.failed_takes == 0
+                                                        {
+                                                            ch.spoken = true;
+                                                        }
+                                                    } else {
+                                                        ch.spoken_takes += 1;
+                                                        needs_refresh = true;
+                                                    }
+                                                } else if step == Some("render.lines") {
+                                                    needs_refresh = true;
+                                                }
+                                                if ch.failed_takes > 0
+                                                    || self
+                                                        .snapshot
+                                                        .chapter_failures
+                                                        .contains_key(&ord)
+                                                {
+                                                    needs_refresh = true;
+                                                }
+                                            }
                                             Some(state::TaskStage::Mix) => {
                                                 ch.spoken = true;
                                                 ch.mixed = true;
+                                                ch.failed_takes = 0;
+                                                ch.failed_step = None;
+                                                ch.failed_reason = None;
+                                                ch.status = "done".to_owned();
+                                                self.snapshot.chapter_failures.remove(&ord);
+                                                self.snapshot.chapter_retry_errors.remove(&ord);
+                                                needs_refresh = true;
                                             }
                                             _ => {}
                                         }
                                     }
+                                    if needs_refresh {
+                                        should_refresh = true;
+                                    }
                                 }
                             } else if rec.kind == "job.fail" || rec.kind == "job.stop" {
                                 if let Some(alias) = &rec.worker_alias {
-                                    self.snapshot.worker_active_stage.remove(alias);
+                                    let left = self
+                                        .snapshot
+                                        .worker_active_counts
+                                        .get_mut(alias)
+                                        .map(|n| {
+                                            *n = n.saturating_sub(1);
+                                            *n
+                                        })
+                                        .unwrap_or(0);
+                                    if left == 0 {
+                                        self.snapshot.worker_active_counts.remove(alias);
+                                        self.snapshot.worker_active_stage.remove(alias);
+                                    }
                                     self.fleet_anim.trigger_finish(alias.clone(), stage, true);
                                 }
                                 if let Some(ord) = ch_ord {
-                                    self.snapshot.chapter_active_stage.remove(&ord);
+                                    let left = self
+                                        .snapshot
+                                        .chapter_active_counts
+                                        .get_mut(&ord)
+                                        .map(|n| {
+                                            *n = n.saturating_sub(1);
+                                            *n
+                                        })
+                                        .unwrap_or(0);
+                                    if left == 0 {
+                                        self.snapshot.chapter_active_counts.remove(&ord);
+                                        self.snapshot.chapter_active_stage.remove(&ord);
+                                    }
                                     self.snapshot.retrying_chapters.remove(&ord);
                                     self.snapshot
                                         .chapter_failures
@@ -167,6 +266,7 @@ impl StorycastApp {
                             } else if rec.kind == "run.done" {
                                 self.snapshot.conductor_planning = false;
                                 launcher::notify_os("Storycast", &rec.message);
+                                should_refresh = true;
                             }
                             if rec.kind == "worker.provision.start"
                                 || rec.kind == "worker.provision.step"
@@ -211,6 +311,23 @@ impl StorycastApp {
                         ControlEvent::WorkerUpdated(summary) => {
                             self.workers_sse_seq = self.workers_sse_seq.wrapping_add(1);
                             self.snapshot.worker_states.remove(&summary.alias);
+                            if !summary.online || summary.active_jobs == 0 {
+                                self.snapshot.worker_active_counts.remove(&summary.alias);
+                                self.snapshot.worker_active_stage.remove(&summary.alias);
+                            } else {
+                                self.snapshot
+                                    .worker_active_counts
+                                    .insert(summary.alias.clone(), summary.active_jobs);
+                                if let Some(st) = summary
+                                    .active_step
+                                    .as_deref()
+                                    .and_then(state::TaskStage::from_step)
+                                {
+                                    self.snapshot
+                                        .worker_active_stage
+                                        .insert(summary.alias.clone(), st);
+                                }
+                            }
                             if let Some(slot) = self
                                 .snapshot
                                 .workers
@@ -226,6 +343,16 @@ impl StorycastApp {
                         }
                         ControlEvent::WorkerLeft { worker_id } => {
                             self.workers_sse_seq = self.workers_sse_seq.wrapping_add(1);
+                            if let Some(alias) = self
+                                .snapshot
+                                .workers
+                                .iter()
+                                .find(|w| w.worker_id == worker_id)
+                                .map(|w| w.alias.clone())
+                            {
+                                self.snapshot.worker_active_counts.remove(&alias);
+                                self.snapshot.worker_active_stage.remove(&alias);
+                            }
                             self.snapshot.workers.retain(|w| w.worker_id != worker_id);
                         }
                     }
@@ -239,6 +366,9 @@ impl StorycastApp {
         }
         if disconnected {
             self.sse_rx = None;
+        }
+        if should_refresh {
+            self.refresh_from_lock();
         }
         changed
     }
@@ -330,6 +460,7 @@ impl StorycastApp {
                         .chapter_retry_errors
                         .insert(ordinal, msg.clone());
                     self.set_status(StatusTone::Error, msg);
+                    self.refresh_from_lock();
                 }
                 UiUpdate::RefreshConfigured => self.refresh_from_lock(),
                 UiUpdate::SnapshotLoaded(data) => self.apply_fetched_snapshot(*data),

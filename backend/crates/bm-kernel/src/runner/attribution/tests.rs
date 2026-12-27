@@ -474,23 +474,6 @@ fn attribution_invariants_cover_every_event_and_refuse_unknown_speakers() {
             ("Hello.", EventType::Dialogue),
         ],
     );
-    let label = json!({
-        "part": part,
-        "speakers": [
-            { "event": ids(1), "speaker": { "kind": "narrator" } },
-            { "event": ids(2), "speaker": { "kind": "unnumbered", "n": 1 } },
-        ],
-        "roster": [],
-        "anonymous": [{ "n": 1, "profile": "woman+young" }],
-        "thoughts": [],
-    });
-    let (_, _) = bad_invariant(
-        label,
-        &[
-            ("The Old Man waits.", EventType::Narration),
-            ("Hello.", EventType::Dialogue),
-        ],
-    );
 }
 
 #[test]

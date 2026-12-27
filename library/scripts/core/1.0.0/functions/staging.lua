@@ -115,17 +115,34 @@ local function post(ctx, raw)
         end
         local tokens = {}
         local span = offsets[id]
+        local text_chars = chars(text)
         for _, raw_token in ipairs(list_of(line.tokens)) do
           local token = type(raw_token) == "table" and raw_token or {}
           local start = token.start
           local stop = token["end"]
           local whole = type(start) == "number" and type(stop) == "number"
           if span and whole and start >= span.at and stop <= span.at + span.n then
+            local rel_start = start - span.at
+            local rel_stop = stop - span.at
+            -- Relocate off-by-one token spans when phrase appears verbatim in the line.
+            if type(token.phrase) == "string" and #token.phrase > 0 then
+              local actual = table.concat(text_chars, "", rel_start + 1, rel_stop)
+              if actual ~= token.phrase then
+                local bstart = text:find(token.phrase, 1, true)
+                if bstart then
+                  local prefix = text:sub(1, bstart - 1)
+                  local cstart = #chars(prefix)
+                  local clen = #chars(token.phrase)
+                  rel_start = cstart
+                  rel_stop = cstart + clen
+                end
+              end
+            end
             tokens[#tokens + 1] = {
               class = token.class,
               phrase = token.phrase,
-              start = start - span.at,
-              ["end"] = stop - span.at,
+              start = rel_start,
+              ["end"] = rel_stop,
               reason = token.reason,
             }
           end
@@ -144,7 +161,11 @@ local function post(ctx, raw)
   for _, raw_entry in ipairs(list_of(raw.dropped)) do
     local entry = type(raw_entry) == "table" and raw_entry or {}
     if entry.event ~= nil then
-      dropped[#dropped + 1] = { event = entry.event, reason = entry.reason }
+      local reason = entry.reason
+      if type(reason) ~= "string" or reason:match("^%s*$") then
+        reason = "dropped"
+      end
+      dropped[#dropped + 1] = { event = entry.event, reason = reason }
     end
   end
   return { part = part.id, lines = lines, dropped = dropped }

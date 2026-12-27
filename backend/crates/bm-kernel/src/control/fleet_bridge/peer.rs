@@ -140,6 +140,7 @@ pub(super) fn serve_peer(
         priority_chain: chain,
         max_jobs,
         active_jobs: 0,
+        active_step: None,
         auto_off: AutoOffPolicy::default(),
         inspect_url: None,
         version: if version.is_empty() {

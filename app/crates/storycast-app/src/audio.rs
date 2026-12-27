@@ -1,11 +1,13 @@
 //! Audio mini-player controller backed by `rodio` on a dedicated thread.
 
 use std::fs::File;
-use std::io::BufReader;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use rodio::cpal::traits::HostTrait;
+use rodio::DeviceTrait;
 
 /// Playback snapshot shown in the persistent bottom mini-player bar.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,10 +46,15 @@ enum AudioCmd {
     Speed(f32),
 }
 
+enum AudioEvent {
+    Error(String),
+}
+
 /// UI-facing player controller with lazy `rodio` output thread.
 pub struct PlayerController {
     state: PlayerSnapshot,
     audio_tx: Option<Sender<AudioCmd>>,
+    event_rx: Option<Receiver<AudioEvent>>,
     last_tick: Instant,
 }
 
@@ -62,6 +69,7 @@ impl PlayerController {
         Self {
             state: PlayerSnapshot::default(),
             audio_tx: None,
+            event_rx: None,
             last_tick: Instant::now(),
         }
     }
@@ -83,7 +91,7 @@ impl PlayerController {
         self.state.source_path = path.clone();
         self.state.duration = duration;
         self.state.position = Duration::ZERO;
-        self.state.playing = true;
+        self.state.playing = path.is_some();
         self.state.error = None;
         self.last_tick = Instant::now();
 
@@ -128,11 +136,12 @@ impl PlayerController {
 
     /// Advances the visible playback clock while playing. Returns `true` when updated.
     pub fn tick(&mut self) -> bool {
+        let mut changed = self.drain_events();
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick);
         self.last_tick = now;
         if !self.state.playing || self.state.source_path.is_none() {
-            return false;
+            return changed;
         }
         let step = dt.as_secs_f64() * (self.state.speed as f64);
         let next = self.state.position.as_secs_f64() + step;
@@ -144,7 +153,24 @@ impl PlayerController {
             }
         }
         self.state.position = Duration::from_secs_f64(next);
-        true
+        changed = true;
+        changed
+    }
+
+    fn drain_events(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.event_rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    AudioEvent::Error(msg) => {
+                        self.state.playing = false;
+                        self.state.error = Some(msg);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     pub fn seek_to_ratio(&mut self, ratio: f64) {
@@ -189,28 +215,82 @@ impl PlayerController {
     }
 
     fn send_audio(&mut self, cmd: AudioCmd) {
-        if self.audio_tx.is_none() {
-            let (tx, rx) = mpsc::channel::<AudioCmd>();
-            let spawned = thread::Builder::new()
-                .name("storycast-audio".to_owned())
-                .spawn(move || run_audio_thread(rx));
-            match spawned {
-                Ok(_) => self.audio_tx = Some(tx),
-                Err(e) => {
-                    self.set_error(format!("Audio thread failed: {e}"));
-                    return;
+        if let Some(tx) = &self.audio_tx {
+            if tx.send(cmd).is_ok() {
+                return;
+            }
+            // Audio thread exited; clear stale channels before respawning.
+            self.drain_events();
+            self.audio_tx = None;
+            self.event_rx = None;
+            self.set_error("Audio output stopped unexpectedly. Click Play to retry.");
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<AudioCmd>();
+        let (ev_tx, ev_rx) = mpsc::channel::<AudioEvent>();
+        let spawned = thread::Builder::new()
+            .name("storycast-audio".to_owned())
+            .spawn(move || run_audio_thread(rx, ev_tx));
+        match spawned {
+            Ok(_) => {
+                if tx.send(cmd).is_ok() {
+                    self.audio_tx = Some(tx);
+                    self.event_rx = Some(ev_rx);
+                } else {
+                    self.set_error("Audio thread exited immediately.");
                 }
             }
-        }
-        if let Some(tx) = &self.audio_tx {
-            let _ = tx.send(cmd);
+            Err(e) => {
+                self.set_error(format!("Audio thread failed: {e}"));
+            }
         }
     }
 }
 
-fn run_audio_thread(rx: mpsc::Receiver<AudioCmd>) {
-    let Ok(sink) = rodio::DeviceSinkBuilder::open_default_sink() else {
-        return;
+fn open_output_sink() -> Result<rodio::stream::MixerDeviceSink, rodio::stream::DeviceSinkError> {
+    let first_err = match rodio::DeviceSinkBuilder::open_default_sink() {
+        Ok(sink) => return Ok(sink),
+        Err(e) => e,
+    };
+    // Some CoreAudio/Bluetooth devices cap buffer sizes below rodio's default (e.g. 14..=1024).
+    let mut devices = Vec::new();
+    let host = rodio::cpal::default_host();
+    if let Some(default_dev) = host.default_output_device() {
+        devices.push(default_dev);
+    }
+    if let Ok(list) = host.output_devices() {
+        for dev in list {
+            if dev
+                .description()
+                .map(|d| d.driver().is_some_and(|drv| drv != "null"))
+                .unwrap_or(false)
+            {
+                devices.push(dev);
+            }
+        }
+    }
+    for device in devices {
+        for size in [1024_u32, 512, 256] {
+            if let Ok(builder) = rodio::DeviceSinkBuilder::from_device(device.clone()) {
+                if let Ok(sink) = builder
+                    .with_buffer_size(rodio::cpal::BufferSize::Fixed(size))
+                    .open_stream()
+                {
+                    return Ok(sink);
+                }
+            }
+        }
+    }
+    Err(first_err)
+}
+
+fn run_audio_thread(rx: Receiver<AudioCmd>, ev_tx: Sender<AudioEvent>) {
+    let sink = match open_output_sink() {
+        Ok(sink) => sink,
+        Err(e) => {
+            let _ = ev_tx.send(AudioEvent::Error(format!("Audio output error: {e}")));
+            return;
+        }
     };
     let mut player = rodio::Player::connect_new(sink.mixer());
 
@@ -220,10 +300,20 @@ fn run_audio_thread(rx: mpsc::Receiver<AudioCmd>) {
                 player.stop();
                 player = rodio::Player::connect_new(sink.mixer());
                 player.set_speed(speed);
-                if let Ok(file) = File::open(&path) {
-                    if let Ok(source) = rodio::Decoder::try_from(BufReader::new(file)) {
+                let file = match File::open(&path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = ev_tx.send(AudioEvent::Error(format!("Audio open failed: {e}")));
+                        continue;
+                    }
+                };
+                match rodio::Decoder::try_from(file) {
+                    Ok(source) => {
                         player.append(source);
                         player.play();
+                    }
+                    Err(e) => {
+                        let _ = ev_tx.send(AudioEvent::Error(format!("Audio decode failed: {e}")));
                     }
                 }
             }
@@ -262,5 +352,21 @@ mod tests {
         assert!((p.snapshot().speed - 1.5).abs() < 0.001);
         p.cycle_speed();
         assert!((p.snapshot().speed - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn load_without_path_waits_before_playing() {
+        let mut p = PlayerController::new();
+        p.load_track("Ch 1", "Loading…", None, Some(Duration::from_secs(10)));
+        assert!(!p.snapshot().playing);
+        assert!(!p.tick());
+        assert_eq!(p.snapshot().position, Duration::ZERO);
+    }
+
+    #[test]
+    #[ignore = "requires local audio output device"]
+    fn open_output_sink_succeeds_on_host() {
+        let sink = open_output_sink().expect("should open default or fallback output sink");
+        let _ = sink.config();
     }
 }

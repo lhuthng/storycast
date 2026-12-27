@@ -130,9 +130,29 @@ A special character named by the prompt is its entity id, never "new:<name>".
   }
 end
 
+local function resolve_profile(allowed, candidate)
+  if type(candidate) ~= "string" then
+    return nil
+  end
+  if is_allowed(allowed, candidate) then
+    return candidate
+  end
+  local norm = candidate:match("^%s*(.-)%s*$"):lower():gsub("[%s%-]+", "_")
+  for _, item in ipairs(allowed) do
+    if item:lower():gsub("[%s%-]+", "_") == norm then
+      return item
+    end
+  end
+  return nil
+end
+
 local function post(ctx, raw)
   local input = ctx.input or {}
   local part = input.PreparedPart or {}
+  local event_kinds = {}
+  for _, ev in ipairs(part.events or {}) do
+    event_kinds[ev.id] = ev.kind
+  end
   local snapshot = ((ctx.book or {}).Bible or {})
   local entities = snapshot.entities or {}
   local by_id = {}
@@ -147,6 +167,7 @@ local function post(ctx, raw)
   local numbered = {}
   local anonymous = {}
   local speakers = {}
+  local seen_event = {}
   local roster = {}
   local seen_roster = {}
   local unresolved = {}
@@ -154,38 +175,35 @@ local function post(ctx, raw)
   local bad_seen = {}
   for _, call in ipairs(raw.speakers or {}) do
     local event = call.event
-    local as = call.as
-    local speaker = nil
-    local name = nil
-    if as == "Narrator" then
-      speaker = { kind = "narrator" }
-    elseif type(as) == "string" and as:match("^E%-") then
-      if by_id[as] then
-        speaker = { kind = "entity", id = as }
-      else
-        name = as
-      end
-    elseif type(as) == "string" and as:match("^new:") then
-      local wanted = as:sub(5)
-      local entity = find_entity(entities, wanted)
-      if entity then
-        speaker = { kind = "entity", id = entity.id }
-      else
-        name = wanted
-      end
-    elseif type(as) == "string" and as:match("^anon:") then
-      local key = as:sub(6)
-      local profile = anon_by_key[key]
-      if profile == nil and is_allowed(allowed, key) then
-        profile = key
-      end
-      if profile ~= nil then
-        if not is_allowed(allowed, profile) then
-          if not bad_seen[key] then
-            bad_seen[key] = true
-            bad_profiles[#bad_profiles + 1] = { key = key, profile = profile }
-          end
+    if event_kinds[event] ~= nil and not seen_event[event] then
+      seen_event[event] = true
+      local as = call.as
+      local speaker = nil
+      local name = nil
+      if as == "Narrator" then
+        speaker = { kind = "narrator" }
+      elseif type(as) == "string" and as:match("^E%-") then
+        if by_id[as] then
+          speaker = { kind = "entity", id = as }
         else
+          name = as
+        end
+      elseif type(as) == "string" and as:match("^new:") then
+        local wanted = as:sub(5)
+        local entity = find_entity(entities, wanted)
+        if entity then
+          speaker = { kind = "entity", id = entity.id }
+        else
+          name = wanted
+        end
+      elseif type(as) == "string" and as:match("^anon:") then
+        local key = as:sub(6)
+        local raw_profile = anon_by_key[key]
+        local profile = resolve_profile(allowed, raw_profile)
+        if profile == nil then
+          profile = resolve_profile(allowed, key)
+        end
+        if profile ~= nil then
           local n = numbered[key]
           if not n then
             n = #anonymous + 1
@@ -193,30 +211,49 @@ local function post(ctx, raw)
             anonymous[#anonymous + 1] = { n = n, profile = profile }
           end
           speaker = { kind = "unnumbered", n = n }
+        elseif raw_profile ~= nil then
+          if not bad_seen[key] then
+            bad_seen[key] = true
+            bad_profiles[#bad_profiles + 1] = { key = key, profile = raw_profile }
+          end
+        else
+          if not bad_seen["missing:" .. key] then
+            bad_seen["missing:" .. key] = true
+            bad_profiles[#bad_profiles + 1] = { key = key, profile = "" }
+          end
         end
       else
-        if not bad_seen["missing:" .. key] then
-          bad_seen["missing:" .. key] = true
-          bad_profiles[#bad_profiles + 1] = { key = key, profile = "" }
-        end
+        name = tostring(as)
       end
-    else
-      name = tostring(as)
-    end
-    if name ~= nil then
-      unresolved[#unresolved + 1] = { event = event, name = name }
-    end
-    if speaker ~= nil then
-      speakers[#speakers + 1] = { event = event, speaker = speaker }
-      if speaker.kind == "entity" and not seen_roster[speaker.id] then
-        seen_roster[speaker.id] = true
-        roster[#roster + 1] = speaker.id
+      if name ~= nil then
+        unresolved[#unresolved + 1] = { event = event, name = name }
+      end
+      if speaker ~= nil then
+        speakers[#speakers + 1] = { event = event, speaker = speaker }
+        if speaker.kind == "entity" and not seen_roster[speaker.id] then
+          seen_roster[speaker.id] = true
+          roster[#roster + 1] = speaker.id
+        end
       end
     end
   end
   local thoughts = {}
+  local seen_thought = {}
   for _, id in ipairs(raw.thoughts or {}) do
-    thoughts[#thoughts + 1] = id
+    if event_kinds[id] ~= nil and not seen_thought[id] then
+      seen_thought[id] = true
+      thoughts[#thoughts + 1] = id
+    end
+  end
+  -- If narration is attributed to a character, auto-mark it as an internal thought.
+  for _, call in ipairs(speakers) do
+    if event_kinds[call.event] == "narration"
+      and call.speaker.kind ~= "narrator"
+      and not seen_thought[call.event]
+    then
+      seen_thought[call.event] = true
+      thoughts[#thoughts + 1] = call.event
+    end
   end
   return {
     part = part.id,

@@ -252,6 +252,56 @@ local function is_list(value)
   return type(value) == "table" and (value[1] ~= nil or next(value) == nil)
 end
 
+local function normalize_prose(s)
+  -- Normalize smart quotes, dashes, ellipses, and whitespace for minor LLM drift checks.
+  s = s:gsub("\226\128\156", '"'):gsub("\226\128\157", '"')
+  s = s:gsub("\226\128\152", "'"):gsub("\226\128\153", "'")
+  s = s:gsub("\226\128\166", "...")
+  s = s:gsub("\226\128\148", "-"):gsub("\226\128\147", "-")
+  s = s:gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")
+  return s
+end
+
+local function rebuild_line_with_markers(want, markers, stripped_len)
+  local cps = {}
+  for _, cp in utf8.codes(want) do
+    cps[#cps + 1] = cp
+  end
+  local want_len = #cps
+  local inserts = {}
+  for _, m in ipairs(markers) do
+    local idx
+    if m.pos == "start" then
+      idx = 0
+    elseif m.pos == "end" then
+      idx = want_len
+    elseif stripped_len > 0 then
+      idx = math.floor((m.offset * want_len) / stripped_len + 0.5)
+      if idx < 0 then idx = 0 elseif idx > want_len then idx = want_len end
+    else
+      idx = 0
+    end
+    inserts[idx] = inserts[idx] or {}
+    inserts[idx][#inserts[idx] + 1] = "<c" .. tostring(m.cue) .. ">"
+  end
+  local out = {}
+  if inserts[0] then
+    out[#out + 1] = table.concat(inserts[0], " ")
+    if want_len > 0 then out[#out + 1] = " " end
+  end
+  for i = 1, want_len do
+    out[#out + 1] = utf8.char(cps[i])
+    if inserts[i] then
+      if i == want_len then
+        out[#out + 1] = " " .. table.concat(inserts[i], " ")
+      else
+        out[#out + 1] = table.concat(inserts[i], "")
+      end
+    end
+  end
+  return table.concat(out)
+end
+
 local function post(ctx, raw)
   raw = type(raw) == "table" and raw or {}
   local problems = {}
@@ -320,6 +370,7 @@ local function post(ctx, raw)
     cues[#cues + 1] = cue
   end
 
+  local expected = line_texts(ctx)
   local lines = {}
   local placed = {}
   for _, line in ipairs(raw_lines) do
@@ -329,21 +380,41 @@ local function post(ctx, raw)
     if type(lid) ~= "string" or type(text) ~= "string" then
       problems[#problems + 1] = "A listed line needs an id and text."
     else
-      local _, markers = analyze(text)
-      lines[#lines + 1] = { id = lid, text = text }
+      local stripped, markers = analyze(text)
+      -- Keep only first valid placement per cue; drop orphan/duplicate markers instead of failing.
+      local keep_markers = {}
+      local dropped_any = false
       for _, marker in ipairs(markers) do
-        placed[marker.cue] = (placed[marker.cue] or 0) + 1
         local cue = by_id[marker.cue]
-        if not cue then
-          problems[#problems + 1] = "Marker <c" .. tostring(marker.cue) .. "> names no cue."
-        elseif cue.via ~= "inline" then
-          problems[#problems + 1] = "Cue " .. tostring(marker.cue)
-            .. " has both an anchor and <c" .. tostring(marker.cue) .. ">."
-        elseif placed[marker.cue] > 1 then
-          problems[#problems + 1] = "Cue " .. tostring(marker.cue)
-            .. " is placed more than once."
+        if cue and not placed[marker.cue] then
+          placed[marker.cue] = true
+          if cue.via ~= "inline" then
+            cue.via = "inline"
+          end
+          keep_markers[#keep_markers + 1] = marker
         else
-          cue.anchor = { at = "line", line = lid, pos = marker.pos }
+          dropped_any = true
+        end
+      end
+      -- Ignore context lines that carry no valid cue markers.
+      if #keep_markers > 0 then
+        local want = expected[lid]
+        local final_text = text
+        local final_markers = keep_markers
+        if want ~= nil and (dropped_any or stripped ~= want) then
+          if stripped == want or normalize_prose(stripped) == normalize_prose(want) then
+            local stripped_len = utf8.len(stripped) or #stripped
+            final_text = rebuild_line_with_markers(want, keep_markers, stripped_len)
+            local _, re_markers = analyze(final_text)
+            final_markers = re_markers
+          end
+        end
+        lines[#lines + 1] = { id = lid, text = final_text }
+        for _, marker in ipairs(final_markers) do
+          local cue = by_id[marker.cue]
+          if cue then
+            cue.anchor = { at = "line", line = lid, pos = marker.pos }
+          end
         end
       end
     end

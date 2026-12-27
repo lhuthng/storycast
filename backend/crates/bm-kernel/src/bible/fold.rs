@@ -191,11 +191,6 @@ fn not_after(order: &HashMap<ChapterId, usize>, chapter: ChapterId, other: Chapt
     }
 }
 
-pub(crate) fn active_name(book: &Book, chapter: ChapterId, name: &Name) -> bool {
-    let order = reading_order(book);
-    active_at(&order, chapter, name)
-}
-
 pub(super) fn active_at(
     order: &HashMap<ChapterId, usize>,
     chapter: ChapterId,

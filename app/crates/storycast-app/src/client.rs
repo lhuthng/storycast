@@ -48,6 +48,10 @@ pub struct ChapterSummary {
     #[serde(default)]
     pub failed_takes: usize,
     #[serde(default)]
+    pub active_jobs: usize,
+    #[serde(default)]
+    pub active_step: Option<String>,
+    #[serde(default)]
     pub audio_hash: Option<String>,
     #[serde(default)]
     pub duration: Option<f64>,

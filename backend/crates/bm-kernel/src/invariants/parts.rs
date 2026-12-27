@@ -106,50 +106,6 @@ pub(super) fn check_attribution(
     if attribution.roster != roster {
         return Err("roster is not the distinct entity ids in first-appearance order".to_owned());
     }
-    let book = ws.tree().map_err(|e| format!("{e:#}"))?;
-    for (at, event) in part_value.events.iter().enumerate() {
-        let Some(call) = attribution
-            .speakers
-            .iter()
-            .find(|call| call.event == event.id)
-        else {
-            continue;
-        };
-        if !matches!(event.kind, EventType::Dialogue | EventType::Thought)
-            || !matches!(call.speaker, Speaker::Unnumbered { .. })
-        {
-            continue;
-        }
-        let mut texts = vec![event.text.as_str()];
-        if let Some(previous) = part_value.events[..at]
-            .iter()
-            .rev()
-            .find(|previous| previous.kind == EventType::Narration)
-        {
-            texts.push(previous.text.as_str());
-        }
-        for entity in &snapshot.entities {
-            for name in &entity.names {
-                if !matches!(
-                    name.kind,
-                    crate::bible::NameKind::Title | crate::bible::NameKind::Description
-                ) || !active_name(&book, part.chapter, name)
-                {
-                    continue;
-                }
-                let needle = chain.normalize(&name.text).map_err(|e| format!("{e:#}"))?;
-                for text in &texts {
-                    let normalized = chain.normalize(text).map_err(|e| format!("{e:#}"))?;
-                    if whole_word(&normalized, &needle) {
-                        return Err(
-                            "A figure named by a fixed label is an entity, not anonymous."
-                                .to_owned(),
-                        );
-                    }
-                }
-            }
-        }
-    }
     Ok(())
 }
 

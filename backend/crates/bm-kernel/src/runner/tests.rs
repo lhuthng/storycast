@@ -800,3 +800,41 @@ fn the_book_unit_is_told_it_is_a_book() {
     assert_eq!(outcome, Outcome::Next);
     assert_eq!(count(&ws), 2);
 }
+
+#[test]
+fn complaint_skips_trailing_next_verdicts() {
+    let rig = Rig::new();
+    let id = rig.chapter("https://e.com/1", "One", "One.");
+    let (mut ws, pool) = rig.open();
+    let unit = unit(id);
+    let key = Key::from(crate::keys::sha256(b"test"));
+    ws.ledger_mut()
+        .append(LogKind::Verdict {
+            unit,
+            step: StepId::DigestSound,
+            attempt: 5,
+            key,
+            action: crate::failure::Action::Retry,
+            code: Some("bad_placement".to_owned()),
+            why: Some("a sound cue is misplaced".to_owned()),
+            by: Some("core/sound".to_owned()),
+        })
+        .unwrap();
+    ws.ledger_mut()
+        .append(LogKind::Verdict {
+            unit,
+            step: StepId::DigestSound,
+            attempt: 5,
+            key,
+            action: crate::failure::Action::Next,
+            code: None,
+            why: None,
+            by: Some("adapter:test/sound".to_owned()),
+        })
+        .unwrap();
+    let runner = Runner::new(&mut ws, &pool).unwrap();
+    assert_eq!(
+        runner.complaint(&unit, StepId::DigestSound).as_deref(),
+        Some("bad_placement: a sound cue is misplaced")
+    );
+}

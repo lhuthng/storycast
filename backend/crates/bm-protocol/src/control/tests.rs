@@ -36,6 +36,7 @@ fn sample_summary() -> WorkerSummary {
         priority_chain: PriorityChain::from_steps(&["render.speak", "render.mix"]),
         max_jobs: Some(4),
         active_jobs: 1,
+        active_step: Some("render.speak".to_owned()),
         auto_off: AutoOffPolicy::default(),
         inspect_url: Some("https://127.0.0.1:9000".to_owned()),
         version: "0.1.0".to_owned(),

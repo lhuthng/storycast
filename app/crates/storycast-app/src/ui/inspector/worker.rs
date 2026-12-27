@@ -106,11 +106,21 @@ pub fn render(
     }
 
     let (status_label, status_color) = if !w.online {
-        ("Standby", gpui::rgb(0x60a5fa))
+        ("Standby".to_owned(), gpui::rgb(0x60a5fa))
     } else if w.draining {
-        ("Draining", theme::status_warn())
+        ("Draining".to_owned(), theme::status_warn())
+    } else if w.active_jobs > 0 {
+        let label = match w
+            .active_step
+            .as_deref()
+            .and_then(crate::state::TaskStage::from_step)
+        {
+            Some(st) => st.active_label().to_owned(),
+            None => format!("Working ({})", w.active_jobs),
+        };
+        (label, theme::status_ok())
     } else {
-        ("Active", theme::status_ok())
+        ("Waiting".to_owned(), theme::accent())
     };
 
     let mut actions = div().flex().items_center().gap(px(6.0));

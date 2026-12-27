@@ -347,7 +347,9 @@ pub struct WorkspaceSnapshot {
     pub configured_workers: Vec<ConfiguredWorker>,
     pub worker_states: std::collections::BTreeMap<String, WorkerVisualState>,
     pub worker_active_stage: std::collections::BTreeMap<String, TaskStage>,
+    pub worker_active_counts: std::collections::BTreeMap<String, usize>,
     pub chapter_active_stage: std::collections::BTreeMap<usize, TaskStage>,
+    pub chapter_active_counts: std::collections::BTreeMap<usize, usize>,
     pub chapter_failures: std::collections::BTreeMap<usize, String>,
     pub retrying_chapters: std::collections::BTreeSet<usize>,
     pub chapter_retry_errors: BTreeMap<usize, String>,
@@ -389,7 +391,10 @@ impl WorkspaceSnapshot {
             crate::theme::status_warn()
         } else if !self.conductor_online {
             crate::theme::bg_surface()
-        } else if self.is_running() && !self.worker_active_stage.is_empty() {
+        } else if self.is_running()
+            && (!self.worker_active_stage.is_empty()
+                || self.workers.iter().any(|w| w.online && w.active_jobs > 0))
+        {
             crate::theme::status_ok()
         } else {
             crate::theme::accent()
@@ -403,7 +408,7 @@ impl WorkspaceSnapshot {
             gpui::rgb(0x1b2636)
         } else if w.draining {
             crate::theme::status_warn()
-        } else if self.worker_active_stage.contains_key(&w.alias) {
+        } else if self.worker_active_stage.contains_key(&w.alias) || w.active_jobs > 0 {
             crate::theme::status_ok()
         } else {
             crate::theme::accent()
@@ -508,6 +513,8 @@ mod tests {
             total_takes: 0,
             spoken_takes: 0,
             failed_takes: 0,
+            active_jobs: 0,
+            active_step: None,
             audio_hash: None,
             duration: None,
             status: String::new(),

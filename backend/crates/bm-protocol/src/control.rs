@@ -122,6 +122,8 @@ pub struct WorkerSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_jobs: Option<u16>,
     pub active_jobs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_step: Option<String>,
     pub auto_off: AutoOffPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inspect_url: Option<String>,

@@ -838,7 +838,7 @@ impl<'a> Runner<'a> {
         Ok(outcome)
     }
 
-    /// The last verdict of the step on the unit, as `code: why`.
+    /// The last non-passing verdict of the step on the unit, as `code: why`.
     fn complaint(&self, unit: &Unit, step: StepId) -> Option<String> {
         self.ws
             .ledger()
@@ -849,14 +849,20 @@ impl<'a> Runner<'a> {
                 LogKind::Verdict {
                     unit: at,
                     step: of,
+                    action,
                     code,
                     why,
                     ..
-                } if *at == *unit && *of == step => Some(format!(
-                    "{}: {}",
-                    code.as_deref().unwrap_or("no code"),
-                    why.as_deref().unwrap_or("no why")
-                )),
+                } if *at == *unit
+                    && *of == step
+                    && *action != crate::failure::Action::Next =>
+                {
+                    Some(format!(
+                        "{}: {}",
+                        code.as_deref().unwrap_or("no code"),
+                        why.as_deref().unwrap_or("no why")
+                    ))
+                }
                 _ => None,
             })
     }

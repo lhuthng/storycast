@@ -137,6 +137,34 @@ pub(super) async fn get_chapters(
     }
     index_tree(&book.tree, None, &mut next_ord, &mut ordinal_map);
 
+    // Snapshot live in-flight jobs for currently connected workers so fresh UI clients
+    // immediately see which chapters are actively being processed.
+    let live_workers: BTreeSet<String> = state
+        .workers
+        .read()
+        .map(|m| {
+            m.values()
+                .filter(|w| w.online)
+                .flat_map(|w| [w.alias.clone(), w.worker_id.clone()])
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut chapter_in_flight: BTreeMap<crate::ids::ChapterId, (usize, String)> = BTreeMap::new();
+    if let Ok(list) = state.in_flight.read() {
+        for job in list.iter() {
+            if !live_workers.contains(&job.worker) {
+                continue;
+            }
+            if let Some(cid) = job.unit.chapter() {
+                let entry = chapter_in_flight
+                    .entry(cid)
+                    .or_insert_with(|| (0, job.step.to_string()));
+                entry.0 += 1;
+                entry.1 = job.step.to_string();
+            }
+        }
+    }
+
     let chapters: Vec<Value> = book
         .chapters()
         .into_iter()
@@ -179,11 +207,12 @@ pub(super) async fn get_chapters(
             let spoken =
                 mixed || (total_takes > 0 && spoken_takes == total_takes && failed_takes == 0);
             let failure = active_failures.get(&id);
+            let active = chapter_in_flight.get(&id);
             let status = if failure.is_some() {
                 "failed"
             } else if mixed {
                 "done"
-            } else if spoken || digested || crawled {
+            } else if active.is_some() || spoken || digested || crawled {
                 "in_progress"
             } else {
                 "pending"
@@ -200,6 +229,8 @@ pub(super) async fn get_chapters(
                 "total_takes": total_takes,
                 "spoken_takes": spoken_takes,
                 "failed_takes": failed_takes,
+                "active_jobs": active.map_or(0, |(n, _)| *n),
+                "active_step": active.map(|(_, s)| s.as_str()),
                 "audio_hash": audio_hash,
                 "duration": duration,
                 "status": status,

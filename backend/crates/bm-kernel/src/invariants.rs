@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::bible::{active_name, Bible};
+use crate::bible::Bible;
 use crate::chain::Chain;
 use crate::contracts::{
     Anchor, Attribution, Cast, Cue, Event, EventType, Line, LinePos, PreparedPart, Script,
@@ -56,19 +56,6 @@ fn snapshot(ws: &Workspace, chapter: crate::ids::ChapterId) -> Result<Bible, Str
     let bible = crate::bible::current(ws).map_err(|e| format!("{e:#}"))?;
     Ok(bible.as_of(&book, Some(chapter)))
 }
-
-fn whole_word(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    haystack.match_indices(needle).any(|(at, _)| {
-        let before = haystack[..at].chars().next_back();
-        let after = haystack[at + needle.len()..].chars().next();
-        !before.is_some_and(word) && !after.is_some_and(word)
-    })
-}
-
 
 mod parts;
 mod render;

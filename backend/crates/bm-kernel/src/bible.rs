@@ -10,7 +10,6 @@ mod mentions;
 mod settle;
 mod store;
 
-pub(crate) use self::fold::active_name;
 pub use self::mentions::mentions;
 pub use self::settle::settle;
 pub use self::store::{absorb, current, live_changes, rebuild};

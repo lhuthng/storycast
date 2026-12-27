@@ -74,6 +74,7 @@ pub(super) fn resume_run_inner(
             struct RunGuard(ConductorState);
             impl Drop for RunGuard {
                 fn drop(&mut self) {
+                    clear_all_in_flight(&self.0);
                     self.0.fleet.detach_run();
                     cast::invalidate_character_index(&self.0);
                     set_run_state_inner(&self.0, "idle");
@@ -215,7 +216,7 @@ pub(super) fn resume_run_inner(
                 stop: Arc::clone(&bg.run_stop),
                 on_event: Some(Box::new(move |ev: FleetEvent| match ev {
                     FleetEvent::Started { worker, unit, step } => {
-                        adjust_active_jobs(&obs_state, &worker, 1);
+                        record_job_started(&obs_state, &worker, unit, step);
                         let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
                             id: cid.to_string(),
                             ordinal: ordinals_cb.get(&cid).map(|n| *n as u32),
@@ -244,7 +245,7 @@ pub(super) fn resume_run_inner(
                         step,
                         took_secs,
                     } => {
-                        adjust_active_jobs(&obs_state, &worker, -1);
+                        record_job_finished(&obs_state, &worker, unit, step);
                         if matches!(
                             step,
                             StepId::DigestAssemble | StepId::RenderCast | StepId::MergeMix
@@ -274,7 +275,7 @@ pub(super) fn resume_run_inner(
                         to,
                         took_secs,
                     } => {
-                        adjust_active_jobs(&obs_state, &worker, -1);
+                        record_job_finished(&obs_state, &worker, unit, step);
                         let label = format_unit_label(&unit, &ordinals_cb);
                         let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
                             id: cid.to_string(),
@@ -299,7 +300,7 @@ pub(super) fn resume_run_inner(
                         why,
                         fatal,
                     } => {
-                        adjust_active_jobs(&obs_state, &worker, -1);
+                        record_job_finished(&obs_state, &worker, unit, step);
                         fail_emitted_cb.fetch_add(1, Ordering::SeqCst);
                         let kind = if fatal { "job.stop" } else { "job.fail" };
                         let label = format_unit_label(&unit, &ordinals_cb);
@@ -509,7 +510,89 @@ fn format_unit_label(
     }
 }
 
-fn adjust_active_jobs(state: &ConductorState, worker: &str, delta: isize) {
+fn record_job_started(
+    state: &ConductorState,
+    worker: &str,
+    unit: crate::ids::Unit,
+    step: StepId,
+) {
+    let (count, active_step) = {
+        let Ok(mut list) = state.in_flight.write() else {
+            return;
+        };
+        list.push(InFlightJob {
+            worker: worker.to_owned(),
+            unit,
+            step,
+        });
+        worker_in_flight_summary(&list, worker)
+    };
+    sync_worker_activity(state, worker, count, active_step);
+}
+
+fn record_job_finished(
+    state: &ConductorState,
+    worker: &str,
+    unit: crate::ids::Unit,
+    step: StepId,
+) {
+    let (count, active_step) = {
+        let Ok(mut list) = state.in_flight.write() else {
+            return;
+        };
+        if let Some(pos) = list
+            .iter()
+            .position(|j| j.worker == worker && j.unit == unit && j.step == step)
+            .or_else(|| list.iter().position(|j| j.worker == worker))
+        {
+            list.remove(pos);
+        }
+        worker_in_flight_summary(&list, worker)
+    };
+    sync_worker_activity(state, worker, count, active_step);
+}
+
+fn clear_all_in_flight(state: &ConductorState) {
+    if let Ok(mut list) = state.in_flight.write() {
+        list.clear();
+    }
+    let updated: Vec<WorkerSummary> = {
+        let Ok(mut map) = state.workers.write() else {
+            return;
+        };
+        let mut changed = Vec::new();
+        for w in map.values_mut() {
+            if w.active_jobs > 0 || w.active_step.is_some() {
+                w.active_jobs = 0;
+                w.active_step = None;
+                changed.push(w.clone());
+            }
+        }
+        changed
+    };
+    for w in updated {
+        let _ = state.events.send(ControlEvent::WorkerUpdated(w));
+    }
+}
+
+fn worker_in_flight_summary(list: &[InFlightJob], worker: &str) -> (usize, Option<String>) {
+    let mut count = 0usize;
+    let mut last_step = None;
+    for job in list {
+        if job.worker == worker {
+            count += 1;
+            last_step = Some(job.step.to_string());
+        }
+    }
+    (count, last_step)
+}
+
+fn sync_worker_activity(
+    state: &ConductorState,
+    worker: &str,
+    active_jobs: usize,
+    active_step: Option<String>,
+) {
     let updated = {
         let Ok(mut map) = state.workers.write() else {
             return;
@@ -520,11 +603,8 @@ fn adjust_active_jobs(state: &ConductorState, worker: &str, delta: isize) {
         else {
             return;
         };
-        if delta >= 0 {
-            w.active_jobs = w.active_jobs.saturating_add(delta as usize);
-        } else {
-            w.active_jobs = w.active_jobs.saturating_sub((-delta) as usize);
-        }
+        w.active_jobs = active_jobs;
+        w.active_step = active_step;
         w.clone()
     };
     let _ = state.events.send(ControlEvent::WorkerUpdated(updated));
