@@ -1,17 +1,17 @@
-//! In-app obsidian-styled Add Worker modal (SSH with key + reachability test, Token, Local).
+//! In-app obsidian-styled Add Worker modal (Conductor host, This device, SSH).
 
 use crate::icons::icon_colored;
 use crate::theme;
 use crate::ui::widgets::status_dot;
 use gpui::{div, prelude::*, px, rgba, AnyElement, FocusHandle, KeyDownEvent, MouseButton};
 
-/// Active tab inside the Add Worker modal.
+/// Active target inside the Add Worker modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AddWorkerTab {
+    ConductorHost,
     #[default]
+    ThisDevice,
     Ssh,
-    Token,
-    Local,
 }
 
 /// Active text field inside the SSH tab.
@@ -45,12 +45,14 @@ pub struct AddWorkerForm {
 }
 
 impl AddWorkerForm {
-    pub fn open_default(&mut self, has_local: bool) {
+    pub fn open_default(&mut self, is_remote: bool, has_local: bool) {
         self.open = true;
         self.tab = if has_local {
             AddWorkerTab::Ssh
+        } else if is_remote {
+            AddWorkerTab::ConductorHost
         } else {
-            AddWorkerTab::Local
+            AddWorkerTab::ThisDevice
         };
         self.field = SshField::Host;
         self.selected_all = false;
@@ -96,7 +98,7 @@ impl AddWorkerForm {
 pub fn render_add_worker_modal(
     form: &AddWorkerForm,
     focus: &FocusHandle,
-    has_local: bool,
+    is_remote: bool,
     fleet_addr: &str,
     on_tab: impl Fn(AddWorkerTab, &mut gpui::App) + 'static,
     on_field: impl Fn(SshField, &mut gpui::App) + 'static,
@@ -105,18 +107,24 @@ pub fn render_add_worker_modal(
     on_test_host: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_submit_ssh: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_start_local: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_start_device: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_copy_token: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_close: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let on_tab = std::rc::Rc::new(on_tab);
     let on_field = std::rc::Rc::new(on_field);
+    let active_tab = if is_remote || form.tab != AddWorkerTab::ConductorHost {
+        form.tab
+    } else {
+        AddWorkerTab::ThisDevice
+    };
 
     let mut tabs_vec = Vec::new();
-    if !has_local {
-        tabs_vec.push((AddWorkerTab::Local, "Local"));
+    if is_remote {
+        tabs_vec.push((AddWorkerTab::ConductorHost, "Conductor host"));
     }
-    tabs_vec.push((AddWorkerTab::Ssh, "SSH"));
-    tabs_vec.push((AddWorkerTab::Token, "Token"));
+    tabs_vec.push((AddWorkerTab::ThisDevice, "This device"));
+    tabs_vec.push((AddWorkerTab::Ssh, "Another machine (SSH)"));
 
     let mut tabs = div()
         .p(px(2.0))
@@ -128,12 +136,12 @@ pub fn render_add_worker_modal(
         .items_center()
         .gap(px(2.0));
     for (t, label) in tabs_vec {
-        let active = form.tab == t;
+        let active = active_tab == t;
         let cb = on_tab.clone();
         tabs = tabs.child(
             div()
                 .id(gpui::SharedString::from(format!("aw-tab-{label}")))
-                .px(px(12.0))
+                .px(px(9.0))
                 .py(px(4.0))
                 .rounded(px(5.0))
                 .bg(if active {
@@ -155,7 +163,20 @@ pub fn render_add_worker_modal(
         );
     }
 
-    let body: AnyElement = match form.tab {
+    let subtitle = match active_tab {
+        AddWorkerTab::ConductorHost => {
+            "Runs bm worker on the Conductor machine, right beside the Conductor."
+        }
+        AddWorkerTab::ThisDevice if is_remote => {
+            "Runs bm worker on this computer and dials out to the remote Conductor."
+        }
+        AddWorkerTab::ThisDevice => {
+            "Runs bm worker on this computer, next to the local Conductor."
+        }
+        AddWorkerTab::Ssh => "Installs and runs bm worker on another machine over SSH.",
+    };
+
+    let body: AnyElement = match active_tab {
         AddWorkerTab::Ssh => {
             let can_submit = !form.host.trim().is_empty();
             let mut footer = div()
@@ -360,7 +381,7 @@ pub fn render_add_worker_modal(
             }
             ssh_body.into_any_element()
         }
-        AddWorkerTab::Token => div()
+        AddWorkerTab::ThisDevice => div()
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -380,10 +401,11 @@ pub fn render_add_worker_modal(
                 div()
                     .flex()
                     .justify_end()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .id("aw-copy-token")
-                            .px(px(14.0))
+                            .px(px(12.0))
                             .py(px(7.0))
                             .rounded(px(7.0))
                             .bg(theme::bg_elevated())
@@ -400,10 +422,28 @@ pub fn render_add_worker_modal(
                             .on_click(on_copy_token)
                             .child(icon_colored("external-link", 13.0, theme::text_primary()))
                             .child("Copy Join Command"),
+                    )
+                    .child(
+                        div()
+                            .id("aw-start-device")
+                            .px(px(14.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .bg(theme::accent())
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::bg_base())
+                            .cursor_pointer()
+                            .on_click(on_start_device)
+                            .child(icon_colored("cpu", 14.0, theme::bg_base()))
+                            .child("Start Worker Here"),
                     ),
             )
             .into_any_element(),
-        AddWorkerTab::Local => div()
+        AddWorkerTab::ConductorHost => div()
             .flex()
             .justify_end()
             .pt(px(4.0))
@@ -423,7 +463,7 @@ pub fn render_add_worker_modal(
                     .cursor_pointer()
                     .on_click(on_start_local)
                     .child(icon_colored("instrument", 14.0, theme::bg_base()))
-                    .child("Start Local Worker"),
+                    .child("Start Worker on Conductor Host"),
             )
             .into_any_element(),
     };
@@ -445,7 +485,7 @@ pub fn render_add_worker_modal(
         .on_key_down(on_key)
         .child(
             div()
-                .w(px(400.0))
+                .w(px(460.0))
                 .p(px(16.0))
                 .bg(theme::bg_surface())
                 .border_1()
@@ -474,6 +514,12 @@ pub fn render_add_worker_modal(
                                 .on_click(on_close)
                                 .child(icon_colored("x", 14.0, theme::text_muted())),
                         ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme::text_secondary())
+                        .child(subtitle),
                 )
                 .child(body),
         )

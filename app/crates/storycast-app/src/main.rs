@@ -240,8 +240,9 @@ impl StorycastApp {
                 cx.notify();
             }
             AppAction::OpenAddWorker => {
+                let is_remote = self.active_remote.is_some();
                 let has_local = self.snapshot.workers.iter().any(|w| w.alias == "local");
-                self.add_worker.open_default(has_local);
+                self.add_worker.open_default(is_remote, has_local);
                 self.overlay = Some(Overlay::AddWorker);
                 self.needs_modal_focus = true;
                 cx.notify();
@@ -651,13 +652,13 @@ impl Render for StorycastApp {
                     .as_ref()
                     .map(|j| j.fleet_addr.clone())
                     .unwrap_or_else(|| "Conductor offline".to_owned());
-                let has_local = self.snapshot.workers.iter().any(|w| w.alias == "local");
+                let is_remote = self.active_remote.is_some();
                 let entity_tab = cx.entity().downgrade();
                 let entity_field = cx.entity().downgrade();
                 root = root.child(ui::add_worker::render_add_worker_modal(
                     &self.add_worker,
                     &self.modal_focus,
-                    has_local,
+                    is_remote,
                     &fleet_addr,
                     move |tab, app| {
                         let _ = entity_tab.update(app, |this, cx| {
@@ -686,6 +687,7 @@ impl Render for StorycastApp {
                     cx.listener(|this, _, _, cx| this.check_ssh_form(cx)),
                     cx.listener(|this, _, _, cx| this.submit_ssh_form(cx)),
                     cx.listener(|this, _, _, cx| this.add_local_worker(cx)),
+                    cx.listener(|this, _, _, cx| this.start_device_worker(cx)),
                     cx.listener(|this, _, _, cx| this.copy_join_command(cx)),
                     dispatch.on_click(AppAction::CloseOverlay),
                 ));

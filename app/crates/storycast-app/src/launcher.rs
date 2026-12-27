@@ -86,6 +86,41 @@ pub fn spawn_local_conductor(
         .with_context(|| format!("spawning {} conductor", bm_bin.display()))
 }
 
+/// Spawns a detached local `bm worker join` process for this device.
+pub fn spawn_device_worker(bm_bin: &Path, store_dir: &Path, join_token: &str) -> Result<u32> {
+    let log_dir = store_dir.join("logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let stderr = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(log_dir.join("device-worker.log"))
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let mut cmd = Command::new(bm_bin);
+    cmd.arg("--home")
+        .arg(store_dir)
+        .arg("worker")
+        .arg("join")
+        .arg(join_token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning {} worker", bm_bin.display()))?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
 /// Downloads the newest release `bm` for this platform into `<store_dir>/bin/bm`.
 pub fn install_local_bm(store_dir: &Path, release_repo: &str) -> Result<String> {
     let target = local_release_target().context("unsupported platform for bm download")?;

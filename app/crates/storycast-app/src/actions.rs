@@ -307,6 +307,11 @@ impl StorycastApp {
                     }
                 }
                 UiUpdate::Status(tone, msg) => self.set_status(tone, msg),
+                UiUpdate::ChaptersError { epoch, msg } => {
+                    if epoch == self.refresh_epoch && !self.is_cutting_connection() {
+                        self.set_status(StatusTone::Error, msg);
+                    }
+                }
                 UiUpdate::ProvisionFailed { alias, msg } => {
                     self.snapshot
                         .worker_states
@@ -468,6 +473,18 @@ impl StorycastApp {
         self.snapshot.bm_missing = false;
         self.snapshot.bm_downloading = false;
         self.snapshot.bm_missing_msg = None;
+    }
+
+    pub(crate) fn is_cutting_connection(&self) -> bool {
+        if self.snapshot.run_state == "stopping" {
+            return true;
+        }
+        if self.remote_client.is_some() {
+            return false;
+        }
+        self.active_workspace.as_ref().is_none_or(|ws| {
+            !matches!(launcher::inspect_lock(&ws.dir), LockStatus::Running(_))
+        })
     }
 
     pub(crate) fn activate_workspace(&mut self, entry: RecentWorkspace) {

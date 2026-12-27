@@ -81,10 +81,10 @@ impl StorycastApp {
             let chapters = match client.chapters().await {
                 Ok(list) => list,
                 Err(e) => {
-                    let _ = tx.send(UiUpdate::Status(
-                        StatusTone::Error,
-                        format!("Failed to read chapters: {e:#}"),
-                    ));
+                    let _ = tx.send(UiUpdate::ChaptersError {
+                        epoch,
+                        msg: format!("Failed to read chapters: {e:#}"),
+                    });
                     Vec::new()
                 }
             };

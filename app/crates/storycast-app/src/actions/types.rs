@@ -37,6 +37,10 @@ pub(crate) enum UiUpdate {
     HostTest(ui::add_worker::HostTestState),
     LoadingStep(u64, String),
     Status(StatusTone, String),
+    ChaptersError {
+        epoch: u64,
+        msg: String,
+    },
     ProvisionFailed {
         alias: String,
         msg: String,

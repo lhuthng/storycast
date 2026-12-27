@@ -72,7 +72,50 @@ impl StorycastApp {
             .insert("local".to_owned(), state::WorkerVisualState::Provisioning);
         self.add_worker.clear();
         self.overlay = None;
-        self.set_status(StatusTone::Working, "Starting local worker…");
+        self.set_status(StatusTone::Working, "Starting worker on Conductor host…");
+        cx.notify();
+    }
+
+    pub(crate) fn start_device_worker(&mut self, cx: &mut Context<Self>) {
+        let Some(bm_bin) = launcher::find_bm_binary(&self.config.store_dir) else {
+            self.snapshot.bm_missing = true;
+            self.snapshot.bm_missing_msg = Some(
+                "bm is not installed on this device — needed to run a local worker.".to_owned(),
+            );
+            self.set_status(
+                StatusTone::Error,
+                "bm is not installed on this device — click Download bm.",
+            );
+            self.add_worker.clear();
+            self.overlay = None;
+            cx.notify();
+            return;
+        };
+        let Some(join_token) = self
+            .snapshot
+            .join_info
+            .as_ref()
+            .map(|i| i.join_token.clone())
+        else {
+            self.set_status(StatusTone::Error, "No join token yet — restart Conductor.");
+            cx.notify();
+            return;
+        };
+        match launcher::spawn_device_worker(&bm_bin, &self.config.store_dir, &join_token) {
+            Ok(_) => {
+                self.snapshot.bm_missing = false;
+                self.snapshot.bm_missing_msg = None;
+                self.add_worker.clear();
+                self.overlay = None;
+                self.set_status(StatusTone::Working, "Starting worker on this device…");
+            }
+            Err(e) => {
+                self.set_status(
+                    StatusTone::Error,
+                    format!("Failed to start worker: {e:#}"),
+                );
+            }
+        }
         cx.notify();
     }
 
