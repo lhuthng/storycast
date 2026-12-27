@@ -56,35 +56,36 @@ pub(super) async fn get_chapters(
     let ws = Workspace::open_dir(&state.workspace_dir)?;
     let book = ws.tree()?;
     let ledger = ws.ledger();
-    // Track the latest unresolved failure per chapter from the append-only ledger.
-    let mut active_failures: BTreeMap<crate::ids::ChapterId, (String, String)> = BTreeMap::new();
+    // Track unresolved failures per exact unit+step so a different take succeeding
+    // in the same chapter doesn't mask a failed take.
+    let mut unit_failures: BTreeMap<(crate::ids::Unit, StepId), String> = BTreeMap::new();
     for ev in ledger.events() {
         match &ev.kind {
             crate::ledger::LogKind::Failed { failure, unit, .. } => {
-                if let Some(cid) = unit.chapter() {
-                    active_failures.insert(cid, (failure.blame.to_string(), failure.why.clone()));
-                }
+                unit_failures.insert((*unit, failure.blame), failure.why.clone());
             }
             crate::ledger::LogKind::Op {
-                op: crate::ops::Op::Redo { units, .. },
+                op: crate::ops::Op::Redo { units, from, .. },
                 ..
             } => {
-                for u in units {
-                    if let Some(cid) = u.chapter() {
-                        active_failures.remove(&cid);
-                    }
-                }
+                unit_failures.retain(|(u, step), _| {
+                    !(crate::ledger::covers(units, u) && crate::ledger::at_or_after(*step, *from))
+                });
             }
             crate::ledger::LogKind::Artifact { record } => {
-                if let (Some(cid), Some(rec_step)) = (record.unit.chapter(), record.step) {
-                    if let Some((step, _)) = active_failures.get(&cid) {
-                        if step == &rec_step.to_string() {
-                            active_failures.remove(&cid);
-                        }
-                    }
+                if let Some(rec_step) = record.step {
+                    unit_failures.remove(&(record.unit, rec_step));
                 }
             }
             _ => {}
+        }
+    }
+    let mut active_failures: BTreeMap<crate::ids::ChapterId, (String, String)> = BTreeMap::new();
+    for ((unit, step), why) in unit_failures {
+        if let Some(cid) = unit.chapter() {
+            active_failures
+                .entry(cid)
+                .or_insert_with(|| (step.to_string(), why));
         }
     }
     // Map each chapter ID to its reading-order ordinal and enclosing volume/section label.
