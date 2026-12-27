@@ -286,6 +286,18 @@ impl ConductorClient {
             .await
     }
 
+    pub async fn install_worker_engine(
+        &self,
+        worker_id: &str,
+        engine: Option<&str>,
+    ) -> Result<Value> {
+        self.post_json(
+            &format!("/workers/{worker_id}/install-engine"),
+            &json!({ "engine": engine }),
+        )
+        .await
+    }
+
     pub async fn connect_worker(&self, worker_id: &str) -> Result<()> {
         let _: Value = self
             .post_json(&format!("/workers/{worker_id}/connect"), &json!({}))

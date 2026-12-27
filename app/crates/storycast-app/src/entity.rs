@@ -311,11 +311,13 @@ impl Inspectable for EntityRef {
             }
             EntityRef::Worker(wid) => {
                 let worker = snap.workers.iter().find(|w| w.worker_id == *wid);
-                crate::ui::inspector::worker::render(worker, dispatch)
+                let engine = active_engine(snap);
+                crate::ui::inspector::worker::render(worker, engine, dispatch)
             }
             EntityRef::SavedWorker(alias) => {
                 let worker = snap.workers.iter().find(|w| w.alias == *alias);
-                crate::ui::inspector::worker::render(worker, dispatch)
+                let engine = active_engine(snap);
+                crate::ui::inspector::worker::render(worker, engine, dispatch)
             }
             EntityRef::Chapter(ord) => {
                 let ch = snap.chapters.iter().find(|c| c.ordinal == *ord);
@@ -323,4 +325,11 @@ impl Inspectable for EntityRef {
             }
         }
     }
+}
+
+fn active_engine(snap: &WorkspaceSnapshot) -> Option<&str> {
+    snap.settings
+        .pointer("/models/engine")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
 }

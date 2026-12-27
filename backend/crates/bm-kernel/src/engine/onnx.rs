@@ -349,6 +349,10 @@ impl OnnxDriver {
         drop(listener);
         let models_dir = self.model_dir.join("models");
         let mut cmd = Command::new(&bin);
+        let resolved = fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone());
+        if let Some(parent) = resolved.parent() {
+            prepend_lib_path(&mut cmd, parent);
+        }
         let threads = std::env::var("BM_TTS_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -502,6 +506,26 @@ fn shared_voice_cache(model_dir: &Path, engine_name: &str) -> PathBuf {
     std::env::temp_dir().join("bm-voice-cache").join(engine_name)
 }
 
+/// Prepends `dir` to the dynamic loader path so libraries beside `bm-tts`
+/// (`libonnxruntime.so.1` / `libonnxruntime.dylib`) are always found.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn prepend_lib_path(cmd: &mut Command, dir: &Path) {
+    #[cfg(target_os = "linux")]
+    let var = "LD_LIBRARY_PATH";
+    #[cfg(target_os = "macos")]
+    let var = "DYLD_LIBRARY_PATH";
+    let mut paths = vec![dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os(var) {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env(var, joined);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn prepend_lib_path(_cmd: &mut Command, _dir: &Path) {}
+
 /// Locates the shared `bm-tts` binary: `BM_TTS_BIN` env, `.bm/bin/bm-tts`,
 /// `PATH`, or fallback `<model_dir>/runtime/bm-tts`.
 fn find_bm_tts(model_dir: &Path) -> Option<PathBuf> {
@@ -519,6 +543,22 @@ fn find_bm_tts(model_dir: &Path) -> Option<PathBuf> {
         let shared = root.join(".bm/bin/bm-tts");
         if shared.is_file() {
             return Some(shared);
+        }
+    }
+    if let Some(home) = std::env::var_os("BM_HOME") {
+        if !home.is_empty() {
+            let candidate = Path::new(&home).join(".bm/bin/bm-tts");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            let candidate = Path::new(&home).join(".storycast/.bm/bin/bm-tts");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     let on_path = crate::mix::resolve_bin("bm-tts");

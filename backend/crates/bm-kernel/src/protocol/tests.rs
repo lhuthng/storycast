@@ -98,6 +98,29 @@ fn a_message_round_trips_through_a_frame() {
             max_jobs: Some(2),
             auto_off: Some(bm_protocol::AutoOffPolicy::default()),
         },
+        Message::InstallEngine {
+            engine: "chatterbox".to_owned(),
+            release_tag: Some("v0.2.4".to_owned()),
+            needs_bm_tts: true,
+            source: Some(crate::engine::WeightSource {
+                kind: crate::engine::SourceKind::HuggingFace,
+                repo: Some("ResembleAI/chatterbox".to_owned()),
+                revision: Some("main".to_owned()),
+                url: None,
+                path: None,
+                files: vec![crate::engine::WeightFile {
+                    name: "tokenizer.json".to_owned(),
+                    remote: Some("tokenizer.json".to_owned()),
+                    bytes: Some(42),
+                    sha256: Some("abc".to_owned()),
+                }],
+            }),
+        },
+        Message::EngineInstallResult {
+            engine: "chatterbox".to_owned(),
+            ok: true,
+            message: Some("installed".to_owned()),
+        },
     ];
     for message in messages {
         let mut bytes = Vec::new();

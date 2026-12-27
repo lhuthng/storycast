@@ -386,6 +386,42 @@ impl StorycastApp {
         cx.notify();
     }
 
+    pub(crate) fn install_worker_engine_action(
+        &mut self,
+        worker_id: String,
+        engine: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let label = self
+            .snapshot
+            .workers
+            .iter()
+            .find(|w| w.worker_id == worker_id)
+            .map(|w| w.alias.clone())
+            .unwrap_or_else(|| worker_id.clone());
+        let engine_label = engine.clone().unwrap_or_else(|| "default".to_owned());
+        self.spawn_conductor_task(move |client, tx| async move {
+            match client
+                .install_worker_engine(&worker_id, engine.as_deref())
+                .await
+            {
+                Ok(_) => {
+                    let _ = tx.send(UiUpdate::Status(
+                        StatusTone::Ok,
+                        format!("Requested @{label} to install engine {engine_label}."),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(UiUpdate::Status(
+                        StatusTone::Error,
+                        format!("Engine install failed: {e:#}"),
+                    ));
+                }
+            }
+        });
+        cx.notify();
+    }
+
     pub(crate) fn update_worker_tuning(
         &mut self,
         worker_id: String,

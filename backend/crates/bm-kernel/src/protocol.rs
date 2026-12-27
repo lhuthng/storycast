@@ -130,6 +130,23 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_off: Option<bm_protocol::AutoOffPolicy>,
     },
+    /// Conductor asks the worker to download an engine's runtime and weights.
+    InstallEngine {
+        engine: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release_tag: Option<String>,
+        #[serde(default)]
+        needs_bm_tts: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<crate::engine::WeightSource>,
+    },
+    /// Worker reports the outcome of an engine install.
+    EngineInstallResult {
+        engine: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
 }
 
 /// Writes one message.

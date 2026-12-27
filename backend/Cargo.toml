@@ -3,7 +3,9 @@ resolver = "2"
 members = [
     "crates/bm-protocol",
     "crates/bm-kernel",
+    "crates/bm-tts",
 ]
+exclude = ["vendor/sea-g2p", "vendor/pocket-tts", "vendor/chatterbox-rs"]
 
 [workspace.package]
 version = "0.2.4"

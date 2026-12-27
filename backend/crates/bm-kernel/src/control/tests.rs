@@ -257,3 +257,62 @@ async fn conductor_mints_grant_for_direct_worker_access_with_conductor_isolation
     worker_handle.shutdown();
     conductor_handle.shutdown();
 }
+
+#[tokio::test]
+async fn install_engine_rejects_unknown_offline_and_missing_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_dir = dir.path().join("book-install");
+    Workspace::create_at(&ws_dir, "book-install", &json!({})).unwrap();
+    let server = ConductorServer::new(
+        ws_dir.clone(),
+        StorePaths::new(dir.path()),
+        "join-secret-install".to_owned(),
+    )
+    .unwrap();
+    let handle = server.bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", handle.addr());
+    let client = reqwest::Client::new();
+
+    let unknown = client
+        .post(format!("{base}/workers/ghost/install-engine"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({ "engine": "chatterbox" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+
+    handle.upsert_worker(WorkerSummary {
+        worker_id: "w_thang".to_owned(),
+        alias: "thang".to_owned(),
+        online: true,
+        draining: false,
+        capabilities: vec!["ffmpeg".to_owned()],
+        priority_chain: PriorityChain::from_steps(&["render.speak", "merge.mix"]),
+        max_jobs: Some(2),
+        active_jobs: 0,
+        auto_off: AutoOffPolicy::default(),
+        inspect_url: None,
+        version: crate::build_info::VERSION.to_owned(),
+    });
+
+    let offline = client
+        .post(format!("{base}/workers/thang/install-engine"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({ "engine": "chatterbox" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(offline.status(), reqwest::StatusCode::CONFLICT);
+
+    let missing_engine = client
+        .post(format!("{base}/workers/thang/install-engine"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_engine.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    handle.shutdown();
+}

@@ -50,6 +50,10 @@ pub enum AppAction {
     DisconnectWorker { worker_id: String, shutdown: bool },
     ToggleDrainWorker(String),
     RecheckWorker(String),
+    InstallWorkerEngine {
+        worker_id: String,
+        engine: Option<String>,
+    },
     WakeSavedWorker(String),
     RemoveSavedWorker(String),
     TuneWorker {

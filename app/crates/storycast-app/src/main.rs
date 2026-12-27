@@ -266,6 +266,9 @@ impl StorycastApp {
             } => self.disconnect_worker_action(worker_id, shutdown, cx),
             AppAction::ToggleDrainWorker(wid) => self.worker_direct_action(wid, false, cx),
             AppAction::RecheckWorker(wid) => self.worker_direct_action(wid, true, cx),
+            AppAction::InstallWorkerEngine { worker_id, engine } => {
+                self.install_worker_engine_action(worker_id, engine, cx)
+            }
             AppAction::WakeSavedWorker(alias) => self.wake_saved_worker_by_alias(&alias, cx),
             AppAction::RemoveSavedWorker(alias) => self.remove_saved_worker(alias, cx),
             AppAction::TuneWorker {

@@ -437,6 +437,105 @@ pub(super) async fn recheck_worker_relay(
     Ok(Json(worker))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct InstallEngineRequest {
+    #[serde(default)]
+    engine: Option<String>,
+}
+
+fn configured_engine(ws: &Workspace) -> Option<String> {
+    match ws.settings().get("models.engine")? {
+        Value::String(name) => Some(name.trim().to_owned()).filter(|name| !name.is_empty()),
+        Value::Array(names) => names
+            .iter()
+            .filter_map(|name| name.as_str())
+            .map(str::trim)
+            .find(|name| !name.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn engine_install_plan(
+    origins: &std::path::Path,
+    engine: &str,
+) -> (bool, Option<crate::engine::WeightSource>) {
+    let manifest = origins.join("engines").join(engine).join("model.lua");
+    if let Ok(value) = crate::engine::manifest(&manifest) {
+        let runtime = value
+            .get("runtime")
+            .cloned()
+            .and_then(|runtime| {
+                serde_json::from_value::<crate::engine::EngineRuntime>(runtime).ok()
+            });
+        let needs_bm_tts =
+            runtime.is_some_and(|runtime| runtime.kind == crate::engine::RuntimeKind::Onnx);
+        let source = value
+            .get("source")
+            .filter(|source| !source.is_null())
+            .cloned()
+            .and_then(|source| serde_json::from_value::<crate::engine::WeightSource>(source).ok());
+        return (needs_bm_tts, source);
+    }
+    (matches!(engine, "chatterbox" | "vieneu" | "pocket"), None)
+}
+
+pub(super) async fn install_engine_relay(
+    _auth: Authed,
+    State(state): State<ConductorState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<InstallEngineRequest>>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let worker = {
+        let map = state
+            .workers
+            .read()
+            .map_err(|_| ApiError::internal("workers lock poisoned"))?;
+        let key = find_worker_key(&map, &id)?;
+        map.get(&key)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("unknown worker {id}")))?
+    };
+    let requested = body
+        .and_then(|Json(body)| body.engine)
+        .map(|engine| engine.trim().to_owned())
+        .filter(|engine| !engine.is_empty());
+    let engine = match requested {
+        Some(engine) => engine,
+        None => {
+            let ws = Workspace::open_dir(&state.workspace_dir)?;
+            configured_engine(&ws).ok_or_else(|| ApiError::bad_request("engine is required"))?
+        }
+    };
+    let origins = state.store_dir.join("origins");
+    let (needs_bm_tts, source) = engine_install_plan(&origins, &engine);
+    let release_tag = crate::build_info::release_tag();
+    let sent = state.fleet.send_to(
+        &worker.worker_id,
+        &protocol::Message::InstallEngine {
+            engine: engine.clone(),
+            release_tag,
+            needs_bm_tts,
+            source,
+        },
+    );
+    if !sent {
+        return Err(ApiError::conflict(format!(
+            "worker @{} is offline or not connected",
+            worker.alias
+        )));
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "worker_id": worker.worker_id,
+            "alias": worker.alias,
+            "engine": engine,
+            "needs_bm_tts": needs_bm_tts,
+        })),
+    ))
+}
+
 pub(super) async fn drain_worker_relay(
     _auth: Authed,
     State(state): State<ConductorState>,

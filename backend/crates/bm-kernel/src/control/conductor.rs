@@ -325,6 +325,10 @@ impl ConductorServer {
             .route("/workers/{id}/token", post(workers::mint_worker_token))
             .route("/workers/{id}/policy", post(workers::update_worker_policy))
             .route("/workers/{id}/recheck", post(workers::recheck_worker_relay))
+            .route(
+                "/workers/{id}/install-engine",
+                post(workers::install_engine_relay),
+            )
             .route("/workers/{id}/drain", post(workers::drain_worker_relay))
             .route("/workers/{id}/connect", post(workers::connect_worker_relay))
             .route(

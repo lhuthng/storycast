@@ -7,13 +7,20 @@ const WEIGHTS: [&str; 5] = ["onnx", "bin", "safetensors", "pt", "pth"];
 
 /// Tool names found on this machine: `ffmpeg`, `sox`, and `bm-tts`.
 pub fn probe_tools() -> Vec<String> {
+    probe_tools_in(None)
+}
+
+fn probe_tools_in(root: Option<&Path>) -> Vec<String> {
     let mut found = Vec::new();
     for (bin, flag) in [("ffmpeg", "-version"), ("sox", "--version")] {
         if crate::mix::probe_tool(bin, flag) {
             found.push(bin.to_owned());
         }
     }
-    if bm_tts_available() {
+    if match root {
+        Some(root) => bm_tts_available_in(Some(root)),
+        None => bm_tts_available(),
+    } {
         found.push("bm-tts".to_owned());
     }
     found
@@ -21,19 +28,46 @@ pub fn probe_tools() -> Vec<String> {
 
 /// Locates `bm-tts` the same way the ONNX runtime does.
 pub fn bm_tts_available() -> bool {
+    bm_tts_available_in(None)
+}
+
+/// Whether `bm-tts` is reachable from a worker rooted at `root`.
+pub fn bm_tts_available_in(root: Option<&Path>) -> bool {
     if let Ok(explicit) = std::env::var("BM_TTS_BIN") {
         if !explicit.is_empty() && Path::new(&explicit).exists() {
+            return true;
+        }
+    }
+    if let Some(root) = root {
+        if root.join(".bm/bin/bm-tts").exists() {
             return true;
         }
     }
     if Path::new(".bm/bin/bm-tts").exists() {
         return true;
     }
+    if let Some(home) = std::env::var_os("BM_HOME") {
+        if !home.is_empty() && Path::new(&home).join(".bm/bin/bm-tts").exists() {
+            return true;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty()
+            && Path::new(&home).join(".storycast/.bm/bin/bm-tts").exists()
+        {
+            return true;
+        }
+    }
     crate::mix::resolve_bin("bm-tts").is_file()
 }
 
 /// Every engine under `<origins>/engines` that has model weights installed.
 pub fn probe_engines(origins: &Path) -> Vec<String> {
+    probe_engines_for(origins, true)
+}
+
+/// Engines with weights; ONNX engines are withheld when the runtime is absent.
+pub fn probe_engines_for(origins: &Path, has_bm_tts: bool) -> Vec<String> {
     let dir = origins.join("engines");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
@@ -42,11 +76,23 @@ pub fn probe_engines(origins: &Path) -> Vec<String> {
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.path().is_dir())
         .filter(|entry| has_weights(&entry.path()))
+        .filter(|entry| has_bm_tts || !requires_onnx_runtime(&entry.path()))
         .filter_map(|entry| entry.file_name().into_string().ok())
         .map(|name| format!("tts:{name}"))
         .collect();
     engines.sort();
     engines
+}
+
+fn requires_onnx_runtime(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("model.lua"))
+        .ok()
+        .is_some_and(|text| text_indicates_onnx(&text))
+}
+
+fn text_indicates_onnx(text: &str) -> bool {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("kind=\"onnx\"") || compact.contains("kind='onnx'")
 }
 
 fn has_weights(dir: &Path) -> bool {
@@ -75,8 +121,10 @@ fn has_weights(dir: &Path) -> bool {
 
 /// Everything a worker advertises beyond its `--runtime` flags.
 pub fn detect(origins: &Path, disabled: &[String]) -> Vec<String> {
-    let mut caps = probe_tools();
-    caps.extend(probe_engines(origins));
+    let root = origins.parent();
+    let has_bm_tts = bm_tts_available_in(root);
+    let mut caps = probe_tools_in(root);
+    caps.extend(probe_engines_for(origins, has_bm_tts));
     caps.retain(|cap| !disabled.iter().any(|off| off == cap));
     caps
 }

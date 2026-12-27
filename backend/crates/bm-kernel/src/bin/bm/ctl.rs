@@ -33,6 +33,12 @@ pub(crate) enum CtlCmd {
     Drain { id: String },
     /// Ask a worker to re-probe its capabilities.
     Recheck { id: String },
+    /// Ask a worker to install an engine's runtime and weights.
+    InstallEngine {
+        id: String,
+        #[arg(long)]
+        engine: Option<String>,
+    },
     /// Print chapter progress and volume groups.
     Chapters,
     /// Retry a failed chapter.
@@ -104,6 +110,13 @@ pub(crate) fn run_ctl(ws_dir: &std::path::Path, command: CtlCmd) -> Result<()> {
             }
             CtlCmd::Drain { id } => post(format!("/workers/{id}/drain"), json!({})).await,
             CtlCmd::Recheck { id } => post(format!("/workers/{id}/recheck"), json!({})).await,
+            CtlCmd::InstallEngine { id, engine } => {
+                let body = match engine {
+                    Some(engine) => json!({ "engine": engine }),
+                    None => json!({}),
+                };
+                post(format!("/workers/{id}/install-engine"), body).await
+            }
             CtlCmd::Chapters => get("/chapters".to_owned()).await,
             CtlCmd::Retry { chapter_id } => {
                 post(format!("/chapters/{chapter_id}/retry"), json!({})).await

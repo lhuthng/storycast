@@ -42,6 +42,9 @@ jobs:
         env:
           BM_RELEASE_TAG: ${{ steps.tag.outputs.tag }}
         run: cargo build --release --manifest-path backend/Cargo.toml --bin bm
+      - name: Build bm-tts
+        shell: bash
+        run: cargo build --release --manifest-path backend/Cargo.toml --bin bm-tts
       - name: Package (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -49,17 +52,24 @@ jobs:
           set -euo pipefail
           cd backend/target/release
           tar -czf "../../../bm-${{ matrix.target }}.tar.gz" bm
+          shopt -s nullglob
+          files=(bm-tts libonnxruntime*)
+          tar -czf "../../../bm-tts-${{ matrix.target }}.tar.gz" "${files[@]}"
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Compress-Archive -Path backend/target/release/bm.exe -DestinationPath "bm-${{ matrix.target }}.zip" -Force
+          $files = @("backend/target/release/bm-tts.exe") + (Get-ChildItem -Path backend/target/release -Filter "onnxruntime*.dll" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+          Compress-Archive -Path $files -DestinationPath "bm-tts-${{ matrix.target }}.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
           name: bm-${{ matrix.target }}
           path: |
             bm-${{ matrix.target }}.tar.gz
             bm-${{ matrix.target }}.zip
+            bm-tts-${{ matrix.target }}.tar.gz
+            bm-tts-${{ matrix.target }}.zip
           if-no-files-found: error
 
   release:
@@ -89,20 +99,41 @@ jobs:
           tag = os.environ["TAG"]
           repo = os.environ["REPO"]
           assets = {}
+          tts_assets = {}
           for path in sorted(pathlib.Path(".").glob("bm-*")):
               name = path.name
-              if name.endswith(".tar.gz"):
+              if name.startswith("bm-tts-"):
+                  if name.endswith(".tar.gz"):
+                      target = name[len("bm-tts-"):-len(".tar.gz")]
+                  elif name.endswith(".zip"):
+                      target = name[len("bm-tts-"):-len(".zip")]
+                  else:
+                      continue
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  tts_assets[target] = {
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                      "sha256": digest,
+                  }
+              elif name.endswith(".tar.gz"):
                   target = name[len("bm-"):-len(".tar.gz")]
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  assets[target] = {
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                      "sha256": digest,
+                  }
               elif name.endswith(".zip"):
                   target = name[len("bm-"):-len(".zip")]
-              else:
-                  continue
-              digest = hashlib.sha256(path.read_bytes()).hexdigest()
-              assets[target] = {
-                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
-                  "sha256": digest,
-              }
-          manifest = {"tag": tag, "interface": 1, "assets": assets}
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  assets[target] = {
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                      "sha256": digest,
+                  }
+          manifest = {
+              "tag": tag,
+              "interface": 1,
+              "assets": assets,
+              "tts_assets": tts_assets,
+          }
           pathlib.Path("manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
           PY
       - name: Publish release

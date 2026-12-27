@@ -143,6 +143,18 @@ pub enum SourceKind {
     Local,
 }
 
+/// One model file of a weight source, pinned by name (and optionally size/hash).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightFile {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
 /// Declarative weight source on `model.lua`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightSource {
@@ -155,6 +167,24 @@ pub struct WeightSource {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<WeightFile>,
+}
+
+/// Reads an engine's `model.lua` manifest as JSON without starting its driver.
+pub(crate) fn manifest(path: &Path) -> Result<Value> {
+    let at = path.display().to_string();
+    let source = std::fs::read_to_string(path).with_context(|| format!("reading {at}"))?;
+    let vm = crate::lua::Vm::new(crate::lua::Limits::default())
+        .map_err(|error| anyhow!("{at}: {error}"))?;
+    crate::host::globals(&vm).map_err(|error| anyhow!("{at}: {error}"))?;
+    let chunk = vm.load(&at, &source).map_err(|error| anyhow!("{error}"))?;
+    let value = vm
+        .call(&chunk, vec![])
+        .map_err(|error| anyhow!("{at}: {error}"))?
+        .ok_or_else(|| anyhow!("{at}: the manifest returns a table"))?;
+    vm.object_from_lua(&value)
+        .map_err(|error| anyhow!("{at}: {error}"))
 }
 
 /// Which shared runtime executes an engine.

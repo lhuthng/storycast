@@ -452,32 +452,77 @@ impl Worker {
                     note_log(&log_lines, format!("job {job}: cancel requested ({why})"));
                 }
                 Message::RecheckCapabilities => {
-                    let mut probed_runtimes = self.runtimes.clone();
-                    let off = |name: &str| self.disabled.iter().any(|cap| cap == name);
-                    for (bin, flag) in [("ffmpeg", "-version"), ("sox", "--version")] {
-                        if !off(bin)
-                            && !probed_runtimes.iter().any(|r| r == bin)
-                            && crate::mix::probe_tool(bin, flag)
-                        {
-                            probed_runtimes.push(bin.to_owned());
-                        }
-                    }
-                    let probed_caps = match self.origins.as_deref() {
-                        Some(origins) => crate::capability::detect(origins, &self.disabled),
-                        None => self
-                            .capabilities
-                            .iter()
-                            .filter(|cap| !self.disabled.iter().any(|d| d == *cap))
-                            .cloned()
-                            .collect(),
-                    };
                     let _ = send_msg(
                         &out_tx,
-                        &Message::Capabilities {
-                            runtimes: probed_runtimes,
-                            capabilities: probed_caps,
-                        },
+                        &current_capabilities(
+                            &self.runtimes,
+                            &self.capabilities,
+                            self.origins.as_deref(),
+                            &self.disabled,
+                        ),
                     );
+                }
+                Message::InstallEngine {
+                    engine,
+                    release_tag,
+                    needs_bm_tts,
+                    source,
+                } => {
+                    let tx = out_tx.clone();
+                    let runtimes = self.runtimes.clone();
+                    let capabilities = self.capabilities.clone();
+                    let configured_origins = self.origins.clone();
+                    let disabled = self.disabled.clone();
+                    let logs = Arc::clone(&log_lines);
+                    thread::spawn(move || {
+                        let root = configured_origins
+                            .as_deref()
+                            .and_then(std::path::Path::parent)
+                            .map(std::path::Path::to_path_buf)
+                            .unwrap_or_else(|| {
+                                std::env::current_dir()
+                                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                            });
+                        let origins = configured_origins
+                            .clone()
+                            .unwrap_or_else(|| root.join("origins"));
+                        let result = crate::setup::install_engine_with_source(
+                            &root,
+                            &origins,
+                            &engine,
+                            release_tag.as_deref(),
+                            needs_bm_tts,
+                            source.as_ref(),
+                        );
+                        let (ok, message) = match result {
+                            Ok(summary) => (true, summary),
+                            Err(error) => (false, format!("{error:#}")),
+                        };
+                        note_log(
+                            &logs,
+                            format!(
+                                "engine {engine} install {}: {message}",
+                                if ok { "succeeded" } else { "failed" }
+                            ),
+                        );
+                        let _ = send_msg(
+                            &tx,
+                            &Message::EngineInstallResult {
+                                engine,
+                                ok,
+                                message: Some(message),
+                            },
+                        );
+                        let _ = send_msg(
+                            &tx,
+                            &current_capabilities(
+                                &runtimes,
+                                &capabilities,
+                                configured_origins.as_deref(),
+                                &disabled,
+                            ),
+                        );
+                    });
                 }
                 Message::SetWorkerPolicy { .. } => {
                     note_log(&log_lines, "worker policy updated by conductor".to_owned());
@@ -510,6 +555,36 @@ impl Worker {
             Some(gb) => (gb * 1024.0 * 1024.0 * 1024.0) as u64,
             None => self.cache_cap.unwrap_or(u64::MAX),
         }
+    }
+}
+
+fn current_capabilities(
+    runtimes: &[String],
+    capabilities: &[String],
+    origins: Option<&std::path::Path>,
+    disabled: &[String],
+) -> Message {
+    let mut probed_runtimes = runtimes.to_vec();
+    let off = |name: &str| disabled.iter().any(|cap| cap == name);
+    for (bin, flag) in [("ffmpeg", "-version"), ("sox", "--version")] {
+        if !off(bin)
+            && !probed_runtimes.iter().any(|r| r == bin)
+            && crate::mix::probe_tool(bin, flag)
+        {
+            probed_runtimes.push(bin.to_owned());
+        }
+    }
+    let probed_caps = match origins {
+        Some(origins) => crate::capability::detect(origins, disabled),
+        None => capabilities
+            .iter()
+            .filter(|cap| !disabled.iter().any(|d| d == *cap))
+            .cloned()
+            .collect(),
+    };
+    Message::Capabilities {
+        runtimes: probed_runtimes,
+        capabilities: probed_caps,
     }
 }
 

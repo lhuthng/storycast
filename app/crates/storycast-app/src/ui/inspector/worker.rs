@@ -8,7 +8,11 @@ use crate::ui::widgets::{badge, chip, icon_btn, panel_card, section_title};
 use bm_protocol::{AutoOffMode, AutoOffPolicy, TaskState, WorkerSummary};
 use gpui::{div, prelude::*, px, AnyElement};
 
-pub fn render(worker: Option<&WorkerSummary>, dispatch: &Dispatch) -> AnyElement {
+pub fn render(
+    worker: Option<&WorkerSummary>,
+    engine: Option<&str>,
+    dispatch: &Dispatch,
+) -> AnyElement {
     let Some(w) = worker else {
         return div()
             .text_size(px(12.0))
@@ -111,6 +115,40 @@ pub fn render(worker: Option<&WorkerSummary>, dispatch: &Dispatch) -> AnyElement
 
     let mut actions = div().flex().items_center().gap(px(6.0));
     if w.online {
+        let missing_engine: Option<Option<String>> = match engine {
+            Some(e) if !w.capabilities.iter().any(|c| c == &format!("tts:{e}")) => {
+                Some(Some(e.to_owned()))
+            }
+            None if !w.capabilities.iter().any(|c| c.starts_with("tts:")) => Some(None),
+            _ => None,
+        };
+        if let Some(engine) = missing_engine {
+            let label = engine
+                .as_deref()
+                .map(|e| format!("Install {e}"))
+                .unwrap_or_else(|| "Install engine".to_owned());
+            actions = actions.child(
+                div()
+                    .id("worker-install-engine")
+                    .px(px(8.0))
+                    .h(px(28.0))
+                    .rounded(px(5.0))
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::border())
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .text_color(theme::text_secondary())
+                    .cursor_pointer()
+                    .on_click(dispatch.on_click(AppAction::InstallWorkerEngine {
+                        worker_id: w.worker_id.clone(),
+                        engine,
+                    }))
+                    .child(label),
+            );
+        }
         actions = actions
             .child(icon_btn(
                 "worker-recheck",
