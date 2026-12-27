@@ -97,81 +97,83 @@ pub(super) fn run_loop(
                 plan.until.stage(),
                 crate::steps::Stage::Render | crate::steps::Stage::Merge
             );
-            if wants_cast
-                && fleet.leases.is_empty()
-                && (run.cast_dirty || plan.cast.as_ref().is_some_and(|job| due(job, stale)))
-            {
-                if run.cast_dirty {
-                    plan.cast = schedule::cast_job(ws, chain);
-                    run.cast_dirty = false;
-                }
-                let cast_due = plan.cast.as_ref().is_some_and(|job| due(job, stale));
-                if cast_due {
-                    plan.cast = None;
-                    eprintln!("[run @local]  render.cast on book");
-                    fleet.emit(FleetEvent::Started {
-                        worker: "local".to_owned(),
-                        unit: Unit::Book,
-                        step: StepId::RenderCast,
-                    });
-                    let started = Instant::now();
-                    let (outcome, logs, _) =
-                        schedule::run_here(ws, chain, &Unit::Book, StepId::RenderCast)?;
-                    let took = started.elapsed().as_secs_f32();
-                    run.report.logs.extend(logs);
-                    match outcome {
-                        Outcome::Next => {
-                            eprintln!("[ok @local]   render.cast on book ({took:.1}s)");
-                            fleet.emit(FleetEvent::Ok {
-                                worker: "local".to_owned(),
-                                unit: Unit::Book,
-                                step: StepId::RenderCast,
-                                took_secs: took,
-                            });
-                            run.report.ran += 1;
-                            for owner in 0..run.chapters.len() {
-                                relayout(ws, chain, &mut run, &mut plan, &mut owners, owner)?;
-                            }
-                            continue;
+            if wants_cast && run.cast_dirty {
+                plan.cast = schedule::cast_job(ws, chain);
+                run.cast_dirty = false;
+            }
+            let cast_due =
+                wants_cast && plan.cast.as_ref().is_some_and(|job| due(job, stale));
+            if cast_due && fleet.leases.is_empty() {
+                plan.cast = None;
+                eprintln!("[run @local]  render.cast on book");
+                fleet.emit(FleetEvent::Started {
+                    worker: "local".to_owned(),
+                    unit: Unit::Book,
+                    step: StepId::RenderCast,
+                });
+                let started = Instant::now();
+                let (outcome, logs, _) =
+                    schedule::run_here(ws, chain, &Unit::Book, StepId::RenderCast)?;
+                let took = started.elapsed().as_secs_f32();
+                run.report.logs.extend(logs);
+                match outcome {
+                    Outcome::Next => {
+                        eprintln!("[ok @local]   render.cast on book ({took:.1}s)");
+                        fleet.emit(FleetEvent::Ok {
+                            worker: "local".to_owned(),
+                            unit: Unit::Book,
+                            step: StepId::RenderCast,
+                            took_secs: took,
+                        });
+                        run.report.ran += 1;
+                        for owner in 0..run.chapters.len() {
+                            relayout(ws, chain, &mut run, &mut plan, &mut owners, owner)?;
                         }
-                        Outcome::Fail(failure) if failure.stops_the_run() => {
-                            eprintln!(
-                                "[stop @local] render.cast on book: {} ({took:.1}s)",
-                                failure.code
-                            );
-                            fleet.emit(FleetEvent::Fail {
-                                worker: "local".to_owned(),
-                                unit: Unit::Book,
-                                step: StepId::RenderCast,
-                                code: failure.code.clone(),
-                                why: failure.why.clone(),
-                                fatal: true,
-                            });
-                            run.report.stopped = Some((Unit::Book, failure));
-                            continue;
-                        }
-                        Outcome::Fail(failure) => {
-                            eprintln!(
-                                "[fail @local] render.cast on book: {} ({took:.1}s)",
-                                failure.code
-                            );
-                            fleet.emit(FleetEvent::Fail {
-                                worker: "local".to_owned(),
-                                unit: Unit::Book,
-                                step: StepId::RenderCast,
-                                code: failure.code.clone(),
-                                why: failure.why.clone(),
-                                fatal: false,
-                            });
-                            run.report.failed.push((Unit::Book, failure));
-                            continue;
-                        }
-                        Outcome::Jump { .. } => continue,
+                        continue;
                     }
+                    Outcome::Fail(failure) if failure.stops_the_run() => {
+                        eprintln!(
+                            "[stop @local] render.cast on book: {} ({took:.1}s)",
+                            failure.code
+                        );
+                        fleet.emit(FleetEvent::Fail {
+                            worker: "local".to_owned(),
+                            unit: Unit::Book,
+                            step: StepId::RenderCast,
+                            code: failure.code.clone(),
+                            why: failure.why.clone(),
+                            fatal: true,
+                        });
+                        run.report.stopped = Some((Unit::Book, failure));
+                        continue;
+                    }
+                    Outcome::Fail(failure) => {
+                        eprintln!(
+                            "[fail @local] render.cast on book: {} ({took:.1}s)",
+                            failure.code
+                        );
+                        fleet.emit(FleetEvent::Fail {
+                            worker: "local".to_owned(),
+                            unit: Unit::Book,
+                            step: StepId::RenderCast,
+                            code: failure.code.clone(),
+                            why: failure.why.clone(),
+                            fatal: false,
+                        });
+                        run.report.failed.push((Unit::Book, failure));
+                        continue;
+                    }
+                    Outcome::Jump { .. } => continue,
                 }
             }
             let now = Instant::now();
-            let candidates = ready_jobs(&mut run, &plan, &owners, now, stale);
+            // Hold new dispatches while a book-level recast is due so in-flight
+            // leases drain and render.lines never runs against a stale Cast.
+            let candidates = if cast_due {
+                Vec::new()
+            } else {
+                ready_jobs(&mut run, &plan, &owners, now, stale)
+            };
             if !candidates.is_empty() {
                 let waiting = {
                     let idle = run.idle_since.get_or_insert(now);
