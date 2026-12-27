@@ -14,7 +14,7 @@ mod theme;
 mod ui;
 
 use actions::{PendingCastOp, UiUpdate};
-use app_config::{AppConfig, ExternalEditor, RecentWorkspace};
+use app_config::{AppConfig, ExternalEditor, RecentWorkspace, RemoteConductor};
 use audio::PlayerController;
 use client::{ConductorClient, WorkerClient};
 use dispatch::{AppAction, Dispatch};
@@ -36,7 +36,7 @@ struct StorycastApp {
     rt: Arc<tokio::runtime::Runtime>,
     config: AppConfig,
     active_workspace: Option<RecentWorkspace>,
-    active_remote: Option<String>,
+    active_remote: Option<RemoteConductor>,
     remote_client: Option<ConductorClient>,
     remote_tunnel: Option<SshTunnel>,
     snapshot: WorkspaceSnapshot,
@@ -416,7 +416,7 @@ impl Render for StorycastApp {
             .or_else(|| {
                 self.active_remote
                     .as_ref()
-                    .map(|n| format!("Remote · {n}"))
+                    .map(|r| format!("Remote · {}", r.name))
             });
         let registry_url = self.config.resolved_config().registry_url;
 
@@ -589,7 +589,7 @@ impl Render for StorycastApp {
             middle = middle.child(ui::chrome::render_sidebar(
                 &self.config,
                 self.active_workspace.as_ref(),
-                self.active_remote.as_deref(),
+                self.active_remote.as_ref().map(|r| r.name.as_str()),
                 &self.snapshot,
                 self.view,
                 &dispatch,
@@ -613,7 +613,7 @@ impl Render for StorycastApp {
             .flex_col()
             .child(ui::chrome::render_top_bar(
                 self.active_workspace.as_ref(),
-                self.active_remote.as_deref(),
+                self.active_remote.as_ref().map(|r| r.name.as_str()),
                 &self.snapshot,
                 self.view,
                 self.config.sidebar_open,

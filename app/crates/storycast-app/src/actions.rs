@@ -387,10 +387,18 @@ impl StorycastApp {
                         self.attach_remote(entry, client, tunnel);
                     }
                 }
+                UiUpdate::RemoteOffline { from_modal, entry } => {
+                    if !from_modal || self.remote_form.connecting {
+                        self.remote_form.connecting = false;
+                        self.attach_remote_offline(entry);
+                    }
+                }
                 UiUpdate::RemoteConnectFailed { from_modal, msg } => {
                     if from_modal {
                         self.remote_form.connecting = false;
                         self.remote_form.error = Some(msg.clone());
+                    } else {
+                        self.snapshot.conductor_connecting = false;
                     }
                     self.set_status(StatusTone::Error, format!("Remote connect failed: {msg}"));
                 }

@@ -67,6 +67,10 @@ pub(crate) enum UiUpdate {
         client: ConductorClient,
         tunnel: Option<crate::remote_tunnel::SshTunnel>,
     },
+    RemoteOffline {
+        from_modal: bool,
+        entry: crate::app_config::RemoteConductor,
+    },
     RemoteConnectFailed {
         from_modal: bool,
         msg: String,

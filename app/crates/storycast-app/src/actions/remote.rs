@@ -4,7 +4,9 @@ use super::*;
 
 use anyhow::Context as _;
 use app_config::RemoteConductor;
-use remote_tunnel::{discover_remote_workspaces, ensure_remote_conductor};
+use remote_tunnel::{
+    check_remote_conductor, discover_remote_workspaces, ensure_remote_conductor,
+};
 use ui::connect_remote::{ConnectMode, RemoteField};
 
 impl StorycastApp {
@@ -112,7 +114,7 @@ impl StorycastApp {
         };
         self.remote_form.error = None;
         self.remote_form.connecting = true;
-        self.spawn_remote_connect(entry, true);
+        self.spawn_remote_connect(entry, true, false);
         cx.notify();
     }
 
@@ -205,7 +207,10 @@ impl StorycastApp {
         else {
             return;
         };
-        if self.active_remote.as_deref() == Some(entry.name.as_str())
+        if self
+            .active_remote
+            .as_ref()
+            .is_some_and(|r| r.name == entry.name)
             && self.snapshot.conductor_online
             && (self.remote_tunnel.is_some() || entry.ssh_host.is_none())
         {
@@ -217,12 +222,16 @@ impl StorycastApp {
             StatusTone::Working,
             format!("Connecting to remote {}…", entry.name),
         );
-        self.spawn_remote_connect(entry, false);
+        self.spawn_remote_connect(entry, false, false);
         cx.notify();
     }
 
     pub(crate) fn disconnect_remote(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.active_remote.as_deref() == Some(name.as_str()) {
+        if self
+            .active_remote
+            .as_ref()
+            .is_some_and(|r| r.name == name)
+        {
             self.clear_active_remote();
             self.refresh_epoch = self.refresh_epoch.wrapping_add(1);
             self.snapshot_in_flight = false;
@@ -276,7 +285,7 @@ impl StorycastApp {
         self.ws_form = ui::settings::WorkspaceSettingsForm::default();
         self.workspace_loading = true;
         self.loading_step = Some("Connecting to remote Conductor…".to_owned());
-        self.active_remote = Some(entry.name.clone());
+        self.active_remote = Some(entry.clone());
         self.remote_client = Some(client);
         self.remote_tunnel = tunnel;
         self.config.upsert_remote(entry.clone());
@@ -291,17 +300,82 @@ impl StorycastApp {
         self.refresh_from_lock();
     }
 
-    fn spawn_remote_connect(&self, entry: RemoteConductor, from_modal: bool) {
+    pub(super) fn attach_remote_offline(&mut self, entry: RemoteConductor) {
+        self.clear_active_remote();
+        if let Some(prev) = self.active_workspace.take() {
+            self.workspace_cache.insert(
+                prev.descriptor_path,
+                CachedWorkspace {
+                    snapshot: std::mem::take(&mut self.snapshot),
+                    selected_entity: self.selected_entity.take(),
+                    selected_character_id: self.selected_character_id.take(),
+                },
+            );
+        }
+        self.refresh_epoch = self.refresh_epoch.wrapping_add(1);
+        self.snapshot_in_flight = false;
+        self.sse_rx = None;
+        self.snapshot = WorkspaceSnapshot::default();
+        self.selected_entity = None;
+        self.selected_character_id = None;
+        self.ws_form = ui::settings::WorkspaceSettingsForm::default();
+        self.workspace_loading = false;
+        self.loading_step = None;
+        self.active_remote = Some(entry.clone());
+        self.remote_client = None;
+        self.remote_tunnel = None;
+        self.config.upsert_remote(entry);
+        let _ = self.config.save_default();
+        self.overlay = None;
+        self.remote_form.clear();
+        self.view = CenterView::Fleet;
+        self.set_status(
+            StatusTone::Info,
+            "Remote conductor is offline — click Start to launch.",
+        );
+    }
+
+    pub(crate) fn start_remote_conductor(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.active_remote.clone() else {
+            self.set_status(StatusTone::Error, "No remote workspace open.");
+            cx.notify();
+            return;
+        };
+        if entry
+            .remote_workspace
+            .as_ref()
+            .is_none_or(|w| w.trim().is_empty())
+        {
+            self.set_status(StatusTone::Error, "No remote workspace configured.");
+            cx.notify();
+            return;
+        }
+        if self.snapshot.conductor_connecting {
+            return;
+        }
+        self.snapshot.conductor_connecting = true;
+        self.set_status(StatusTone::Working, "Starting remote conductor…");
+        self.spawn_remote_connect(entry, false, true);
+        cx.notify();
+    }
+
+    fn spawn_remote_connect(&self, entry: RemoteConductor, from_modal: bool, force_start: bool) {
         let tx = self.ui_tx.clone();
         let release_repo = self.config.resolved_config().release_repo;
         self.rt.spawn(async move {
-            let result = connect_remote_inner(&entry, &release_repo).await;
+            let result = connect_remote_inner(&entry, &release_repo, force_start).await;
             let update = match result {
-                Ok((resolved, client, tunnel)) => UiUpdate::RemoteConnected {
+                Ok(RemoteConnectOutcome::Online(entry, client, tunnel)) => {
+                    UiUpdate::RemoteConnected {
+                        from_modal,
+                        entry,
+                        client,
+                        tunnel,
+                    }
+                }
+                Ok(RemoteConnectOutcome::Offline(entry)) => UiUpdate::RemoteOffline {
                     from_modal,
-                    entry: resolved,
-                    client,
-                    tunnel,
+                    entry,
                 },
                 Err(e) => UiUpdate::RemoteConnectFailed {
                     from_modal,
@@ -313,10 +387,16 @@ impl StorycastApp {
     }
 }
 
+enum RemoteConnectOutcome {
+    Online(RemoteConductor, ConductorClient, Option<SshTunnel>),
+    Offline(RemoteConductor),
+}
+
 async fn connect_remote_inner(
     entry: &RemoteConductor,
     release_repo: &str,
-) -> anyhow::Result<(RemoteConductor, ConductorClient, Option<SshTunnel>)> {
+    force_start: bool,
+) -> anyhow::Result<RemoteConnectOutcome> {
     let mut resolved = entry.clone();
     let (base_url, tunnel) =
         if let Some(host) = entry.ssh_host.clone().filter(|h| !h.trim().is_empty()) {
@@ -326,14 +406,35 @@ async fn connect_remote_inner(
                 .clone()
                 .filter(|w| !w.trim().is_empty())
             {
-                let host_task = host.clone();
-                let key_task = key.clone();
-                let repo_task = release_repo.to_owned();
-                let (port, token) = tokio::task::spawn_blocking(move || {
-                    ensure_remote_conductor(&host_task, key_task.as_deref(), &ws, &repo_task)
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("remote conductor task failed: {e}"))??;
+                let (port, token) = if force_start {
+                    let host_task = host.clone();
+                    let key_task = key.clone();
+                    let ws_task = ws.clone();
+                    let repo_task = release_repo.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        ensure_remote_conductor(
+                            &host_task,
+                            key_task.as_deref(),
+                            &ws_task,
+                            &repo_task,
+                        )
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("remote conductor task failed: {e}"))??
+                } else {
+                    let host_task = host.clone();
+                    let key_task = key.clone();
+                    let ws_task = ws.clone();
+                    let checked = tokio::task::spawn_blocking(move || {
+                        check_remote_conductor(&host_task, key_task.as_deref(), &ws_task)
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("remote conductor check task failed: {e}"))??;
+                    let Some(found) = checked else {
+                        return Ok(RemoteConnectOutcome::Offline(resolved));
+                    };
+                    found
+                };
                 resolved.token = token;
                 resolved.remote_port = Some(port);
                 resolved.url = format!("http://127.0.0.1:{port}");
@@ -363,5 +464,5 @@ async fn connect_remote_inner(
         .workspace()
         .await
         .with_context(|| format!("auth/workspace check failed for {}", resolved.name))?;
-    Ok((resolved, client, tunnel))
+    Ok(RemoteConnectOutcome::Online(resolved, client, tunnel))
 }

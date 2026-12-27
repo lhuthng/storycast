@@ -34,6 +34,14 @@ impl StorycastApp {
             cx.notify();
             return;
         }
+        if self
+            .active_remote
+            .as_ref()
+            .is_some_and(|r| r.remote_workspace.is_some())
+        {
+            self.start_remote_conductor(cx);
+            return;
+        }
         if self.snapshot.conductor_connecting || self.starting_conductor.is_some() {
             return;
         }

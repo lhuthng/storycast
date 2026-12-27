@@ -252,6 +252,39 @@ pub fn ensure_remote_conductor(
     parse_ensure_output(&out)
 }
 
+/// Reads the remote `.conductor.lock` without starting or downloading anything.
+pub fn check_remote_conductor(
+    ssh_host: &str,
+    ssh_key: Option<&str>,
+    workspace_dir: &str,
+) -> Result<Option<(u16, String)>> {
+    let script = build_check_script(workspace_dir);
+    let out = run_remote_python(ssh_host, ssh_key, &script)?;
+    Ok(parse_check_output(&out))
+}
+
+fn build_check_script(workspace_dir: &str) -> String {
+    let ws = serde_json::to_string(workspace_dir.trim()).unwrap_or_else(|_| "\"\"".to_owned());
+    r#"import json, os, sys
+ws = os.path.expanduser(__WS__)
+lock = os.path.join(ws, '.conductor.lock')
+try:
+    with open(lock) as fh:
+        lk = json.load(fh)
+    pid = int(lk.get('pid', 0))
+    port = lk.get('port')
+    token = lk.get('auth_token')
+    if pid <= 0 or not port or not token:
+        sys.exit(0)
+    os.kill(pid, 0)
+except Exception:
+    sys.exit(0)
+print('PORT=' + str(port))
+print('TOKEN=' + str(token))
+"#
+    .replace("__WS__", &ws)
+}
+
 fn build_ensure_script(workspace_dir: &str, release_repo: &str) -> String {
     let ws = serde_json::to_string(workspace_dir.trim()).unwrap_or_else(|_| "\"\"".to_owned());
     let repo = serde_json::to_string(release_repo.trim()).unwrap_or_else(|_| "\"\"".to_owned());
@@ -504,6 +537,22 @@ fn parse_discover_output(text: &str) -> Vec<RemoteWorkspaceEntry> {
     entries
 }
 
+fn parse_check_output(text: &str) -> Option<(u16, String)> {
+    let mut port = None;
+    let mut token = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("PORT=") {
+            port = rest.trim().parse::<u16>().ok();
+        } else if let Some(rest) = line.strip_prefix("TOKEN=") {
+            let value = rest.trim();
+            if !value.is_empty() {
+                token = Some(value.to_owned());
+            }
+        }
+    }
+    Some((port?, token?))
+}
+
 fn parse_ensure_output(text: &str) -> Result<(u16, String)> {
     let mut port = None;
     let mut token = None;
@@ -563,11 +612,38 @@ shell noise line
     }
 
     #[test]
+    fn parses_check_output() {
+        assert_eq!(
+            parse_check_output("PORT=51234\nTOKEN=abc=def\n"),
+            Some((51234, "abc=def".to_owned()))
+        );
+        assert_eq!(parse_check_output(""), None);
+        assert_eq!(parse_check_output("NONE\n"), None);
+        assert_eq!(parse_check_output("PORT=51234\n"), None);
+        assert_eq!(parse_check_output("TOKEN=abc\n"), None);
+        assert_eq!(parse_check_output("PORT=bad\nTOKEN=abc\n"), None);
+    }
+
+    #[test]
+    fn check_script_compiles_as_python() {
+        let script = build_check_script("/home/u/.storycast/workspaces/demo");
+        assert!(script.contains("/home/u/.storycast/workspaces/demo"));
+        assert!(script.contains(".conductor.lock"));
+        assert_python_syntax(&script);
+        assert!(script.contains("sys.exit(0)"));
+        assert!(!script.contains("subprocess"));
+        assert!(!script.contains("os.remove"));
+    }
+
+    #[test]
     fn ensure_script_compiles_as_python() {
         let script = build_ensure_script("/home/u/.storycast/workspaces/demo", "lhuthng/storycast");
         assert!(script.contains("\"lhuthng/storycast\""));
         assert!(script.contains("/home/u/.storycast/workspaces/demo"));
+        assert_python_syntax(&script);
+    }
 
+    fn assert_python_syntax(script: &str) {
         let mut child = match Command::new("python3")
             .arg("-c")
             .arg("import ast,sys; ast.parse(sys.stdin.read())")
