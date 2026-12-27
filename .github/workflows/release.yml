@@ -26,7 +26,7 @@ jobs:
           - os: windows-latest
             target: windows-x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Resolve release tag
         id: tag
         shell: bash
@@ -62,7 +62,7 @@ jobs:
           Compress-Archive -Path backend/target/release/bm.exe -DestinationPath "bm-${{ matrix.target }}.zip" -Force
           $files = @("backend/target/release/bm-tts.exe") + (Get-ChildItem -Path backend/target/release -Filter "onnxruntime*.dll" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
           Compress-Archive -Path $files -DestinationPath "bm-tts-${{ matrix.target }}.zip" -Force
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bm-${{ matrix.target }}
           path: |
@@ -76,8 +76,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
