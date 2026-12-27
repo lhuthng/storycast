@@ -117,7 +117,7 @@ impl AppConfig {
     }
 
     pub fn save_default(&self) -> Result<()> {
-        self.save_to(&Self::config_path(&self.store_dir))
+        self.save_to(&Self::config_path(&default_store_dir()))
     }
 
     /// Resolves effective registry/release/port settings layering `config.default.json`

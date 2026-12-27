@@ -12,6 +12,20 @@ use ui::connect_remote::{ConnectMode, RemoteField};
 
 impl StorycastApp {
     pub(crate) fn open_connect_remote(&mut self, cx: &mut Context<Self>) {
+        if self.remote_form.ssh_host.trim().is_empty() {
+            if let Some(last) = self
+                .config
+                .remote_conductors
+                .iter()
+                .rev()
+                .find(|r| r.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()))
+            {
+                self.remote_form.ssh_host = last.ssh_host.clone().unwrap_or_default();
+                if self.remote_form.ssh_key.trim().is_empty() {
+                    self.remote_form.ssh_key = last.ssh_key.clone().unwrap_or_default();
+                }
+            }
+        }
         self.remote_form.open();
         self.overlay = Some(Overlay::ConnectRemote);
         self.needs_modal_focus = true;
@@ -19,7 +33,9 @@ impl StorycastApp {
     }
 
     pub(crate) fn close_connect_remote(&mut self, cx: &mut Context<Self>) {
-        self.remote_form.clear();
+        self.remote_form.error = None;
+        self.remote_form.connecting = false;
+        self.remote_form.searching = false;
         if matches!(self.overlay, Some(Overlay::ConnectRemote)) {
             self.overlay = None;
         }
