@@ -307,6 +307,8 @@ impl ConductorServer {
             .route("/characters/{id}/voice", post(cast::replace_character_voice))
             .route("/characters/merge", post(cast::merge_characters))
             .route("/registry/packs", get(workspace::get_registry_packs))
+            .route("/preflight", get(workspace::get_preflight))
+            .route("/packs/install", post(workspace::install_pack))
             .route("/join", get(workers::get_join_info))
             .route("/workers", get(workers::get_workers))
             .route(
@@ -338,6 +340,7 @@ impl ConductorServer {
             .route("/media/blob/{kind}/{hash}", get(get_media_blob))
             .route("/pause", post(run::pause_run))
             .route("/resume", post(run::resume_run))
+            .route("/run/resume", post(run::resume_run))
             .route("/stop", post(run::stop_run))
             .route("/shutdown", post(run::shutdown_conductor))
             .with_state(state.clone());
@@ -464,4 +467,38 @@ fn emit_job_log(
 
 fn emit_conductor_log(state: &ConductorState, level: LogLevel, kind: &str, message: String) {
     emit_job_log(state, level, kind, None, None, None, message);
+}
+
+/// Capabilities advertised by every currently connected worker, flattened.
+fn connected_capabilities(state: &ConductorState) -> Vec<String> {
+    let mut caps: Vec<String> = Vec::new();
+    if let Ok(workers) = state.workers.read() {
+        for worker in workers.values().filter(|w| w.online) {
+            for cap in &worker.capabilities {
+                if !caps.contains(cap) {
+                    caps.push(cap.clone());
+                }
+            }
+        }
+    }
+    caps
+}
+
+fn resolved_registry_url(state: &ConductorState) -> String {
+    bm_protocol::resolve_config(Some(&state.store_dir))
+        .map(|cfg| cfg.registry_url)
+        .unwrap_or_default()
+}
+
+/// Blocking preflight check for the conductor's workspace; call off the async runtime.
+fn run_preflight(state: &ConductorState) -> Result<bm_protocol::PreflightReport> {
+    let ws = Workspace::open_dir(&state.workspace_dir)?;
+    let registry_url = resolved_registry_url(state);
+    let capabilities = connected_capabilities(state);
+    Ok(crate::preflight::check_workspace(
+        &ws,
+        &state.store_dir,
+        &registry_url,
+        &capabilities,
+    ))
 }

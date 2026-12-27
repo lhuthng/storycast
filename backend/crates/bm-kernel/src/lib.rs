@@ -35,6 +35,7 @@ mod ops;
 mod origins;
 mod parts;
 mod paths;
+mod preflight;
 mod probe;
 mod protocol;
 mod provider;
@@ -94,8 +95,9 @@ pub use ops::{apply, Mode, Op, OpClass, OpResult, Target};
 pub use bm_protocol::{
     default_config, find_descriptor, resolve_config, AutoOffMode, AutoOffPolicy, CatalogEntry,
     ChapterRef, ControlEvent, DefaultConfig, GrantScope, HealthResponse, HostProbe, ConductorLock,
-    LogFilter, LogLevel, LogRecord, LogSource, MergedPack, MixOutputConfig, MixOutputFormat,
-    PackFile, PackKind, PackManifest, PackStatus, PriorityChain, ProbeRequest, RegistryIndex,
+    InstallPackRequest, LogFilter, LogLevel, LogRecord, LogSource, MergedPack, MixOutputConfig,
+    MixOutputFormat, PackFile, PackKind, PackManifest, PackStatus, PreflightFix, PreflightIssue,
+    PreflightReport, PreflightSeverity, PriorityChain, ProbeRequest, RegistryIndex,
     ResolvedConfig, StoreConfig,
     TaskPriorityEntry,
     TaskState, WorkerGrantClaims, WorkerGrantResponse, WorkerPolicyPatch, WorkerSummary,
@@ -114,6 +116,7 @@ pub use registry::{
 pub use logbus::{format_human as format_log_human, pin_failure_tail, LogBus};
 pub use paths::StorePaths;
 pub use probe::{probe_local, probe_ssh};
+pub use preflight::check_workspace;
 pub use protocol::{new_secret, secret_matches, Message, INTERFACE};
 pub use provision::{provision, ProvisionOptions};
 pub use setup::setup_engine;

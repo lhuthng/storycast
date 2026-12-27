@@ -334,6 +334,12 @@ impl StorycastApp {
                 cx.notify();
             }
             AppAction::FetchLivePacks => self.fetch_live_packs(cx),
+            AppAction::PreflightInstallPack { kind, id } => {
+                self.install_pack_action(kind, id, cx);
+            }
+            AppAction::PreflightRemoveSetting { setting, value } => {
+                self.remove_setting_action(setting, value, cx);
+            }
             AppAction::CycleEditor => {
                 self.config.editor = match self.config.editor {
                     ExternalEditor::Zed => ExternalEditor::VsCode,

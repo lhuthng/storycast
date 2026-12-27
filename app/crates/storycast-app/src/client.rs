@@ -4,8 +4,8 @@
 use anyhow::{bail, Context, Result};
 use bm_protocol::{
     CatalogEntry, ConfiguredWorker, ControlEvent, GrantScope, HealthResponse, HostProbe,
-    ConductorLock, LogFilter, LogRecord, ProbeRequest, RegistryIndex, WorkerGrantResponse,
-    WorkerPolicyPatch, WorkerSummary,
+    ConductorLock, InstallPackRequest, LogFilter, LogRecord, PackKind, PreflightReport,
+    ProbeRequest, RegistryIndex, WorkerGrantResponse, WorkerPolicyPatch, WorkerSummary,
 };
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -333,6 +333,20 @@ impl ConductorClient {
 
     pub async fn registry_packs(&self) -> Result<Vec<CatalogEntry>> {
         self.get_json("/registry/packs").await
+    }
+
+    pub async fn preflight(&self) -> Result<PreflightReport> {
+        self.get_json("/preflight").await
+    }
+
+    pub async fn install_pack(&self, kind: PackKind, id: &str) -> Result<()> {
+        let body = InstallPackRequest {
+            kind,
+            id: id.to_owned(),
+            registry_url: None,
+        };
+        let _: Value = self.post_json("/packs/install", &body).await?;
+        Ok(())
     }
 
     pub async fn characters(&self) -> Result<Vec<CharacterSummary>> {

@@ -23,9 +23,28 @@ pub(super) async fn resume_run(
     _auth: Authed,
     State(state): State<ConductorState>,
     body: Option<Json<ResumeRequest>>,
-) -> Json<Value> {
+) -> ApiResult<Json<Value>> {
     let run_stale = body.is_some_and(|Json(r)| r.stale);
-    resume_run_inner(state, run_stale, None)
+    let check_state = state.clone();
+    let report = tokio::task::spawn_blocking(move || run_preflight(&check_state))
+        .await
+        .map_err(|e| ApiError::internal(format!("preflight task failed: {e}")))??;
+    let blocked: Vec<String> = report
+        .issues
+        .iter()
+        .filter(|issue| {
+            issue.severity == bm_protocol::PreflightSeverity::Blocker
+                && matches!(issue.code.as_str(), "missing_pack" | "unknown_pack")
+        })
+        .map(|issue| issue.message.clone())
+        .collect();
+    if !blocked.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "Cannot start run: missing or unknown packs — {}",
+            blocked.join("; ")
+        )));
+    }
+    Ok(resume_run_inner(state, run_stale, None))
 }
 
 pub(super) fn resume_run_inner(

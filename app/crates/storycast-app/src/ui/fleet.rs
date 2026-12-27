@@ -6,14 +6,16 @@ mod log_panel;
 mod nodes;
 
 use crate::dispatch::{AppAction, Dispatch};
-use crate::entity::EntityRef;
+use crate::entity::{EntityRef, Tone};
 use crate::icons::icon_colored;
 use crate::state::{
     FleetAnimState, FleetLogFilter, WorkerVisualState, WorkspaceSnapshot,
 };
 use crate::theme;
-use crate::ui::widgets::{bm_missing_card, empty_state};
-use bm_protocol::ConfiguredWorker;
+use crate::ui::widgets::{
+    action_btn, badge, bm_missing_card, empty_state, panel_card, status_dot,
+};
+use bm_protocol::{ConfiguredWorker, PreflightFix, PreflightSeverity};
 use gpui::{
     div, prelude::*, px, AnyElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, Point, Rgba,
@@ -583,27 +585,139 @@ pub fn render_fleet(
                 .child(conductor_node)
                 .child(workers_section),
         );
-    if snap.bm_missing {
-        let msg = snap.bm_missing_msg.as_deref().unwrap_or(
-            "bm is not installed on this target — needed to run a conductor or worker.",
-        );
-        canvas = canvas.child(
-            div()
-                .absolute()
-                .top(px(12.0))
-                .left(px(0.0))
-                .right(px(0.0))
-                .flex()
-                .justify_center()
-                .child(bm_missing_card(
+    if snap.bm_missing || snap.preflight.as_ref().is_some_and(|r| !r.issues.is_empty()) {
+        let mut banners: Vec<AnyElement> = Vec::new();
+        if snap.bm_missing {
+            let msg = snap.bm_missing_msg.as_deref().unwrap_or(
+                "bm is not installed on this target — needed to run a conductor or worker.",
+            );
+            banners.push(
+                bm_missing_card(
                     "fleet-bm-download",
                     msg,
                     snap.bm_downloading,
                     dispatch,
-                )),
-        );
+                )
+                .into_any_element(),
+            );
+        }
+        if let Some(banner) = render_preflight_banner(snap, dispatch) {
+            banners.push(banner);
+        }
+        let mut column = div()
+            .absolute()
+            .top(px(12.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.0));
+        for banner in banners {
+            column = column.child(banner);
+        }
+        canvas = canvas.child(column);
     }
     canvas.child(log_panel).into_any_element()
+}
+
+/// Compact banner listing each preflight issue with its one-click fixes.
+fn render_preflight_banner(snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> Option<AnyElement> {
+    let report = snap.preflight.as_ref()?;
+    if report.issues.is_empty() {
+        return None;
+    }
+    let mut card = panel_card()
+        .p(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(badge(
+                    if report.ok {
+                        "preflight"
+                    } else {
+                        "preflight blocked"
+                    },
+                    if report.ok {
+                        theme::status_warn()
+                    } else {
+                        theme::status_err()
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme::text_muted())
+                        .child(report.registry_url.clone()),
+                ),
+        );
+    for (issue_idx, issue) in report.issues.iter().enumerate() {
+        let (color, tone) = match issue.severity {
+            PreflightSeverity::Blocker => (theme::status_err(), Tone::Err),
+            PreflightSeverity::Warning => (theme::status_warn(), Tone::Warn),
+            PreflightSeverity::Info => (theme::text_muted(), Tone::Muted),
+        };
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(status_dot(color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(theme::text_secondary())
+                    .child(issue.message.clone()),
+            );
+        for (fix_idx, fix) in issue.fixes.iter().enumerate() {
+            let (icon, label, action) = match fix {
+                PreflightFix::InstallPack { kind, id, label } => (
+                    "package",
+                    label.clone(),
+                    AppAction::PreflightInstallPack {
+                        kind: *kind,
+                        id: id.clone(),
+                    },
+                ),
+                PreflightFix::UpdatePack { kind, id, label } => (
+                    "refresh",
+                    label.clone(),
+                    AppAction::PreflightInstallPack {
+                        kind: *kind,
+                        id: id.clone(),
+                    },
+                ),
+                PreflightFix::RemoveSetting {
+                    setting,
+                    value,
+                    label,
+                } => (
+                    "trash",
+                    label.clone(),
+                    AppAction::PreflightRemoveSetting {
+                        setting: setting.clone(),
+                        value: value.clone(),
+                    },
+                ),
+            };
+            row = row.child(action_btn(
+                format!("preflight-fix-{issue_idx}-{fix_idx}"),
+                icon,
+                label,
+                tone,
+                dispatch,
+                action,
+            ));
+        }
+        card = card.child(row);
+    }
+    Some(card.into_any_element())
 }
 
 fn point_along_wire(worker_x: f32, center_x: f32, spine_h: f32, stem_h: f32, t: f32) -> (f32, f32) {

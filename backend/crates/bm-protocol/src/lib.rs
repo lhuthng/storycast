@@ -6,6 +6,7 @@ mod control;
 mod descriptor;
 mod logs;
 mod mix;
+mod preflight;
 mod probe;
 mod registry;
 mod worker;
@@ -22,6 +23,9 @@ pub use descriptor::{
 };
 pub use logs::{ChapterRef, LogFilter, LogLevel, LogRecord, LogSource};
 pub use mix::{MixOutputConfig, MixOutputFormat};
+pub use preflight::{
+    InstallPackRequest, PreflightFix, PreflightIssue, PreflightReport, PreflightSeverity,
+};
 pub use probe::{HostProbe, ProbeRequest};
 pub use registry::{
     CatalogEntry, MergedPack, PackFile, PackKind, PackManifest, PackStatus, RegistryIndex,

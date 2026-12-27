@@ -3,7 +3,7 @@
 use crate::client::{
     ChapterSummary, CharacterSummary, ImpactPreview, JoinInfo, ScriptEntry, SegmentPage,
 };
-use bm_protocol::{CatalogEntry, ConfiguredWorker, LogRecord, WorkerSummary};
+use bm_protocol::{CatalogEntry, ConfiguredWorker, LogRecord, PreflightReport, WorkerSummary};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -359,6 +359,7 @@ pub struct WorkspaceSnapshot {
     pub logs: Vec<LogRecord>,
     pub packs: Vec<CatalogEntry>,
     pub live_packs: Vec<CatalogEntry>,
+    pub preflight: Option<PreflightReport>,
     pub stale_notice: Option<String>,
     pub stale_ignored: bool,
     pub bm_missing: bool,

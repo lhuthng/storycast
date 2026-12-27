@@ -375,3 +375,33 @@ pub(super) async fn get_registry_packs(
 ) -> ApiResult<Json<Vec<bm_protocol::CatalogEntry>>> {
     Ok(Json(crate::registry::scan_store(&state.store_dir)?))
 }
+
+pub(super) async fn get_preflight(
+    _auth: Authed,
+    State(state): State<ConductorState>,
+) -> ApiResult<Json<bm_protocol::PreflightReport>> {
+    let check_state = state.clone();
+    let report = tokio::task::spawn_blocking(move || run_preflight(&check_state))
+        .await
+        .map_err(|e| ApiError::internal(format!("preflight task failed: {e}")))??;
+    Ok(Json(report))
+}
+
+pub(super) async fn install_pack(
+    _auth: Authed,
+    State(state): State<ConductorState>,
+    Json(req): Json<bm_protocol::InstallPackRequest>,
+) -> ApiResult<Json<crate::registry::InstallReport>> {
+    let registry_url = req
+        .registry_url
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| resolved_registry_url(&state));
+    let store_dir = state.store_dir.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let registry = crate::registry::Registry::new(store_dir, registry_url);
+        registry.install_pack(req.kind, &req.id)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("install task failed: {e}")))??;
+    Ok(Json(report))
+}

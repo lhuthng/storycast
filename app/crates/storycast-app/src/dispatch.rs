@@ -85,6 +85,14 @@ pub enum AppAction {
     OpenScriptsInEditor,
     SetPackSource(PackSource),
     FetchLivePacks,
+    PreflightInstallPack {
+        kind: bm_protocol::PackKind,
+        id: String,
+    },
+    PreflightRemoveSetting {
+        setting: String,
+        value: String,
+    },
     CycleEditor,
     ToggleKeepAwake,
     PlayerToggle,

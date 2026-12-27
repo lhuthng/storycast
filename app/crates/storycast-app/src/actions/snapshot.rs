@@ -28,6 +28,7 @@ impl StorycastApp {
             LockStatus::Stale(_) => {
                 self.snapshot.conductor_online = false;
                 self.snapshot.conductor_connecting = false;
+                self.snapshot.preflight = None;
                 self.workspace_loading = false;
                 self.loading_step = None;
                 self.sse_rx = None;
@@ -39,6 +40,7 @@ impl StorycastApp {
             LockStatus::Absent => {
                 self.snapshot.conductor_online = false;
                 self.snapshot.conductor_connecting = false;
+                self.snapshot.preflight = None;
                 self.workspace_loading = false;
                 self.loading_step = None;
                 self.snapshot.conductor_url = None;
@@ -96,6 +98,8 @@ impl StorycastApp {
                 .unwrap_or_default();
             step("Reading packs & scripts…");
             let packs = client.registry_packs().await.unwrap_or_default();
+            step("Checking resources…");
+            let preflight = client.preflight().await.ok();
             let scripts = client.scripts().await.unwrap_or_default();
             step("Reading cast…");
             let characters = client.characters().await.unwrap_or_default();
@@ -120,6 +124,7 @@ impl StorycastApp {
                 chapters,
                 logs,
                 packs,
+                preflight,
                 characters,
                 voices,
                 scripts,
@@ -203,6 +208,11 @@ impl StorycastApp {
             scan_local_store_packs(&self.config.store_dir)
         } else {
             data.packs
+        };
+        self.snapshot.preflight = if self.snapshot.conductor_online {
+            data.preflight
+        } else {
+            None
         };
         self.snapshot.characters = data.characters;
         self.snapshot.voices = data.voices;

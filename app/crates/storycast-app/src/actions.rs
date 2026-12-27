@@ -2,6 +2,7 @@
 
 mod cast;
 mod conductor;
+mod preflight;
 mod remote;
 mod settings;
 mod snapshot;
@@ -317,10 +318,22 @@ impl StorycastApp {
                 }
                 UiUpdate::RefreshConfigured => self.refresh_from_lock(),
                 UiUpdate::SnapshotLoaded(data) => self.apply_fetched_snapshot(*data),
+                UiUpdate::PreflightLoaded(report) => {
+                    self.snapshot.preflight = Some(report);
+                }
+                UiUpdate::PackInstalled { kind, id } => {
+                    self.set_status(
+                        StatusTone::Ok,
+                        format!("Installed {} pack {id}.", kind.as_str()),
+                    );
+                    self.refresh_from_lock();
+                    self.fetch_preflight();
+                }
                 UiUpdate::SettingsSaved(settings) => {
                     self.snapshot.settings = settings;
                     self.ws_form.sync(&self.snapshot.settings);
                     self.set_status(StatusTone::Ok, "Workspace settings saved.");
+                    self.fetch_preflight();
                 }
                 UiUpdate::RunState(next) => self.snapshot.run_state = next,
                 UiUpdate::WorkerUpdated(updated) => {

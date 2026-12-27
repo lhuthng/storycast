@@ -1,6 +1,6 @@
 {
   "release_repo": "lhuthng/storycast",
-  "registry_url": "https://cdn.storycast.dev",
+  "registry_url": "https://storycast-presets.huuthangle.site",
   "conductor_port": 9876,
   "worker_port": 9877
 }

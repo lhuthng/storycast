@@ -3,10 +3,11 @@
 
 use anyhow::{bail, Result};
 use bm_protocol::PackManifest;
+use serde::{Deserialize, Serialize};
 
 use super::*;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallReport {
     pub id: String,
     pub kind: PackKind,
