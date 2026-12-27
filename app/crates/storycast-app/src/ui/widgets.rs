@@ -35,6 +35,49 @@ pub fn section_title(label: impl Into<SharedString>) -> impl IntoElement {
         .child(label.into())
 }
 
+/// Dismissible global error banner shown above the center pane.
+pub fn error_banner(message: impl Into<SharedString>, dispatch: &Dispatch) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .w_full()
+        .px(px(12.0))
+        .py(px(6.0))
+        .bg(gpui::rgb(0x241416))
+        .border_b_1()
+        .border_color(gpui::rgb(0x5c262a))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(11.0))
+                .text_color(theme::status_err())
+                .child(message.into()),
+        )
+        .child(
+            div()
+                .id("dismiss-error-banner")
+                .flex_shrink_0()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(theme::border_strong())
+                .text_size(px(10.0))
+                .text_color(theme::text_secondary())
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                .on_click(dispatch.on_click(AppAction::DismissError))
+                .child("Dismiss"),
+        )
+}
+
 pub fn chip(label: impl Into<SharedString>) -> impl IntoElement {
     div()
         .px(px(6.0))

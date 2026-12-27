@@ -350,6 +350,8 @@ pub struct WorkspaceSnapshot {
     pub chapter_active_stage: std::collections::BTreeMap<usize, TaskStage>,
     pub chapter_failures: std::collections::BTreeMap<usize, String>,
     pub retrying_chapters: std::collections::BTreeSet<usize>,
+    pub chapter_retry_errors: BTreeMap<usize, String>,
+    pub last_error: Option<String>,
     pub chapters: Vec<ChapterSummary>,
     pub characters: Vec<CharacterSummary>,
     pub voices: Vec<String>,
@@ -417,24 +419,49 @@ impl WorkspaceSnapshot {
         }
     }
 
+    pub fn chapter_is_failed(&self, ch: &ChapterSummary) -> bool {
+        self.chapter_failures.contains_key(&ch.ordinal) || ch.failed_takes > 0
+    }
+
     /// Single source of truth for a chapter's 1-state pill label & color.
-    pub fn chapter_status(&self, ch: &ChapterSummary) -> (&'static str, gpui::Rgba) {
+    pub fn chapter_status(&self, ch: &ChapterSummary) -> (String, gpui::Rgba) {
         if self.retrying_chapters.contains(&ch.ordinal) {
-            ("Retrying", crate::theme::status_warn())
-        } else if let Some(st) = self.chapter_active_stage.get(&ch.ordinal).copied() {
-            (st.active_label(), crate::theme::status_warn())
-        } else if self.chapter_failures.contains_key(&ch.ordinal) {
-            ("Failed", crate::theme::status_err())
-        } else if ch.mixed {
-            ("Done", crate::theme::status_ok())
-        } else if ch.spoken {
-            ("Spoken", crate::theme::text_secondary())
+            return ("Retrying".to_owned(), crate::theme::status_warn());
+        }
+        if let Some(st) = self.chapter_active_stage.get(&ch.ordinal).copied() {
+            if ch.total_takes > 0 && ch.spoken_takes < ch.total_takes && !ch.mixed {
+                return (
+                    format!("Speaking {}/{}", ch.spoken_takes, ch.total_takes),
+                    crate::theme::status_warn(),
+                );
+            }
+            return (st.active_label().to_owned(), crate::theme::status_warn());
+        }
+        if self.chapter_is_failed(ch) {
+            let label = if ch.failed_takes > 1 {
+                format!("Failed ({})", ch.failed_takes)
+            } else {
+                "Failed".to_owned()
+            };
+            return (label, crate::theme::status_err());
+        }
+        if ch.mixed {
+            return ("Done".to_owned(), crate::theme::status_ok());
+        }
+        if ch.total_takes > 0 && ch.spoken_takes < ch.total_takes {
+            return (
+                format!("{}/{} takes", ch.spoken_takes, ch.total_takes),
+                crate::theme::text_secondary(),
+            );
+        }
+        if ch.spoken {
+            ("Spoken".to_owned(), crate::theme::text_secondary())
         } else if ch.digested {
-            ("Digested", crate::theme::text_secondary())
+            ("Digested".to_owned(), crate::theme::text_secondary())
         } else if ch.crawled {
-            ("Crawled", crate::theme::text_secondary())
+            ("Crawled".to_owned(), crate::theme::text_secondary())
         } else {
-            ("Pending", crate::theme::text_muted())
+            ("Pending".to_owned(), crate::theme::text_muted())
         }
     }
 
@@ -466,5 +493,60 @@ mod tests {
         s.run_state = "paused".to_owned();
         assert_eq!(s.status_label(), "Paused");
         assert!(!s.is_running());
+    }
+
+    fn chapter(ordinal: usize) -> ChapterSummary {
+        ChapterSummary {
+            id: format!("ch-{ordinal}"),
+            ordinal,
+            title: String::new(),
+            group: None,
+            crawled: false,
+            digested: false,
+            spoken: false,
+            mixed: false,
+            total_takes: 0,
+            spoken_takes: 0,
+            failed_takes: 0,
+            audio_hash: None,
+            duration: None,
+            status: String::new(),
+            failed_step: None,
+            failed_reason: None,
+        }
+    }
+
+    #[test]
+    fn chapter_status_reports_failed_takes_honestly() {
+        let s = WorkspaceSnapshot::default();
+        let mut ch = chapter(1);
+        ch.failed_takes = 1;
+        assert_eq!(s.chapter_status(&ch).0, "Failed");
+        ch.failed_takes = 3;
+        assert_eq!(s.chapter_status(&ch).0, "Failed (3)");
+        ch.failed_takes = 1;
+        ch.mixed = true;
+        ch.spoken = true;
+        assert_eq!(s.chapter_status(&ch).0, "Failed");
+    }
+
+    #[test]
+    fn chapter_status_scales_with_take_progress() {
+        let mut s = WorkspaceSnapshot::default();
+        let mut ch = chapter(2);
+        ch.total_takes = 5;
+        ch.spoken_takes = 3;
+        ch.spoken = true;
+        assert_eq!(s.chapter_status(&ch).0, "3/5 takes");
+
+        s.chapter_active_stage.insert(2, TaskStage::Speak);
+        assert_eq!(s.chapter_status(&ch).0, "Speaking 3/5");
+
+        s.chapter_active_stage.clear();
+        ch.spoken_takes = 5;
+        assert_eq!(s.chapter_status(&ch).0, "Spoken");
+
+        ch.mixed = true;
+        assert_eq!(s.chapter_status(&ch).0, "Done");
     }
 }

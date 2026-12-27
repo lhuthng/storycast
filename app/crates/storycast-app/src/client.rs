@@ -42,6 +42,12 @@ pub struct ChapterSummary {
     #[serde(default)]
     pub mixed: bool,
     #[serde(default)]
+    pub total_takes: usize,
+    #[serde(default)]
+    pub spoken_takes: usize,
+    #[serde(default)]
+    pub failed_takes: usize,
+    #[serde(default)]
     pub audio_hash: Option<String>,
     #[serde(default)]
     pub duration: Option<f64>,

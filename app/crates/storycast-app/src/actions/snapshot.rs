@@ -172,6 +172,16 @@ impl StorycastApp {
                     .insert(ch.ordinal, format!("{step}: {why}"));
             }
         }
+        let failed_ordinals: std::collections::BTreeSet<usize> = self
+            .snapshot
+            .chapters
+            .iter()
+            .filter(|ch| self.snapshot.chapter_is_failed(ch))
+            .map(|ch| ch.ordinal)
+            .collect();
+        self.snapshot
+            .retrying_chapters
+            .retain(|ord| failed_ordinals.contains(ord));
 
         let was_at_bottom = self.is_fleet_log_at_bottom();
         let mut added = 0usize;

@@ -48,6 +48,7 @@ pub fn render(
     snap: &WorkspaceSnapshot,
     chapter: Option<&ChapterSummary>,
     dispatch: &Dispatch,
+    starting_conductor: bool,
 ) -> AnyElement {
     let Some(ch) = chapter else {
         return div()
@@ -58,6 +59,7 @@ pub fn render(
     };
     let ord = ch.ordinal;
     let failure = snap.chapter_failures.get(&ord);
+    let failed = snap.chapter_is_failed(ch);
     let active_stage = snap.chapter_active_stage.get(&ord).copied();
     let failed_stage = ch.failed_step.as_deref().and_then(TaskStage::from_step);
     let (status_label, status_color) = snap.chapter_status(ch);
@@ -71,14 +73,37 @@ pub fn render(
     let mut stage_col = div().flex().flex_col().gap(px(4.0));
     for (stage_kind, name, done) in stages {
         let (label, col) = if active_stage == Some(stage_kind) {
-            (stage_kind.active_label(), theme::status_warn())
+            let label = if stage_kind == TaskStage::Speak && ch.total_takes > 0 {
+                format!("{} {}/{}", stage_kind.active_label(), ch.spoken_takes, ch.total_takes)
+            } else {
+                stage_kind.active_label().to_owned()
+            };
+            (label, theme::status_warn())
         } else if failure.is_some() && failed_stage == Some(stage_kind) {
-            ("Failed", theme::status_err())
+            ("Failed".to_owned(), theme::status_err())
+        } else if stage_kind == TaskStage::Mix && ch.failed_takes > 0 && ch.mixed {
+            ("Incomplete".to_owned(), theme::status_warn())
         } else if done {
-            ("Done", theme::status_ok())
+            ("Done".to_owned(), theme::status_ok())
         } else {
-            ("—", theme::text_muted())
+            ("—".to_owned(), theme::text_muted())
         };
+        let mut right = div().flex().items_center().gap(px(5.0));
+        if stage_kind == TaskStage::Speak && ch.total_takes > 0 {
+            let mut progress = format!("{}/{} takes", ch.spoken_takes, ch.total_takes);
+            if ch.failed_takes > 0 {
+                progress.push_str(&format!(" · {} failed", ch.failed_takes));
+            }
+            right = right.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(theme::text_muted())
+                    .child(progress),
+            );
+        }
+        right = right
+            .child(status_dot(col))
+            .child(div().text_size(px(10.0)).text_color(col).child(label));
         stage_col = stage_col.child(
             div()
                 .px(px(10.0))
@@ -94,14 +119,7 @@ pub fn render(
                         .text_color(theme::text_primary())
                         .child(name),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(status_dot(col))
-                        .child(div().text_size(px(10.0)).text_color(col).child(label)),
-                ),
+                .child(right),
         );
     }
 
@@ -131,7 +149,7 @@ pub fn render(
                 .child(badge(status_label, status_color)),
         );
 
-    if ch.audio_hash.is_some() || failure.is_some() {
+    if ch.audio_hash.is_some() || failed {
         let mut action_row = div().flex().items_center().gap(px(6.0));
         if ch.audio_hash.is_some() {
             action_row = action_row.child(action_btn(
@@ -143,15 +161,34 @@ pub fn render(
                 AppAction::PlayChapter(ch.clone()),
             ));
         }
-        if failure.is_some() {
+        if failed {
             let retrying = snap.retrying_chapters.contains(&ord);
+            let starting = snap.conductor_connecting || starting_conductor;
             if retrying {
                 action_row = action_row.child(badge("Retrying…", theme::status_warn()));
+            } else if starting {
+                action_row = action_row.child(
+                    div()
+                        .px(px(9.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .bg(theme::bg_elevated())
+                        .border_1()
+                        .border_color(theme::border())
+                        .text_size(px(11.0))
+                        .text_color(theme::text_muted())
+                        .child("Starting…"),
+                );
             } else {
+                let label = if snap.run_state == "idle" {
+                    "Retry & Start"
+                } else {
+                    "Retry"
+                };
                 action_row = action_row.child(action_btn(
                     "insp-ch-retry",
                     "refresh",
-                    "Retry",
+                    label,
                     Tone::Warn,
                     dispatch,
                     AppAction::RetryChapter {
@@ -162,6 +199,14 @@ pub fn render(
             }
         }
         col = col.child(action_row);
+        if let Some(retry_err) = snap.chapter_retry_errors.get(&ord) {
+            col = col.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(theme::status_err())
+                    .child(retry_err.clone()),
+            );
+        }
     }
 
     if let Some(err) = failure {

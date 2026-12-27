@@ -72,7 +72,12 @@ pub trait Actionable {
 pub trait Inspectable {
     fn inspector_icon(&self) -> &'static str;
     fn inspector_title(&self, snap: &WorkspaceSnapshot) -> String;
-    fn render_details(&self, snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement;
+    fn render_details(
+        &self,
+        snap: &WorkspaceSnapshot,
+        dispatch: &Dispatch,
+        starting_conductor: bool,
+    ) -> AnyElement;
 }
 
 impl Actionable for EntityRef {
@@ -247,7 +252,7 @@ impl Actionable for EntityRef {
                             action: AppAction::PlayChapter(ch.clone()),
                         });
                     }
-                    if snap.chapter_failures.contains_key(ord) {
+                    if snap.chapter_is_failed(ch) {
                         items.push(ContextMenuItem {
                             id: "ctx-ch-retry",
                             icon: "refresh",
@@ -304,7 +309,12 @@ impl Inspectable for EntityRef {
         self.menu_title(snap)
     }
 
-    fn render_details(&self, snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement {
+    fn render_details(
+        &self,
+        snap: &WorkspaceSnapshot,
+        dispatch: &Dispatch,
+        starting_conductor: bool,
+    ) -> AnyElement {
         match self {
             EntityRef::Conductor | EntityRef::Character(_) => {
                 crate::ui::inspector::conductor::render(snap, dispatch)
@@ -321,7 +331,7 @@ impl Inspectable for EntityRef {
             }
             EntityRef::Chapter(ord) => {
                 let ch = snap.chapters.iter().find(|c| c.ordinal == *ord);
-                crate::ui::inspector::chapter::render(snap, ch, dispatch)
+                crate::ui::inspector::chapter::render(snap, ch, dispatch, starting_conductor)
             }
         }
     }

@@ -92,6 +92,7 @@ impl StorycastApp {
         if !self.snapshot.retrying_chapters.insert(ordinal) {
             return;
         }
+        self.snapshot.chapter_retry_errors.remove(&ordinal);
         let started = self.spawn_conductor_task(move |client, tx| async move {
             match client.retry_chapter(&ch_id).await {
                 Ok(()) => {
@@ -99,17 +100,68 @@ impl StorycastApp {
                     let _ = tx.send(UiUpdate::RefreshConfigured);
                 }
                 Err(e) => {
-                    let _ = tx.send(UiUpdate::RetryFinished(ordinal));
-                    let _ = tx.send(UiUpdate::Status(
-                        StatusTone::Error,
-                        format!("Retry #{ordinal} failed: {e:#}"),
-                    ));
+                    let _ = tx.send(UiUpdate::RetryFailed {
+                        ordinal,
+                        msg: format!("Retry #{ordinal} failed: {e:#}"),
+                    });
                 }
             }
         });
         if !started {
             self.snapshot.retrying_chapters.remove(&ordinal);
-            self.set_status(StatusTone::Error, "Conductor is offline.");
+            let msg = if self.snapshot.conductor_connecting || self.starting_conductor.is_some() {
+                "Conductor is starting…"
+            } else {
+                "Conductor is offline."
+            };
+            self.set_status(StatusTone::Error, msg);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn retry_all_failed_action(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<(String, usize)> = self
+            .snapshot
+            .chapters
+            .iter()
+            .filter(|ch| self.snapshot.chapter_is_failed(ch))
+            .map(|ch| (ch.id.clone(), ch.ordinal))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let ordinals: Vec<usize> = targets.iter().map(|(_, ordinal)| *ordinal).collect();
+        for ordinal in &ordinals {
+            if self.snapshot.retrying_chapters.insert(*ordinal) {
+                self.snapshot.chapter_retry_errors.remove(ordinal);
+            }
+        }
+        let started = self.spawn_conductor_task(move |client, tx| async move {
+            for (chapter_id, ordinal) in targets {
+                match client.retry_chapter(&chapter_id).await {
+                    Ok(()) => {
+                        let _ = tx.send(UiUpdate::RetryFinished(ordinal));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiUpdate::RetryFailed {
+                            ordinal,
+                            msg: format!("Retry #{ordinal} failed: {e:#}"),
+                        });
+                    }
+                }
+            }
+            let _ = tx.send(UiUpdate::RefreshConfigured);
+        });
+        if !started {
+            for ordinal in &ordinals {
+                self.snapshot.retrying_chapters.remove(ordinal);
+            }
+            let msg = if self.snapshot.conductor_connecting || self.starting_conductor.is_some() {
+                "Conductor is starting…"
+            } else {
+                "Conductor is offline."
+            };
+            self.set_status(StatusTone::Error, msg);
         }
         cx.notify();
     }

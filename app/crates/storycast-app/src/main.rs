@@ -211,6 +211,10 @@ impl StorycastApp {
                 self.inspector_open = false;
                 cx.notify();
             }
+            AppAction::DismissError => {
+                self.snapshot.last_error = None;
+                cx.notify();
+            }
             AppAction::Inspect(target) => {
                 self.overlay = None;
                 self.selected_entity = Some(target);
@@ -292,6 +296,7 @@ impl StorycastApp {
                 chapter_id,
                 ordinal,
             } => self.retry_chapter_action(chapter_id, ordinal, cx),
+            AppAction::RetryAllFailed => self.retry_all_failed_action(cx),
             AppAction::SelectCharacter(id) => {
                 self.cast_picker = None;
                 self.load_character_segments(id, cx);
@@ -568,8 +573,12 @@ impl Render for StorycastApp {
             .h_full()
             .overflow_hidden()
             .flex()
-            .flex_col()
-            .child(center);
+            .flex_col();
+
+        if let Some(err) = self.snapshot.last_error.clone() {
+            center_slot = center_slot.child(ui::widgets::error_banner(err, &dispatch));
+        }
+        center_slot = center_slot.child(center);
 
         if self.player.snapshot().title != "Nothing playing" {
             let d_seek = dispatch.clone();
@@ -611,6 +620,7 @@ impl Render for StorycastApp {
             middle = middle.child(ui::inspector::render_inspector(
                 &self.snapshot,
                 self.selected_entity.as_ref(),
+                self.starting_conductor.is_some(),
                 &dispatch,
             ));
         }

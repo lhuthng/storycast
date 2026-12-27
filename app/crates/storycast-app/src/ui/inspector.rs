@@ -23,6 +23,7 @@ pub enum ChainAction {
 pub fn render_inspector(
     snap: &WorkspaceSnapshot,
     selected_entity: Option<&EntityRef>,
+    starting_conductor: bool,
     dispatch: &Dispatch,
 ) -> AnyElement {
     let (hdr_icon, hdr_title) = match selected_entity {
@@ -76,7 +77,7 @@ pub fn render_inspector(
         );
 
     let body: AnyElement = match selected_entity {
-        Some(ent) => ent.render_details(snap, dispatch),
+        Some(ent) => ent.render_details(snap, dispatch, starting_conductor),
         None => empty_state("conductor", "Select an item to inspect").into_any_element(),
     };
 

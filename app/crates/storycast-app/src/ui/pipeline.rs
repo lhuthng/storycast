@@ -3,11 +3,11 @@
 
 use crate::client::ChapterSummary;
 use crate::dispatch::{AppAction, Dispatch};
-use crate::entity::EntityRef;
+use crate::entity::{EntityRef, Tone};
 use crate::icons::icon_colored;
 use crate::state::WorkspaceSnapshot;
 use crate::theme;
-use crate::ui::widgets::{empty_state, status_dot};
+use crate::ui::widgets::{action_btn, empty_state, status_dot};
 use gpui::{div, prelude::*, px, uniform_list, AnyElement, MouseButton, Rgba};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,8 +22,8 @@ enum FlatRow {
         failed: bool,
     },
     Chapter {
-        chapter: ChapterSummary,
-        status: (&'static str, Rgba),
+        chapter: Box<ChapterSummary>,
+        status: (String, Rgba),
     },
 }
 
@@ -34,9 +34,59 @@ pub fn render_pipeline(
     failed_only: bool,
     dispatch: &Dispatch,
 ) -> AnyElement {
-    let failed_count = snap.chapter_failures.len();
-    let done_count = snap.chapters.iter().filter(|c| c.mixed).count();
+    let failed_count = snap
+        .chapters
+        .iter()
+        .filter(|c| snap.chapter_is_failed(c))
+        .count();
+    let done_count = snap
+        .chapters
+        .iter()
+        .filter(|c| c.mixed && !snap.chapter_is_failed(c))
+        .count();
     let total = snap.chapters.len();
+
+    let mut filter_row = div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .id("pipe-failed-filter")
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(if failed_only {
+                    theme::status_err()
+                } else {
+                    theme::bg_elevated()
+                })
+                .border_1()
+                .border_color(if failed_only || failed_count > 0 {
+                    theme::status_err()
+                } else {
+                    theme::border()
+                })
+                .text_size(px(11.0))
+                .text_color(if failed_only {
+                    theme::bg_base()
+                } else {
+                    theme::text_secondary()
+                })
+                .cursor_pointer()
+                .on_click(dispatch.on_click(AppAction::ToggleFailedOnly))
+                .child(format!("Failed ({failed_count})")),
+        );
+    if failed_count > 0 {
+        filter_row = filter_row.child(action_btn(
+            "pipe-retry-all",
+            "refresh",
+            "Retry All",
+            Tone::Warn,
+            dispatch,
+            AppAction::RetryAllFailed,
+        ));
+    }
 
     let header = div()
         .flex()
@@ -65,38 +115,12 @@ pub fn render_pipeline(
                         .child(format!("{done_count}/{total}")),
                 ),
         )
-        .child(
-            div()
-                .id("pipe-failed-filter")
-                .px(px(9.0))
-                .py(px(4.0))
-                .rounded(px(5.0))
-                .bg(if failed_only {
-                    theme::status_err()
-                } else {
-                    theme::bg_elevated()
-                })
-                .border_1()
-                .border_color(if failed_only || failed_count > 0 {
-                    theme::status_err()
-                } else {
-                    theme::border()
-                })
-                .text_size(px(11.0))
-                .text_color(if failed_only {
-                    theme::bg_base()
-                } else {
-                    theme::text_secondary()
-                })
-                .cursor_pointer()
-                .on_click(dispatch.on_click(AppAction::ToggleFailedOnly))
-                .child(format!("Failed ({failed_count})")),
-        );
+        .child(filter_row);
 
     let filtered: Vec<&ChapterSummary> = if failed_only {
         snap.chapters
             .iter()
-            .filter(|ch| snap.chapter_failures.contains_key(&ch.ordinal))
+            .filter(|ch| snap.chapter_is_failed(ch))
             .collect()
     } else {
         snap.chapters.iter().collect()
@@ -123,13 +147,14 @@ pub fn render_pipeline(
                 continue;
             };
             let g_total = list.len();
-            let g_done = list.iter().filter(|c| c.mixed).count();
+            let g_done = list
+                .iter()
+                .filter(|c| c.mixed && !snap.chapter_is_failed(c))
+                .count();
             let g_active = list
                 .iter()
                 .any(|c| snap.chapter_active_stage.contains_key(&c.ordinal));
-            let g_failed = list
-                .iter()
-                .any(|c| snap.chapter_failures.contains_key(&c.ordinal));
+            let g_failed = list.iter().any(|c| snap.chapter_is_failed(c));
             let collapsed = !failed_only && collapsed_groups.contains(&name);
             flat_rows.push(FlatRow::Group {
                 name: name.clone(),
@@ -142,7 +167,10 @@ pub fn render_pipeline(
             if !collapsed {
                 for ch in list {
                     let status = snap.chapter_status(&ch);
-                    flat_rows.push(FlatRow::Chapter { chapter: ch, status });
+                    flat_rows.push(FlatRow::Chapter {
+                        chapter: Box::new(ch),
+                        status,
+                    });
                 }
             }
         }
@@ -150,7 +178,7 @@ pub fn render_pipeline(
         for ch in filtered {
             let status = snap.chapter_status(ch);
             flat_rows.push(FlatRow::Chapter {
-                chapter: ch.clone(),
+                chapter: Box::new(ch.clone()),
                 status,
             });
         }
@@ -291,7 +319,7 @@ pub fn render_pipeline(
                                 .child(status_dot(theme::border_strong()))
                                 .into_any_element()
                         } else {
-                            state_chip(status.0, status.1)
+                            state_chip(status.0.clone(), status.1)
                         };
                         let d_ctx = d_list.clone();
                         div()
@@ -376,7 +404,7 @@ pub fn render_pipeline(
         .into_any_element()
 }
 
-fn state_chip(label: &'static str, color: Rgba) -> AnyElement {
+fn state_chip(label: impl Into<gpui::SharedString>, color: Rgba) -> AnyElement {
     div()
         .flex_shrink_0()
         .px(px(8.0))
@@ -389,6 +417,6 @@ fn state_chip(label: &'static str, color: Rgba) -> AnyElement {
         .items_center()
         .gap(px(5.0))
         .child(status_dot(color))
-        .child(div().text_size(px(10.0)).text_color(color).child(label))
+        .child(div().text_size(px(10.0)).text_color(color).child(label.into()))
         .into_any_element()
 }

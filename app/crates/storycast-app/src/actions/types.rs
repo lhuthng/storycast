@@ -46,6 +46,10 @@ pub(crate) enum UiUpdate {
         msg: String,
     },
     RetryFinished(usize),
+    RetryFailed {
+        ordinal: usize,
+        msg: String,
+    },
     RefreshConfigured,
     SnapshotLoaded(Box<FetchedSnapshot>),
     PreflightLoaded(bm_protocol::PreflightReport),

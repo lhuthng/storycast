@@ -123,7 +123,7 @@ impl StorycastApp {
                                 }
                                 if let (Some(ord), Some(st)) = (ch_ord, stage) {
                                     self.snapshot.chapter_active_stage.insert(ord, st);
-                                    self.snapshot.chapter_failures.remove(&ord);
+                                    self.snapshot.retrying_chapters.remove(&ord);
                                 }
                                 continue;
                             } else if rec.kind == "job.ok" || rec.kind == "job.jump" {
@@ -133,19 +133,18 @@ impl StorycastApp {
                                 }
                                 if let Some(ord) = ch_ord {
                                     self.snapshot.chapter_active_stage.remove(&ord);
-                                    self.snapshot.chapter_failures.remove(&ord);
+                                    self.snapshot.retrying_chapters.remove(&ord);
                                     if let Some(ch) =
                                         self.snapshot.chapters.iter_mut().find(|c| c.ordinal == ord)
                                     {
                                         match stage {
                                             Some(state::TaskStage::Crawl) => ch.crawled = true,
                                             Some(state::TaskStage::Digest) => ch.digested = true,
-                                            Some(state::TaskStage::Speak) => ch.spoken = true,
                                             Some(state::TaskStage::Mix) => {
                                                 ch.spoken = true;
                                                 ch.mixed = true;
                                             }
-                                            None => {}
+                                            _ => {}
                                         }
                                     }
                                 }
@@ -156,6 +155,7 @@ impl StorycastApp {
                                 }
                                 if let Some(ord) = ch_ord {
                                     self.snapshot.chapter_active_stage.remove(&ord);
+                                    self.snapshot.retrying_chapters.remove(&ord);
                                     self.snapshot
                                         .chapter_failures
                                         .insert(ord, rec.message.clone());
@@ -245,6 +245,9 @@ impl StorycastApp {
 
     pub(crate) fn set_status(&mut self, tone: StatusTone, msg: impl Into<String>) {
         let message = msg.into();
+        if tone == StatusTone::Error {
+            self.snapshot.last_error = Some(message.clone());
+        }
         if self
             .snapshot
             .logs
@@ -319,7 +322,14 @@ impl StorycastApp {
                     self.set_status(StatusTone::Error, msg);
                 }
                 UiUpdate::RetryFinished(ordinal) => {
+                    self.snapshot.chapter_retry_errors.remove(&ordinal);
+                }
+                UiUpdate::RetryFailed { ordinal, msg } => {
                     self.snapshot.retrying_chapters.remove(&ordinal);
+                    self.snapshot
+                        .chapter_retry_errors
+                        .insert(ordinal, msg.clone());
+                    self.set_status(StatusTone::Error, msg);
                 }
                 UiUpdate::RefreshConfigured => self.refresh_from_lock(),
                 UiUpdate::SnapshotLoaded(data) => self.apply_fetched_snapshot(*data),

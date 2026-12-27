@@ -19,6 +19,7 @@ pub enum AppAction {
     ToggleSidebar,
     ToggleInspector,
     CloseInspector,
+    DismissError,
 
     // Entity selection & context menu
     Inspect(EntityRef),
@@ -68,6 +69,7 @@ pub enum AppAction {
     ToggleFailedOnly,
     PlayChapter(ChapterSummary),
     RetryChapter { chapter_id: String, ordinal: usize },
+    RetryAllFailed,
 
     // Cast Studio
     SelectCharacter(String),
