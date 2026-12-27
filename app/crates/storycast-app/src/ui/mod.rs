@@ -3,6 +3,7 @@
 pub(crate) mod add_worker;
 pub(crate) mod cast;
 pub(crate) mod chrome;
+pub(crate) mod connect_remote;
 pub(crate) mod fleet;
 pub(crate) mod inspector;
 pub(crate) mod overlays;

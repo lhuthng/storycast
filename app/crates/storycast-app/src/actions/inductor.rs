@@ -29,6 +29,11 @@ impl StorycastApp {
     }
 
     pub(crate) fn start_or_refresh_local(&mut self, cx: &mut Context<Self>) {
+        if self.remote_client.is_some() {
+            self.refresh_from_lock();
+            cx.notify();
+            return;
+        }
         if self.snapshot.inductor_connecting || self.starting_inductor.is_some() {
             return;
         }

@@ -43,6 +43,20 @@ pub struct RecentWorkspace {
     pub dir: PathBuf,
 }
 
+/// Saved remote Conductor endpoint (direct URL or SSH-tunneled).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RemoteConductor {
+    pub name: String,
+    pub url: String,
+    pub token: String,
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
+    pub ssh_key: Option<String>,
+    #[serde(default)]
+    pub remote_port: Option<u16>,
+}
+
 /// Desktop app preferences stored in `<store_dir>/app.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -53,6 +67,7 @@ pub struct AppConfig {
     pub keep_awake: bool,
     pub sidebar_open: bool,
     pub recent_workspaces: Vec<RecentWorkspace>,
+    pub remote_conductors: Vec<RemoteConductor>,
 }
 
 impl Default for AppConfig {
@@ -65,6 +80,7 @@ impl Default for AppConfig {
             keep_awake: false,
             sidebar_open: true,
             recent_workspaces: Vec::new(),
+            remote_conductors: Vec::new(),
         }
     }
 }
@@ -136,6 +152,16 @@ impl AppConfig {
         self.recent_workspaces
             .retain(|w| w.descriptor_path != descriptor_path);
     }
+
+    /// Inserts or replaces a remote Conductor by name.
+    pub fn upsert_remote(&mut self, entry: RemoteConductor) {
+        self.remote_conductors.retain(|r| r.name != entry.name);
+        self.remote_conductors.insert(0, entry);
+    }
+
+    pub fn remove_remote(&mut self, name: &str) {
+        self.remote_conductors.retain(|r| r.name != name);
+    }
 }
 
 /// Default shared resource root (`$STORYCAST_HOME` or `~/.storycast`).
@@ -176,6 +202,7 @@ mod tests {
             keep_awake: true,
             sidebar_open: false,
             recent_workspaces: Vec::new(),
+            remote_conductors: Vec::new(),
         };
         let ws = RecentWorkspace {
             name: "demo".to_owned(),
@@ -194,6 +221,52 @@ mod tests {
             loaded.resolved_config().registry_url,
             "https://r2.example.invalid"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_conductors_round_trip_and_missing_field_defaults() {
+        let dir = temp_dir("remote");
+        let path = dir.join("app.json");
+        let mut cfg = AppConfig {
+            store_dir: dir.clone(),
+            ..AppConfig::default()
+        };
+        let entry = RemoteConductor {
+            name: "gpu".to_owned(),
+            url: "http://130.61.42.68:9876".to_owned(),
+            token: "secret".to_owned(),
+            ssh_host: Some("ubuntu@130.61.42.68".to_owned()),
+            ssh_key: Some("~/.ssh/id_ed25519".to_owned()),
+            remote_port: Some(9876),
+        };
+        cfg.upsert_remote(entry.clone());
+        cfg.save_to(&path).unwrap();
+
+        let loaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(loaded, cfg);
+        assert_eq!(loaded.remote_conductors, vec![entry.clone()]);
+
+        let mut updated = entry.clone();
+        updated.token = "rotated".to_owned();
+        cfg.upsert_remote(updated);
+        assert_eq!(cfg.remote_conductors.len(), 1);
+        assert_eq!(cfg.remote_conductors[0].token, "rotated");
+
+        cfg.remove_remote("gpu");
+        assert!(cfg.remote_conductors.is_empty());
+
+        // Older app.json payloads predating remote_conductors still parse.
+        let legacy = r#"{
+            "store_dir": "/tmp/store",
+            "registry_url": null,
+            "editor": "zed",
+            "keep_awake": false,
+            "sidebar_open": true,
+            "recent_workspaces": []
+        }"#;
+        let parsed: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.remote_conductors.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

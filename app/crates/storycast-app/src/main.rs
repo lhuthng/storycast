@@ -8,6 +8,7 @@ mod dispatch;
 mod entity;
 mod icons;
 mod launcher;
+mod remote_tunnel;
 mod state;
 mod theme;
 mod ui;
@@ -24,6 +25,7 @@ use gpui::{
 };
 use icons::StorycastAssets;
 use launcher::{KeepAwakeGuard, LockStatus};
+use remote_tunnel::SshTunnel;
 use state::{CenterView, PackSource, WorkspaceSnapshot};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,6 +36,9 @@ struct StorycastApp {
     rt: Arc<tokio::runtime::Runtime>,
     config: AppConfig,
     active_workspace: Option<RecentWorkspace>,
+    active_remote: Option<String>,
+    remote_client: Option<InductorClient>,
+    remote_tunnel: Option<SshTunnel>,
     snapshot: WorkspaceSnapshot,
     sse_rx: Option<tokio::sync::mpsc::UnboundedReceiver<bm_protocol::ControlEvent>>,
     ui_tx: tokio::sync::mpsc::UnboundedSender<UiUpdate>,
@@ -67,6 +72,7 @@ struct StorycastApp {
     pack_source: PackSource,
     failed_only: bool,
     add_worker: ui::add_worker::AddWorkerForm,
+    remote_form: ui::connect_remote::ConnectRemoteForm,
     ws_form: ui::settings::WorkspaceSettingsForm,
     modal_focus: gpui::FocusHandle,
     canvas_offset: gpui::Point<gpui::Pixels>,
@@ -88,6 +94,9 @@ impl StorycastApp {
             rt,
             config,
             active_workspace: None,
+            active_remote: None,
+            remote_client: None,
+            remote_tunnel: None,
             snapshot: WorkspaceSnapshot::default(),
             sse_rx: None,
             ui_tx,
@@ -121,6 +130,7 @@ impl StorycastApp {
             pack_source: PackSource::Local,
             failed_only: false,
             add_worker: ui::add_worker::AddWorkerForm::default(),
+            remote_form: ui::connect_remote::ConnectRemoteForm::default(),
             ws_form: ui::settings::WorkspaceSettingsForm::default(),
             modal_focus: cx.focus_handle(),
             canvas_offset: gpui::point(px(0.0), px(0.0)),
@@ -214,8 +224,13 @@ impl StorycastApp {
             AppAction::CloseOverlay => {
                 self.overlay = None;
                 self.add_worker.open = false;
+                self.remote_form.cancel();
                 cx.notify();
             }
+            AppAction::OpenConnectRemote => self.open_connect_remote(cx),
+            AppAction::ActivateRemote(name) => self.activate_remote(name, cx),
+            AppAction::DisconnectRemote(name) => self.disconnect_remote(name, cx),
+            AppAction::RemoveRemote(name) => self.remove_remote(name, cx),
             AppAction::OpenCommandPalette => {
                 self.overlay = if matches!(self.overlay, Some(Overlay::CommandPalette)) {
                     None
@@ -394,7 +409,15 @@ impl Render for StorycastApp {
             self.modal_focus.focus(window);
         }
         let dispatch = self.make_dispatch(cx);
-        let ws_name = self.active_workspace.as_ref().map(|w| w.title.clone());
+        let ws_name = self
+            .active_workspace
+            .as_ref()
+            .map(|w| w.title.clone())
+            .or_else(|| {
+                self.active_remote
+                    .as_ref()
+                    .map(|n| format!("Remote · {n}"))
+            });
         let registry_url = self.config.resolved_config().registry_url;
 
         let selected_chapter_ordinal = match &self.selected_entity {
@@ -496,7 +519,7 @@ impl Render for StorycastApp {
                 ui::settings::render_settings(
                 &self.config,
                 &self.ws_form,
-                self.active_workspace.is_some(),
+                self.active_workspace.is_some() || self.remote_client.is_some(),
                 self.snapshot.inductor_online,
                 &self.modal_focus,
                 move |field, window, app| {
@@ -566,6 +589,7 @@ impl Render for StorycastApp {
             middle = middle.child(ui::chrome::render_sidebar(
                 &self.config,
                 self.active_workspace.as_ref(),
+                self.active_remote.as_deref(),
                 &self.snapshot,
                 self.view,
                 &dispatch,
@@ -589,6 +613,7 @@ impl Render for StorycastApp {
             .flex_col()
             .child(ui::chrome::render_top_bar(
                 self.active_workspace.as_ref(),
+                self.active_remote.as_deref(),
                 &self.snapshot,
                 self.view,
                 self.config.sidebar_open,
@@ -656,6 +681,31 @@ impl Render for StorycastApp {
                     cx.listener(|this, _, _, cx| this.add_local_worker(cx)),
                     cx.listener(|this, _, _, cx| this.copy_join_command(cx)),
                     dispatch.on_click(AppAction::CloseOverlay),
+                ));
+            }
+            Some(Overlay::ConnectRemote) => {
+                let entity_mode = cx.entity().downgrade();
+                let entity_field = cx.entity().downgrade();
+                root = root.child(ui::connect_remote::render_connect_remote(
+                    &self.remote_form,
+                    &self.modal_focus,
+                    move |mode, app| {
+                        let _ = entity_mode.update(app, |this, cx| this.set_remote_mode(mode, cx));
+                    },
+                    move |field, app| {
+                        let _ =
+                            entity_field.update(app, |this, cx| this.set_remote_field(field, cx));
+                    },
+                    cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                        this.handle_connect_remote_key(ev, cx);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.pick_remote_ssh_key(cx);
+                        this.modal_focus.focus(window);
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| this.submit_connect_remote(cx)),
+                    cx.listener(|this, _, _, cx| this.close_connect_remote(cx)),
                 ));
             }
             None => {}

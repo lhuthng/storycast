@@ -567,7 +567,7 @@ fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
-fn render_field(
+pub(crate) fn render_field(
     id: &'static str,
     label: &'static str,
     placeholder: &'static str,
@@ -596,7 +596,7 @@ fn render_field(
         ))
 }
 
-fn render_input_box(
+pub(crate) fn render_input_box(
     id: &'static str,
     placeholder: &'static str,
     value: &str,

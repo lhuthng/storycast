@@ -1,24 +1,26 @@
 //! Top navigation bar and left workspace sidebar, driven by `Dispatch`.
 
-use crate::app_config::{AppConfig, RecentWorkspace};
+use crate::app_config::{AppConfig, RecentWorkspace, RemoteConductor};
 use crate::dispatch::{AppAction, Dispatch};
 use crate::entity::Tone;
 use crate::icons::icon_colored;
 use crate::state::{CenterView, WorkspaceSnapshot};
 use crate::theme;
 use crate::ui::widgets::{badge, icon_btn, section_title, status_dot};
-use gpui::{div, prelude::*, px, AnyElement};
+use gpui::{div, prelude::*, px, AnyElement, SharedString};
 
 pub fn render_top_bar(
     active_workspace: Option<&RecentWorkspace>,
+    active_remote: Option<&str>,
     snap: &WorkspaceSnapshot,
     view: CenterView,
     sidebar_open: bool,
     inspector_open: bool,
     dispatch: &Dispatch,
 ) -> AnyElement {
-    let ws_label = active_workspace
-        .map(|w| w.title.clone())
+    let ws_label = active_remote
+        .map(|n| format!("Remote · {n}"))
+        .or_else(|| active_workspace.map(|w| w.title.clone()))
         .unwrap_or_else(|| "No Workspace".to_owned());
     let status_color = if snap.is_running() {
         theme::status_ok()
@@ -255,6 +257,7 @@ pub fn render_top_bar(
 pub fn render_sidebar(
     config: &AppConfig,
     active_workspace: Option<&RecentWorkspace>,
+    active_remote: Option<&str>,
     snap: &WorkspaceSnapshot,
     view: CenterView,
     dispatch: &Dispatch,
@@ -320,6 +323,23 @@ pub fn render_sidebar(
         }
     }
 
+    let mut remote_list = div().flex().flex_col().gap(px(4.0));
+    if config.remote_conductors.is_empty() {
+        remote_list = remote_list.child(
+            div()
+                .px(px(8.0))
+                .py(px(6.0))
+                .text_size(px(11.0))
+                .text_color(theme::text_muted())
+                .child("No remote conductors"),
+        );
+    } else {
+        for rc in &config.remote_conductors {
+            let selected = active_remote == Some(rc.name.as_str());
+            remote_list = remote_list.child(remote_row(rc, selected, snap, dispatch));
+        }
+    }
+
     div()
         .w(px(236.0))
         .h_full()
@@ -347,6 +367,13 @@ pub fn render_sidebar(
                             dispatch,
                             AppAction::OpenWorkspaceDialog,
                         ))
+                        .child(sidebar_primary_btn(
+                            "sb-connect-remote",
+                            "external-link",
+                            "Connect",
+                            dispatch,
+                            AppAction::OpenConnectRemote,
+                        ))
                         .child(sidebar_btn(
                             "sb-packs",
                             "package",
@@ -371,6 +398,14 @@ pub fn render_sidebar(
                         .gap(px(6.0))
                         .child(section_title("WORKSPACES"))
                         .child(ws_list),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(section_title("REMOTE"))
+                        .child(remote_list),
                 ),
         )
         .child(sidebar_btn(
@@ -382,6 +417,128 @@ pub fn render_sidebar(
             AppAction::SetView(CenterView::Settings),
         ))
         .into_any_element()
+}
+
+fn remote_row(
+    rc: &RemoteConductor,
+    selected: bool,
+    snap: &WorkspaceSnapshot,
+    dispatch: &Dispatch,
+) -> impl IntoElement {
+    let dot_color = if selected && snap.inductor_online {
+        theme::status_ok()
+    } else if selected {
+        theme::status_warn()
+    } else {
+        theme::status_idle()
+    };
+    let subtitle = rc
+        .ssh_host
+        .as_ref()
+        .map(|host| format!("ssh · {host}"))
+        .unwrap_or_else(|| rc.url.clone());
+    let d_activate = dispatch.clone();
+    let activate_name = rc.name.clone();
+    let d_remove = dispatch.clone();
+    let remove_name = rc.name.clone();
+
+    let mut row = div()
+        .id(SharedString::from(format!("remote-{}", rc.name)))
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(6.0))
+        .bg(if selected {
+            theme::bg_elevated()
+        } else {
+            theme::bg_base()
+        })
+        .border_1()
+        .border_color(if selected {
+            theme::border_strong()
+        } else {
+            theme::bg_base()
+        })
+        .cursor_pointer()
+        .on_click(move |_, _, app| {
+            d_activate.emit(AppAction::ActivateRemote(activate_name.clone()), app);
+        })
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .overflow_hidden()
+        .child(status_dot(dot_color))
+        .child(icon_colored("external-link", 11.0, theme::text_muted()))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.0))
+                        .text_color(theme::text_primary())
+                        .child(rc.name.clone()),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(10.0))
+                        .text_color(theme::text_muted())
+                        .child(subtitle),
+                ),
+        );
+
+    if selected {
+        let d_disconnect = dispatch.clone();
+        let name = rc.name.clone();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("remote-disc-{}", rc.name)))
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(4.0))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(theme::bg_hover()))
+                .cursor_pointer()
+                .on_click(move |_, _, app| {
+                    app.stop_propagation();
+                    d_disconnect.emit(AppAction::DisconnectRemote(name.clone()), app);
+                })
+                .child(icon_colored(
+                    "unplug",
+                    12.0,
+                    theme::text_secondary(),
+                )),
+        );
+    }
+
+    row.child(
+        div()
+            .id(SharedString::from(format!("remote-rm-{}", rc.name)))
+            .w(px(20.0))
+            .h(px(20.0))
+            .rounded(px(4.0))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(theme::bg_hover()))
+            .cursor_pointer()
+            .on_click(move |_, _, app| {
+                app.stop_propagation();
+                d_remove.emit(AppAction::RemoveRemote(remove_name.clone()), app);
+            })
+            .child(icon_colored("trash", 12.0, theme::text_muted())),
+    )
 }
 
 pub fn sidebar_primary_btn(

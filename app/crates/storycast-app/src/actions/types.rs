@@ -61,6 +61,16 @@ pub(crate) enum UiUpdate {
         path: PathBuf,
         duration: Option<std::time::Duration>,
     },
+    RemoteConnected {
+        from_modal: bool,
+        entry: crate::app_config::RemoteConductor,
+        client: InductorClient,
+        tunnel: Option<crate::remote_tunnel::SshTunnel>,
+    },
+    RemoteConnectFailed {
+        from_modal: bool,
+        msg: String,
+    },
 }
 
 /// In-memory cache of a previously opened workspace so switching back is instant.

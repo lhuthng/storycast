@@ -57,6 +57,7 @@ pub enum Overlay {
         pos: Point<Pixels>,
     },
     AddWorker,
+    ConnectRemote,
     CommandPalette,
     QuitConfirm,
 }

@@ -30,6 +30,12 @@ pub enum AppAction {
     OpenCommandPalette,
     OpenAddWorker,
 
+    // Remote conductors
+    OpenConnectRemote,
+    ActivateRemote(String),
+    DisconnectRemote(String),
+    RemoveRemote(String),
+
     // Inductor & pipeline transport
     StartInductor,
     ShutdownInductor { shutdown_workers: bool },
