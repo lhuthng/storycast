@@ -282,7 +282,10 @@ pub fn apply_voice_replace(
     }
     let index = CharacterIndex::build(ws)?;
     let impact = index.impact_for(character_id);
-    let mut cast: Cast = ws.get(&Unit::Book, None)?.unwrap_or_else(Cast::empty);
+    let mut cast: Cast = ws
+        .get(&Unit::Book, Some(StepId::RenderCast))?
+        .or(ws.get(&Unit::Book, None)?)
+        .unwrap_or_else(Cast::empty);
     if character_id.eq_ignore_ascii_case("narrator") {
         if let Some(slot) = cast
             .slots
@@ -313,7 +316,7 @@ pub fn apply_voice_replace(
         }
     }
     cast.version = cast.version.saturating_add(1);
-    ws.put(&Unit::Book, &cast)?;
+    ws.seed(StepId::RenderCast, &Unit::Book, &cast)?;
     let ws_name = ws.name().to_owned();
     ws.ledger_mut().append(LogKind::Op {
         class: OpClass::Edit,
@@ -394,7 +397,10 @@ pub fn apply_character_merge(
             .parse()
             .map_err(|e| anyhow::anyhow!("parsing chapter id {ch_str}: {e}"))?;
         let unit = Unit::Chapter { id: ch_id };
-        if let Some(mut script) = ws.get::<Script>(&unit, None)? {
+        if let Some(mut script) = ws
+            .get::<Script>(&unit, Some(StepId::DigestAssemble))?
+            .or(ws.get::<Script>(&unit, None)?)
+        {
             let mut changed = false;
             for line in &mut script.lines {
                 if let Speaker::Entity { id: ref mut ent } = line.speaker {
@@ -405,18 +411,21 @@ pub fn apply_character_merge(
                 }
             }
             if changed {
-                ws.put(&unit, &script)?;
+                ws.seed(StepId::DigestAssemble, &unit, &script)?;
             }
         }
     }
 
     // 3. Remove `from` from Cast so `into`'s voice governs all remapped lines.
-    let mut cast: Cast = ws.get(&Unit::Book, None)?.unwrap_or_else(Cast::empty);
+    let mut cast: Cast = ws
+        .get(&Unit::Book, Some(StepId::RenderCast))?
+        .or(ws.get(&Unit::Book, None)?)
+        .unwrap_or_else(Cast::empty);
     let before = cast.entries.len();
     cast.entries.retain(|e| e.entity != from_entity);
     if cast.entries.len() != before {
         cast.version = cast.version.saturating_add(1);
-        ws.put(&Unit::Book, &cast)?;
+        ws.seed(StepId::RenderCast, &Unit::Book, &cast)?;
     }
 
     // 4. Record auditable ledger op.

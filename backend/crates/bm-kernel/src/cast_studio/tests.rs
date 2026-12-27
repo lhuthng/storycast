@@ -146,7 +146,7 @@ fn voice_replace_updates_cast_and_returns_impact() {
     assert_eq!(impact.affected_segments, 2);
     assert_eq!(impact.affected_chapters, 1);
 
-    let cast: Cast = ws.get(&Unit::Book, None).unwrap().unwrap();
+    let cast: Cast = ws.get(&Unit::Book, Some(StepId::RenderCast)).unwrap().unwrap();
     assert_eq!(cast.version, 2);
     let elena = cast
         .entries
@@ -155,6 +155,12 @@ fn voice_replace_updates_cast_and_returns_impact() {
         .unwrap();
     assert_eq!(elena.voice, "e-game/princess-1");
     assert!(elena.pinned);
+
+    // Narrator voice replaces the Narrator role slot.
+    apply_voice_replace(&mut ws, "narrator", "narrator/narrator-female-1", true).unwrap();
+    let idx = CharacterIndex::build(&ws).unwrap();
+    let nar = idx.characters().into_iter().find(|c| c.id == "narrator").unwrap();
+    assert_eq!(nar.voice.as_deref(), Some("narrator/narrator-female-1"));
 }
 
 #[test]
@@ -179,14 +185,17 @@ fn character_merge_absorbs_aliases_remaps_scripts_and_blocks_self_merge() {
         .any(|n| n.text == "The Young Girl"));
 
     // Script remapped all 3 lines to `c1`.
-    let script: Script = ws.get(&Unit::Chapter { id: ch1 }, None).unwrap().unwrap();
+    let script: Script = ws
+        .get(&Unit::Chapter { id: ch1 }, Some(StepId::DigestAssemble))
+        .unwrap()
+        .unwrap();
     assert!(script
         .lines
         .iter()
         .all(|l| speaker_key(&l.speaker) == "E-1"));
 
     // Cast removed `c2`.
-    let cast: Cast = ws.get(&Unit::Book, None).unwrap().unwrap();
+    let cast: Cast = ws.get(&Unit::Book, Some(StepId::RenderCast)).unwrap().unwrap();
     assert_eq!(cast.entries.len(), 1);
     assert_eq!(cast.entries[0].entity.to_string(), "E-1");
 }
