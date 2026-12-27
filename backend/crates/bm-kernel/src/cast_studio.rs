@@ -105,6 +105,21 @@ impl CharacterIndex {
             );
         }
 
+        if let Some(slot) = cast.slots.iter().find(|s| s.profile == "Narrator" && s.n == 1) {
+            idx.characters.insert(
+                "narrator".to_owned(),
+                CharacterSummary {
+                    id: "narrator".to_owned(),
+                    name: "Narrator".to_owned(),
+                    aliases: Vec::new(),
+                    voice: Some(slot.voice.clone()),
+                    pinned: true,
+                    segment_count: 0,
+                    chapter_count: 0,
+                },
+            );
+        }
+
         // Include narrator and any cast entries not yet in bible.entities.
         for (id, entry) in &cast_map {
             idx.characters.entry(id.clone()).or_insert_with(|| CharacterSummary {
@@ -267,20 +282,35 @@ pub fn apply_voice_replace(
     }
     let index = CharacterIndex::build(ws)?;
     let impact = index.impact_for(character_id);
-    let entity: EntityId = character_id
-        .parse()
-        .map_err(|e| anyhow::anyhow!("invalid character id {character_id:?}: {e}"))?;
-
     let mut cast: Cast = ws.get(&Unit::Book, None)?.unwrap_or_else(Cast::empty);
-    if let Some(entry) = cast.entries.iter_mut().find(|e| e.entity == entity) {
-        entry.voice = voice.to_owned();
-        entry.pinned = pinned;
+    if character_id.eq_ignore_ascii_case("narrator") {
+        if let Some(slot) = cast
+            .slots
+            .iter_mut()
+            .find(|s| s.profile == "Narrator" && s.n == 1)
+        {
+            slot.voice = voice.to_owned();
+        } else {
+            cast.slots.push(crate::contracts::Slot {
+                profile: "Narrator".to_owned(),
+                n: 1,
+                voice: voice.to_owned(),
+            });
+        }
     } else {
-        cast.entries.push(CastEntry {
-            entity,
-            voice: voice.to_owned(),
-            pinned,
-        });
+        let entity: EntityId = character_id
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid character id {character_id:?}: {e}"))?;
+        if let Some(entry) = cast.entries.iter_mut().find(|e| e.entity == entity) {
+            entry.voice = voice.to_owned();
+            entry.pinned = pinned;
+        } else {
+            cast.entries.push(CastEntry {
+                entity,
+                voice: voice.to_owned(),
+                pinned,
+            });
+        }
     }
     cast.version = cast.version.saturating_add(1);
     ws.put(&Unit::Book, &cast)?;
