@@ -1,6 +1,48 @@
 -- The render.lines step: one TakeSpec for each line and the title when it is
 -- announced, with voices from the cast.
 
+local QUOTE_PAIRS = {
+  { '"', '"' },
+  { '“', '”' },
+  { '‘', '’' },
+  { "'", "'" },
+  { '「', '」' },
+  { '『', '』' },
+}
+
+local function strip_outer_quotes(text)
+  local out = text
+  while true do
+    local trimmed = out:gsub("^%s+", ""):gsub("%s+$", "")
+    local inner = nil
+    for _, pair in ipairs(QUOTE_PAIRS) do
+      local open, close = pair[1], pair[2]
+      if #trimmed > #open + #close
+        and trimmed:sub(1, #open) == open
+        and trimmed:sub(-#close) == close
+      then
+        local body = trimmed:sub(#open + 1, -#close - 1)
+        if body:match("%S") then
+          inner = body
+          break
+        end
+      end
+    end
+    if inner == nil then
+      return trimmed
+    end
+    out = inner
+  end
+end
+
+local function take_text(text)
+  if type(text) ~= "string" then
+    return ""
+  end
+  local s = strip_outer_quotes(text)
+  return (s:gsub("^%s*[%.%?!,:;]+%s*", ""))
+end
+
 local function is_speakable(text)
   if type(text) ~= "string" then
     return false
@@ -200,7 +242,7 @@ return {
         id = chapter .. "#title",
         speaker = { kind = "narrator" },
         voice = voice,
-        text = input.title or "",
+        text = take_text(input.title),
         tokens = {},
         controls = { moods = {} },
         salt = 0,
@@ -208,10 +250,10 @@ return {
       }
     end
     for _, line in ipairs(script.lines or {}) do
-      if is_speakable(line.text) then
+      local text = take_text(line.text)
+      if is_speakable(text) then
         local speaker = line.speaker or {}
         local voice = voice_for(chapter, script, cast, speaker, ranks, mode)
-        local text = line.text or ""
         takes[#takes + 1] = {
           id = line.id,
           speaker = speaker,

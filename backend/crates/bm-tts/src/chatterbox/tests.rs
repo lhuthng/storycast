@@ -171,6 +171,44 @@ fn clean_text_prepares_text_without_breaking_questions() {
 }
 
 #[test]
+fn clean_text_strips_balanced_outer_quotes_and_leading_punctuation() {
+    assert_eq!(clean_text("“Heh?”"), "Heh?");
+    assert_eq!(clean_text("\".Wait a minute.\""), "Wait a minute.");
+    assert_eq!(clean_text("'Hi.'"), "Hi.");
+    assert_eq!(clean_text("He said \"hi\" to me."), "He said \"hi\" to me.");
+}
+
+#[test]
+fn trim_chunk_audio_cuts_a_short_two_island_take_after_the_first_island() {
+    let rate = 1000;
+    let mut pcm = Vec::new();
+    pcm.extend(vec![0.2f32; 500]);
+    pcm.extend(vec![0.0f32; 500]);
+    pcm.extend(vec![0.2f32; 500]);
+    trim_chunk_audio(&mut pcm, rate, "Heh?");
+    assert_eq!(pcm.len(), 620);
+    assert!(pcm[..560].iter().any(|s| s.abs() > 0.1));
+    assert!(pcm[619].abs() < 0.01);
+}
+
+#[test]
+fn trim_chunk_audio_does_not_cut_a_long_take_mid_sentence() {
+    let rate = 1000;
+    let mut pcm = Vec::new();
+    pcm.extend(vec![0.2f32; 500]);
+    pcm.extend(vec![0.0f32; 500]);
+    pcm.extend(vec![0.2f32; 500]);
+    pcm.extend(vec![0.0f32; 500]);
+    trim_chunk_audio(
+        &mut pcm,
+        rate,
+        "This is a longer sentence with more than four words.",
+    );
+    assert_eq!(pcm.len(), 1750);
+    assert!(pcm[1050..1450].iter().any(|s| s.abs() > 0.1));
+}
+
+#[test]
 fn long_text_is_chunked_at_sentences_without_breaking_tags() {
     let sentence = "This is a calm sentence with exactly ten words in it.";
     let text =

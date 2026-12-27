@@ -79,6 +79,41 @@ fn render_speak_retry_uses_a_fresh_seed() {
         .expect("a Take record");
     assert_eq!(seeds[0], crate::runner::seed(first_key));
     assert_ne!(seeds[0], seeds[1]);
+    let temps: Vec<Option<f64>> = rig
+        .engine_requests()
+        .iter()
+        .filter(|request| request["op"] == "speak")
+        .map(|request| request["controls"]["temperature"].as_f64())
+        .collect();
+    assert_eq!(temps[0], None);
+    assert!((temps[1].unwrap() - 0.47).abs() < 1e-9, "{temps:?}");
+}
+
+#[test]
+fn render_speak_gate_output_includes_wav_metrics() {
+    let rig = Rig::new();
+    setup(&rig, &[("narrator", &["narrator"])]);
+    rig.function(
+        "metrics_gate",
+        r#"return {
+  point = "render.speak.gate",
+  gate = function(ctx, output)
+    if type(output.speech_islands) == "number"
+      and output.speech_islands == 2
+      and type(output.max_internal_silence) == "number"
+      and output.max_internal_silence >= 0.45
+      and type(output.active_duration) == "number"
+      and output.active_duration >= 0.9 then
+      return { action = "next" }
+    end
+    return { action = "exit", code = "metrics_missing", why = "gate output lacks wav metrics" }
+  end,
+}"#,
+    );
+    let wav = wav_with_islands(1000, &[(0.1, 0.6), (1.1, 1.6)], 2.0);
+    rig.speak_takes(&[&wav]);
+    let (ws, target) = speak_line(&rig, "Hello.");
+    assert_eq!(accepted_takes(&ws, &target), 1);
 }
 
 #[test]

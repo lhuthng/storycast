@@ -441,10 +441,15 @@ impl OnnxDriver {
             })?;
         let port = self.ensure_sidecar(voice)?;
         let controls = body.get("controls").and_then(Value::as_object);
+        let default_temperature = if self.engine_name == "chatterbox" {
+            0.55
+        } else {
+            0.8
+        };
         let temperature = controls
             .and_then(|c| c.get("temperature"))
             .and_then(Value::as_f64)
-            .unwrap_or(0.8);
+            .unwrap_or(default_temperature);
         let mut req = json!({
             "text": text,
             "voice": voice,

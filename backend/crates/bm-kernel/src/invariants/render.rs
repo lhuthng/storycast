@@ -129,6 +129,43 @@ pub(super) fn check_cast(
     Ok(())
 }
 
+fn balanced_outer_inner(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    for (open, close) in [
+        ('"', '"'),
+        ('\'', '\''),
+        ('“', '”'),
+        ('‘', '’'),
+        ('「', '」'),
+        ('『', '』'),
+    ] {
+        let open_len = open.len_utf8();
+        let close_len = close.len_utf8();
+        if trimmed.len() > open_len + close_len
+            && trimmed.starts_with(open)
+            && trimmed.ends_with(close)
+        {
+            let inner = &trimmed[open_len..trimmed.len() - close_len];
+            if !inner.trim().is_empty() {
+                return Some(inner);
+            }
+        }
+    }
+    None
+}
+
+fn normalized_take_text(text: &str) -> String {
+    let mut current = text.trim().to_string();
+    while let Some(inner) = balanced_outer_inner(&current) {
+        current = inner.trim().to_string();
+    }
+    current
+        .trim()
+        .trim_start_matches(['.', '!', '?', ',', ':', ';'])
+        .trim()
+        .to_string()
+}
+
 pub(super) fn check_take_spec(
     ws: &Workspace,
     unit: &Unit,
@@ -220,7 +257,7 @@ pub(super) fn check_take_spec(
                 return Err("the title take is spoken by the Narrator".to_owned());
             }
             let title = input.get("title").and_then(Value::as_str).unwrap_or("");
-            if spec.text != title {
+            if spec.text != title && spec.text != normalized_take_text(title) {
                 return Err("the title take does not say the chapter title".to_owned());
             }
             if !spec.tokens.is_empty() || !moods(&spec.controls["moods"])?.is_empty() {
@@ -245,7 +282,7 @@ pub(super) fn check_take_spec(
             if spec.speaker != found.speaker {
                 return Err(format!("TakeSpec for line {line} has another speaker"));
             }
-            if spec.text != found.text {
+            if spec.text != found.text && spec.text != normalized_take_text(&found.text) {
                 return Err(format!("TakeSpec for line {line} has another text"));
             }
             if spec.tokens != found.tokens {

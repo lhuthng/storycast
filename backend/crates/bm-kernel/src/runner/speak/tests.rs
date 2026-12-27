@@ -123,6 +123,51 @@ fn test_wav(seconds: f64) -> Vec<u8> {
     out
 }
 
+fn wav_with_islands(rate: u32, islands: &[(f64, f64)], total_secs: f64) -> Vec<u8> {
+    let n = (total_secs * rate as f64).round() as usize;
+    let mut samples = vec![0i16; n];
+    for &(start, end) in islands {
+        let a = (start * rate as f64).round() as usize;
+        let b = ((end * rate as f64).round() as usize).min(n);
+        for sample in &mut samples[a..b] {
+            *sample = 6000;
+        }
+    }
+    let data_len = samples.len() * 2;
+    let mut out = Vec::with_capacity(44 + data_len);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_len as u32).to_le_bytes());
+    for sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn wav_analyzer_detects_one_and_two_speech_islands() {
+    let one = wav_with_islands(1000, &[(0.1, 0.6)], 1.0);
+    let metrics = crate::speak::wav_metrics(&one);
+    assert_eq!(metrics.speech_islands, 1);
+    assert!(metrics.max_internal_silence.abs() < 1e-9, "{metrics:?}");
+    assert!((metrics.active_duration - 0.5).abs() < 0.06, "{metrics:?}");
+
+    let two = wav_with_islands(1000, &[(0.1, 0.6), (1.1, 1.6)], 2.0);
+    let metrics = crate::speak::wav_metrics(&two);
+    assert_eq!(metrics.speech_islands, 2);
+    assert!((metrics.max_internal_silence - 0.5).abs() < 0.06, "{metrics:?}");
+    assert!((metrics.active_duration - 1.0).abs() < 0.12, "{metrics:?}");
+}
+
 fn line_take(chapter: ChapterId, n: u32) -> TakeId {
     TakeId::Line {
         chapter,
@@ -528,57 +573,85 @@ fn vieneu_engine_function_rewrites_written_sounds_in_speak_requests() {
     rig.engine_function("retag_sounds", VIENEU_RETAG);
     let chapter = rig.chapter("https://e.com/1", "One", "Sounds.");
     let cases = [
-        ("Ha ha ha!", "[cười]"),
-        ("\"Ha ha, khách sáo quá.\"", "\"[cười] khách sáo quá.\""),
+        ("Ha ha ha!", "Ha ha ha!", "[cười]"),
         (
+            "\"Ha ha, khách sáo quá.\"",
+            "Ha ha, khách sáo quá.",
+            "[cười] khách sáo quá.",
+        ),
+        (
+            "Thật à, ta đúng là kỳ tài ngút trời ha ha...",
             "Thật à, ta đúng là kỳ tài ngút trời ha ha...",
             "Thật à, ta đúng là kỳ tài ngút trời [cười]",
         ),
         (
             "\"A ha ha, đã lâu không gặp.\"",
-            "\"[cười] đã lâu không gặp.\"",
+            "A ha ha, đã lâu không gặp.",
+            "[cười] đã lâu không gặp.",
         ),
-        ("\"Hắc hắc, tới đây!\"", "\"[cười] tới đây!\""),
-        ("Hô hô hô hô.", "[cười]"),
-        ("Haizz, đứa trẻ này...", "[thở dài] đứa trẻ này..."),
         (
+            "\"Hắc hắc, tới đây!\"",
+            "Hắc hắc, tới đây!",
+            "[cười] tới đây!",
+        ),
+        ("Hô hô hô hô.", "Hô hô hô hô.", "[cười]"),
+        (
+            "Haizz, đứa trẻ này...",
+            "Haizz, đứa trẻ này...",
+            "[thở dài] đứa trẻ này...",
+        ),
+        (
+            "Bành Anh thở dài một tiếng, nói:",
             "Bành Anh thở dài một tiếng, nói:",
             "Bành Anh [thở dài] nói:",
         ),
         (
             "Bành Anh thở dài một hơi rồi mới cất lời:",
+            "Bành Anh thở dài một hơi rồi mới cất lời:",
             "Bành Anh [thở dài] mới cất lời:",
         ),
         (
             "Bành Anh [thở dài] một tiếng, nói:",
+            "Bành Anh [thở dài] một tiếng, nói:",
             "Bành Anh [thở dài] nói:",
         ),
-        ("Anh ấy thở dài.", "Anh ấy [thở dài]."),
+        ("Anh ấy thở dài.", "Anh ấy thở dài.", "Anh ấy [thở dài]."),
         (
             "\"Khụ khụ, thôi không được đâu.\"",
-            "\"[hắng giọng] thôi không được đâu.\"",
+            "Khụ khụ, thôi không được đâu.",
+            "[hắng giọng] thôi không được đâu.",
         ),
-        ("[cười] Ha ha ha. Cứ kêu đi!", "[cười] Cứ kêu đi!"),
         (
+            "[cười] Ha ha ha. Cứ kêu đi!",
+            "[cười] Ha ha ha. Cứ kêu đi!",
+            "[cười] Cứ kêu đi!",
+        ),
+        (
+            "[cười] \"Ha ha, khách sáo quá.\"",
             "[cười] \"Ha ha, khách sáo quá.\"",
             "[cười] \"khách sáo quá.\"",
         ),
-        ("[cười] Haizz...", "[cười] Haizz..."),
-        ("He sighs.", "He sighs."),
+        ("[cười] Haizz...", "[cười] Haizz...", "[cười] Haizz..."),
+        ("He sighs.", "He sighs.", "He sighs."),
         (
             "mang thêm hai cái ghế ra đây.",
             "mang thêm hai cái ghế ra đây.",
+            "mang thêm hai cái ghế ra đây.",
         ),
-        ("Aha, ra vậy!", "Aha, ra vậy!"),
-        ("Mọi người hô to.", "Mọi người hô to."),
-        ("cách xưng hô của ngươi.", "cách xưng hô của ngươi."),
-        ("KHỤ KHỤ, thôi!", "[hắng giọng] thôi!"),
-        ("THỞ DÀI một tiếng.", "[thở dài]"),
-        ("HẮC HẮC!", "[cười]"),
-        ("HÔ HÔ!", "[cười]"),
+        ("Aha, ra vậy!", "Aha, ra vậy!", "Aha, ra vậy!"),
+        ("Mọi người hô to.", "Mọi người hô to.", "Mọi người hô to."),
+        (
+            "cách xưng hô của ngươi.",
+            "cách xưng hô của ngươi.",
+            "cách xưng hô của ngươi.",
+        ),
+        ("KHỤ KHỤ, thôi!", "KHỤ KHỤ, thôi!", "[hắng giọng] thôi!"),
+        ("THỞ DÀI một tiếng.", "THỞ DÀI một tiếng.", "[thở dài]"),
+        ("HẮC HẮC!", "HẮC HẮC!", "[cười]"),
+        ("HÔ HÔ!", "HÔ HÔ!", "[cười]"),
     ];
     let mut lines = Vec::new();
-    for (at, (text, _)) in cases.iter().enumerate() {
+    for (at, (text, _, _)) in cases.iter().enumerate() {
         let n = at as u32 + 1;
         lines.push(line(chapter, n, Speaker::Narrator, text, &[], Vec::new()));
     }
@@ -613,7 +686,7 @@ fn vieneu_engine_function_rewrites_written_sounds_in_speak_requests() {
         );
         let record = ws.ledger().current("TakeSpec", &target).unwrap().clone();
         let spec: TakeSpec = ws.store().get_json(&record.hash).unwrap();
-        assert_eq!(spec.text, cases[(n - 1) as usize].0, "stored line {n}");
+        assert_eq!(spec.text, cases[(n - 1) as usize].1, "stored line {n}");
     }
     let requests = rig.engine_requests();
     let speak: Vec<&Value> = requests
@@ -621,7 +694,7 @@ fn vieneu_engine_function_rewrites_written_sounds_in_speak_requests() {
         .filter(|request| request["op"] == "speak")
         .collect();
     assert_eq!(speak.len(), cases.len());
-    for (at, (original, expected)) in cases.iter().enumerate() {
+    for (at, (original, _, expected)) in cases.iter().enumerate() {
         let n = at + 1;
         assert_eq!(speak[at]["text"], *expected, "line {n} from {original:?}");
     }
