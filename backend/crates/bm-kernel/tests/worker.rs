@@ -103,7 +103,7 @@ fn a_job_runs_on_a_worker_through_the_command_line() {
     let address = {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if let Ok(text) = std::fs::read_to_string(root.path().join("inductor.json")) {
+            if let Ok(text) = std::fs::read_to_string(root.path().join("conductor.json")) {
                 if let Ok(value) = serde_json::from_str::<Value>(&text) {
                     if let Some(address) = value.get("address").and_then(Value::as_str) {
                         break address.to_owned();
@@ -113,7 +113,7 @@ fn a_job_runs_on_a_worker_through_the_command_line() {
             if let Ok(Some(status)) = run.try_wait() {
                 panic!("the run ended before it listened: {status}");
             }
-            assert!(Instant::now() < deadline, "waited 30 s for inductor.json");
+            assert!(Instant::now() < deadline, "waited 30 s for conductor.json");
             std::thread::sleep(Duration::from_millis(10));
         }
     };

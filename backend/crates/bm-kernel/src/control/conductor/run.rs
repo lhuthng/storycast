@@ -7,7 +7,7 @@ use crate::steps::StepId;
 use serde::Deserialize;
 use std::sync::atomic::Ordering;
 
-pub(super) async fn pause_run(_auth: Authed, State(state): State<InductorState>) -> Json<Value> {
+pub(super) async fn pause_run(_auth: Authed, State(state): State<ConductorState>) -> Json<Value> {
     state.run_pause.store(true, Ordering::SeqCst);
     set_run_state_inner(&state, "paused");
     Json(json!({ "state": "paused" }))
@@ -21,7 +21,7 @@ pub(super) struct ResumeRequest {
 
 pub(super) async fn resume_run(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     body: Option<Json<ResumeRequest>>,
 ) -> Json<Value> {
     let run_stale = body.is_some_and(|Json(r)| r.stale);
@@ -29,7 +29,7 @@ pub(super) async fn resume_run(
 }
 
 pub(super) fn resume_run_inner(
-    state: InductorState,
+    state: ConductorState,
     run_stale: bool,
     only_chapter: Option<String>,
 ) -> Json<Value> {
@@ -48,9 +48,9 @@ pub(super) fn resume_run_inner(
     set_run_state_inner(&state, "running");
     let bg = state.clone();
     std::thread::Builder::new()
-        .name("inductor-run".to_owned())
+        .name("conductor-run".to_owned())
         .spawn(move || {
-            struct RunGuard(InductorState);
+            struct RunGuard(ConductorState);
             impl Drop for RunGuard {
                 fn drop(&mut self) {
                     self.0.fleet.detach_run();
@@ -68,7 +68,7 @@ pub(super) fn resume_run_inner(
             let (mut ws, chain) = match open_res {
                 Ok(pair) => pair,
                 Err(e) => {
-                    emit_inductor_log(
+                    emit_conductor_log(
                         &bg,
                         LogLevel::Error,
                         "run.fail",
@@ -77,7 +77,7 @@ pub(super) fn resume_run_inner(
                     return;
                 }
             };
-            emit_inductor_log(
+            emit_conductor_log(
                 &bg,
                 LogLevel::Info,
                 "run.plan",
@@ -87,7 +87,7 @@ pub(super) fn resume_run_inner(
             let mut plan = match schedule::plan_retry(&ws, &chain, first_last, StepId::MergeMix) {
                 Ok(p) => p,
                 Err(e) => {
-                    emit_inductor_log(
+                    emit_conductor_log(
                         &bg,
                         LogLevel::Error,
                         "run.fail",
@@ -149,7 +149,7 @@ pub(super) fn resume_run_inner(
                         });
                     }
                     let _ = crate::bible::rebuild(&mut ws);
-                    emit_inductor_log(
+                    emit_conductor_log(
                         &bg,
                         LogLevel::Info,
                         "run.retry",
@@ -164,7 +164,7 @@ pub(super) fn resume_run_inner(
                     }
                 }
             }
-            emit_inductor_log(
+            emit_conductor_log(
                 &bg,
                 LogLevel::Info,
                 "run.plan.ok",
@@ -204,10 +204,10 @@ pub(super) fn resume_run_inner(
                             seq: 0,
                             ts: String::new(),
                             level: LogLevel::Info,
-                            source: LogSource::Inductor,
+                            source: LogSource::Conductor,
                             worker_id: None,
                             worker_alias: Some(worker),
-                            inductor_id: Some(obs_state.inductor_id.clone()),
+                            conductor_id: Some(obs_state.conductor_id.clone()),
                             chapter: chapter_ref,
                             step: Some(step.to_string()),
                             unit: None,
@@ -343,7 +343,7 @@ pub(super) fn resume_run_inner(
                             }
                         }
                         if failed_n > 0 || stale_n > 0 || waiting_n > 0 {
-                            emit_inductor_log(
+                            emit_conductor_log(
                                 &bg,
                                 LogLevel::Warn,
                                 "run.blocked",
@@ -363,10 +363,10 @@ pub(super) fn resume_run_inner(
                             .map(|s| format!(" (stopped by {s})"))
                             .unwrap_or_default()
                     );
-                    emit_inductor_log(&bg, LogLevel::Info, "run.done", msg);
+                    emit_conductor_log(&bg, LogLevel::Info, "run.done", msg);
                 }
                 Err(e) => {
-                    emit_inductor_log(
+                    emit_conductor_log(
                         &bg,
                         LogLevel::Error,
                         "run.fail",
@@ -380,7 +380,7 @@ pub(super) fn resume_run_inner(
     Json(json!({ "state": "running" }))
 }
 
-pub(super) async fn stop_run(_auth: Authed, State(state): State<InductorState>) -> Json<Value> {
+pub(super) async fn stop_run(_auth: Authed, State(state): State<ConductorState>) -> Json<Value> {
     state.run_pause.store(false, Ordering::SeqCst);
     state.run_stop.store(true, Ordering::SeqCst);
     let next = if state.run_active.load(Ordering::SeqCst) {
@@ -398,9 +398,9 @@ pub(super) struct ShutdownRequest {
     shutdown_workers: bool,
 }
 
-pub(super) async fn shutdown_inductor(
+pub(super) async fn shutdown_conductor(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     body: Option<Json<ShutdownRequest>>,
 ) -> Json<Value> {
     let shutdown_workers = body.is_some_and(|Json(r)| r.shutdown_workers);
@@ -423,14 +423,14 @@ pub(super) async fn shutdown_inductor(
     Json(json!({ "ok": true, "shutdown_workers": shutdown_workers }))
 }
 
-fn set_run_state_inner(state: &InductorState, next: &str) {
+fn set_run_state_inner(state: &ConductorState, next: &str) {
     if let Ok(mut cur) = state.run_state.write() {
         *cur = next.to_owned();
     }
     let _ = state.events.send(ControlEvent::RunState {
         state: next.to_owned(),
     });
-    emit_inductor_log(
+    emit_conductor_log(
         state,
         LogLevel::Info,
         "run.state",

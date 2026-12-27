@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install bm for the join token's release and join the inductor as a worker.
+# Install bm for the join token's release and join the conductor as a worker.
 set -euo pipefail
 
 usage() {
@@ -187,5 +187,5 @@ EOF
   exit 0
 fi
 
-echo "joining inductor as $NAME"
+echo "joining conductor as $NAME"
 exec "$BIN" "${JOIN_ARGS[@]}"

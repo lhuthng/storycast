@@ -11,7 +11,7 @@ fn base(level: LogLevel, message: &str) -> LogRecord {
         source: LogSource::Worker,
         worker_id: None,
         worker_alias: None,
-        inductor_id: None,
+        conductor_id: None,
         chapter: None,
         step: None,
         unit: None,
@@ -46,7 +46,7 @@ fn query_filters_each_field_and_limit() {
         title: None,
     });
     a.worker_id = Some("w1".to_owned());
-    a.inductor_id = Some("ind1".to_owned());
+    a.conductor_id = Some("ind1".to_owned());
     bus.emit(a);
 
     let mut b = base(LogLevel::Info, "b");
@@ -56,7 +56,7 @@ fn query_filters_each_field_and_limit() {
         title: None,
     });
     b.worker_id = Some("w2".to_owned());
-    b.inductor_id = Some("ind1".to_owned());
+    b.conductor_id = Some("ind1".to_owned());
     bus.emit(b);
 
     let mut c = base(LogLevel::Error, "c");
@@ -66,7 +66,7 @@ fn query_filters_each_field_and_limit() {
         title: None,
     });
     c.worker_id = Some("w1".to_owned());
-    c.inductor_id = Some("ind2".to_owned());
+    c.conductor_id = Some("ind2".to_owned());
     bus.emit(c);
 
     let by_level = bus.query(&LogFilter {
@@ -94,7 +94,7 @@ fn query_filters_each_field_and_limit() {
     );
     assert_eq!(
         bus.query(&LogFilter {
-            inductor_id: Some("ind1".to_owned()),
+            conductor_id: Some("ind1".to_owned()),
             ..Default::default()
         })
         .len(),
@@ -120,7 +120,7 @@ fn query_filters_each_field_and_limit() {
     let combined = bus.query(&LogFilter {
         chapter_id: Some("ch1".to_owned()),
         worker_id: Some("w1".to_owned()),
-        inductor_id: Some("ind2".to_owned()),
+        conductor_id: Some("ind2".to_owned()),
         after_seq: Some(1),
         ..Default::default()
     });

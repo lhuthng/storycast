@@ -201,7 +201,7 @@ pub(crate) fn apply_in(
         } if action == "take_pin" => take_pin(&mut ws, op, payload, dry_run),
         Op::Edit { target, action, .. } => bail!("not built yet: edit {target:?} {action}"),
         Op::Stop { .. } => bail!("not built yet: stop"),
-        Op::Run { .. } => bail!("a run loads the functions first: apply it through the inductor"),
+        Op::Run { .. } => bail!("a run loads the functions first: apply it through the conductor"),
     }
 }
 

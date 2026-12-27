@@ -270,7 +270,7 @@ pub fn from_llm_file(root: &Path, settings: &Settings) -> Result<Option<Provider
 }
 
 /// Serializes only the active `models.llm` provider entry from `.bm/llm.json`,
-/// so unrelated provider credentials never leave the inductor.
+/// so unrelated provider credentials never leave the conductor.
 pub(crate) fn active_llm_json(root: &Path, settings: &Settings) -> Result<Option<Vec<u8>>> {
     let Some(id) = settings
         .get("models.llm")

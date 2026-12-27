@@ -10,13 +10,13 @@ pub const DESCRIPTOR_VERSION: u32 = 1;
 /// File extension for workspace descriptors.
 pub const DESCRIPTOR_EXT: &str = "storycast";
 
-/// Where the workspace and its inductor live.
+/// Where the workspace and its conductor live.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum WorkspaceLocation {
     /// Co-located on the local filesystem; `"."` when stored inside the workspace dir.
     Local { path: String },
-    /// Hosted on a remote inductor (v2).
+    /// Hosted on a remote conductor (v2).
     Remote {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

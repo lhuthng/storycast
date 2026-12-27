@@ -20,7 +20,7 @@ mod grant;
 mod hex;
 mod host;
 mod ids;
-mod inductor;
+mod conductor;
 mod invariants;
 mod job;
 mod join;
@@ -83,7 +83,7 @@ pub use decl::{decl, Decl};
 pub use failure::{Action, Failure, FailureKind, Verdict};
 pub use fleet::{stop, Listen, Timing};
 pub use ids::{ChapterId, EntityId, EventId, LineId, PartId, Speaker, TakeId, Unit};
-pub use inductor::Inductor;
+pub use conductor::Conductor;
 pub use job::{AtHand, Carried, Done, Packet, Source};
 pub use join::JoinToken;
 pub use keys::{artifact_key, impl_hash, sha256, Hash32, Key, KeyBuilder};
@@ -93,7 +93,7 @@ pub use lua::{Context, Fault, Limits, Said, Vm};
 pub use ops::{apply, Mode, Op, OpClass, OpResult, Target};
 pub use bm_protocol::{
     default_config, find_descriptor, resolve_config, AutoOffMode, AutoOffPolicy, CatalogEntry,
-    ChapterRef, ControlEvent, DefaultConfig, GrantScope, HealthResponse, HostProbe, InductorLock,
+    ChapterRef, ControlEvent, DefaultConfig, GrantScope, HealthResponse, HostProbe, ConductorLock,
     LogFilter, LogLevel, LogRecord, LogSource, MergedPack, MixOutputConfig, MixOutputFormat,
     PackFile, PackKind, PackManifest, PackStatus, PriorityChain, ProbeRequest, RegistryIndex,
     ResolvedConfig, StoreConfig,
@@ -105,7 +105,7 @@ pub use cast_studio::{
     apply_character_merge, apply_voice_replace, preview_character_merge, CharacterIndex,
     CharacterSummary, ImpactPreview, SegmentItem, SegmentPage,
 };
-pub use control::{InductorHandle, InductorServer, WorkerServer, WorkerServerHandle};
+pub use control::{ConductorHandle, ConductorServer, WorkerServer, WorkerServerHandle};
 pub use grant::{mint_grant, now_unix, verify_grant};
 pub use registry::{
     build_index, merge_index, scan_store, stage_store, FetchedIndex, InstallReport, Registry,

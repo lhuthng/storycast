@@ -143,7 +143,7 @@ fn lookup_svg(name: &str) -> Option<&'static str> {
         "trash" => {
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>"#
         }
-        "inductor" => {
+        "conductor" => {
             // Orchestra conductor baton with conducting beat arcs
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l3.5-3.5" stroke-width="3.2"/><path d="M7.5 16.5L19 5"/><path d="M5 10c1.8-3.5 5.8-5.5 10-4.5"/><path d="M13.5 18.5c3.5-.8 6-3.8 6-7.5"/></svg>"#
         }

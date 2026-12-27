@@ -1,5 +1,5 @@
-//! Signed, short-lived Worker Grant bearer tokens minted by the Inductor and
-//! verified locally by Workers with zero round-trips back to the Inductor.
+//! Signed, short-lived Worker Grant bearer tokens minted by the Conductor and
+//! verified locally by Workers with zero round-trips back to the Conductor.
 
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

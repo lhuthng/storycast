@@ -70,7 +70,7 @@ flowchart LR
     `<origins>/voices/<name>/manifest.lua`.
   - `settings.sound.packs` names sound packs at
     `<origins>/packs/<name>/manifest.lua`.
-- **Workers**: `bm worker` joins an inductor. Every worker runs op and script
+- **Workers**: `bm worker` joins a conductor. Every worker runs op and script
   steps; model and driver steps are offered only to workers whose `--runtime`
   matches (`model` / `llm` / `openai-chat`, or `driver` / `driver:<name>`).
   Job packets carry library packages, workspace files, settings and origin

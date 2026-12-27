@@ -683,7 +683,7 @@ impl Fleet {
             flag.store(true, Ordering::SeqCst);
             let _ = handle.join();
         }
-        if let Some(path) = self.inductor_file.take() {
+        if let Some(path) = self.conductor_file.take() {
             let _ = fs::remove_file(path);
         }
     }

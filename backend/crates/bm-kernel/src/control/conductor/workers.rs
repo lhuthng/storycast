@@ -43,14 +43,14 @@ fn find_worker_key(map: &BTreeMap<String, WorkerSummary>, id: &str) -> ApiResult
 
 pub(super) async fn get_configured_workers(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
 ) -> Json<Vec<ConfiguredWorker>> {
     Json(read_configured_workers(&state.workspace_dir))
 }
 
 pub(super) async fn save_configured_worker(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     Json(entry): Json<ConfiguredWorker>,
 ) -> ApiResult<Json<Vec<ConfiguredWorker>>> {
     if entry.alias.trim().is_empty() {
@@ -61,7 +61,7 @@ pub(super) async fn save_configured_worker(
 
 pub(super) async fn delete_configured_worker(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     AxumPath(alias): AxumPath<String>,
 ) -> ApiResult<Json<Vec<ConfiguredWorker>>> {
     let mut ws = Workspace::open_dir(&state.workspace_dir)?;
@@ -109,7 +109,7 @@ pub(super) struct ProvisionRequest {
 
 pub(super) async fn provision_ssh_worker(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     Json(req): Json<ProvisionRequest>,
 ) -> ApiResult<Json<Value>> {
     let host = req.host.trim().to_owned();
@@ -187,7 +187,7 @@ pub(super) async fn provision_ssh_worker(
     };
     let log_bus = state.log_bus.clone();
     let events = state.events.clone();
-    let inductor_id = state.inductor_id.clone();
+    let conductor_id = state.conductor_id.clone();
     let provisioning = Arc::clone(&state.provisioning);
     let alias_bg = alias.clone();
     let host_bg = host.clone();
@@ -224,10 +224,10 @@ pub(super) async fn provision_ssh_worker(
                 seq: 0,
                 ts: String::new(),
                 level: LogLevel::Info,
-                source: LogSource::Inductor,
+                source: LogSource::Conductor,
                 worker_id: None,
                 worker_alias: Some(alias_bg.clone()),
-                inductor_id: Some(inductor_id.clone()),
+                conductor_id: Some(conductor_id.clone()),
                 chapter: None,
                 step: None,
                 unit: None,
@@ -250,10 +250,10 @@ pub(super) async fn provision_ssh_worker(
             seq: 0,
             ts: String::new(),
             level,
-            source: LogSource::Inductor,
+            source: LogSource::Conductor,
             worker_id: None,
             worker_alias: Some(alias_bg),
-            inductor_id: Some(inductor_id),
+            conductor_id: Some(conductor_id),
             chapter: None,
             step: None,
             unit: None,
@@ -269,14 +269,14 @@ pub(super) async fn provision_ssh_worker(
 
 pub(super) async fn get_join_info(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
 ) -> Json<crate::control::fleet_bridge::JoinInfo> {
     Json(state.fleet.join_info())
 }
 
 pub(super) async fn spawn_local_worker(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
 ) -> ApiResult<Json<Value>> {
     if state
         .workers
@@ -362,7 +362,7 @@ pub(super) async fn spawn_local_worker(
 
 pub(super) async fn get_workers(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
 ) -> Json<Vec<WorkerSummary>> {
     let list: Vec<WorkerSummary> = state
         .workers
@@ -385,7 +385,7 @@ fn default_scope() -> GrantScope {
 
 pub(super) async fn mint_worker_token(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<TokenRequest>,
 ) -> ApiResult<Json<WorkerGrantResponse>> {
@@ -402,7 +402,7 @@ pub(super) async fn mint_worker_token(
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_GRANT_TTL_SECS).clamp(30, 3600);
     let expires_at = grant::now_unix() + ttl;
     let claims = WorkerGrantClaims {
-        inductor_id: state.inductor_id.clone(),
+        conductor_id: state.conductor_id.clone(),
         worker_id: worker.worker_id.clone(),
         scope: req.scope,
         exp_unix: expires_at,
@@ -418,7 +418,7 @@ pub(super) async fn mint_worker_token(
 
 pub(super) async fn recheck_worker_relay(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<WorkerSummary>> {
     let worker = {
@@ -439,7 +439,7 @@ pub(super) async fn recheck_worker_relay(
 
 pub(super) async fn drain_worker_relay(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<WorkerSummary>> {
     let updated = {
@@ -463,7 +463,7 @@ pub(super) async fn drain_worker_relay(
 
 pub(super) async fn connect_worker_relay(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
     let updated = {
@@ -480,7 +480,7 @@ pub(super) async fn connect_worker_relay(
     };
     let ok = state.fleet.connect_worker(&updated.worker_id);
     let _ = state.events.send(ControlEvent::WorkerUpdated(updated.clone()));
-    emit_inductor_log(
+    emit_conductor_log(
         &state,
         LogLevel::Info,
         "worker.connect",
@@ -491,7 +491,7 @@ pub(super) async fn connect_worker_relay(
 
 pub(super) async fn disconnect_worker_relay(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
     let updated = {
@@ -508,7 +508,7 @@ pub(super) async fn disconnect_worker_relay(
     };
     let ok = state.fleet.unlink_worker(&updated.worker_id);
     let _ = state.events.send(ControlEvent::WorkerUpdated(updated.clone()));
-    emit_inductor_log(
+    emit_conductor_log(
         &state,
         LogLevel::Info,
         "worker.disconnect",
@@ -519,7 +519,7 @@ pub(super) async fn disconnect_worker_relay(
 
 pub(super) async fn shutdown_worker_relay(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
     let worker = {
@@ -567,7 +567,7 @@ pub(super) async fn shutdown_worker_relay(
             }
         }
     }
-    emit_inductor_log(
+    emit_conductor_log(
         &state,
         LogLevel::Info,
         "worker.shutdown",
@@ -580,7 +580,7 @@ pub(super) async fn shutdown_worker_relay(
 
 pub(super) async fn update_worker_policy(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
     Json(patch): Json<WorkerPolicyPatch>,
 ) -> ApiResult<Json<WorkerSummary>> {

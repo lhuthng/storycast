@@ -128,7 +128,7 @@ impl AppConfig {
             ResolvedConfig {
                 release_repo: d.release_repo,
                 registry_url: d.registry_url,
-                inductor_port: d.inductor_port,
+                conductor_port: d.conductor_port,
                 worker_port: d.worker_port,
             }
         });

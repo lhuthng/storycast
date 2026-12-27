@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 pub(super) async fn get_workspace(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
 ) -> ApiResult<Json<Value>> {
     let ws = Workspace::open_dir(&state.workspace_dir)?;
     let descriptor = bm_protocol::find_descriptor(&state.workspace_dir)
@@ -16,7 +16,7 @@ pub(super) async fn get_workspace(
     Ok(Json(json!({
         "name": ws.name(),
         "dir": ws.dir(),
-        "inductor_id": state.inductor_id,
+        "conductor_id": state.conductor_id,
         "descriptor": descriptor,
         "settings": ws.settings().to_json(),
     })))
@@ -24,7 +24,7 @@ pub(super) async fn get_workspace(
 
 pub(super) async fn get_settings(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
 ) -> ApiResult<Json<Value>> {
     let ws = Workspace::open_dir(&state.workspace_dir)?;
     Ok(Json(ws.settings().to_json()))
@@ -32,7 +32,7 @@ pub(super) async fn get_settings(
 
 pub(super) async fn patch_settings(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     Json(patch): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let obj = patch
@@ -51,7 +51,7 @@ pub(super) async fn patch_settings(
 
 pub(super) async fn get_chapters(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
 ) -> ApiResult<Json<Value>> {
     let ws = Workspace::open_dir(&state.workspace_dir)?;
     let book = ws.tree()?;
@@ -182,7 +182,7 @@ pub(super) async fn get_chapters(
 
 pub(super) async fn retry_chapter(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
     use crate::ledger::{at_or_after, covers, LogKind};
@@ -255,7 +255,7 @@ pub(super) async fn retry_chapter(
     })?;
     let _ = crate::bible::rebuild(&mut ws);
 
-    emit_inductor_log(
+    emit_conductor_log(
         &state,
         LogLevel::Info,
         "chapter.retry",
@@ -274,7 +274,7 @@ pub(super) async fn retry_chapter(
 
 pub(super) async fn get_voices(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
 ) -> Json<Value> {
     let store = StorePaths::new(&state.store_dir);
     let voices_root = store.origins.join("voices");
@@ -337,7 +337,7 @@ pub(super) async fn get_voices(
 
 pub(super) async fn get_scripts(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
 ) -> Json<Value> {
     let store = StorePaths::new(&state.store_dir);
     let mut items: Vec<Value> = Vec::new();
@@ -371,7 +371,7 @@ pub(super) async fn get_scripts(
 
 pub(super) async fn get_registry_packs(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
 ) -> ApiResult<Json<Vec<bm_protocol::CatalogEntry>>> {
     Ok(Json(crate::registry::scan_store(&state.store_dir)?))
 }

@@ -1,10 +1,10 @@
-//! HTTP/JSON + SSE clients for the Inductor and direct Worker control planes.
+//! HTTP/JSON + SSE clients for the Conductor and direct Worker control planes.
 #![allow(dead_code)]
 
 use anyhow::{bail, Context, Result};
 use bm_protocol::{
     CatalogEntry, ConfiguredWorker, ControlEvent, GrantScope, HealthResponse, HostProbe,
-    InductorLock, LogFilter, LogRecord, ProbeRequest, RegistryIndex, WorkerGrantResponse,
+    ConductorLock, LogFilter, LogRecord, ProbeRequest, RegistryIndex, WorkerGrantResponse,
     WorkerPolicyPatch, WorkerSummary,
 };
 use futures_util::StreamExt;
@@ -113,25 +113,25 @@ struct ChaptersResponse {
 pub struct WorkspaceInfo {
     pub name: String,
     pub dir: String,
-    pub inductor_id: String,
+    pub conductor_id: String,
     pub settings: Value,
 }
 
-/// Authenticated client for a workspace's persistent Inductor server.
+/// Authenticated client for a workspace's persistent Conductor server.
 #[derive(Clone)]
-pub struct InductorClient {
+pub struct ConductorClient {
     base_url: String,
     auth_token: String,
     http: Client,
 }
 
-impl InductorClient {
-    pub fn from_lock(lock: &InductorLock) -> Result<Self> {
+impl ConductorClient {
+    pub fn from_lock(lock: &ConductorLock) -> Result<Self> {
         Self::new(format!("http://127.0.0.1:{}", lock.port), lock.auth_token.clone())
     }
 
     pub fn from_workspace_dir(workspace_dir: &Path) -> Result<Self> {
-        let lock = InductorLock::read(workspace_dir)?;
+        let lock = ConductorLock::read(workspace_dir)?;
         Self::from_lock(&lock)
     }
 
@@ -157,7 +157,7 @@ impl InductorClient {
             .get(format!("{}/health", self.base_url))
             .send()
             .await
-            .context("querying inductor /health")?
+            .context("querying conductor /health")?
             .error_for_status()?;
         Ok(resp.json().await?)
     }
@@ -312,7 +312,7 @@ impl InductorClient {
         Ok(resp.json().await?)
     }
 
-    pub async fn shutdown_inductor(&self, shutdown_workers: bool) -> Result<()> {
+    pub async fn shutdown_conductor(&self, shutdown_workers: bool) -> Result<()> {
         let _: Value = self
             .post_json("/shutdown", &json!({ "shutdown_workers": shutdown_workers }))
             .await?;
@@ -457,7 +457,7 @@ async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response> {
     bail!("{detail}");
 }
 
-/// Direct HTTP/SSE client for a Worker node using an Inductor-minted Worker Grant.
+/// Direct HTTP/SSE client for a Worker node using a Conductor-minted Worker Grant.
 #[derive(Clone)]
 pub struct WorkerClient {
     base_url: String,
@@ -468,7 +468,7 @@ pub struct WorkerClient {
 impl WorkerClient {
     pub fn from_grant(grant: &WorkerGrantResponse) -> Result<Self> {
         if grant.worker_url.trim().is_empty() {
-            bail!("worker has no direct inspect_url; use inductor relay");
+            bail!("worker has no direct inspect_url; use conductor relay");
         }
         Self::new(grant.worker_url.clone(), grant.token.clone())
     }
@@ -555,13 +555,13 @@ impl WorkerClient {
 }
 
 /// Applies a worker policy patch directly via Worker Grant when reachable,
-/// falling back to relaying through the Inductor on NAT/unreachable errors.
+/// falling back to relaying through the Conductor on NAT/unreachable errors.
 pub async fn update_worker_policy_with_fallback(
-    inductor: &InductorClient,
+    conductor: &ConductorClient,
     worker_id: &str,
     patch: &WorkerPolicyPatch,
 ) -> Result<WorkerSummary> {
-    if let Ok(grant) = inductor
+    if let Ok(grant) = conductor
         .mint_worker_token(worker_id, GrantScope::Admin, Some(120))
         .await
     {
@@ -571,7 +571,7 @@ pub async fn update_worker_policy_with_fallback(
             }
         }
     }
-    inductor.update_worker_policy(worker_id, patch).await
+    conductor.update_worker_policy(worker_id, patch).await
 }
 
 fn log_filter_params(filter: &LogFilter) -> Vec<(&'static str, String)> {
@@ -667,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_sse_worker_updated_matches_live_inductor_shape() {
+    fn parse_sse_worker_updated_matches_live_conductor_shape() {
         let line = r#"data: {"event":"worker_updated","worker_id":"w_local","alias":"local","online":true,"draining":false,"capabilities":["ffmpeg","bm-tts"],"priority_chain":{"entries":[{"step":"digest","state":{"state":"active"}}]},"active_jobs":0,"auto_off":{"mode":"never","grace_secs":600},"version":"0.2.4"}"#;
         let ev = parse_sse_data_line(line).expect("worker_updated must deserialize");
         match ev {

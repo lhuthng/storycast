@@ -1,4 +1,4 @@
-//! The inductor: the one place ops are applied, with the functions loaded (spec §15).
+//! The conductor: the one place ops are applied, with the functions loaded (spec §15).
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +15,7 @@ use crate::steps::StepId;
 /// Applies ops to the workspaces under a root, with the script library under
 /// a folder (`<root>/library` by default).
 #[derive(Debug, Clone)]
-pub struct Inductor {
+pub struct Conductor {
     root: PathBuf,
     library: PathBuf,
     origins: PathBuf,
@@ -23,9 +23,9 @@ pub struct Inductor {
     timing: crate::fleet::Timing,
 }
 
-impl Inductor {
-    pub fn new(root: &Path, library: &Path) -> Inductor {
-        Inductor {
+impl Conductor {
+    pub fn new(root: &Path, library: &Path) -> Conductor {
+        Conductor {
             root: root.to_path_buf(),
             library: library.to_path_buf(),
             origins: root.join("origins"),
@@ -35,19 +35,19 @@ impl Inductor {
     }
 
     /// The folder that holds model origins (`<root>/origins` by default).
-    pub fn origins(mut self, origins: &Path) -> Inductor {
+    pub fn origins(mut self, origins: &Path) -> Conductor {
         self.origins = origins.to_path_buf();
         self
     }
 
     /// Makes a run listen for workers.
-    pub fn listen(mut self, listen: crate::fleet::Listen) -> Inductor {
+    pub fn listen(mut self, listen: crate::fleet::Listen) -> Conductor {
         self.listen = Some(listen);
         self
     }
 
     /// The times a run keeps with its workers.
-    pub fn timing(mut self, timing: crate::fleet::Timing) -> Inductor {
+    pub fn timing(mut self, timing: crate::fleet::Timing) -> Conductor {
         self.timing = timing;
         self
     }

@@ -1,4 +1,4 @@
-//! The one-token join: what a worker needs to find and trust one inductor.
+//! The one-token join: what a worker needs to find and trust one conductor.
 
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
@@ -29,20 +29,20 @@ impl JoinToken {
         }
     }
 
-    /// Reads the token of the inductor that listens under `root`.
+    /// Reads the token of the conductor that listens under `root`.
     pub fn from_root(root: &Path) -> Result<JoinToken> {
-        let info_path = root.join("inductor.json");
+        let info_path = root.join("conductor.json");
         let text = std::fs::read_to_string(&info_path)
             .with_context(|| format!("reading {}", info_path.display()))?;
         let info: serde_json::Value = serde_json::from_str(&text)?;
         let at = info
             .get("address")
             .and_then(|value| value.as_str())
-            .context("inductor.json names an address")?;
+            .context("conductor.json names an address")?;
         let pin = info
             .get("tls_pin")
             .and_then(|value| value.as_str())
-            .context("inductor.json names a tls_pin")?;
+            .context("conductor.json names a tls_pin")?;
         let secret_path = root.join("join-secret");
         let secret = std::fs::read_to_string(&secret_path)
             .with_context(|| format!("reading {}", secret_path.display()))?;
@@ -75,7 +75,7 @@ impl JoinToken {
         Ok(token)
     }
 
-    /// Writes `inductor.json` and `join-secret` (mode 0600 on Unix) under `root`.
+    /// Writes `conductor.json` and `join-secret` (mode 0600 on Unix) under `root`.
     pub fn write(&self, root: &Path) -> Result<()> {
         std::fs::create_dir_all(root)?;
         let info = serde_json::json!({
@@ -83,7 +83,7 @@ impl JoinToken {
             "tls_pin": self.pin,
         });
         std::fs::write(
-            root.join("inductor.json"),
+            root.join("conductor.json"),
             serde_json::to_string_pretty(&info)?,
         )?;
         let path = root.join("join-secret");

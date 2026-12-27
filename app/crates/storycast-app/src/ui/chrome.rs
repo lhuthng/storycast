@@ -24,7 +24,7 @@ pub fn render_top_bar(
         .unwrap_or_else(|| "No Workspace".to_owned());
     let status_color = if snap.is_running() {
         theme::status_ok()
-    } else if snap.inductor_online {
+    } else if snap.conductor_online {
         theme::status_warn()
     } else {
         theme::status_idle()
@@ -84,7 +84,7 @@ pub fn render_top_bar(
     }
 
     let is_running = snap.is_running();
-    let is_paused = snap.inductor_online && snap.run_state == "paused";
+    let is_paused = snap.conductor_online && snap.run_state == "paused";
     let mut right_bar = div()
         .flex_1()
         .min_w_0()
@@ -92,7 +92,7 @@ pub fn render_top_bar(
         .items_center()
         .justify_end()
         .gap(px(6.0));
-    if snap.inductor_online {
+    if snap.conductor_online {
         if is_running {
             right_bar = right_bar
                 .child(icon_btn(
@@ -425,7 +425,7 @@ fn remote_row(
     snap: &WorkspaceSnapshot,
     dispatch: &Dispatch,
 ) -> impl IntoElement {
-    let dot_color = if selected && snap.inductor_online {
+    let dot_color = if selected && snap.conductor_online {
         theme::status_ok()
     } else if selected {
         theme::status_warn()

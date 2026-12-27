@@ -1,4 +1,4 @@
-//! Task priority and auto-off policy shared between the inductor and the UI.
+//! Task priority and auto-off policy shared between the conductor and the UI.
 
 use serde::{Deserialize, Serialize};
 
@@ -116,7 +116,7 @@ impl PriorityChain {
     }
 }
 
-/// What the inductor does once work drains.
+/// What the conductor does once work drains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AutoOffMode {

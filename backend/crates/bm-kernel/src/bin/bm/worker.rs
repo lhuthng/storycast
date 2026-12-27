@@ -8,16 +8,16 @@ use std::path::PathBuf;
 
 #[derive(Subcommand)]
 pub(crate) enum WorkerCmd {
-    /// Print the join token of the inductor listening under `--root`.
+    /// Print the join token of the conductor listening under `--root`.
     Token {
         /// The GitHub repository the token names.
         #[arg(long)]
         repo: Option<String>,
     },
-    /// Join an inductor from a join token and start working.
+    /// Join a conductor from a join token and start working.
     Join {
         token: String,
-        /// What the inductor calls this worker; by default the host name.
+        /// What the conductor calls this worker; by default the host name.
         #[arg(long)]
         name: Option<String>,
         /// A preferred job tier, in priority order.
@@ -31,10 +31,10 @@ pub(crate) enum WorkerCmd {
     Provision {
         /// The remote host, as `user@host`.
         host: String,
-        /// What the inductor calls this worker; defaults to the remote host name.
+        /// What the conductor calls this worker; defaults to the remote host name.
         #[arg(long)]
         name: Option<String>,
-        /// The inductor address the worker joins; defaults to `inductor.json`.
+        /// The conductor address the worker joins; defaults to `conductor.json`.
         #[arg(long)]
         at: Option<String>,
         /// The remote directory.
@@ -57,14 +57,14 @@ pub(crate) enum WorkerCmd {
 
 
 pub(crate) fn pin_from_root(root: &std::path::Path) -> Result<String> {
-    let path = root.join("inductor.json");
+    let path = root.join("conductor.json");
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("a worker needs --pin (or {} with tls_pin)", path.display()))?;
     let info: Value = serde_json::from_str(&text)?;
     Ok(info
         .get("tls_pin")
         .and_then(Value::as_str)
-        .context("inductor.json names a tls_pin")?
+        .context("conductor.json names a tls_pin")?
         .to_owned())
 }
 
@@ -149,12 +149,12 @@ pub(crate) fn serve_worker(settings: WorkerSettings) -> Result<()> {
                 std::thread::sleep(std::time::Duration::from_secs(settings.retry_secs));
             }
             Ended::Lost(why) if settings.once => {
-                eprintln!("lost the inductor: {why}");
+                eprintln!("lost the conductor: {why}");
                 std::process::exit(1);
             }
             Ended::Lost(why) => {
                 eprintln!(
-                    "lost the inductor: {why}; joining again in {}s",
+                    "lost the conductor: {why}; joining again in {}s",
                     settings.retry_secs
                 );
                 std::thread::sleep(std::time::Duration::from_secs(settings.retry_secs));

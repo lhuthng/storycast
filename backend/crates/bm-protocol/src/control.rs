@@ -1,5 +1,5 @@
-//! Control-plane DTOs shared between the inductor, workers, and UI: the
-//! `.inductor.lock` file, health and grant payloads, worker summaries, policy
+//! Control-plane DTOs shared between the conductor, workers, and UI: the
+//! `.conductor.lock` file, health and grant payloads, worker summaries, policy
 //! patches, and the event stream.
 
 use crate::logs::LogRecord;
@@ -10,9 +10,9 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-/// Lock file written by a running inductor inside its workspace directory.
+/// Lock file written by a running conductor inside its workspace directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InductorLock {
+pub struct ConductorLock {
     pub pid: u32,
     pub port: u16,
     pub auth_token: String,
@@ -22,9 +22,9 @@ pub struct InductorLock {
     pub workspace: String,
 }
 
-impl InductorLock {
+impl ConductorLock {
     /// Name of the lock file relative to the workspace directory.
-    pub const INDUCTOR_LOCK_FILE: &str = ".inductor.lock";
+    pub const CONDUCTOR_LOCK_FILE: &str = ".conductor.lock";
 
     /// Reads and validates the lock file in `workspace_dir`.
     pub fn read(workspace_dir: &Path) -> Result<Self> {
@@ -56,11 +56,11 @@ impl InductorLock {
     }
 
     fn lock_path(workspace_dir: &Path) -> PathBuf {
-        workspace_dir.join(Self::INDUCTOR_LOCK_FILE)
+        workspace_dir.join(Self::CONDUCTOR_LOCK_FILE)
     }
 }
 
-/// Health probe response from an inductor.
+/// Health probe response from a conductor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub ok: bool,
@@ -94,7 +94,7 @@ impl GrantScope {
 /// Claims embedded in a worker grant token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerGrantClaims {
-    pub inductor_id: String,
+    pub conductor_id: String,
     pub worker_id: String,
     pub scope: GrantScope,
     pub exp_unix: u64,

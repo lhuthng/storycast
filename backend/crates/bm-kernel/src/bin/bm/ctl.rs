@@ -1,4 +1,4 @@
-//! `bm ctl` HTTP client talking to a running workspace Inductor over `.inductor.lock`.
+//! `bm ctl` HTTP client talking to a running workspace Conductor over `.conductor.lock`.
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 #[derive(Subcommand)]
 pub(crate) enum CtlCmd {
-    /// Print Inductor health and connected workers.
+    /// Print Conductor health and connected workers.
     Status,
     /// Start or resume the pipeline run.
     Run,
@@ -14,14 +14,14 @@ pub(crate) enum CtlCmd {
     Pause,
     /// Cancel in-flight jobs and return to idle.
     Stop,
-    /// Gracefully shut down the Inductor (and optionally its workers).
+    /// Gracefully shut down the Conductor (and optionally its workers).
     Shutdown {
         #[arg(long)]
         workers: bool,
     },
     /// List live workers.
     Workers,
-    /// Spawn a local worker connected to this Inductor.
+    /// Spawn a local worker connected to this Conductor.
     SpawnLocal,
     /// Re-link a standby/disconnected worker into the fleet.
     Connect { id: String },
@@ -45,8 +45,8 @@ pub(crate) enum CtlCmd {
 }
 
 pub(crate) fn run_ctl(ws_dir: &std::path::Path, command: CtlCmd) -> Result<()> {
-    let lock = bm_protocol::InductorLock::read(ws_dir)
-        .with_context(|| format!("reading .inductor.lock in {}", ws_dir.display()))?;
+    let lock = bm_protocol::ConductorLock::read(ws_dir)
+        .with_context(|| format!("reading .conductor.lock in {}", ws_dir.display()))?;
     let base = format!("http://127.0.0.1:{}", lock.port);
     let token = lock.auth_token;
     let rt = tokio::runtime::Runtime::new()?;

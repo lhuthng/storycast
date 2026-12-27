@@ -24,7 +24,7 @@ impl Fleet {
             secret: listen.map_or_else(String::new, |listen| listen.secret.clone()),
             source,
             job: 0,
-            inductor_file: None,
+            conductor_file: None,
             speak_engine: None,
             observer: None,
         };
@@ -35,7 +35,7 @@ impl Fleet {
             let listener = TcpListener::bind(&listen.address)
                 .with_context(|| format!("listening on {}", listen.address))?;
             listener.set_nonblocking(true)?;
-            let path = root.join("inductor.json");
+            let path = root.join("conductor.json");
             let bound = listener.local_addr()?.to_string();
             let pin = identity.fingerprint.clone();
             fs::write(
@@ -55,7 +55,7 @@ impl Fleet {
                 crate::build_info::REPO,
             );
             eprintln!("join token: {}", token.encode());
-            fleet.inductor_file = Some(path);
+            fleet.conductor_file = Some(path);
             let stop = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&stop);
             let tx = fleet.tx.clone();

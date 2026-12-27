@@ -1,4 +1,4 @@
-//! Persistent per-workspace Inductor HTTP/JSON + SSE control server.
+//! Persistent per-workspace Conductor HTTP/JSON + SSE control server.
 
 mod cast;
 mod run;
@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bm_protocol::{
-    ControlEvent, HealthResponse, InductorLock, LogLevel, LogRecord, LogSource, WorkerSummary,
+    ControlEvent, HealthResponse, ConductorLock, LogLevel, LogRecord, LogSource, WorkerSummary,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,11 +36,11 @@ use crate::protocol::{self, INTERFACE};
 use crate::workspace::Workspace;
 
 #[derive(Clone)]
-struct InductorState {
+struct ConductorState {
     workspace_dir: PathBuf,
     store_dir: PathBuf,
     workspace_name: String,
-    inductor_id: String,
+    conductor_id: String,
     auth_token: String,
     join_secret: String,
     log_bus: LogBus,
@@ -57,15 +57,15 @@ struct InductorState {
     shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
-/// Extractor enforcing the Inductor bearer token before handler entry.
+/// Extractor enforcing the Conductor bearer token before handler entry.
 struct Authed;
 
-impl FromRequestParts<InductorState> for Authed {
+impl FromRequestParts<ConductorState> for Authed {
     type Rejection = ApiError;
 
     async fn from_request_parts(
         parts: &mut Parts,
-        state: &InductorState,
+        state: &ConductorState,
     ) -> std::result::Result<Self, Self::Rejection> {
         let token = bearer_token(&parts.headers)
             .ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
@@ -76,7 +76,7 @@ impl FromRequestParts<InductorState> for Authed {
     }
 }
 
-/// Structured HTTP error returned by Inductor control handlers.
+/// Structured HTTP error returned by Conductor control handlers.
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -133,25 +133,25 @@ impl IntoResponse for ApiError {
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
 
-/// Builder/entry point for the persistent per-workspace Inductor HTTP+SSE server.
-pub struct InductorServer {
+/// Builder/entry point for the persistent per-workspace Conductor HTTP+SSE server.
+pub struct ConductorServer {
     workspace_dir: PathBuf,
     _store_paths: StorePaths,
     join_secret: String,
     log_bus: LogBus,
 }
 
-/// Running handle for an `InductorServer`. Removes `.inductor.lock` on shutdown.
-pub struct InductorHandle {
+/// Running handle for an `ConductorServer`. Removes `.conductor.lock` on shutdown.
+pub struct ConductorHandle {
     addr: SocketAddr,
     auth_token: String,
-    inductor_id: String,
+    conductor_id: String,
     workspace_dir: PathBuf,
-    state: InductorState,
+    state: ConductorState,
     shutdown: Option<oneshot::Sender<()>>,
 }
 
-impl InductorHandle {
+impl ConductorHandle {
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
@@ -160,20 +160,20 @@ impl InductorHandle {
         &self.auth_token
     }
 
-    pub fn inductor_id(&self) -> &str {
-        &self.inductor_id
+    pub fn conductor_id(&self) -> &str {
+        &self.conductor_id
     }
 
     pub fn log_bus(&self) -> &LogBus {
         &self.state.log_bus
     }
 
-    /// Resolves when `POST /shutdown` asks this Inductor process to exit cleanly.
+    /// Resolves when `POST /shutdown` asks this Conductor process to exit cleanly.
     pub async fn wait_for_shutdown(&self) {
         self.state.shutdown_notify.notified().await;
     }
 
-    /// Registers or updates a worker in the Inductor's live roster and broadcasts
+    /// Registers or updates a worker in the Conductor's live roster and broadcasts
     /// an SSE `WorkerUpdated` event.
     pub fn upsert_worker(&self, summary: WorkerSummary) {
         if let Ok(mut map) = self.state.workers.write() {
@@ -184,37 +184,37 @@ impl InductorHandle {
 
     /// Emits a structured log record into both `LogBus` and the SSE stream.
     pub fn emit_log(&self, mut record: LogRecord) -> LogRecord {
-        if record.inductor_id.is_none() {
-            record.inductor_id = Some(self.inductor_id.clone());
+        if record.conductor_id.is_none() {
+            record.conductor_id = Some(self.conductor_id.clone());
         }
         let emitted = self.state.log_bus.emit(record);
         let _ = self.state.events.send(ControlEvent::Log(emitted.clone()));
         emitted
     }
 
-    /// Gracefully stops the HTTP listener, fleet TLS bridge, and removes `.inductor.lock`.
+    /// Gracefully stops the HTTP listener, fleet TLS bridge, and removes `.conductor.lock`.
     pub fn shutdown(mut self) {
         self.state.fleet.shutdown();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        InductorLock::remove(&self.workspace_dir);
+        ConductorLock::remove(&self.workspace_dir);
     }
 }
 
-impl Drop for InductorHandle {
+impl Drop for ConductorHandle {
     fn drop(&mut self) {
         self.state.fleet.shutdown();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        InductorLock::remove(&self.workspace_dir);
+        ConductorLock::remove(&self.workspace_dir);
     }
 }
 
-impl InductorServer {
+impl ConductorServer {
     pub fn new(workspace_dir: PathBuf, store_paths: StorePaths, join_secret: String) -> Result<Self> {
-        let log_bus = LogBus::open(workspace_dir.join("logs").join("inductor.jsonl"))?;
+        let log_bus = LogBus::open(workspace_dir.join("logs").join("conductor.jsonl"))?;
         Ok(Self {
             workspace_dir,
             _store_paths: store_paths,
@@ -223,39 +223,39 @@ impl InductorServer {
         })
     }
 
-    /// Binds to `bind_addr` (e.g. `"127.0.0.1:0"`), writes `.inductor.lock`, and
+    /// Binds to `bind_addr` (e.g. `"127.0.0.1:0"`), writes `.conductor.lock`, and
     /// spawns the `axum` server on the current Tokio runtime.
-    pub async fn bind(self, bind_addr: &str) -> Result<InductorHandle> {
-        // Single-instance guard: 1 workspace = 1 live Inductor.
-        if let Ok(existing) = InductorLock::read(&self.workspace_dir) {
+    pub async fn bind(self, bind_addr: &str) -> Result<ConductorHandle> {
+        // Single-instance guard: 1 workspace = 1 live Conductor.
+        if let Ok(existing) = ConductorLock::read(&self.workspace_dir) {
             if existing.pid != std::process::id() && is_pid_alive(existing.pid) {
                 anyhow::bail!(
-                    "inductor already running for this workspace (pid {}, port {})",
+                    "conductor already running for this workspace (pid {}, port {})",
                     existing.pid,
                     existing.port
                 );
             }
-            InductorLock::remove(&self.workspace_dir);
+            ConductorLock::remove(&self.workspace_dir);
         }
         let ws = Workspace::open_dir(&self.workspace_dir)?;
         let workspace_name = ws.name().to_owned();
         let auth_token = protocol::new_secret();
-        let inductor_id = format!("ind_{}", &protocol::new_secret()[..12]);
+        let conductor_id = format!("cond_{}", &protocol::new_secret()[..12]);
         let (events, _) = broadcast::channel(1024);
         let workers = Arc::new(RwLock::new(BTreeMap::new()));
         let fleet = FleetBridge::start(
-            inductor_id.clone(),
+            conductor_id.clone(),
             self.join_secret.clone(),
             Arc::clone(&workers),
             events.clone(),
             self.log_bus.clone(),
         )?;
 
-        let state = InductorState {
+        let state = ConductorState {
             workspace_dir: self.workspace_dir.clone(),
             store_dir: self._store_paths.store_dir.clone(),
             workspace_name: workspace_name.clone(),
-            inductor_id: inductor_id.clone(),
+            conductor_id: conductor_id.clone(),
             auth_token: auth_token.clone(),
             join_secret: self.join_secret,
             log_bus: self.log_bus,
@@ -274,10 +274,10 @@ impl InductorServer {
 
         let listener = TcpListener::bind(bind_addr)
             .await
-            .with_context(|| format!("binding inductor control server on {bind_addr}"))?;
+            .with_context(|| format!("binding conductor control server on {bind_addr}"))?;
         let addr = listener.local_addr()?;
 
-        let lock = InductorLock {
+        let lock = ConductorLock {
             pid: std::process::id(),
             port: addr.port(),
             auth_token: auth_token.clone(),
@@ -339,7 +339,7 @@ impl InductorServer {
             .route("/pause", post(run::pause_run))
             .route("/resume", post(run::resume_run))
             .route("/stop", post(run::stop_run))
-            .route("/shutdown", post(run::shutdown_inductor))
+            .route("/shutdown", post(run::shutdown_conductor))
             .with_state(state.clone());
 
         let (tx, rx) = oneshot::channel::<()>();
@@ -351,10 +351,10 @@ impl InductorServer {
                 .await;
         });
 
-        Ok(InductorHandle {
+        Ok(ConductorHandle {
             addr,
             auth_token,
-            inductor_id,
+            conductor_id,
             workspace_dir: self.workspace_dir,
             state,
             shutdown: Some(tx),
@@ -362,7 +362,7 @@ impl InductorServer {
     }
 }
 
-async fn health(State(state): State<InductorState>) -> Json<HealthResponse> {
+async fn health(State(state): State<ConductorState>) -> Json<HealthResponse> {
     let run_state = state
         .run_state
         .read()
@@ -370,7 +370,7 @@ async fn health(State(state): State<InductorState>) -> Json<HealthResponse> {
         .unwrap_or_else(|_| "unknown".to_owned());
     Json(HealthResponse {
         ok: true,
-        role: "inductor".to_owned(),
+        role: "conductor".to_owned(),
         version: crate::build_info::VERSION.to_owned(),
         git_sha: crate::build_info::GIT_SHA.to_owned(),
         interface: INTERFACE,
@@ -381,14 +381,14 @@ async fn health(State(state): State<InductorState>) -> Json<HealthResponse> {
 
 async fn get_logs(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     Query(query): Query<LogQuery>,
 ) -> Json<Vec<LogRecord>> {
     let filter = query.into_filter(None);
     Json(state.log_bus.query(&filter))
 }
 
-async fn events_sse(_auth: Authed, State(state): State<InductorState>) -> Response {
+async fn events_sse(_auth: Authed, State(state): State<ConductorState>) -> Response {
     let mut rx = state.events.subscribe();
     let (tx, out_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -407,7 +407,7 @@ async fn events_sse(_auth: Authed, State(state): State<InductorState>) -> Respon
 
 async fn get_media_blob(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     AxumPath((kind, hash)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
@@ -436,7 +436,7 @@ fn is_pid_alive(pid: u32) -> bool {
 }
 
 fn emit_job_log(
-    state: &InductorState,
+    state: &ConductorState,
     level: LogLevel,
     kind: &str,
     worker_alias: Option<String>,
@@ -448,10 +448,10 @@ fn emit_job_log(
         seq: 0,
         ts: String::new(),
         level,
-        source: LogSource::Inductor,
+        source: LogSource::Conductor,
         worker_id: None,
         worker_alias,
-        inductor_id: Some(state.inductor_id.clone()),
+        conductor_id: Some(state.conductor_id.clone()),
         chapter,
         step,
         unit: None,
@@ -462,6 +462,6 @@ fn emit_job_log(
     let _ = state.events.send(ControlEvent::Log(rec));
 }
 
-fn emit_inductor_log(state: &InductorState, level: LogLevel, kind: &str, message: String) {
+fn emit_conductor_log(state: &ConductorState, level: LogLevel, kind: &str, message: String) {
     emit_job_log(state, level, kind, None, None, None, message);
 }

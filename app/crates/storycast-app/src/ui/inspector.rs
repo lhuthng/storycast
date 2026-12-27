@@ -1,7 +1,7 @@
 //! Right object Inspector drawer rendering the selected `Inspectable` entity.
 
 pub mod chapter;
-pub mod inductor;
+pub mod conductor;
 pub mod worker;
 
 use crate::dispatch::{AppAction, Dispatch};
@@ -27,7 +27,7 @@ pub fn render_inspector(
 ) -> AnyElement {
     let (hdr_icon, hdr_title) = match selected_entity {
         Some(ent) => (ent.inspector_icon(), ent.inspector_title(snap)),
-        None => ("inductor", "Inspector".to_owned()),
+        None => ("conductor", "Inspector".to_owned()),
     };
     let header = div()
         .h(px(38.0))
@@ -77,7 +77,7 @@ pub fn render_inspector(
 
     let body: AnyElement = match selected_entity {
         Some(ent) => ent.render_details(snap, dispatch),
-        None => empty_state("inductor", "Select an item to inspect").into_any_element(),
+        None => empty_state("conductor", "Select an item to inspect").into_any_element(),
     };
 
     div()

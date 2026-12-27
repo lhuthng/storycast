@@ -1,4 +1,4 @@
-//! Pannable visual Fleet schematic: Inductor coil, per-branch wires with
+//! Pannable visual Fleet schematic: Conductor coil, per-branch wires with
 //! transient assignment flashes, orbiting task-colored worker glows, and
 //! musical-note completion feedback.
 
@@ -30,7 +30,7 @@ const STEM_H: f32 = 18.0;
 pub fn render_fleet(
     workspace_name: Option<&str>,
     loading_step: Option<&str>,
-    starting_inductor: bool,
+    starting_conductor: bool,
     snap: &WorkspaceSnapshot,
     anim: &FleetAnimState,
     selected_entity: Option<&EntityRef>,
@@ -104,7 +104,7 @@ pub fn render_fleet(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon_colored("inductor", 32.0, theme::accent())),
+                    .child(icon_colored("conductor", 32.0, theme::accent())),
             )
             .child(
                 div()
@@ -127,49 +127,49 @@ pub fn render_fleet(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
-    let ind_active = snap.inductor_online;
-    let ind_connecting = snap.inductor_connecting || starting_inductor;
-    let ind_busy_fill = ind_active || ind_connecting || snap.inductor_planning;
+    let cond_active = snap.conductor_online;
+    let cond_connecting = snap.conductor_connecting || starting_conductor;
+    let cond_busy_fill = cond_active || cond_connecting || snap.conductor_planning;
     let has_local = snap.workers.iter().any(|w| w.alias == "local");
-    let ind_target = snap.conductor_target_color(starting_inductor);
-    let ind_fill = anim.blended_color(FleetAnimState::CONDUCTOR_KEY, ind_target);
+    let cond_target = snap.conductor_target_color(starting_conductor);
+    let cond_fill = anim.blended_color(FleetAnimState::CONDUCTOR_KEY, cond_target);
 
-    let (ind_dw, ind_dh) = squash_deltas(anim.inductor_squash, now, 8.0, 5.0);
-    let mut inductor_node = div()
-        .id("node-inductor")
+    let (cond_dw, cond_dh) = squash_deltas(anim.conductor_squash, now, 8.0, 5.0);
+    let mut conductor_node = div()
+        .id("node-conductor")
         .w(px(132.0))
         .h(px(82.0))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .on_click(dispatch.on_click(AppAction::Inspect(EntityRef::Inductor)));
-    if !ind_connecting {
+        .on_click(dispatch.on_click(AppAction::Inspect(EntityRef::Conductor)));
+    if !cond_connecting {
         let d = dispatch.clone();
-        inductor_node = inductor_node.on_mouse_down(MouseButton::Right, move |ev, _, app| {
+        conductor_node = conductor_node.on_mouse_down(MouseButton::Right, move |ev, _, app| {
             d.emit(
                 AppAction::OpenContextMenu {
-                    target: EntityRef::Inductor,
+                    target: EntityRef::Conductor,
                     pos: ev.position,
                 },
                 app,
             );
         });
     }
-    let inductor_node = inductor_node.child(
+    let conductor_node = conductor_node.child(
         div()
-            .w(px(120.0 + ind_dw))
-            .h(px(76.0 - ind_dh))
+            .w(px(120.0 + cond_dw))
+            .h(px(76.0 - cond_dh))
             .rounded(px(16.0))
-            .bg(ind_fill)
+            .bg(cond_fill)
             .border_1()
-            .border_color(if ind_busy_fill {
-                ind_fill
+            .border_color(if cond_busy_fill {
+                cond_fill
             } else {
                 theme::border_strong()
             })
             .hover(|s| {
-                if ind_busy_fill {
+                if cond_busy_fill {
                     s.opacity(0.9)
                 } else {
                     s.bg(theme::bg_elevated()).border_color(theme::accent())
@@ -181,9 +181,9 @@ pub fn render_fleet(
             .justify_center()
             .gap(px(4.0))
             .child(icon_colored(
-                "inductor",
+                "conductor",
                 30.0,
-                if ind_busy_fill {
+                if cond_busy_fill {
                     theme::bg_base()
                 } else {
                     theme::text_secondary()
@@ -193,7 +193,7 @@ pub fn render_fleet(
                 div()
                     .text_size(px(10.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if ind_busy_fill {
+                    .text_color(if cond_busy_fill {
                         theme::bg_base()
                     } else {
                         theme::text_secondary()
@@ -327,7 +327,7 @@ pub fn render_fleet(
         }
     });
 
-    let workers_section: AnyElement = if ind_active {
+    let workers_section: AnyElement = if cond_active {
         let wire_h = SPINE_H + STEM_H;
         let mut harness = div()
             .relative()
@@ -580,7 +580,7 @@ pub fn render_fleet(
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(inductor_node)
+                .child(conductor_node)
                 .child(workers_section),
         )
         .child(log_panel)

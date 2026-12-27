@@ -1,12 +1,12 @@
 //! HTTP/JSON + SSE control plane servers for both the persistent per-workspace
-//! Inductor and direct Worker inspection/control.
+//! Conductor and direct Worker inspection/control.
 
 mod fleet_bridge;
-mod inductor;
+mod conductor;
 mod media;
 mod worker;
 
-pub use inductor::{InductorHandle, InductorServer};
+pub use conductor::{ConductorHandle, ConductorServer};
 pub use worker::{WorkerServer, WorkerServerHandle};
 
 use axum::http::{header, HeaderMap};
@@ -38,14 +38,14 @@ pub(super) struct LogQuery {
 }
 
 impl LogQuery {
-    pub(super) fn into_filter(self, forced_inductor: Option<String>) -> LogFilter {
+    pub(super) fn into_filter(self, forced_conductor: Option<String>) -> LogFilter {
         LogFilter {
             min_level: self.level,
             chapter_id: self.chapter,
             step: self.step,
             unit: self.unit,
             worker_id: self.worker,
-            inductor_id: forced_inductor,
+            conductor_id: forced_conductor,
             after_seq: self.after_seq,
             limit: self.limit,
         }

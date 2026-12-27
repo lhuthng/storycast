@@ -46,7 +46,7 @@ pub fn reset(root: &Path, name: &str, options: ResetOptions) -> Result<ResetSumm
     }
     let mut removed = Vec::new();
     if clear_lock(&dir)? {
-        removed.push(bm_protocol::InductorLock::INDUCTOR_LOCK_FILE.to_owned());
+        removed.push(bm_protocol::ConductorLock::CONDUCTOR_LOCK_FILE.to_owned());
     }
     let ws = Workspace::open_dir(&dir)?;
     let mut wanted: Vec<&str> = Vec::new();
@@ -163,14 +163,14 @@ fn pick_records(ledger: &Ledger, wanted: &[&str]) -> Vec<ArtifactRecord> {
 }
 
 fn clear_lock(dir: &Path) -> Result<bool> {
-    let lock_path = dir.join(bm_protocol::InductorLock::INDUCTOR_LOCK_FILE);
+    let lock_path = dir.join(bm_protocol::ConductorLock::CONDUCTOR_LOCK_FILE);
     if !lock_path.exists() {
         return Ok(false);
     }
-    if let Ok(lock) = bm_protocol::InductorLock::read(dir) {
+    if let Ok(lock) = bm_protocol::ConductorLock::read(dir) {
         if pid_alive(lock.pid) {
             bail!(
-                "workspace {} is held by a live conductor (pid {}, port {}, .inductor.lock); stop it before resetting",
+                "workspace {} is held by a live conductor (pid {}, port {}, .conductor.lock); stop it before resetting",
                 dir.display(),
                 lock.pid,
                 lock.port

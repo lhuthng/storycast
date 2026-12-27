@@ -172,7 +172,7 @@ fn what_is_not_built_yet_says_so() {
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("through the inductor"), "{err}");
+    assert!(err.contains("through the conductor"), "{err}");
     not_built(Op::Stop {
         workspace: "mybook".to_owned(),
     });

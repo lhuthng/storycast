@@ -4,7 +4,7 @@ use super::*;
 
 impl StorycastApp {
     pub(crate) fn connect_worker_action(&mut self, worker_id: String, cx: &mut Context<Self>) {
-        self.spawn_inductor_task(move |client, tx| async move {
+        self.spawn_conductor_task(move |client, tx| async move {
             if let Err(e) = client.connect_worker(&worker_id).await {
                 let _ = tx.send(UiUpdate::Status(
                     StatusTone::Error,
@@ -21,7 +21,7 @@ impl StorycastApp {
         shutdown: bool,
         cx: &mut Context<Self>,
     ) {
-        self.spawn_inductor_task(move |client, tx| async move {
+        self.spawn_conductor_task(move |client, tx| async move {
             match client.disconnect_worker(&worker_id, shutdown).await {
                 Ok(()) => {
                     let _ = tx.send(UiUpdate::Status(
@@ -45,7 +45,7 @@ impl StorycastApp {
     }
 
     pub(crate) fn remove_saved_worker(&mut self, alias: String, cx: &mut Context<Self>) {
-        self.spawn_inductor_task(move |client, tx| async move {
+        self.spawn_conductor_task(move |client, tx| async move {
             if client.delete_configured_worker(&alias).await.is_ok() {
                 let _ = tx.send(UiUpdate::RefreshConfigured);
             }
@@ -54,7 +54,7 @@ impl StorycastApp {
     }
 
     pub(crate) fn add_local_worker(&mut self, cx: &mut Context<Self>) {
-        let started = self.spawn_inductor_task(move |client, tx| async move {
+        let started = self.spawn_conductor_task(move |client, tx| async move {
             if let Err(e) = client.spawn_local_worker().await {
                 let _ = tx.send(UiUpdate::ProvisionFailed {
                     alias: "local".to_owned(),
@@ -86,7 +86,7 @@ impl StorycastApp {
             if k.is_empty() { None } else { Some(k) }
         };
         self.add_worker.test_state = Some(ui::add_worker::HostTestState::Testing);
-        let started = self.spawn_inductor_task(move |client, tx| async move {
+        let started = self.spawn_conductor_task(move |client, tx| async move {
             let req = bm_protocol::ProbeRequest {
                 host,
                 identity_file,
@@ -238,7 +238,7 @@ impl StorycastApp {
         }
         let host_clone = host.clone();
         let alias_key_clone = alias_key.clone();
-        let started = self.spawn_inductor_task(move |client, tx| async move {
+        let started = self.spawn_conductor_task(move |client, tx| async move {
             match client
                 .provision_ssh_worker(&host_clone, alias.as_deref(), identity_file.as_deref())
                 .await
@@ -296,9 +296,9 @@ impl StorycastApp {
         recheck: bool,
         cx: &mut Context<Self>,
     ) {
-        self.spawn_inductor_task(move |ind, tx| async move {
+        self.spawn_conductor_task(move |client, tx| async move {
             let res = async {
-                if let Ok(grant) = ind
+                if let Ok(grant) = client
                     .mint_worker_token(&worker_id, bm_protocol::GrantScope::Admin, Some(120))
                     .await
                 {
@@ -314,9 +314,9 @@ impl StorycastApp {
                     }
                 }
                 if recheck {
-                    ind.recheck_worker(&worker_id).await
+                    client.recheck_worker(&worker_id).await
                 } else {
-                    ind.drain_worker(&worker_id).await
+                    client.drain_worker(&worker_id).await
                 }
             }
             .await;
@@ -355,8 +355,8 @@ impl StorycastApp {
             auto_off,
             ..Default::default()
         };
-        self.spawn_inductor_task(move |ind, tx| async move {
-            match client::update_worker_policy_with_fallback(&ind, &worker_id, &patch).await {
+        self.spawn_conductor_task(move |client, tx| async move {
+            match client::update_worker_policy_with_fallback(&client, &worker_id, &patch).await {
                 Ok(updated) => {
                     let _ = tx.send(UiUpdate::WorkerUpdated(updated));
                 }
@@ -436,8 +436,8 @@ impl StorycastApp {
             disabled_steps: Some(disabled),
             ..Default::default()
         };
-        self.spawn_inductor_task(move |ind, tx| async move {
-            match client::update_worker_policy_with_fallback(&ind, &worker_id, &patch).await {
+        self.spawn_conductor_task(move |client, tx| async move {
+            match client::update_worker_policy_with_fallback(&client, &worker_id, &patch).await {
                 Ok(updated) => {
                     let _ = tx.send(UiUpdate::WorkerUpdated(updated));
                 }

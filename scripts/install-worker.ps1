@@ -1,4 +1,4 @@
-# Install bm for the join token's release and join the inductor as a worker.
+# Install bm for the join token's release and join the conductor as a worker.
 param(
     [Parameter(Mandatory = $true, Position = 0)]
     [string]$Token,
@@ -94,6 +94,6 @@ if ($Service) {
     exit 0
 }
 
-Write-Host "joining inductor as $Name"
+Write-Host "joining conductor as $Name"
 & $bm @joinArgs
 exit $LASTEXITCODE

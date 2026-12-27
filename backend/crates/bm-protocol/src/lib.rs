@@ -14,7 +14,7 @@ pub use config::{
     default_config, resolve_config, DefaultConfig, ResolvedConfig, StoreConfig, DEFAULT_CONFIG_JSON,
 };
 pub use control::{
-    ConfiguredWorker, ControlEvent, GrantScope, HealthResponse, InductorLock, WorkerGrantClaims,
+    ConfiguredWorker, ControlEvent, GrantScope, HealthResponse, ConductorLock, WorkerGrantClaims,
     WorkerGrantResponse, WorkerKind, WorkerPolicyPatch, WorkerSummary,
 };
 pub use descriptor::{

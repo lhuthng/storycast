@@ -52,7 +52,7 @@ impl Tier {
     }
 }
 
-/// Capacity budget and per-tier weights assigned by the inductor to a worker.
+/// Capacity budget and per-tier weights assigned by the conductor to a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Weights {
     pub capacity: u16,

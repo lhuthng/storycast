@@ -104,7 +104,7 @@ fn hello_verdicts_cover_welcome_update_and_dev_refusal() {
     );
     assert!(matches!(
         join_verdict(99, true, false, "lan", None),
-        Verdict::Refused(why) if why == "inductor is a dev build; run bm worker provision"
+        Verdict::Refused(why) if why == "conductor is a dev build; run bm worker provision"
     ));
 }
 
@@ -131,7 +131,7 @@ fn listening(wait: Duration) -> Listen {
 fn wait_address_and_pin(root: &Path) -> (String, String) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if let Ok(text) = std::fs::read_to_string(root.join("inductor.json")) {
+        if let Ok(text) = std::fs::read_to_string(root.join("conductor.json")) {
             if let Ok(value) = serde_json::from_str::<Value>(&text) {
                 if let (Some(address), Some(pin)) = (
                     value.get("address").and_then(Value::as_str),
@@ -141,7 +141,7 @@ fn wait_address_and_pin(root: &Path) -> (String, String) {
                 }
             }
         }
-        assert!(Instant::now() < deadline, "waited 30 s for inductor.json");
+        assert!(Instant::now() < deadline, "waited 30 s for conductor.json");
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -234,7 +234,7 @@ fn with_no_listener_a_run_runs_everything_here_and_writes_no_job_events() {
         .iter()
         .all(|event| !matches!(&event.kind, LogKind::Job { .. })));
     assert!(!rig.root.path().join("boxes.jsonl").exists());
-    assert!(!rig.root.path().join("inductor.json").exists());
+    assert!(!rig.root.path().join("conductor.json").exists());
 }
 
 #[test]
@@ -545,7 +545,7 @@ fn a_stop_during_the_wait_for_a_worker_ends_the_run_at_once() {
     let listen = listening(Duration::from_secs(30));
     let root = rig.root.path().to_path_buf();
     let stopper = thread::spawn(move || {
-        until(&root.join("inductor.json"), "address");
+        until(&root.join("conductor.json"), "address");
         stop_with_secret(&root, "mybook", "s3").unwrap()
     });
     let report = go(&mut ws, &pool, &plan, Some(&listen), &fast(), false).unwrap();
@@ -553,7 +553,7 @@ fn a_stop_during_the_wait_for_a_worker_ends_the_run_at_once() {
     assert_eq!(stopped, "mybook");
     assert_eq!(report.stopped_by, Some("stop".to_owned()));
     assert_eq!(report.ran, 0);
-    assert!(!rig.root.path().join("inductor.json").exists());
+    assert!(!rig.root.path().join("conductor.json").exists());
 }
 
 #[test]

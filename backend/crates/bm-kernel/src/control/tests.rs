@@ -1,6 +1,6 @@
 use super::*;
 use bm_protocol::{
-    AutoOffPolicy, GrantScope, HealthResponse, InductorLock, LogLevel, LogRecord, LogSource,
+    AutoOffPolicy, GrantScope, HealthResponse, ConductorLock, LogLevel, LogRecord, LogSource,
     PriorityChain, WorkerGrantResponse, WorkerPolicyPatch, WorkerSummary,
 };
 use serde_json::{json, Value};
@@ -10,7 +10,7 @@ use crate::paths::StorePaths;
 use crate::store::BlobKind;
 use crate::workspace::Workspace;
 
-fn make_log(inductor_id: &str, msg: &str) -> LogRecord {
+fn make_log(conductor_id: &str, msg: &str) -> LogRecord {
     LogRecord {
         seq: 0,
         ts: String::new(),
@@ -18,7 +18,7 @@ fn make_log(inductor_id: &str, msg: &str) -> LogRecord {
         source: LogSource::Worker,
         worker_id: Some("w_thang".to_owned()),
         worker_alias: Some("thang".to_owned()),
-        inductor_id: Some(inductor_id.to_owned()),
+        conductor_id: Some(conductor_id.to_owned()),
         chapter: None,
         step: Some("render.speak".to_owned()),
         unit: Some("take:1".to_owned()),
@@ -29,14 +29,14 @@ fn make_log(inductor_id: &str, msg: &str) -> LogRecord {
 }
 
 #[tokio::test]
-async fn inductor_auth_settings_range_media_and_lock_lifecycle() {
+async fn conductor_auth_settings_range_media_and_lock_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
     let ws_dir = dir.path().join("mybook");
     let ws = Workspace::create_at(&ws_dir, "mybook", &json!({})).unwrap();
     let audio_bytes = b"RIFFxxxxWAVE0123456789abcdef";
     let blob = ws.store().put(BlobKind::Audio, audio_bytes).unwrap();
 
-    let server = InductorServer::new(
+    let server = ConductorServer::new(
         ws_dir.clone(),
         StorePaths::new(dir.path()),
         "join-secret-123".to_owned(),
@@ -46,7 +46,7 @@ async fn inductor_auth_settings_range_media_and_lock_lifecycle() {
     let base = format!("http://{}", handle.addr());
 
     // Lock file is written on bind.
-    let lock = InductorLock::read(&ws_dir).unwrap();
+    let lock = ConductorLock::read(&ws_dir).unwrap();
     assert_eq!(lock.port, handle.addr().port());
     assert_eq!(lock.auth_token, handle.auth_token());
 
@@ -62,7 +62,7 @@ async fn inductor_auth_settings_range_media_and_lock_lifecycle() {
         .await
         .unwrap();
     assert!(health.ok);
-    assert_eq!(health.role, "inductor");
+    assert_eq!(health.role, "conductor");
     assert_eq!(health.state, "idle");
 
     let unauth = client
@@ -123,13 +123,13 @@ async fn inductor_auth_settings_range_media_and_lock_lifecycle() {
         .unwrap();
     assert!(logs.iter().any(|r| r.kind == "run.state"));
 
-    // Clean shutdown removes .inductor.lock.
+    // Clean shutdown removes .conductor.lock.
     handle.shutdown();
-    assert!(!ws_dir.join(InductorLock::INDUCTOR_LOCK_FILE).exists());
+    assert!(!ws_dir.join(ConductorLock::CONDUCTOR_LOCK_FILE).exists());
 }
 
 #[tokio::test]
-async fn inductor_mints_grant_for_direct_worker_access_with_inductor_isolation() {
+async fn conductor_mints_grant_for_direct_worker_access_with_conductor_isolation() {
     let dir = tempfile::tempdir().unwrap();
     let ws_dir = dir.path().join("book-a");
     Workspace::create_at(&ws_dir, "book-a", &json!({})).unwrap();
@@ -157,29 +157,29 @@ async fn inductor_mints_grant_for_direct_worker_access_with_inductor_isolation()
     );
     let worker_handle = worker_server.bind("127.0.0.1:0").await.unwrap();
 
-    // Start InductorServer and register the worker with its direct inspect_url.
-    let inductor_server = InductorServer::new(
+    // Start ConductorServer and register the worker with its direct inspect_url.
+    let conductor_server = ConductorServer::new(
         ws_dir.clone(),
         StorePaths::new(dir.path()),
         shared_secret,
     )
     .unwrap();
-    let inductor_handle = inductor_server.bind("127.0.0.1:0").await.unwrap();
+    let conductor_handle = conductor_server.bind("127.0.0.1:0").await.unwrap();
     let mut registered = worker_summary;
     registered.inspect_url = Some(worker_handle.url());
-    inductor_handle.upsert_worker(registered);
+    conductor_handle.upsert_worker(registered);
 
-    // Emit one log for this inductor and one log for another inductor.
-    worker_handle.emit_log(make_log(inductor_handle.inductor_id(), "for book-a"));
-    worker_handle.emit_log(make_log("ind_other", "secret from book-b"));
+    // Emit one log for this conductor and one log for another conductor.
+    worker_handle.emit_log(make_log(conductor_handle.conductor_id(), "for book-a"));
+    worker_handle.emit_log(make_log("cond_other", "secret from book-b"));
 
     let client = reqwest::Client::new();
-    let ind_base = format!("http://{}", inductor_handle.addr());
+    let cond_base = format!("http://{}", conductor_handle.addr());
 
-    // Mint a Read grant from the Inductor.
+    // Mint a Read grant from the Conductor.
     let read_grant: WorkerGrantResponse = client
-        .post(format!("{ind_base}/workers/thang/token"))
-        .bearer_auth(inductor_handle.auth_token())
+        .post(format!("{cond_base}/workers/thang/token"))
+        .bearer_auth(conductor_handle.auth_token())
         .json(&json!({ "scope": "read" }))
         .send()
         .await
@@ -189,7 +189,7 @@ async fn inductor_mints_grant_for_direct_worker_access_with_inductor_isolation()
         .unwrap();
     assert_eq!(read_grant.worker_url, worker_handle.url());
 
-    // Direct worker /logs returns ONLY book-a's log (ind_other is isolated).
+    // Direct worker /logs returns ONLY book-a's log (cond_other is isolated).
     let worker_logs: Vec<LogRecord> = client
         .get(format!("{}/logs", read_grant.worker_url))
         .bearer_auth(&read_grant.token)
@@ -213,8 +213,8 @@ async fn inductor_mints_grant_for_direct_worker_access_with_inductor_isolation()
 
     // Mint an Admin grant and update policy + drain directly on the worker.
     let admin_grant: WorkerGrantResponse = client
-        .post(format!("{ind_base}/workers/w_thang/token"))
-        .bearer_auth(inductor_handle.auth_token())
+        .post(format!("{cond_base}/workers/w_thang/token"))
+        .bearer_auth(conductor_handle.auth_token())
         .json(&json!({ "scope": GrantScope::Admin }))
         .send()
         .await
@@ -255,5 +255,5 @@ async fn inductor_mints_grant_for_direct_worker_access_with_inductor_isolation()
     assert!(drained.draining);
 
     worker_handle.shutdown();
-    inductor_handle.shutdown();
+    conductor_handle.shutdown();
 }

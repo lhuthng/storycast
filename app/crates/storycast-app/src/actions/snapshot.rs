@@ -5,7 +5,7 @@ use super::*;
 impl StorycastApp {
     pub(crate) fn refresh_from_lock(&mut self) {
         if let Some(client) = self.remote_client.clone() {
-            self.snapshot.inductor_connecting = !self.snapshot.inductor_online;
+            self.snapshot.conductor_connecting = !self.snapshot.conductor_online;
             self.fetch_snapshot(client);
             return;
         }
@@ -20,28 +20,28 @@ impl StorycastApp {
         };
         match launcher::inspect_lock(&ws.dir) {
             LockStatus::Running(lock) => {
-                self.snapshot.inductor_connecting = !self.snapshot.inductor_online;
-                if let Ok(client) = InductorClient::from_lock(&lock) {
+                self.snapshot.conductor_connecting = !self.snapshot.conductor_online;
+                if let Ok(client) = ConductorClient::from_lock(&lock) {
                     self.fetch_snapshot(client);
                 }
             }
             LockStatus::Stale(_) => {
-                self.snapshot.inductor_online = false;
-                self.snapshot.inductor_connecting = false;
+                self.snapshot.conductor_online = false;
+                self.snapshot.conductor_connecting = false;
                 self.workspace_loading = false;
                 self.loading_step = None;
                 self.sse_rx = None;
                 self.snapshot.stale_notice = Some(
-                    "Found a stale .inductor.lock from an exited process. Right-click Inductor or open its details to start."
+                    "Found a stale .conductor.lock from an exited process. Right-click Conductor or open its details to start."
                         .to_owned(),
                 );
             }
             LockStatus::Absent => {
-                self.snapshot.inductor_online = false;
-                self.snapshot.inductor_connecting = false;
+                self.snapshot.conductor_online = false;
+                self.snapshot.conductor_connecting = false;
                 self.workspace_loading = false;
                 self.loading_step = None;
-                self.snapshot.inductor_url = None;
+                self.snapshot.conductor_url = None;
                 self.sse_rx = None;
                 if self.snapshot.packs.is_empty() {
                     self.snapshot.packs = scan_local_store_packs(&self.config.store_dir);
@@ -50,7 +50,7 @@ impl StorycastApp {
         }
     }
 
-    fn fetch_snapshot(&mut self, client: InductorClient) {
+    fn fetch_snapshot(&mut self, client: ConductorClient) {
         if self.snapshot_in_flight {
             return;
         }
@@ -137,15 +137,15 @@ impl StorycastApp {
         }
         self.workspace_loading = false;
         self.loading_step = None;
-        self.snapshot.inductor_online = data.health.is_some();
-        self.snapshot.inductor_connecting = false;
+        self.snapshot.conductor_online = data.health.is_some();
+        self.snapshot.conductor_connecting = false;
         self.snapshot.run_state = data
             .health
             .as_ref()
             .map(|h| h.state.clone())
             .unwrap_or_else(|| "offline".to_owned());
-        self.snapshot.inductor_version = data.health.map(|h| h.version);
-        self.snapshot.inductor_url = Some(data.url);
+        self.snapshot.conductor_version = data.health.map(|h| h.version);
+        self.snapshot.conductor_url = Some(data.url);
         self.snapshot.join_info = data.join_info;
         // Preserve newer SSE worker updates when a snapshot started before them.
         if data.workers_seq == self.workers_sse_seq {
@@ -223,7 +223,7 @@ impl StorycastApp {
         if self.selected_character_id.is_none() {
             self.selected_character_id = self.snapshot.characters.first().map(|c| c.id.clone());
         }
-        if self.snapshot.inductor_online && self.sse_rx.is_none() {
+        if self.snapshot.conductor_online && self.sse_rx.is_none() {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let sse_client = data.sse_client;
             self.rt.spawn(async move {

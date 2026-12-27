@@ -1,4 +1,4 @@
-//! The worker: it joins an inductor, receives offers, syncs what each job
+//! The worker: it joins a conductor, receives offers, syncs what each job
 //! needs, runs accepted jobs concurrently on worker threads, and sends results
 //! back over the shared pinned TLS connection.
 
@@ -21,11 +21,11 @@ use crate::wire::{self, Entry, Frame};
 /// How a worker's connection ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
-    /// The inductor would not have it.
+    /// The conductor would not have it.
     Refused(String),
-    /// The inductor wants this tag before the worker can join.
+    /// The conductor wants this tag before the worker can join.
     Update { tag: String, repo: String, why: String },
-    /// The inductor said goodbye.
+    /// The conductor said goodbye.
     Bye(String),
     /// The connection closed or broke; the text says how.
     Lost(String),
@@ -43,23 +43,23 @@ pub struct Worker {
     heartbeat: Duration,
     /// The cache cap in bytes when a job's settings name none; `None` is no cap.
     cache_cap: Option<u64>,
-    /// The SHA-256 hex fingerprint of the inductor's TLS certificate.
+    /// The SHA-256 hex fingerprint of the conductor's TLS certificate.
     tls_pin: String,
     /// Preferred job tiers in priority order.
     prefer: Vec<Tier>,
-    /// Optional cap on concurrent jobs advertised to the inductor.
+    /// Optional cap on concurrent jobs advertised to the conductor.
     max_jobs: Option<u16>,
     /// Capabilities beyond `runtimes`, such as `tts:<engine>`.
     capabilities: Vec<String>,
     /// Capabilities the operator turned off.
     disabled: Vec<String>,
-    /// Apply an inductor's update request by re-exec instead of refusing.
+    /// Apply a conductor's update request by re-exec instead of refusing.
     auto_update: bool,
     /// The worker's local `origins` folder, for linking local engine models.
     origins: Option<std::path::PathBuf>,
     /// Stable immutable worker identifier.
     worker_id: String,
-    /// Ordered step priority chain advertised to the inductor.
+    /// Ordered step priority chain advertised to the conductor.
     priority_chain: Vec<String>,
     /// Steps explicitly disabled by policy.
     disabled_steps: Vec<String>,
@@ -158,13 +158,13 @@ impl Worker {
         self
     }
 
-    /// Pins the inductor's TLS certificate by its 64-hex SHA-256 fingerprint.
+    /// Pins the conductor's TLS certificate by its 64-hex SHA-256 fingerprint.
     pub fn pin(mut self, pin: &str) -> Worker {
         self.tls_pin = pin.trim().to_owned();
         self
     }
 
-    /// Says it is alive every `every`, unless the inductor asks for less often.
+    /// Says it is alive every `every`, unless the conductor asks for less often.
     pub fn heartbeat(mut self, every: Duration) -> Worker {
         self.heartbeat = every;
         self
@@ -232,7 +232,7 @@ impl Worker {
                 return Ok(Ended::Update { tag, repo, why });
             }
             Ok(Message::Update { why, .. }) => {
-                return Ok(Ended::Refused(format!("the inductor wants an update: {why}")));
+                return Ok(Ended::Refused(format!("the conductor wants an update: {why}")));
             }
             Ok(other) => return Ok(Ended::Lost(format!("expected a welcome, got {other:?}"))),
             Err(e) => return Ok(Ended::Lost(e.to_string())),
@@ -480,7 +480,7 @@ impl Worker {
                     );
                 }
                 Message::SetWorkerPolicy { .. } => {
-                    note_log(&log_lines, "worker policy updated by inductor".to_owned());
+                    note_log(&log_lines, "worker policy updated by conductor".to_owned());
                 }
                 Message::Bye { why } => break Ended::Bye(why),
                 other => break Ended::Lost(format!("expected an offer, got {other:?}")),

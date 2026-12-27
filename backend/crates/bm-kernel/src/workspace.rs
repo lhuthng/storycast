@@ -239,7 +239,7 @@ impl Workspace {
         }
     }
 
-    /// Stores an artifact the inductor wrote itself: an op, not a step. It is
+    /// Stores an artifact the conductor wrote itself: an op, not a step. It is
     /// keyed on its content, and writing the same content again is a no-op.
     pub fn put<T: Contract>(&mut self, unit: &Unit, value: &T) -> Result<ArtifactRecord> {
         let json = serde_json::to_vec(value)?;

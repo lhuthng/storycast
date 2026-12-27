@@ -20,7 +20,7 @@ type TlsServerStream = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
 
 /// Listens on a free port with a fresh TLS 1.3 identity, runs `talk` with the
 /// one connection it accepts, and returns `(address, handle)`.
-fn inductor<T: Send + 'static>(
+fn conductor<T: Send + 'static>(
     talk: impl FnOnce(&mut TlsServerStream) -> T + Send + 'static,
 ) -> (String, thread::JoinHandle<T>) {
     let id = crate::tls::Identity::generate().unwrap();
@@ -76,7 +76,7 @@ fn run_offer(
     bytes: impl Fn(&Entry) -> Vec<u8> + Send + 'static,
     heartbeat_ms: u64,
 ) -> (String, thread::JoinHandle<(Message, usize)>) {
-    inductor(move |stream| {
+    conductor(move |stream| {
         receive(stream).unwrap();
         send(
             stream,
@@ -161,7 +161,7 @@ fn run_offer(
 fn a_join_names_the_worker_its_secret_its_interface_and_its_runtimes() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache::open(dir.path(), u64::MAX);
-    let (address, fake) = inductor(|stream| {
+    let (address, fake) = conductor(|stream| {
         let hello = receive(stream).unwrap();
         let mut expected_runtimes = vec!["op".to_owned()];
         for (bin, flag) in [("ffmpeg", "-version"), ("sox", "--version")] {
@@ -219,7 +219,7 @@ fn a_join_names_the_worker_its_secret_its_interface_and_its_runtimes() {
 fn a_refused_join_ends_the_worker_with_the_reason() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache::open(dir.path(), u64::MAX);
-    let (address, fake) = inductor(|stream| {
+    let (address, fake) = conductor(|stream| {
         receive(stream).unwrap();
         send(
             stream,
@@ -254,7 +254,7 @@ fn an_offer_is_answered_with_what_the_cache_lacks_and_the_result_comes_back() {
         .unwrap();
     let entries = packet.entries.clone();
     let hand_for_fake = hand.clone();
-    let (address, fake) = inductor(move |stream| {
+    let (address, fake) = conductor(move |stream| {
         receive(stream).unwrap();
         send(
             stream,
@@ -356,7 +356,7 @@ fn a_worker_that_holds_everything_answers_accepted_and_runs_the_job() {
         cache.put(entry.kind, &hand.blob(entry).unwrap()).unwrap();
     }
     let entries = packet.entries.clone();
-    let (address, fake) = inductor(move |stream| {
+    let (address, fake) = conductor(move |stream| {
         receive(stream).unwrap();
         send(
             stream,
@@ -426,7 +426,7 @@ fn a_blob_that_arrives_broken_ends_the_connection() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache::open(dir.path(), u64::MAX);
     let entries = packet.entries.clone();
-    let (address, fake) = inductor(move |stream| {
+    let (address, fake) = conductor(move |stream| {
         receive(stream).unwrap();
         send(
             stream,
@@ -576,7 +576,7 @@ fn the_cache_is_evicted_to_what_the_settings_name() {
 }
 
 #[test]
-fn a_heartbeat_the_inductor_asks_for_wins_when_it_is_shorter() {
+fn a_heartbeat_the_conductor_asks_for_wins_when_it_is_shorter() {
     let (_rig, packet, hand) = slow();
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache::open(dir.path(), u64::MAX);

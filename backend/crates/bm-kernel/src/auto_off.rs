@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::hex;
 
-/// Action requested by `AutoOffTracker` when all attached inductors stay down
+/// Action requested by `AutoOffTracker` when all attached conductors stay down
 /// past the configured grace period.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoOffAction {
@@ -18,13 +18,13 @@ pub enum AutoOffAction {
     Exit,
 }
 
-/// Tracks reachability across one or more attached inductors so a worker only
-/// triggers auto-off when *all* attached inductors have been unreachable past
+/// Tracks reachability across one or more attached conductors so a worker only
+/// triggers auto-off when *all* attached conductors have been unreachable past
 /// `policy.grace_secs`.
 #[derive(Debug)]
 pub struct AutoOffTracker {
     policy: AutoOffPolicy,
-    inductors: BTreeMap<String, bool>,
+    conductors: BTreeMap<String, bool>,
     all_down_since: Option<Instant>,
 }
 
@@ -32,7 +32,7 @@ impl AutoOffTracker {
     pub fn new(policy: AutoOffPolicy) -> Self {
         Self {
             policy,
-            inductors: BTreeMap::new(),
+            conductors: BTreeMap::new(),
             all_down_since: None,
         }
     }
@@ -48,9 +48,9 @@ impl AutoOffTracker {
         }
     }
 
-    /// Updates whether `inductor_id` is currently reachable.
-    pub fn set_inductor_alive(&mut self, inductor_id: impl Into<String>, alive: bool, now: Instant) {
-        self.inductors.insert(inductor_id.into(), alive);
+    /// Updates whether `conductor_id` is currently reachable.
+    pub fn set_conductor_alive(&mut self, conductor_id: impl Into<String>, alive: bool, now: Instant) {
+        self.conductors.insert(conductor_id.into(), alive);
         if self.any_alive() {
             self.all_down_since = None;
         } else if self.all_down_since.is_none() {
@@ -58,18 +58,18 @@ impl AutoOffTracker {
         }
     }
 
-    /// Removes an inductor from tracking (e.g. explicitly unpaired).
-    pub fn remove_inductor(&mut self, inductor_id: &str, now: Instant) {
-        self.inductors.remove(inductor_id);
+    /// Removes a conductor from tracking (e.g. explicitly unpaired).
+    pub fn remove_conductor(&mut self, conductor_id: &str, now: Instant) {
+        self.conductors.remove(conductor_id);
         if self.any_alive() {
             self.all_down_since = None;
-        } else if !self.inductors.is_empty() && self.all_down_since.is_none() {
+        } else if !self.conductors.is_empty() && self.all_down_since.is_none() {
             self.all_down_since = Some(now);
         }
     }
 
     pub fn any_alive(&self) -> bool {
-        self.inductors.values().any(|&alive| alive)
+        self.conductors.values().any(|&alive| alive)
     }
 
     /// Evaluates whether the worker should enter `Standby` or `Exit` at `now`.
@@ -118,18 +118,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn multi_inductor_auto_off_waits_for_all_down_and_grace_period() {
+    fn multi_conductor_auto_off_waits_for_all_down_and_grace_period() {
         let mut tracker = AutoOffTracker::new(AutoOffPolicy {
             mode: AutoOffMode::Standby,
             grace_secs: 60,
         });
         let t0 = Instant::now();
-        tracker.set_inductor_alive("ind-a", true, t0);
-        tracker.set_inductor_alive("ind-b", true, t0);
+        tracker.set_conductor_alive("cond-a", true, t0);
+        tracker.set_conductor_alive("cond-b", true, t0);
         assert_eq!(tracker.check(t0), AutoOffAction::None);
 
-        // One inductor down, one still alive -> never triggers.
-        tracker.set_inductor_alive("ind-a", false, t0 + Duration::from_secs(10));
+        // One conductor down, one still alive -> never triggers.
+        tracker.set_conductor_alive("cond-a", false, t0 + Duration::from_secs(10));
         assert_eq!(
             tracker.check(t0 + Duration::from_secs(120)),
             AutoOffAction::None
@@ -137,7 +137,7 @@ mod tests {
 
         // Both down -> waits full grace period from when both went down.
         let t_both_down = t0 + Duration::from_secs(130);
-        tracker.set_inductor_alive("ind-b", false, t_both_down);
+        tracker.set_conductor_alive("cond-b", false, t_both_down);
         assert_eq!(
             tracker.check(t_both_down + Duration::from_secs(59)),
             AutoOffAction::None
@@ -148,7 +148,7 @@ mod tests {
         );
 
         // Reconnecting resets timer.
-        tracker.set_inductor_alive("ind-a", true, t_both_down + Duration::from_secs(65));
+        tracker.set_conductor_alive("cond-a", true, t_both_down + Duration::from_secs(65));
         assert_eq!(
             tracker.check(t_both_down + Duration::from_secs(200)),
             AutoOffAction::None

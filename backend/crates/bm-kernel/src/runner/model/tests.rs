@@ -1,6 +1,6 @@
 use super::*;
 use crate::contracts::{ChapterText, TextSlice, TranslatedText};
-use crate::inductor::Inductor;
+use crate::conductor::Conductor;
 use crate::ops::Op;
 use crate::runner::schedule::{self, State};
 use crate::runner::{lay, Laying};
@@ -284,8 +284,8 @@ fn a_call_is_recorded_and_shown_as_the_model_received_it() {
     );
     drop(runner);
     drop(ws);
-    let inductor = Inductor::new(rig.root.path(), &rig.root.path().join("library"));
-    let shown = inductor
+    let conductor = Conductor::new(rig.root.path(), &rig.root.path().join("library"));
+    let shown = conductor
         .apply(
             &Op::Read {
                 workspace: "mybook".to_owned(),
@@ -310,7 +310,7 @@ fn a_call_is_recorded_and_shown_as_the_model_received_it() {
     assert_eq!(messages[1]["role"], "user");
     let user = messages[1]["content"].as_str().unwrap();
     assert!(user.contains("Câu một."), "{user}");
-    let err = inductor
+    let err = conductor
         .apply(
             &Op::Read {
                 workspace: "mybook".to_owned(),

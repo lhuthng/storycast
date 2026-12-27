@@ -57,7 +57,7 @@ pub trait Source {
     fn blob(&self, entry: &Entry) -> Result<Vec<u8>>;
 }
 
-/// The inductor's own blobs: the files from its disk, the rest from the store.
+/// The conductor's own blobs: the files from its disk, the rest from the store.
 /// It borrows nothing, so it can be handed to another thread.
 #[derive(Debug, Clone)]
 pub struct AtHand {
@@ -645,7 +645,7 @@ pub fn publish(
         let bytes = ws.store().get(BlobKind::Audio, &audio.audio.hash)?;
         crate::mix::write_output(ws, audio.chapter, &bytes)?;
     }
-    // The inductor is the one writer of the Book: it lays the tree it was
+    // The conductor is the one writer of the Book: it lays the tree it was
     // handed over the one the book has (spec §9, §10).
     let mut events: Vec<LogKind> = Vec::with_capacity(done.events.len());
     for kind in &done.events {
@@ -802,7 +802,7 @@ fn place(id: &str, root: &Path, home: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Where a packet blob is read from on the inductor's disk: the library, the
+/// Where a packet blob is read from on the conductor's disk: the library, the
 /// workspace, its origins or its settings file.
 fn read_place(id: &str, library: &Path, origins: &Path, home: &Path) -> Result<Option<PathBuf>> {
     let bad = || anyhow::anyhow!("{id:?} is not a place a job's file may go");

@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use bm_kernel::{
-    Book, ChapterId, CrawlResult, Inductor, LogKind, Mode, Node, NodeId, NodeKind, Op, OpClass,
+    Book, ChapterId, CrawlResult, Conductor, LogKind, Mode, Node, NodeId, NodeKind, Op, OpClass,
     OpResult, StepId, Unit, Workspace,
 };
 use serde_json::{json, Value};
@@ -45,8 +45,8 @@ impl Rig {
         self.root.path().join("library")
     }
 
-    fn inductor(&self) -> Inductor {
-        Inductor::new(self.root.path(), &self.library())
+    fn conductor(&self) -> Conductor {
+        Conductor::new(self.root.path(), &self.library())
     }
 
     /// Puts a chapter in the book the way `crawl.extract` will.
@@ -108,7 +108,7 @@ impl Rig {
     }
 
     fn run_op(&self, op: &Op) -> Result<OpResult> {
-        self.inductor().apply(op, false)
+        self.conductor().apply(op, false)
     }
 
     fn run(&self, mode: Mode) -> Result<OpResult> {
@@ -377,7 +377,7 @@ fn a_failed_chapter_and_a_stopped_run_say_so_in_the_result() {
 fn what_does_not_load_names_the_file_or_the_setting_to_fix() {
     let rig = Rig::new();
     rig.chapter("https://e.com/1", "One", "One.");
-    let no_library = Inductor::new(rig.root.path(), &rig.root.path().join("nowhere"));
+    let no_library = Conductor::new(rig.root.path(), &rig.root.path().join("nowhere"));
     let err = format!(
         "{:#}",
         no_library

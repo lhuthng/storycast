@@ -14,7 +14,8 @@ pub const DEFAULT_CONFIG_JSON: &str = include_str!("../../../../config.default.j
 pub struct DefaultConfig {
     pub release_repo: String,
     pub registry_url: String,
-    pub inductor_port: u16,
+    #[serde(alias = "inductor_port")]
+    pub conductor_port: u16,
     pub worker_port: u16,
 }
 
@@ -25,8 +26,8 @@ pub struct StoreConfig {
     pub release_repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inductor_port: Option<u16>,
+    #[serde(default, alias = "inductor_port", skip_serializing_if = "Option::is_none")]
+    pub conductor_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_port: Option<u16>,
 }
@@ -36,7 +37,8 @@ pub struct StoreConfig {
 pub struct ResolvedConfig {
     pub release_repo: String,
     pub registry_url: String,
-    pub inductor_port: u16,
+    #[serde(alias = "inductor_port")]
+    pub conductor_port: u16,
     pub worker_port: u16,
 }
 
@@ -64,7 +66,7 @@ pub fn resolve_config(store_dir: Option<&Path>) -> Result<ResolvedConfig> {
         registry_url: env_registry
             .or(local.registry_url)
             .unwrap_or(base.registry_url),
-        inductor_port: local.inductor_port.unwrap_or(base.inductor_port),
+        conductor_port: local.conductor_port.unwrap_or(base.conductor_port),
         worker_port: local.worker_port.unwrap_or(base.worker_port),
     })
 }
@@ -98,7 +100,7 @@ mod tests {
         let cfg = default_config();
         assert_eq!(cfg.release_repo, "lhuthng/storycast");
         assert!(!cfg.registry_url.is_empty());
-        assert_eq!(cfg.inductor_port, 9876);
+        assert_eq!(cfg.conductor_port, 9876);
         assert_eq!(cfg.worker_port, 9877);
     }
 

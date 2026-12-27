@@ -9,7 +9,7 @@ impl StorycastApp {
         cx: &mut Context<Self>,
     ) {
         self.selected_character_id = Some(character_id.clone());
-        self.spawn_inductor_task(move |client, tx| async move {
+        self.spawn_conductor_task(move |client, tx| async move {
             match client.character_segments(&character_id, 0, 50).await {
                 Ok(page) => {
                     let _ = tx.send(UiUpdate::SegmentsLoaded(page));
@@ -34,7 +34,7 @@ impl StorycastApp {
         else {
             return;
         };
-        self.spawn_inductor_task(move |client, tx| async move {
+        self.spawn_conductor_task(move |client, tx| async move {
             if let Ok(page) = client.character_segments(&cid, cursor, 50).await {
                 let _ = tx.send(UiUpdate::SegmentsAppended(page));
             }
@@ -92,7 +92,7 @@ impl StorycastApp {
         if !self.snapshot.retrying_chapters.insert(ordinal) {
             return;
         }
-        let started = self.spawn_inductor_task(move |client, tx| async move {
+        let started = self.spawn_conductor_task(move |client, tx| async move {
             match client.retry_chapter(&ch_id).await {
                 Ok(()) => {
                     let _ = tx.send(UiUpdate::RetryFinished(ordinal));
@@ -121,7 +121,7 @@ impl StorycastApp {
         cx: &mut Context<Self>,
     ) {
         self.cast_picker = None;
-        self.spawn_inductor_task(move |client, tx| async move {
+        self.spawn_conductor_task(move |client, tx| async move {
             match client
                 .replace_character_voice(&character_id, &voice, true, true)
                 .await
@@ -161,7 +161,7 @@ impl StorycastApp {
             .find(|c| c.id == into)
             .map(|c| c.name.clone())
             .unwrap_or_else(|| into.clone());
-        self.spawn_inductor_task(move |client, tx| async move {
+        self.spawn_conductor_task(move |client, tx| async move {
             match client.merge_characters(&from, &into, true).await {
                 Ok(impact) => {
                     let _ = tx.send(UiUpdate::ImpactReady {
@@ -185,7 +185,7 @@ impl StorycastApp {
         let Some(op) = self.pending_cast_op.take() else {
             return;
         };
-        self.spawn_inductor_task(move |client, tx| async move {
+        self.spawn_conductor_task(move |client, tx| async move {
             let res = match op {
                 PendingCastOp::ReplaceVoice {
                     character_id,

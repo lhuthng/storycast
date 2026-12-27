@@ -7,7 +7,7 @@ use crate::ids::{ChapterId, EntityId, Unit};
 use crate::ledger::LogKind;
 use crate::steps::StepId;
 use crate::store::{BlobKind, BlobRef};
-use bm_protocol::InductorLock;
+use bm_protocol::ConductorLock;
 
 fn chapter_unit(url: &str) -> Unit {
     Unit::Chapter {
@@ -25,8 +25,8 @@ fn dead_pid() -> u32 {
     pid
 }
 
-fn lock(pid: u32, workspace: &str) -> InductorLock {
-    InductorLock {
+fn lock(pid: u32, workspace: &str) -> ConductorLock {
+    ConductorLock {
         pid,
         port: 4242,
         auth_token: "token".to_owned(),
@@ -71,7 +71,7 @@ fn full_reset_wipes_ledger_store_output_logs_and_takes_but_keeps_settings_and_sc
     fs::create_dir_all(dir.join("output")).unwrap();
     fs::write(dir.join("output").join("book.mp3"), b"audio").unwrap();
     fs::create_dir_all(dir.join("logs")).unwrap();
-    fs::write(dir.join("logs").join("inductor.jsonl"), b"log").unwrap();
+    fs::write(dir.join("logs").join("conductor.jsonl"), b"log").unwrap();
     let storycast = dir.join("mybook.storycast");
     assert!(storycast.is_file());
     drop(ws);
@@ -85,7 +85,7 @@ fn full_reset_wipes_ledger_store_output_logs_and_takes_but_keeps_settings_and_sc
     assert!(!dir.join("store").exists());
     assert!(!dir.join("output").exists());
     assert!(!dir.join("logs").exists());
-    assert!(!dir.join(".inductor.lock").exists());
+    assert!(!dir.join(".conductor.lock").exists());
     assert!(dir.join("settings.json").is_file());
     assert!(dir.join("functions").join("local.lua").is_file());
     assert!(storycast.is_file());
@@ -257,7 +257,7 @@ fn keep_crawl_preserves_crawl_artifacts_and_blobs_with_fresh_seqs() {
     fs::create_dir_all(dir.join("output")).unwrap();
     fs::write(dir.join("output").join("book.mp3"), b"audio").unwrap();
     fs::create_dir_all(dir.join("logs")).unwrap();
-    fs::write(dir.join("logs").join("inductor.jsonl"), b"log").unwrap();
+    fs::write(dir.join("logs").join("conductor.jsonl"), b"log").unwrap();
     drop(ws);
 
     let summary = reset(
@@ -344,10 +344,10 @@ fn reset_refuses_when_a_live_conductor_lock_is_present() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("live conductor"), "{err}");
-    assert!(err.contains(".inductor.lock"), "{err}");
+    assert!(err.contains(".conductor.lock"), "{err}");
     assert!(dir.join("ledger.jsonl").is_file());
     assert!(dir.join("store").is_dir());
-    assert!(dir.join(".inductor.lock").is_file());
+    assert!(dir.join(".conductor.lock").is_file());
     let ws = Workspace::open(root.path(), "mybook").unwrap();
     assert_eq!(ws.ledger().events().len(), before);
 }
@@ -359,11 +359,11 @@ fn reset_clears_a_stale_conductor_lock() {
     let dir = ws.dir().to_path_buf();
     drop(ws);
     lock(dead_pid(), "mybook").write(&dir).unwrap();
-    assert!(dir.join(".inductor.lock").is_file());
+    assert!(dir.join(".conductor.lock").is_file());
 
     let summary = reset(root.path(), "mybook", ResetOptions::default()).unwrap();
-    assert!(!dir.join(".inductor.lock").exists());
+    assert!(!dir.join(".conductor.lock").exists());
     assert!(summary
         .removed
-        .contains(&".inductor.lock".to_owned()));
+        .contains(&".conductor.lock".to_owned()));
 }

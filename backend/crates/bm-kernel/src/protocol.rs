@@ -101,7 +101,7 @@ pub enum Message {
     Stopped {
         workspace: String,
     },
-    /// Inductor asks the worker to abort an obsolete in-flight job immediately.
+    /// Conductor asks the worker to abort an obsolete in-flight job immediately.
     Cancel {
         job: u64,
         why: String,
@@ -110,14 +110,14 @@ pub enum Message {
     Cancelled {
         job: u64,
     },
-    /// Inductor asks the worker to re-probe its tools and engine weights live.
+    /// Conductor asks the worker to re-probe its tools and engine weights live.
     RecheckCapabilities,
     /// Worker reports its refreshed tools and engine capabilities live.
     Capabilities {
         runtimes: Vec<String>,
         capabilities: Vec<String>,
     },
-    /// Inductor pushes live worker policy updates (control parity).
+    /// Conductor pushes live worker policy updates (control parity).
     SetWorkerPolicy {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alias: Option<String>,

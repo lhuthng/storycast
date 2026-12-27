@@ -36,9 +36,9 @@ pub enum AppAction {
     DisconnectRemote(String),
     RemoveRemote(String),
 
-    // Inductor & pipeline transport
-    StartInductor,
-    ShutdownInductor { shutdown_workers: bool },
+    // Conductor & pipeline transport
+    StartConductor,
+    ShutdownConductor { shutdown_workers: bool },
     ResumeRun,
     PauseRun,
     StopRun,

@@ -1,4 +1,4 @@
-//! Host preflight probe DTOs shared by the kernel, CLI, inductor, and app.
+//! Host preflight probe DTOs shared by the kernel, CLI, conductor, and app.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

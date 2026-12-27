@@ -1,25 +1,25 @@
-//! Local Inductor process launcher, lock-file inspection, and external editor helper.
+//! Local Conductor process launcher, lock-file inspection, and external editor helper.
 
 use crate::app_config::ExternalEditor;
 use anyhow::{bail, Context, Result};
-use bm_protocol::InductorLock;
+use bm_protocol::ConductorLock;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-/// Result of checking a workspace's `.inductor.lock` file.
+/// Result of checking a workspace's `.conductor.lock` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockStatus {
-    /// No `.inductor.lock` exists.
+    /// No `.conductor.lock` exists.
     Absent,
     /// Lock exists and its PID appears alive.
-    Running(InductorLock),
+    Running(ConductorLock),
     /// Lock exists but its PID is no longer alive.
-    Stale(InductorLock),
+    Stale(ConductorLock),
 }
 
-/// Reads `.inductor.lock` and checks whether the recorded PID is still alive.
+/// Reads `.conductor.lock` and checks whether the recorded PID is still alive.
 pub fn inspect_lock(workspace_dir: &Path) -> LockStatus {
-    let Ok(lock) = InductorLock::read(workspace_dir) else {
+    let Ok(lock) = ConductorLock::read(workspace_dir) else {
         return LockStatus::Absent;
     };
     if is_pid_alive(lock.pid) {
@@ -54,14 +54,14 @@ pub fn find_bm_binary(store_dir: &Path) -> Option<PathBuf> {
     which_on_path(exe_name)
 }
 
-/// Spawns a detached local `bm inductor` process for `workspace_dir`.
-pub fn spawn_local_inductor(
+/// Spawns a detached local `bm conductor` process for `workspace_dir`.
+pub fn spawn_local_conductor(
     bm_bin: &Path,
     store_dir: &Path,
     workspace_dir: &Path,
 ) -> Result<Child> {
     if let LockStatus::Stale(_) = inspect_lock(workspace_dir) {
-        InductorLock::remove(workspace_dir);
+        ConductorLock::remove(workspace_dir);
     }
     let mut cmd = Command::new(bm_bin);
     cmd.arg("--home")
@@ -74,14 +74,14 @@ pub fn spawn_local_inductor(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // Detach into its own process group so quitting/Ctrl-C on the app leaves Inductor running.
+    // Detach into its own process group so quitting/Ctrl-C on the app leaves Conductor running.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
     cmd.spawn()
-        .with_context(|| format!("spawning {} inductor", bm_bin.display()))
+        .with_context(|| format!("spawning {} conductor", bm_bin.display()))
 }
 
 /// Opens a script file or directory in the user's configured external editor.
@@ -383,7 +383,7 @@ mod tests {
         let dir = temp_dir("lock");
         assert_eq!(inspect_lock(&dir), LockStatus::Absent);
 
-        let live = InductorLock {
+        let live = ConductorLock {
             pid: std::process::id(),
             port: 9876,
             auth_token: "tok".to_owned(),
@@ -395,7 +395,7 @@ mod tests {
         live.write(&dir).unwrap();
         assert_eq!(inspect_lock(&dir), LockStatus::Running(live.clone()));
 
-        let stale = InductorLock {
+        let stale = ConductorLock {
             pid: 999_999,
             ..live
         };

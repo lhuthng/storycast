@@ -89,7 +89,7 @@ Useful `bm` commands (all take `--root .` from the checkout):
 | `bm run <name> --plan` | Show what would run |
 | `bm show <name> <chapter> <contract>` | Show an artifact of a chapter |
 | `bm fn ls <name>` / `bm fn chain <name> <point>` | Show the scripts a workspace can reach |
-| `bm worker --at <host:port> --secret-file <file>` | Join an inductor; add `--runtime` for model or driver work |
+| `bm worker --at <host:port> --secret-file <file>` | Join a conductor; add `--runtime` for model or driver work |
 | `make test` | `cargo test --workspace` + `clippy --all-targets -- -D warnings` |
 
 ## How a chapter flows

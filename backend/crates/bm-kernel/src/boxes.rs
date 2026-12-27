@@ -1,4 +1,4 @@
-//! The log of the boxes that worked for an inductor, beside its workspaces (spec §14).
+//! The log of the boxes that worked for a conductor, beside its workspaces (spec §14).
 
 use anyhow::Result;
 use serde_json::{json, Map, Value};

@@ -37,7 +37,7 @@ pub(super) struct CharacterMergeRequest {
     dry_run: bool,
 }
 
-fn get_or_build_character_index(state: &InductorState) -> Result<CharacterIndex> {
+fn get_or_build_character_index(state: &ConductorState) -> Result<CharacterIndex> {
     if let Ok(guard) = state.character_index.read() {
         if let Some(idx) = guard.as_ref() {
             return Ok(idx.clone());
@@ -51,7 +51,7 @@ fn get_or_build_character_index(state: &InductorState) -> Result<CharacterIndex>
     Ok(built)
 }
 
-pub(super) fn invalidate_character_index(state: &InductorState) {
+pub(super) fn invalidate_character_index(state: &ConductorState) {
     if let Ok(mut guard) = state.character_index.write() {
         *guard = None;
     }
@@ -59,14 +59,14 @@ pub(super) fn invalidate_character_index(state: &InductorState) {
 
 pub(super) async fn get_characters(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
 ) -> ApiResult<Json<Vec<cast_studio::CharacterSummary>>> {
     Ok(Json(get_or_build_character_index(&state)?.characters()))
 }
 
 pub(super) async fn get_character_segments(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<SegmentQuery>,
 ) -> ApiResult<Json<cast_studio::SegmentPage>> {
@@ -77,7 +77,7 @@ pub(super) async fn get_character_segments(
 
 pub(super) async fn replace_character_voice(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<VoiceReplaceRequest>,
 ) -> ApiResult<Json<cast_studio::ImpactPreview>> {
@@ -98,7 +98,7 @@ pub(super) async fn replace_character_voice(
 
 pub(super) async fn merge_characters(
     _auth: Authed,
-    State(state): State<InductorState>,
+    State(state): State<ConductorState>,
     Json(req): Json<CharacterMergeRequest>,
 ) -> ApiResult<Json<cast_studio::ImpactPreview>> {
     let mut ws = Workspace::open_dir(&state.workspace_dir)?;

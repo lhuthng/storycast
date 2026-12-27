@@ -1,4 +1,4 @@
-//! Observable log records and filter predicates shared by inductor, worker,
+//! Observable log records and filter predicates shared by conductor, worker,
 //! and system emitters.
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ pub enum LogLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogSource {
-    Inductor,
+    Conductor,
     Worker,
     System,
 }
@@ -45,7 +45,7 @@ pub struct LogRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_alias: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inductor_id: Option<String>,
+    pub conductor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapter: Option<ChapterRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,7 +72,7 @@ pub struct LogFilter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inductor_id: Option<String>,
+    pub conductor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,17 +101,17 @@ impl LogFilter {
             .worker_id
             .as_ref()
             .is_none_or(|id| record.worker_id.as_ref() == Some(id));
-        let inductor_ok = self
-            .inductor_id
+        let conductor_ok = self
+            .conductor_id
             .as_ref()
-            .is_none_or(|id| record.inductor_id.as_ref() == Some(id));
+            .is_none_or(|id| record.conductor_id.as_ref() == Some(id));
         let seq_ok = self.after_seq.is_none_or(|after| record.seq > after);
         level_ok
             && chapter_ok
             && step_ok
             && unit_ok
             && worker_ok
-            && inductor_ok
+            && conductor_ok
             && seq_ok
     }
 }

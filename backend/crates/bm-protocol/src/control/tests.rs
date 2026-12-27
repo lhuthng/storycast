@@ -14,8 +14,8 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn sample_lock() -> InductorLock {
-    InductorLock {
+fn sample_lock() -> ConductorLock {
+    ConductorLock {
         pid: 4242,
         port: 7878,
         auth_token: "secret".to_owned(),
@@ -43,31 +43,31 @@ fn sample_summary() -> WorkerSummary {
 }
 
 #[test]
-fn inductor_lock_atomic_round_trip_and_remove() {
+fn conductor_lock_atomic_round_trip_and_remove() {
     let dir = temp_dir("lock");
     let lock = sample_lock();
     lock.write(&dir).unwrap();
-    assert_eq!(InductorLock::read(&dir).unwrap(), lock);
+    assert_eq!(ConductorLock::read(&dir).unwrap(), lock);
 
     // Atomic write leaves no temp file behind.
     let entries: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(entries, vec![std::ffi::OsString::from(InductorLock::INDUCTOR_LOCK_FILE)]);
+    assert_eq!(entries, vec![std::ffi::OsString::from(ConductorLock::CONDUCTOR_LOCK_FILE)]);
 
-    InductorLock::remove(&dir);
-    assert!(!dir.join(InductorLock::INDUCTOR_LOCK_FILE).exists());
+    ConductorLock::remove(&dir);
+    assert!(!dir.join(ConductorLock::CONDUCTOR_LOCK_FILE).exists());
 
     // Removing a missing lock is a no-op.
-    InductorLock::remove(&dir);
+    ConductorLock::remove(&dir);
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn inductor_lock_read_missing_is_error() {
+fn conductor_lock_read_missing_is_error() {
     let dir = temp_dir("missing");
-    assert!(InductorLock::read(&dir).is_err());
+    assert!(ConductorLock::read(&dir).is_err());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -83,7 +83,7 @@ fn grant_scope_allows() {
 fn health_response_round_trip() {
     let resp = HealthResponse {
         ok: true,
-        role: "inductor".to_owned(),
+        role: "conductor".to_owned(),
         version: "0.1.0".to_owned(),
         git_sha: "abc123".to_owned(),
         interface: 1,
@@ -108,7 +108,7 @@ fn health_response_round_trip() {
 #[test]
 fn worker_grant_claims_round_trip() {
     let claims = WorkerGrantClaims {
-        inductor_id: "ind-1".to_owned(),
+        conductor_id: "cond-1".to_owned(),
         worker_id: "w-1".to_owned(),
         scope: GrantScope::Admin,
         exp_unix: 1_700_000_000,
@@ -117,7 +117,7 @@ fn worker_grant_claims_round_trip() {
     assert_eq!(serde_json::from_str::<WorkerGrantClaims>(&text).unwrap(), claims);
 
     let read: WorkerGrantClaims = serde_json::from_value(json!({
-        "inductor_id": "ind-1",
+        "conductor_id": "cond-1",
         "worker_id": "w-1",
         "scope": "read",
         "exp_unix": 1
@@ -165,10 +165,10 @@ fn control_event_round_trip() {
             seq: 1,
             ts: "2026-01-01T00:00:00Z".to_owned(),
             level: LogLevel::Info,
-            source: LogSource::Inductor,
+            source: LogSource::Conductor,
             worker_id: None,
             worker_alias: None,
-            inductor_id: Some("ind-1".to_owned()),
+            conductor_id: Some("cond-1".to_owned()),
             chapter: None,
             step: None,
             unit: None,

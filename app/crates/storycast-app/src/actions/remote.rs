@@ -206,7 +206,7 @@ impl StorycastApp {
             return;
         };
         if self.active_remote.as_deref() == Some(entry.name.as_str())
-            && self.snapshot.inductor_online
+            && self.snapshot.conductor_online
             && (self.remote_tunnel.is_some() || entry.ssh_host.is_none())
         {
             self.refresh_from_lock();
@@ -253,7 +253,7 @@ impl StorycastApp {
     pub(super) fn attach_remote(
         &mut self,
         entry: RemoteConductor,
-        client: InductorClient,
+        client: ConductorClient,
         tunnel: Option<SshTunnel>,
     ) {
         self.clear_active_remote();
@@ -293,8 +293,9 @@ impl StorycastApp {
 
     fn spawn_remote_connect(&self, entry: RemoteConductor, from_modal: bool) {
         let tx = self.ui_tx.clone();
+        let release_repo = self.config.resolved_config().release_repo;
         self.rt.spawn(async move {
-            let result = connect_remote_inner(&entry).await;
+            let result = connect_remote_inner(&entry, &release_repo).await;
             let update = match result {
                 Ok((resolved, client, tunnel)) => UiUpdate::RemoteConnected {
                     from_modal,
@@ -314,7 +315,8 @@ impl StorycastApp {
 
 async fn connect_remote_inner(
     entry: &RemoteConductor,
-) -> anyhow::Result<(RemoteConductor, InductorClient, Option<SshTunnel>)> {
+    release_repo: &str,
+) -> anyhow::Result<(RemoteConductor, ConductorClient, Option<SshTunnel>)> {
     let mut resolved = entry.clone();
     let (base_url, tunnel) =
         if let Some(host) = entry.ssh_host.clone().filter(|h| !h.trim().is_empty()) {
@@ -326,8 +328,9 @@ async fn connect_remote_inner(
             {
                 let host_task = host.clone();
                 let key_task = key.clone();
+                let repo_task = release_repo.to_owned();
                 let (port, token) = tokio::task::spawn_blocking(move || {
-                    ensure_remote_conductor(&host_task, key_task.as_deref(), &ws)
+                    ensure_remote_conductor(&host_task, key_task.as_deref(), &ws, &repo_task)
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("remote conductor task failed: {e}"))??;
@@ -350,7 +353,7 @@ async fn connect_remote_inner(
         } else {
             (entry.url.clone(), None)
         };
-    let client = InductorClient::new(base_url, resolved.token.clone())
+    let client = ConductorClient::new(base_url, resolved.token.clone())
         .with_context(|| format!("building client for {}", resolved.name))?;
     client
         .health()

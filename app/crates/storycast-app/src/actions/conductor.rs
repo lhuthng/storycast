@@ -1,15 +1,15 @@
-//! Inductor lifecycle and pipeline transport actions (start, shutdown, run/pause/stop).
+//! Conductor lifecycle and pipeline transport actions (start, shutdown, run/pause/stop).
 
 use super::*;
 
 impl StorycastApp {
-    pub(crate) fn poll_starting_inductor(&mut self) -> bool {
-        let Some((mut child, started_at)) = self.starting_inductor.take() else {
+    pub(crate) fn poll_starting_conductor(&mut self) -> bool {
+        let Some((mut child, started_at)) = self.starting_conductor.take() else {
             return false;
         };
         if let Ok(Some(status)) = child.try_wait() {
             self.last_start_poll = None;
-            self.snapshot.inductor_connecting = false;
+            self.snapshot.conductor_connecting = false;
             self.set_status(StatusTone::Error, format!("Conductor exited ({status})."));
             return true;
         }
@@ -20,11 +20,11 @@ impl StorycastApp {
             self.last_start_poll = Some(std::time::Instant::now());
             self.refresh_from_lock();
         }
-        if self.snapshot.inductor_online {
+        if self.snapshot.conductor_online {
             self.last_start_poll = None;
             return true;
         }
-        self.starting_inductor = Some((child, started_at));
+        self.starting_conductor = Some((child, started_at));
         false
     }
 
@@ -34,10 +34,10 @@ impl StorycastApp {
             cx.notify();
             return;
         }
-        if self.snapshot.inductor_connecting || self.starting_inductor.is_some() {
+        if self.snapshot.conductor_connecting || self.starting_conductor.is_some() {
             return;
         }
-        if self.snapshot.inductor_online {
+        if self.snapshot.conductor_online {
             self.refresh_from_lock();
             cx.notify();
             return;
@@ -48,7 +48,7 @@ impl StorycastApp {
             return;
         };
         if matches!(launcher::inspect_lock(&ws.dir), LockStatus::Running(_)) {
-            self.snapshot.inductor_connecting = true;
+            self.snapshot.conductor_connecting = true;
             self.refresh_from_lock();
             cx.notify();
             return;
@@ -58,12 +58,12 @@ impl StorycastApp {
             cx.notify();
             return;
         };
-        match launcher::spawn_local_inductor(&bm_bin, &self.config.store_dir, &ws.dir) {
+        match launcher::spawn_local_conductor(&bm_bin, &self.config.store_dir, &ws.dir) {
             Ok(child) => {
-                self.snapshot.inductor_connecting = true;
+                self.snapshot.conductor_connecting = true;
                 self.set_status(StatusTone::Working, "Starting the conductor…");
                 self.last_start_poll = None;
-                self.starting_inductor = Some((child, std::time::Instant::now()));
+                self.starting_conductor = Some((child, std::time::Instant::now()));
             }
             Err(e) => {
                 self.set_status(StatusTone::Error, format!("Start failed: {e:#}"));
@@ -72,9 +72,9 @@ impl StorycastApp {
         cx.notify();
     }
 
-    pub(crate) fn shutdown_inductor_action(&mut self, shutdown_workers: bool, cx: &mut Context<Self>) {
-        if !self.spawn_inductor_task(move |client, tx| async move {
-            let _ = client.shutdown_inductor(shutdown_workers).await;
+    pub(crate) fn shutdown_conductor_action(&mut self, shutdown_workers: bool, cx: &mut Context<Self>) {
+        if !self.spawn_conductor_task(move |client, tx| async move {
+            let _ = client.shutdown_conductor(shutdown_workers).await;
             tokio::time::sleep(std::time::Duration::from_millis(450)).await;
             let _ = tx.send(UiUpdate::RefreshConfigured);
         }) {
@@ -85,8 +85,8 @@ impl StorycastApp {
         cx.notify();
     }
 
-    pub(crate) fn run_inductor_action(&mut self, action: &'static str, cx: &mut Context<Self>) {
-        let started = self.spawn_inductor_task(move |client, tx| async move {
+    pub(crate) fn run_conductor_action(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        let started = self.spawn_conductor_task(move |client, tx| async move {
             let res = match action {
                 "resume" => client.resume().await,
                 "pause" => client.pause().await,

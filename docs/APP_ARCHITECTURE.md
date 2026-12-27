@@ -1,7 +1,7 @@
 # GPUI App & Distributed Control Architecture
 
 Locked-in system shape for the standalone Storycast GPUI app, per-workspace
-inductors, direct worker inspection, and the R2 pack registry. This document
+conductors, direct worker inspection, and the R2 pack registry. This document
 records the agreed architectural boundaries before UI or API implementation.
 
 ## 1. Topology & Ownership
@@ -12,25 +12,25 @@ flowchart LR
     r2["R2 Registry\n(voices, SFX, scripts, adapters, engines)"]
 
     app["GPUI App\n(standalone client)"]
-    ind["Inductor\n(1 per workspace)"]
+    ind["Conductor\n(1 per workspace)"]
     wrk["Workers\n(local, LAN, or remote)"]
 
     app -->|"download / update"| gh
     app <-->|"public read / preview\ntoken-gated write"| r2
     app <-->|"HTTP/JSON + SSE\n(local v1; remote-ready)"| ind
-    app <-->|"Direct HTTP/JSON + SSE\n(inductor-minted token)"| wrk
+    app <-->|"Direct HTTP/JSON + SSE\n(conductor-minted token)"| wrk
     ind <-->|"wire.rs TLS\n(leases + delta blobs)"| wrk
     ind -.->|"pull packs on miss"| r2
 ```
 
 - **GPUI App (100% standalone client):** Not tied to any `<root>` or workspace.
   Opens any `.storycast` workspace descriptor, attaches to or spawns its
-  Inductor, manages binaries, and browses/previews/edits R2 packs independently.
+  Conductor, manages binaries, and browses/previews/edits R2 packs independently.
 - **Workspace (self-describing, portable):** Lives in any folder on disk,
   identified by its `.storycast` descriptor. Holds only book-specific state:
   settings, configured workers, ledger, blobs, secrets, and workspace-local
   script overrides.
-- **Inductor (1 per workspace, co-located with the workspace):** Spawned or
+- **Conductor (1 per workspace, co-located with the workspace):** Spawned or
   attached locally by the App in v1; can sit permanently on a remote host in v2.
   Reads workspace settings to manage its workers, owns the ledger/scheduling,
   and continues running if the App closes.
@@ -62,16 +62,16 @@ workspaces on the same machine never duplicate models, voices, SFX, or scripts.
      a backward-compatible shorthand when both share one directory.
 3. **Workspace Folder (anywhere on disk):**
    - `workspace.storycast` — descriptor (name, title, summary, local/remote
-     inductor pointer)
+     conductor pointer)
    - `settings.json` — book config, referenced pack IDs, optional workspace
      `registry_url` override, configured workers
    - `scripts/` — optional workspace-local script overrides
    - `ledger.jsonl`, `store/`, `secrets` — pipeline state and workspace secrets
-   - `.inductor.lock.json` (ephemeral, ignored) — `{ pid, port, auth_token, interface }`
+   - `.conductor.lock.json` (ephemeral, ignored) — `{ pid, port, auth_token, interface }`
 
 ### Secret Boundaries
 
-- **App-local (OS Keychain):** R2 Maintainer Write Token, remote Inductor auth
+- **App-local (OS Keychain):** R2 Maintainer Write Token, remote Conductor auth
   tokens.
 - **Resource Root (`store_dir`):** Shared LLM API keys (`llm.json`), SSH
   provisioning settings.
@@ -80,47 +80,47 @@ workspaces on the same machine never duplicate models, voices, SFX, or scripts.
 
 ## 3. Protocols & Direct Worker Access
 
-- **Inductor ↔ Worker:** Existing `wire.rs` binary TLS for job leasing and
+- **Conductor ↔ Worker:** Existing `wire.rs` binary TLS for job leasing and
   `NEED`/`WANT`/`BLOB` delta transfer.
-- **App ↔ Inductor (`axum` HTTP/JSON + SSE):**
-  - Authenticated with the local `auth_token` from `.inductor.lock.json` (blocks
+- **App ↔ Conductor (`axum` HTTP/JSON + SSE):**
+  - Authenticated with the local `auth_token` from `.conductor.lock.json` (blocks
     unauthorized local callers).
   - JSON endpoints for workspace CRUD, settings, plan/start/stop/retry/recrawl,
     cast/takes, worker roster, and token minting.
   - SSE stream for live state transitions, chapter × stage progress, worker
-    join/leave, and inductor logs.
+    join/leave, and conductor logs.
   - Media served via HTTP Range (`GET /media/...`) with a local file fast-path
     when same-machine, played via an embedded Rust audio backend (`rodio`/`cpal`).
 - **App ↔ Worker Direct (`axum` HTTP/JSON + SSE):**
-  - Keeps high-volume log streams, telemetry, and node controls off the Inductor.
-  - App discovers workers from the Inductor (`GET /workers` + SSE), requests a
-    short-lived scoped token (`read` or `admin`) from the Inductor, and connects
+  - Keeps high-volume log streams, telemetry, and node controls off the Conductor.
+  - App discovers workers from the Conductor (`GET /workers` + SSE), requests a
+    short-lived scoped token (`read` or `admin`) from the Conductor, and connects
     directly to the worker using `Authorization: Bearer <token>`.
   - Worker verifies the token locally (signed with the shared pairing key) and
-    scopes all log/job responses to the minting `inductor_id`.
+    scopes all log/job responses to the minting `conductor_id`.
   - **NAT fallback:** App tries direct worker URL first; if unreachable, falls
-    back to relaying through the Inductor.
-- **Control Parity (Inductor Full Authority + Direct App Path):**
-  - **Inductor can do everything** (headless/CLI/API): every worker control
+    back to relaying through the Conductor.
+- **Control Parity (Conductor Full Authority + Direct App Path):**
+  - **Conductor can do everything** (headless/CLI/API): every worker control
     (task priority chain, disable/enable tasks, capability re-check, alias,
-    `max_jobs`, drain, auto-off policy) can be set from the Inductor.
-  - **App exposes the same controls** via whichever path fits best (Inductor API
+    `max_jobs`, drain, auto-off policy) can be set from the Conductor.
+  - **App exposes the same controls** via whichever path fits best (Conductor API
     for workspace config/policy, or directly on the Worker via its scoped token
     for live node actions). Whenever a live setting is changed directly on a
-    Worker, the Worker notifies the Inductor over `wire.rs` (and Inductor emits
-    an SSE update) so Inductor, Worker, and App always stay in sync.
+    Worker, the Worker notifies the Conductor over `wire.rs` (and Conductor emits
+    an SSE update) so Conductor, Worker, and App always stay in sync.
 - **Version Skew:** Every `/health` endpoint and worker handshake reports
   `{ version, git_sha, interface }` so the App can detect mismatches and offer
-  one-click Inductor restart or worker self-update.
+  one-click Conductor restart or worker self-update.
 
-## 4. Multi-Inductor Workers, Discovery & Auto-Off
+## 4. Multi-Conductor Workers, Discovery & Auto-Off
 
-- **Multi-Inductor Support (zero duplicated storage):**
-  - A worker can serve multiple Inductors concurrently up to its global
+- **Multi-Conductor Support (zero duplicated storage):**
+  - A worker can serve multiple Conductors concurrently up to its global
     `max_jobs` cap.
   - Blobs (`cache/` by SHA-256) and engine models (`origins/engines/`) are 100%
     shared; each job runs in an isolated temp dir.
-  - Per-inductor state is minimal: connection/pairing entry plus `inductor_id`
+  - Per-conductor state is minimal: connection/pairing entry plus `conductor_id`
     tags on active jobs and log buffers.
 - **Stable Identity & Editable Alias:**
   - Each worker has an immutable `worker_id` (derived from its keypair/UUID)
@@ -132,7 +132,7 @@ workspaces on the same machine never duplicate models, voices, SFX, or scripts.
     capability (e.g. missing `ffmpeg`/`sox` blocks `merge.mix`, missing model
     weights blocks `render.speak`).
   - A worker can **re-probe its capabilities on demand** (triggered from the
-    App/Inductor) and push the updated capability set live over `wire.rs` + SSE
+    App/Conductor) and push the updated capability set live over `wire.rs` + SSE
     so newly installed tools/models unlock blocked tasks without restarting.
 - **Network Discovery & Dynamic Ports:**
   - **LAN:** Workers advertise `_storycast-worker._tcp.local.` via mDNS
@@ -140,12 +140,12 @@ workspaces on the same machine never duplicate models, voices, SFX, or scripts.
     one-click pairing in the App.
   - **Remote / WAN:** Supported via Join Token or SSH provisioning.
   - **Wake/Attach:** A paired worker listens on one stable port; when a
-    workspace Inductor starts on an ephemeral port, it sends a signed attach
+    workspace Conductor starts on an ephemeral port, it sends a signed attach
     nudge so the worker joins over `wire.rs` TLS without port collisions across
-    workspaces. (Pinned Inductor port remains optional for NAT'd workers.)
+    workspaces. (Pinned Conductor port remains optional for NAT'd workers.)
 - **Configurable Worker Auto-Off (Health Timeout):**
-  - Configurable from both Inductor policy and App/Worker settings.
-  - Worker health-checks its attached Inductor(s). If **all** attached Inductors
+  - Configurable from both Conductor policy and App/Worker settings.
+  - Worker health-checks its attached Conductor(s). If **all** attached Conductors
     remain unreachable past a grace period (e.g. 5–10 min, long enough to
     survive restarts/updates), the worker executes its configured mode:
     - `exit` — cleanly shut down the worker process.
@@ -221,8 +221,8 @@ hairline borders, compact top chrome, tabbed right drawer):
     cache cleanup).
 - **Center Canvas (Main Stage):**
   - **When a Workspace is selected** (header switcher: **Graph** | **Pipeline** | **Characters** | **Scripts**):
-    - **Graph:** Interactive Inductor ↔ Workers node canvas. Empty state offers
-      1-click **"Start Local"** (spawns local Inductor + attaches `@local`).
+    - **Graph:** Interactive Conductor ↔ Workers node canvas. Empty state offers
+      1-click **"Start Local"** (spawns local Conductor + attaches `@local`).
       Shows live job flow on edges, capability match badges (`model.lua`
       requirements vs. worker capabilities), active unit, load (`2/2`),
       per-worker throughput (`s/take`), and ghosted LAN-discovered devices ready
@@ -252,9 +252,9 @@ hairline borders, compact top chrome, tabbed right drawer):
 - **Right Panel (Extendable, Tabbed Inspector Drawer):**
   - Opens on selection with multi-tab support so you never lose context on the
     Graph or Pipeline:
-    - **Inductor node** → Run/Pause/Stop/Plan, range & `--until`, stale notices
+    - **Conductor node** → Run/Pause/Stop/Plan, range & `--until`, stale notices
       (with Ignore), workspace settings (including audio quality & segment
-      settings), and **Inductor Logs**.
+      settings), and **Conductor Logs**.
     - **Worker node** → Alias rename, connect/disconnect/drain,
       **Task Priority Chain** (ordered list of all pipeline tasks, e.g.
       `render.speak > merge.mix > digest.* > crawl.*`, drag-to-reorder,
@@ -279,13 +279,13 @@ browsing, auditioning, voice replacement, and character merges must obey strict
 performance and concurrency invariants:
 
 - **Indexed, Paginated Segment Lookup (no full-book scans):**
-  - The Inductor maintains an incremental character-to-segment index updated as
+  - The Conductor maintains an incremental character-to-segment index updated as
     `digest.attribution`, `render.lines`, `render.speak`, and `merge.mix`
     complete.
   - Endpoints serve cursor-paginated slices (`GET /characters/{id}/segments`),
     rendered in a GPUI virtualized list with lazy audio decode on play.
 - **Active Cancellation of Obsolete In-Flight Jobs:**
-  - When a voice is replaced or characters are merged, the Inductor immediately
+  - When a voice is replaced or characters are merged, the Conductor immediately
     identifies every in-flight lease whose `input_key` is now obsolete, sends a
     `CANCEL <lease_id>` message over `wire.rs` so workers abort the running
     `bm-tts`/`ffmpeg` task immediately instead of waiting for completion, and
@@ -328,37 +328,37 @@ performance and concurrency invariants:
   - Every stale notice can be explicitly **ignored/dismissed** (and un-ignored
     later).
 - **Release Phasing:**
-  - **v1 (CLI replacement & Studio):** Standalone GPUI app, local Inductor,
-    multi-inductor workers, Graph + Pipeline + Characters/Cast Studio (segment
+  - **v1 (CLI replacement & Studio):** Standalone GPUI app, local Conductor,
+    multi-conductor workers, Graph + Pipeline + Characters/Cast Studio (segment
     playback, live voice audition, character merge) + Scripts (external editor),
     failure triage & retry, configurable audio quality/segment settings,
     read-only R2 packs & binary manager, mini-player, keep-awake/tray, export.
   - **v2 (Deferred):** Maintainer R2 Pack Authoring (drag-and-drop import,
-    staged edits, push to R2) and Remote Inductor connection.
+    staged edits, push to R2) and Remote Conductor connection.
 
 ## 8. Unified Logging & Events
 
 Replaces ad-hoc `eprintln!`, loose `boxes.jsonl`, and unrotated `*.log` files
-with one structured event and log pipeline across Inductor and Workers:
+with one structured event and log pipeline across Conductor and Workers:
 
 - **Single Structured Record Format:**
-  Every record carries `{ seq, ts, level, source, worker_id, worker_alias, inductor_id, chapter, step, unit, kind, message, meta }`.
+  Every record carries `{ seq, ts, level, source, worker_id, worker_alias, conductor_id, chapter, step, unit, kind, message, meta }`.
   - CLI formats records as concise, human-readable lines.
   - App renders clickable chips (chapter, worker, step), level badges
     (`error` / `warn` / `info` / `debug`), search, pause-autoscroll, and
     collapsible `meta` (hiding raw hashes unless expanded).
-- **Milestones vs. Verbose Split (Inductor Stays Lean):**
-  - **Inductor** collects fleet milestones (`job.start`, `job.ok`, `job.fail`
+- **Milestones vs. Verbose Split (Conductor Stays Lean):**
+  - **Conductor** collects fleet milestones (`job.start`, `job.ok`, `job.fail`
     with captured error tail, `job.cancel`, `worker.join/leave`,
     `capabilities.updated`, `stale.detected`).
   - **Workers** keep verbose stdout/stderr (`bm-tts`, `ffmpeg`, debug traces)
     locally and stream them **directly** to the App over Worker HTTP+SSE
-    (scoped to `inductor_id`) only when inspected.
+    (scoped to `conductor_id`) only when inspected.
 - **Ring Buffer + Rotating NDJSON + Pinned Failure Tails:**
-  - In-memory ring buffer + broadcast channel (Inductor & Workers) powers live
+  - In-memory ring buffer + broadcast channel (Conductor & Workers) powers live
     SSE streaming (`GET /logs/stream?level=&chapter=&step=&unit=&after_seq=`)
     with lossless reconnect via `after_seq`.
-  - Size-capped rotating NDJSON on disk: `<workspace>/logs/inductor.jsonl` and
+  - Size-capped rotating NDJSON on disk: `<workspace>/logs/conductor.jsonl` and
     `<worker>/logs/worker.jsonl`.
   - Failed attempts pin their captured stderr/LLM diagnostic tail into the
     workspace store so failure details remain inspectable even after log
@@ -370,7 +370,7 @@ with one structured event and log pipeline across Inductor and Workers:
 
 | Name | Path | Role |
 | :--- | :--- | :--- |
-| **`bm`** | `backend/crates/bm-kernel` | Core CLI, Inductor daemon (`bm inductor`), and Worker (`bm worker`). |
+| **`bm`** | `backend/crates/bm-kernel` | Core CLI, Conductor daemon (`bm conductor`), and Worker (`bm worker`). |
 | **`bm-protocol`** | `backend/crates/bm-protocol` | Pure-Rust DTO crate (HTTP/JSON + SSE types, `.storycast` schema, `config.default.json`) shared by `backend/` and `app/`. |
 | **`Storycast`** (`storycast-app`) | `app/` | Standalone GPUI desktop app (`Storycast.app` on macOS), kept in a separate Cargo workspace so GPU deps never affect headless `bm` builds. |
 
@@ -381,13 +381,13 @@ with one structured event and log pipeline across Inductor and Workers:
 | **`config.default.json`** | Repo root (embedded at build) | Public defaults (`registry_url`, `release_repo`). |
 | **Store** (`STORYCAST_HOME`) | `~/.storycast/` (user-selectable) | Shared Resource Root: `config.json`, `llm.json`, `bin/`, `origins/`, `library/`, `cache/`. |
 | **`<name>.storycast`** | Inside any workspace folder | Double-clickable workspace descriptor opened by the App. |
-| **`.inductor.lock`** | Inside workspace (ephemeral) | `{ pid, port, auth_token, interface }` of the running Inductor. |
-| **`logs/inductor.jsonl`** | Inside workspace | Rotating structured Inductor logs. |
+| **`.conductor.lock`** | Inside workspace (ephemeral) | `{ pid, port, auth_token, interface }` of the running Conductor. |
+| **`logs/conductor.jsonl`** | Inside workspace | Rotating structured Conductor logs. |
 | **`logs/worker.jsonl`** | Inside worker dir | Rotating structured Worker logs. |
 
 ### Domain Concepts & UI Labels
 
-- **Inductor** (`bm inductor`), **Worker** (`bm worker`, immutable `worker_id` + editable **alias**), **Worker Grant** (short-lived scoped bearer token for direct App → Worker access).
+- **Conductor** (`bm conductor`), **Worker** (`bm worker`, immutable `worker_id` + editable **alias**), **Worker Grant** (short-lived scoped bearer token for direct App → Worker access).
 - **Registry** (R2 catalog serving **Voice Packs**, **Sound Packs**, **Script Packs**, **Adapters**, **Engines**).
 - **Priority Chain** (per-worker ordered task list: `Active` / `Disabled` / `Unavailable`), **Audition** (ephemeral single-segment preview), **Character Merge** (`CharacterMerged { from, into }`).
 - **UI Navigation:** Left Sidebar (`+ New Workspace`, `Open`, `Packs`, workspace list, `Settings`) · Center Views (**`Fleet`** | **`Pipeline`** | **`Cast`** | **`Scripts`**) · Right Tabbed **`Inspector`** · Bottom **`Player`**.
@@ -403,23 +403,23 @@ Each milestone ships independently with `make test` (`cargo test --workspace` +
   - `<name>.storycast` workspace descriptor read/write.
   - Configurable `mix.output` (`format`, `bitrate`, `sample_rate`, `channels`) in workspace settings (replacing hardcoded `48kHz mono mp3` in `mix/render.rs`).
 - **M1 — Structured Logging & Worker Engine (`bm-kernel`):**
-  - Unified structured log record, in-memory ring buffer, rotating NDJSON (`logs/inductor.jsonl`, `logs/worker.jsonl`), pinned failure diagnostic tails.
+  - Unified structured log record, in-memory ring buffer, rotating NDJSON (`logs/conductor.jsonl`, `logs/worker.jsonl`), pinned failure diagnostic tails.
   - Active `CANCEL <lease_id>` over `wire.rs` to abort obsolete in-flight jobs immediately.
   - Per-worker ordered **Priority Chain** + live **Re-check Capabilities**.
-  - Multi-inductor worker support (`inductor_id`-scoped state/logs, stable `worker_id` + editable alias) and configurable Auto-Off (`exit` / `standby` / `never`).
+  - Multi-conductor worker support (`conductor_id`-scoped state/logs, stable `worker_id` + editable alias) and configurable Auto-Off (`exit` / `standby` / `never`).
 - **M2 — Control Plane (`bm-kernel`, `bm-protocol`):**
-  - Persistent `bm inductor` daemon (`.inductor.lock` + local auth token + graceful pause/resume + signed wake/attach + LAN mDNS discovery).
-  - `axum` HTTP/JSON + SSE on Inductor (workspaces, runs, chapters/units, failures/retry, logs stream, Range media streaming, worker roster, Worker Grant minting).
-  - `axum` HTTP/JSON + SSE on Worker (verified by Worker Grant, scoped to `inductor_id`, NAT fallback via Inductor, full Control Parity).
+  - Persistent `bm conductor` daemon (`.conductor.lock` + local auth token + graceful pause/resume + signed wake/attach + LAN mDNS discovery).
+  - `axum` HTTP/JSON + SSE on Conductor (workspaces, runs, chapters/units, failures/retry, logs stream, Range media streaming, worker roster, Worker Grant minting).
+  - `axum` HTTP/JSON + SSE on Worker (verified by Worker Grant, scoped to `conductor_id`, NAT fallback via Conductor, full Control Parity).
 - **M3 — Cast Studio Backend & R2 Registry Client (`bm-kernel`):**
   - Incremental `character → segments` index + cursor-paginated API.
   - Ephemeral warm **Audition** endpoint + atomic **Voice Replace** and **Character Merge** (with dry-run impact preview + `CANCEL` of obsolete leases).
   - Read-only R2 **Registry** client (`index.json` + ETag cache, per-pack manifest cache, single-clip preview fetch, install/update/remove, offline fallback, and initial `index.json` generator helper) + binary downloader wiring.
 - **M4 — GPUI App Shell, Fleet & Pipeline MVP (`app/`):**
   - Standalone GPUI app (Antigravity 3-pane obsidian UI, `Cmd+K`, persistent bottom `Player` via `rodio`/`cpal`, Keep Awake, tray/close guard, OS notifications).
-  - Form-driven workspace create/open, **`Fleet`** node canvas (1-click Start Local, live flow, LAN ghost nodes), **`Pipeline`** matrix + failure triage/retry, **`Inspector`** tabs (Inductor, Worker priority chain + capability re-check + direct logs), **`Scripts`** hook chain + Open in Zed/VS Code.
+  - Form-driven workspace create/open, **`Fleet`** node canvas (1-click Start Local, live flow, LAN ghost nodes), **`Pipeline`** matrix + failure triage/retry, **`Inspector`** tabs (Conductor, Worker priority chain + capability re-check + direct logs), **`Scripts`** hook chain + Open in Zed/VS Code.
 - **M5 — GPUI Cast Studio, Packs & Polish (`app/`):**
   - **`Cast`** studio UI (virtualized character segment browser, playback, live Audition, Replace Voice with impact preview, Character Merge).
   - **`Packs`** browser (Live R2 vs Workspace/Local, metadata-driven cards for Voices/SFX/Engines/Adapters, instant preview).
   - Export (MP3/M4B) / Reveal in Finder, Storage breakdown & cache cleanup.
-- **v2 (Post-v1):** Maintainer R2 Pack Authoring (drag-and-drop import, staged edits, push with `If-Match`) and Remote Inductor connection.
+- **v2 (Post-v1):** Maintainer R2 Pack Authoring (drag-and-drop import, staged edits, push with `If-Match`) and Remote Conductor connection.

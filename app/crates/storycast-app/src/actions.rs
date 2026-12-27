@@ -1,7 +1,7 @@
 //! Control-plane actions, live SSE subscription, and shared async helpers for `StorycastApp`.
 
 mod cast;
-mod inductor;
+mod conductor;
 mod remote;
 mod settings;
 mod snapshot;
@@ -17,9 +17,9 @@ use std::future::Future;
 impl StorycastApp {
     /// Resolves the active Conductor client (remote or local lock) and spawns an async task.
     /// Returns `false` if no active client is available.
-    pub(super) fn spawn_inductor_task<F, Fut>(&self, f: F) -> bool
+    pub(super) fn spawn_conductor_task<F, Fut>(&self, f: F) -> bool
     where
-        F: FnOnce(InductorClient, tokio::sync::mpsc::UnboundedSender<UiUpdate>) -> Fut,
+        F: FnOnce(ConductorClient, tokio::sync::mpsc::UnboundedSender<UiUpdate>) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let client = if let Some(client) = self.remote_client.clone() {
@@ -31,7 +31,7 @@ impl StorycastApp {
             let LockStatus::Running(lock) = launcher::inspect_lock(&ws.dir) else {
                 return false;
             };
-            let Ok(client) = InductorClient::from_lock(&lock) else {
+            let Ok(client) = ConductorClient::from_lock(&lock) else {
                 return false;
             };
             client
@@ -60,7 +60,7 @@ impl StorycastApp {
         }
         self.player
             .load_track(title.clone(), subtitle.clone(), None, duration);
-        let started = self.spawn_inductor_task(move |client, tx| async move {
+        let started = self.spawn_conductor_task(move |client, tx| async move {
             match client.fetch_media_blob("audio", &hash).await {
                 Ok(bytes) => {
                     let _ = std::fs::create_dir_all(&cache_dir);
@@ -100,7 +100,7 @@ impl StorycastApp {
                     match ev {
                         ControlEvent::RunState { state } => {
                             if state != "running" {
-                                self.snapshot.inductor_planning = false;
+                                self.snapshot.conductor_planning = false;
                                 self.snapshot.worker_active_stage.clear();
                                 self.snapshot.chapter_active_stage.clear();
                             }
@@ -160,11 +160,11 @@ impl StorycastApp {
                                         .insert(ord, rec.message.clone());
                                 }
                             } else if rec.kind == "run.plan" || rec.kind == "run.retry" {
-                                self.snapshot.inductor_planning = true;
+                                self.snapshot.conductor_planning = true;
                             } else if rec.kind == "run.plan.ok" || rec.kind == "run.fail" {
-                                self.snapshot.inductor_planning = false;
+                                self.snapshot.conductor_planning = false;
                             } else if rec.kind == "run.done" {
-                                self.snapshot.inductor_planning = false;
+                                self.snapshot.conductor_planning = false;
                                 launcher::notify_os("Storycast", &rec.message);
                             }
                             if rec.kind == "worker.provision.start"
@@ -272,7 +272,7 @@ impl StorycastApp {
             source: bm_protocol::LogSource::System,
             worker_id: None,
             worker_alias: None,
-            inductor_id: None,
+            conductor_id: None,
             chapter: None,
             step: None,
             unit: None,

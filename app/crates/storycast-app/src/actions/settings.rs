@@ -107,7 +107,7 @@ impl StorycastApp {
                 return;
             }
         };
-        let started = self.spawn_inductor_task(move |client, tx| async move {
+        let started = self.spawn_conductor_task(move |client, tx| async move {
             match client.patch_settings(&patch).await {
                 Ok(settings) => {
                     let _ = tx.send(UiUpdate::SettingsSaved(settings));

@@ -6,7 +6,7 @@
 #   make bm                     compile only the `bm` binary
 #   make run WS=<name>          run the pipeline (`UNTIL=merge.mix` by default)
 #   make plan WS=<name>         show what `bm run` would run
-#   make worker AT=<host:port>  join an inductor as a worker
+#   make worker AT=<host:port>  join a conductor as a worker
 #   make test                   full test suite + clippy
 #
 # Variables:
@@ -19,7 +19,7 @@
 #   PLAN       1 to pass --plan to `run`
 #   LISTEN     host:port for `bm run --listen`
 #   WAIT       seconds to wait for a worker     (default 30)
-#   AT         inductor host:port for `bm worker`
+#   AT         conductor host:port for `bm worker`
 #   NAME       worker name                      (default worker)
 #   SECRET     worker join secret
 #   SECRET_FILE worker join secret file

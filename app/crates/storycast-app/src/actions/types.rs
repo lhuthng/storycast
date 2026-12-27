@@ -28,7 +28,7 @@ pub(crate) struct FetchedSnapshot {
     pub scripts: Vec<crate::client::ScriptEntry>,
     pub segments: Option<crate::client::SegmentPage>,
     pub url: String,
-    pub sse_client: InductorClient,
+    pub sse_client: ConductorClient,
 }
 
 /// Async result delivered back to the GPUI UI thread without blocking.
@@ -64,7 +64,7 @@ pub(crate) enum UiUpdate {
     RemoteConnected {
         from_modal: bool,
         entry: crate::app_config::RemoteConductor,
-        client: InductorClient,
+        client: ConductorClient,
         tunnel: Option<crate::remote_tunnel::SshTunnel>,
     },
     RemoteConnectFailed {

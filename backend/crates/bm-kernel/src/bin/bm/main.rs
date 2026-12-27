@@ -1,7 +1,7 @@
 //! `bm`: the command line of the remade pipeline.
 
 use anyhow::{bail, Context, Result};
-use bm_kernel::{Inductor, Listen, LogKind, Op, OpClass, OpResult, Target, Unit, Workspace};
+use bm_kernel::{Conductor, Listen, LogKind, Op, OpClass, OpResult, Target, Unit, Workspace};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 
@@ -28,10 +28,10 @@ enum Bible {
 
 #[derive(Args, Debug, Default)]
 struct WorkerRunArgs {
-    /// The inductor, as `host:port`.
+    /// The conductor, as `host:port`.
     #[arg(long)]
     at: Option<String>,
-    /// What the inductor calls this worker.
+    /// What the conductor calls this worker.
     #[arg(long, default_value = "worker")]
     name: String,
     /// The join secret; by default the one in the file `--secret-file` names.
@@ -40,7 +40,7 @@ struct WorkerRunArgs {
     /// A file that holds the join secret.
     #[arg(long)]
     secret_file: Option<PathBuf>,
-    /// The inductor's TLS certificate SHA-256 fingerprint (defaults to `<root>/inductor.json`).
+    /// The conductor's TLS certificate SHA-256 fingerprint (defaults to `<root>/conductor.json`).
     #[arg(long)]
     pin: Option<String>,
     /// Where this worker keeps blobs; by default `<root>/cache`.
@@ -58,13 +58,13 @@ struct WorkerRunArgs {
     /// A capability to keep off this worker, such as `tts:chatterbox`.
     #[arg(long)]
     disable: Vec<String>,
-    /// Apply an inductor's update request (the default).
+    /// Apply a conductor's update request (the default).
     #[arg(long)]
     auto_update: bool,
-    /// Refuse an inductor's update request instead of applying it.
+    /// Refuse a conductor's update request instead of applying it.
     #[arg(long)]
     no_auto_update: bool,
-    /// Leave when the inductor says goodbye, instead of waiting to join again.
+    /// Leave when the conductor says goodbye, instead of waiting to join again.
     #[arg(long)]
     once: bool,
     /// How long to wait before joining again after the connection is lost.
@@ -180,7 +180,7 @@ enum Command {
         #[arg(long)]
         outline: bool,
     },
-    /// Run steps for an inductor: join it, take jobs, hand results back.
+    /// Run steps for a conductor: join it, take jobs, hand results back.
     #[command(args_conflicts_with_subcommands = true)]
     Worker {
         #[command(subcommand)]
@@ -197,7 +197,6 @@ enum Command {
     /// Print the resolved global configuration (`config.default.json` + `<home>/config.json` + env).
     Config,
     /// Run a persistent HTTP/JSON + SSE conductor daemon for one workspace directory.
-    #[command(visible_alias = "inductor")]
     Conductor {
         /// Path to the workspace directory (or a `.storycast` descriptor file).
         #[arg(long)]
@@ -206,9 +205,9 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:0")]
         bind: String,
     },
-    /// Control a running workspace Conductor over `.inductor.lock` (full CLI parity with the app).
+    /// Control a running workspace Conductor over `.conductor.lock` (full CLI parity with the app).
     Ctl {
-        /// Workspace directory containing `.inductor.lock`.
+        /// Workspace directory containing `.conductor.lock`.
         #[arg(long)]
         workspace: PathBuf,
         #[command(subcommand)]
@@ -370,7 +369,7 @@ fn main() -> Result<()> {
     let store_paths = bm_kernel::StorePaths::from_root_or_home(&root, cli.home.as_deref());
     let library_path = cli.library.unwrap_or(store_paths.library.clone());
     let origins_path = cli.origins.unwrap_or(store_paths.origins.clone());
-    let mut inductor = Inductor::new(&root, &library_path).origins(&origins_path);
+    let mut conductor = Conductor::new(&root, &library_path).origins(&origins_path);
     let result =
         match cli.command {
             Command::Config => {
@@ -396,7 +395,7 @@ fn main() -> Result<()> {
                     workspace
                 };
                 let secret = bm_kernel::new_secret();
-                let server = bm_kernel::InductorServer::new(ws_dir, store_paths, secret)?;
+                let server = bm_kernel::ConductorServer::new(ws_dir, store_paths, secret)?;
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(async move {
                     let handle = server.bind(&bind).await?;
@@ -404,7 +403,7 @@ fn main() -> Result<()> {
                         "{}",
                         serde_json::to_string_pretty(&json!({
                             "address": handle.addr().to_string(),
-                            "inductor_id": handle.inductor_id(),
+                            "conductor_id": handle.conductor_id(),
                             "auth_token": handle.auth_token(),
                         }))?
                     );
@@ -464,7 +463,7 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
             },
-            Command::Status { name } => inductor.apply(
+            Command::Status { name } => conductor.apply(
                 &Op::Read {
                     workspace: name,
                     query: "status".to_owned(),
@@ -474,7 +473,7 @@ fn main() -> Result<()> {
             )?,
             Command::Settings {
                 command: Settings::Get { name, path },
-            } => inductor.apply(
+            } => conductor.apply(
                 &Op::Read {
                     workspace: name,
                     query: "settings".to_owned(),
@@ -493,7 +492,7 @@ fn main() -> Result<()> {
                         value,
                         dry_run,
                     },
-            } => inductor.apply(
+            } => conductor.apply(
                 &Op::Edit {
                     workspace: name,
                     target: Target::Settings,
@@ -503,7 +502,7 @@ fn main() -> Result<()> {
                 dry_run,
             )?,
             Command::Cast { command } => match command {
-                Cast::Show { name } => inductor.apply(
+                Cast::Show { name } => conductor.apply(
                     &Op::Read {
                         workspace: name,
                         query: "cast".to_owned(),
@@ -516,7 +515,7 @@ fn main() -> Result<()> {
                     entity,
                     voice,
                     dry_run,
-                } => inductor.apply(
+                } => conductor.apply(
                     &Op::Edit {
                         workspace: name,
                         target: Target::Cast,
@@ -530,7 +529,7 @@ fn main() -> Result<()> {
                     entity,
                     voice,
                     dry_run,
-                } => inductor.apply(
+                } => conductor.apply(
                     &Op::Edit {
                         workspace: name,
                         target: Target::Cast,
@@ -546,7 +545,7 @@ fn main() -> Result<()> {
                     name,
                     entity,
                     dry_run,
-                } => inductor.apply(
+                } => conductor.apply(
                     &Op::Edit {
                         workspace: name,
                         target: Target::Cast,
@@ -565,7 +564,7 @@ fn main() -> Result<()> {
                     chapter,
                     line,
                     dry_run,
-                } => inductor.apply(
+                } => conductor.apply(
                     &Op::Edit {
                         workspace: name,
                         target: Target::Settings,
@@ -580,7 +579,7 @@ fn main() -> Result<()> {
                     line,
                     take,
                     dry_run,
-                } => inductor.apply(
+                } => conductor.apply(
                     &Op::Edit {
                         workspace: name,
                         target: Target::Settings,
@@ -618,7 +617,7 @@ fn main() -> Result<()> {
                     }
                     ("show".to_owned(), args)
                 };
-                inductor.apply(
+                conductor.apply(
                     &Op::Read {
                         workspace: name,
                         query,
@@ -629,7 +628,7 @@ fn main() -> Result<()> {
             }
             Command::Fn {
                 command: Fn::Ls { name },
-            } => inductor.apply(
+            } => conductor.apply(
                 &Op::Read {
                     workspace: name,
                     query: "functions".to_owned(),
@@ -639,7 +638,7 @@ fn main() -> Result<()> {
             )?,
             Command::Fn {
                 command: Fn::Chain { name, point },
-            } => inductor.apply(
+            } => conductor.apply(
                 &Op::Read {
                     workspace: name,
                     query: "chain".to_owned(),
@@ -659,7 +658,7 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&index)?);
                 return Ok(());
             }
-            Command::Chain { name, point } => inductor.apply(
+            Command::Chain { name, point } => conductor.apply(
                 &Op::Read {
                     workspace: name,
                     query: "script_chain".to_owned(),
@@ -669,7 +668,7 @@ fn main() -> Result<()> {
             )?,
             Command::Bible {
                 command: Bible::Show { name, at },
-            } => inductor.apply(
+            } => conductor.apply(
                 &Op::Read {
                     workspace: name,
                     query: "bible".to_owned(),
@@ -706,13 +705,13 @@ fn main() -> Result<()> {
                                 .to_owned()
                         }
                     };
-                    inductor = inductor.listen(Listen {
+                    conductor = conductor.listen(Listen {
                         address,
                         secret,
                         wait: Duration::from_secs(wait),
                     });
                 }
-                inductor.apply(
+                conductor.apply(
                     &Op::Run {
                         workspace: name,
                         first,
@@ -760,7 +759,7 @@ fn main() -> Result<()> {
                             }
                         }
                     };
-                inductor.apply(
+                conductor.apply(
                     &Op::Redo {
                         workspace: name,
                         from,
@@ -794,7 +793,7 @@ fn main() -> Result<()> {
                 if !outline {
                     bail!("not built yet: recrawl without --outline");
                 }
-                inductor.apply(
+                conductor.apply(
                     &Op::Redo {
                         workspace: name,
                         from: bm_kernel::StepId::CrawlDiscover,

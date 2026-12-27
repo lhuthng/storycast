@@ -16,7 +16,7 @@ mod ui;
 use actions::{PendingCastOp, UiUpdate};
 use app_config::{AppConfig, ExternalEditor, RecentWorkspace};
 use audio::PlayerController;
-use client::{InductorClient, WorkerClient};
+use client::{ConductorClient, WorkerClient};
 use dispatch::{AppAction, Dispatch};
 use entity::{EntityRef, Overlay};
 use gpui::{
@@ -37,13 +37,13 @@ struct StorycastApp {
     config: AppConfig,
     active_workspace: Option<RecentWorkspace>,
     active_remote: Option<String>,
-    remote_client: Option<InductorClient>,
+    remote_client: Option<ConductorClient>,
     remote_tunnel: Option<SshTunnel>,
     snapshot: WorkspaceSnapshot,
     sse_rx: Option<tokio::sync::mpsc::UnboundedReceiver<bm_protocol::ControlEvent>>,
     ui_tx: tokio::sync::mpsc::UnboundedSender<UiUpdate>,
     ui_rx: tokio::sync::mpsc::UnboundedReceiver<UiUpdate>,
-    starting_inductor: Option<(std::process::Child, std::time::Instant)>,
+    starting_conductor: Option<(std::process::Child, std::time::Instant)>,
     last_start_poll: Option<std::time::Instant>,
     refresh_epoch: u64,
     snapshot_in_flight: bool,
@@ -101,7 +101,7 @@ impl StorycastApp {
             sse_rx: None,
             ui_tx,
             ui_rx,
-            starting_inductor: None,
+            starting_conductor: None,
             last_start_poll: None,
             refresh_epoch: 0,
             snapshot_in_flight: false,
@@ -153,8 +153,8 @@ impl StorycastApp {
         if self.force_quit {
             return true;
         }
-        let busy = self.snapshot.inductor_online
-            || self.starting_inductor.is_some()
+        let busy = self.snapshot.conductor_online
+            || self.starting_conductor.is_some()
             || self
                 .snapshot
                 .worker_states
@@ -246,13 +246,13 @@ impl StorycastApp {
                 self.needs_modal_focus = true;
                 cx.notify();
             }
-            AppAction::StartInductor => self.start_or_refresh_local(cx),
-            AppAction::ShutdownInductor { shutdown_workers } => {
-                self.shutdown_inductor_action(shutdown_workers, cx);
+            AppAction::StartConductor => self.start_or_refresh_local(cx),
+            AppAction::ShutdownConductor { shutdown_workers } => {
+                self.shutdown_conductor_action(shutdown_workers, cx);
             }
-            AppAction::ResumeRun => self.run_inductor_action("resume", cx),
-            AppAction::PauseRun => self.run_inductor_action("pause", cx),
-            AppAction::StopRun => self.run_inductor_action("stop", cx),
+            AppAction::ResumeRun => self.run_conductor_action("resume", cx),
+            AppAction::PauseRun => self.run_conductor_action("pause", cx),
+            AppAction::StopRun => self.run_conductor_action("stop", cx),
             AppAction::DismissStale => {
                 self.snapshot.stale_ignored = true;
                 cx.notify();
@@ -381,9 +381,9 @@ impl StorycastApp {
                 self.force_quit = true;
                 if let Some(ws) = &self.active_workspace {
                     if let LockStatus::Running(lock) = launcher::inspect_lock(&ws.dir) {
-                        if let Ok(client) = InductorClient::from_lock(&lock) {
+                        if let Ok(client) = ConductorClient::from_lock(&lock) {
                             self.rt.block_on(async move {
-                                let _ = client.shutdown_inductor(true).await;
+                                let _ = client.shutdown_conductor(true).await;
                             });
                         }
                     }
@@ -433,7 +433,7 @@ impl Render for StorycastApp {
                 } else {
                     None
                 },
-                self.starting_inductor.is_some(),
+                self.starting_conductor.is_some(),
                 &self.snapshot,
                 &self.fleet_anim,
                 self.selected_entity.as_ref(),
@@ -520,7 +520,7 @@ impl Render for StorycastApp {
                 &self.config,
                 &self.ws_form,
                 self.active_workspace.is_some() || self.remote_client.is_some(),
-                self.snapshot.inductor_online,
+                self.snapshot.conductor_online,
                 &self.modal_focus,
                 move |field, window, app| {
                     let _ = entity_field.update(app, |this, cx| {
@@ -772,13 +772,13 @@ fn main() {
                             .timer(std::time::Duration::from_millis(delay_ms))
                             .await;
                         let res = weak.update(cx, |this, cx| {
-                            let a = this.poll_starting_inductor();
+                            let a = this.poll_starting_conductor();
                             let b = this.drain_sse_events();
                             let c = this.drain_ui_updates();
                             let playing_tick = this.player.tick();
                             let animating = this
                                 .fleet_anim
-                                .tick(&this.snapshot, this.starting_inductor.is_some());
+                                .tick(&this.snapshot, this.starting_conductor.is_some());
                             if a || b || c || playing_tick || animating {
                                 cx.notify();
                             }

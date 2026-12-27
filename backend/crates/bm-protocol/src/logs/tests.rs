@@ -9,7 +9,7 @@ fn record(seq: u64, level: LogLevel) -> LogRecord {
         source: LogSource::Worker,
         worker_id: Some("w1".to_owned()),
         worker_alias: Some("alpha".to_owned()),
-        inductor_id: Some("ind".to_owned()),
+        conductor_id: Some("cond".to_owned()),
         chapter: Some(ChapterRef {
             id: "ch1".to_owned(),
             ordinal: Some(1),
@@ -40,7 +40,7 @@ fn log_record_omits_absent_options_and_defaults_meta() {
         source: LogSource::System,
         worker_id: None,
         worker_alias: None,
-        inductor_id: None,
+        conductor_id: None,
         chapter: None,
         step: None,
         unit: None,
@@ -58,7 +58,7 @@ fn log_record_omits_absent_options_and_defaults_meta() {
         "seq": 1,
         "ts": "t",
         "level": "error",
-        "source": "inductor",
+        "source": "conductor",
         "kind": "boot",
         "message": "boom"
     }))
@@ -99,7 +99,7 @@ fn filter_checks_each_field() {
         step: Some("render.speak".to_owned()),
         unit: Some("u1".to_owned()),
         worker_id: Some("w1".to_owned()),
-        inductor_id: Some("ind".to_owned()),
+        conductor_id: Some("cond".to_owned()),
         after_seq: Some(9),
         limit: Some(5),
         ..Default::default()
@@ -127,7 +127,7 @@ fn filter_checks_each_field() {
     }
     .matches(&rec));
     assert!(!LogFilter {
-        inductor_id: Some("other".to_owned()),
+        conductor_id: Some("other".to_owned()),
         ..Default::default()
     }
     .matches(&rec));
@@ -147,7 +147,7 @@ fn filter_rejects_records_missing_optional_context() {
         source: LogSource::System,
         worker_id: None,
         worker_alias: None,
-        inductor_id: None,
+        conductor_id: None,
         chapter: None,
         step: None,
         unit: None,
@@ -176,7 +176,7 @@ fn filter_rejects_records_missing_optional_context() {
     }
     .matches(&rec));
     assert!(!LogFilter {
-        inductor_id: Some("ind".to_owned()),
+        conductor_id: Some("cond".to_owned()),
         ..Default::default()
     }
     .matches(&rec));

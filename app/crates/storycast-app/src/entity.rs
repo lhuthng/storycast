@@ -32,7 +32,7 @@ impl Tone {
 /// Stable reference to any selectable/inspectable studio entity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntityRef {
-    Inductor,
+    Conductor,
     Worker(String),
     SavedWorker(String),
     Chapter(usize),
@@ -78,7 +78,7 @@ pub trait Inspectable {
 impl Actionable for EntityRef {
     fn menu_title(&self, snap: &WorkspaceSnapshot) -> String {
         match self {
-            EntityRef::Inductor => "Conductor".to_owned(),
+            EntityRef::Conductor => "Conductor".to_owned(),
             EntityRef::Worker(id) => snap
                 .workers
                 .iter()
@@ -109,35 +109,35 @@ impl Actionable for EntityRef {
 
     fn context_menu(&self, snap: &WorkspaceSnapshot) -> Vec<ContextMenuItem> {
         match self {
-            EntityRef::Inductor => {
-                if snap.inductor_online {
+            EntityRef::Conductor => {
+                if snap.conductor_online {
                     vec![
                         ContextMenuItem {
-                            id: "ctx-ind-stop",
+                            id: "ctx-cond-stop",
                             icon: "power",
                             label: "Stop Conductor",
                             tone: Tone::Warn,
-                            action: AppAction::ShutdownInductor {
+                            action: AppAction::ShutdownConductor {
                                 shutdown_workers: false,
                             },
                         },
                         ContextMenuItem {
-                            id: "ctx-ind-stop-all",
+                            id: "ctx-cond-stop-all",
                             icon: "power",
                             label: "Stop All",
                             tone: Tone::Err,
-                            action: AppAction::ShutdownInductor {
+                            action: AppAction::ShutdownConductor {
                                 shutdown_workers: true,
                             },
                         },
                     ]
-                } else if !snap.inductor_connecting {
+                } else if !snap.conductor_connecting {
                     vec![ContextMenuItem {
-                        id: "ctx-ind-start",
+                        id: "ctx-cond-start",
                         icon: "play",
                         label: "Start Conductor",
                         tone: Tone::Ok,
-                        action: AppAction::StartInductor,
+                        action: AppAction::StartConductor,
                     }]
                 } else {
                     Vec::new()
@@ -293,7 +293,7 @@ impl Actionable for EntityRef {
 impl Inspectable for EntityRef {
     fn inspector_icon(&self) -> &'static str {
         match self {
-            EntityRef::Inductor => "inductor",
+            EntityRef::Conductor => "conductor",
             EntityRef::Worker(_) | EntityRef::SavedWorker(_) => "instrument",
             EntityRef::Chapter(_) => "scroll-text",
             EntityRef::Character(_) => "users",
@@ -306,8 +306,8 @@ impl Inspectable for EntityRef {
 
     fn render_details(&self, snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement {
         match self {
-            EntityRef::Inductor | EntityRef::Character(_) => {
-                crate::ui::inspector::inductor::render(snap, dispatch)
+            EntityRef::Conductor | EntityRef::Character(_) => {
+                crate::ui::inspector::conductor::render(snap, dispatch)
             }
             EntityRef::Worker(wid) => {
                 let worker = snap.workers.iter().find(|w| w.worker_id == *wid);

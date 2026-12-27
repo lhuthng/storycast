@@ -14,9 +14,9 @@ use crate::join::JoinToken;
 pub struct ProvisionOptions {
     /// The remote host, as `user@host`.
     pub host: String,
-    /// What the inductor calls this worker; defaults to the remote hostname.
+    /// What the conductor calls this worker; defaults to the remote hostname.
     pub name: Option<String>,
-    /// The inductor address the worker joins; defaults to the token's address.
+    /// The conductor address the worker joins; defaults to the token's address.
     pub at: Option<String>,
     /// The remote directory; defaults to `~/bm-worker`.
     pub dir: String,
@@ -26,7 +26,7 @@ pub struct ProvisionOptions {
     pub service: bool,
     /// Optional SSH private key path (`-i <path>`).
     pub identity_file: Option<String>,
-    /// The local root that holds `inductor.json` and `join-secret`.
+    /// The local root that holds `conductor.json` and `join-secret`.
     pub root: PathBuf,
 }
 
@@ -37,7 +37,7 @@ pub fn provision(options: &ProvisionOptions) -> Result<String> {
 }
 
 /// Provisions a worker on `options.host` using an explicit `JoinToken` (used by
-/// the persistent `bm inductor` control server without needing `inductor.json`).
+/// the persistent `bm conductor` control server without needing `conductor.json`).
 pub fn provision_with_token(options: &ProvisionOptions, local: &JoinToken) -> Result<String> {
     let mut noop = |_step: &str| {};
     provision_with_token_progress(options, local, &mut noop)
@@ -341,7 +341,7 @@ fn push_files(host: &str, identity_file: Option<&str>, dir: &str, token: &JoinTo
         "tls_pin": token.pin,
     }))?;
     let script = format!(
-        "set -eu\nmkdir -p {dest}\ncat > {dest}/inductor.json <<'BM_JSON'\n{info}\nBM_JSON\numask 077\ncat > {dest}/join-secret <<'BM_SECRET'\n{}\nBM_SECRET\n",
+        "set -eu\nmkdir -p {dest}\ncat > {dest}/conductor.json <<'BM_JSON'\n{info}\nBM_JSON\numask 077\ncat > {dest}/join-secret <<'BM_SECRET'\n{}\nBM_SECRET\n",
         token.secret
     );
     ssh(host, identity_file, &script, None)?;

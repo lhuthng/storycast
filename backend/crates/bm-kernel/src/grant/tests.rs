@@ -2,7 +2,7 @@ use super::*;
 
 fn sample_claims(scope: GrantScope, exp_unix: u64) -> WorkerGrantClaims {
     WorkerGrantClaims {
-        inductor_id: "ind-1".to_owned(),
+        conductor_id: "cond-1".to_owned(),
         worker_id: "w_abc".to_owned(),
         scope,
         exp_unix,

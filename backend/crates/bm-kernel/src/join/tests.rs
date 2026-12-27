@@ -36,7 +36,7 @@ fn writing_a_token_makes_the_worker_files() {
     );
     token.write(dir.path()).unwrap();
     let info: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.path().join("inductor.json")).unwrap())
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("conductor.json")).unwrap())
             .unwrap();
     assert_eq!(info["address"], serde_json::json!("127.0.0.1:9000"));
     assert_eq!(info["tls_pin"], serde_json::json!("ab".repeat(32)));

@@ -1,4 +1,4 @@
-//! The content-addressed store: blobs by hash, laid out the same on the inductor and in a worker cache.
+//! The content-addressed store: blobs by hash, laid out the same on the conductor and in a worker cache.
 
 use anyhow::{Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};

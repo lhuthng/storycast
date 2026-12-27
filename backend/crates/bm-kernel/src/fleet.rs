@@ -1,4 +1,4 @@
-//! The inductor's side of workers: the listener, the lease, and a run that
+//! The conductor's side of workers: the listener, the lease, and a run that
 //! hands jobs to the workers that can run them (spec §13, §14).
 
 mod run_loop;
@@ -236,7 +236,7 @@ struct Remote {
     prefer: Vec<Tier>,
     priority_chain: Vec<String>,
     disabled_steps: Vec<String>,
-    /// One revocable waiting slot held by the inductor for anti-starvation.
+    /// One revocable waiting slot held by the conductor for anti-starvation.
     reserved: Option<usize>,
     /// Offer job id currently in Need/Want/blob sync on this stream.
     syncing: Option<u64>,
@@ -316,19 +316,19 @@ struct Fleet {
     boxes: Boxes,
     /// The join secret checked at hello.
     secret: String,
-    /// The inductor's own blobs, for the pushes.
+    /// The conductor's own blobs, for the pushes.
     source: job::AtHand,
     /// The last job number handed out.
     job: u64,
-    /// `inductor.json`, while the run wrote it.
-    inductor_file: Option<PathBuf>,
+    /// `conductor.json`, while the run wrote it.
+    conductor_file: Option<PathBuf>,
     /// The TTS engine name the workspace uses, for `render.speak` matching.
     speak_engine: Option<String>,
     /// Optional observer for live UI/SSE streaming.
     observer: Option<Box<dyn FnMut(FleetEvent) + Send>>,
 }
 
-/// What the inductor answers a hello with.
+/// What the conductor answers a hello with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Welcome,
@@ -355,7 +355,7 @@ pub(crate) fn join_verdict(
         let why = format!("interface {INTERFACE} is wanted, this worker has {interface}");
         return match available {
             Some((tag, repo)) => Verdict::Update { tag, repo, why },
-            None => Verdict::Refused("inductor is a dev build; run bm worker provision".to_owned()),
+            None => Verdict::Refused("conductor is a dev build; run bm worker provision".to_owned()),
         };
     }
     if name_taken {
@@ -605,24 +605,24 @@ pub fn stop(root: &Path, workspace: &str) -> Result<String> {
 
 /// Tells the run that listens under `root` to stop scheduling `workspace`.
 pub fn stop_with_secret(root: &Path, workspace: &str, secret: &str) -> Result<String> {
-    let path = root.join("inductor.json");
+    let path = root.join("conductor.json");
     let text = fs::read_to_string(&path)
-        .with_context(|| format!("no inductor is listening under {}", root.display()))?;
+        .with_context(|| format!("no conductor is listening under {}", root.display()))?;
     let info: Value = serde_json::from_str(&text)?;
     let address = info
         .get("address")
         .and_then(Value::as_str)
-        .context("inductor.json names an address")?;
+        .context("conductor.json names an address")?;
     let pin = info
         .get("tls_pin")
         .and_then(Value::as_str)
-        .context("inductor.json names a tls_pin")?;
+        .context("conductor.json names a tls_pin")?;
     let address = match address.strip_prefix("0.0.0.0:") {
         Some(rest) => format!("127.0.0.1:{rest}"),
         None => address.to_owned(),
     };
     let tcp = TcpStream::connect(&address)
-        .with_context(|| format!("connecting to the inductor at {address}"))?;
+        .with_context(|| format!("connecting to the conductor at {address}"))?;
     let _ = tcp.set_nodelay(true);
     let mut stream = crate::tls::connect(tcp, pin)?;
     protocol::send(
@@ -634,7 +634,7 @@ pub fn stop_with_secret(root: &Path, workspace: &str, secret: &str) -> Result<St
     )?;
     match protocol::receive(&mut stream)? {
         Message::Stopped { workspace } => Ok(workspace),
-        message => bail!("the inductor answered {message:?} where a stop was expected"),
+        message => bail!("the conductor answered {message:?} where a stop was expected"),
     }
 }
 

@@ -4,7 +4,7 @@ use crate::contracts::EventType;
 use crate::contracts::{ChapterText, Judgment, PreparedPart, TranslatedText};
 use crate::failure::FailureKind;
 use crate::ids::{ChapterId, EventId, PartId, Unit};
-use crate::inductor::Inductor;
+use crate::conductor::Conductor;
 use crate::ledger::{LogKind, Status};
 use crate::lua::{Context as Call, Said};
 use crate::ops::Op;
@@ -228,8 +228,8 @@ fn prepare_writes_one_part_each_and_the_plan_sees_them_current() {
     assert_eq!(job.attempts, 1);
     drop(ws);
 
-    let inductor = Inductor::new(rig.root.path(), &rig.root.path().join("library"));
-    let second = inductor
+    let conductor = Conductor::new(rig.root.path(), &rig.root.path().join("library"));
+    let second = conductor
         .apply(
             &Op::Read {
                 workspace: "mybook".to_owned(),
@@ -247,7 +247,7 @@ fn prepare_writes_one_part_each_and_the_plan_sees_them_current() {
         }
         .to_string()
     );
-    let first = inductor
+    let first = conductor
         .apply(
             &Op::Read {
                 workspace: "mybook".to_owned(),
@@ -265,7 +265,7 @@ fn prepare_writes_one_part_each_and_the_plan_sees_them_current() {
         }
         .to_string()
     );
-    let err = inductor
+    let err = conductor
         .apply(
             &Op::Read {
                 workspace: "mybook".to_owned(),

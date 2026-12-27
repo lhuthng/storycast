@@ -1,4 +1,4 @@
-//! Inductor inspector detail pane.
+//! Conductor inspector detail pane.
 
 use crate::dispatch::{AppAction, Dispatch};
 use crate::entity::Tone;
@@ -12,7 +12,7 @@ pub fn render(snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement {
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .child(section_title("INDUCTOR STATUS"))
+        .child(section_title("CONDUCTOR STATUS"))
         .child(
             panel_card()
                 .p(px(12.0))
@@ -37,49 +37,49 @@ pub fn render(snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement {
                         .text_size(px(11.0))
                         .text_color(theme::text_muted())
                         .child(
-                            snap.inductor_url
+                            snap.conductor_url
                                 .clone()
                                 .unwrap_or_else(|| "Detached".to_owned()),
                         ),
                 ),
         );
 
-    if snap.inductor_online {
+    if snap.conductor_online {
         col = col.child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .child(action_btn(
-                    "insp-ind-stop",
+                    "insp-cond-stop",
                     "power",
                     "Stop Conductor",
                     Tone::Warn,
                     dispatch,
-                    AppAction::ShutdownInductor {
+                    AppAction::ShutdownConductor {
                         shutdown_workers: false,
                     },
                 ))
                 .child(action_btn(
-                    "insp-ind-stop-all",
+                    "insp-cond-stop-all",
                     "power",
                     "Stop All",
                     Tone::Err,
                     dispatch,
-                    AppAction::ShutdownInductor {
+                    AppAction::ShutdownConductor {
                         shutdown_workers: true,
                     },
                 )),
         );
-    } else if !snap.inductor_connecting {
+    } else if !snap.conductor_connecting {
         col = col.child(
             div().flex().items_center().gap(px(6.0)).child(action_btn(
-                "insp-ind-start",
+                "insp-cond-start",
                 "play",
                 "Start Conductor",
                 Tone::Ok,
                 dispatch,
-                AppAction::StartInductor,
+                AppAction::StartConductor,
             )),
         );
     }

@@ -192,7 +192,7 @@ def read_title(d, name):
             pass
     return name
 def is_running(d):
-    lp = os.path.join(d, '.inductor.lock')
+    lp = os.path.join(d, '.conductor.lock')
     if not os.path.isfile(lp):
         return False
     try:
@@ -245,12 +245,19 @@ pub fn ensure_remote_conductor(
     ssh_host: &str,
     ssh_key: Option<&str>,
     workspace_dir: &str,
+    release_repo: &str,
 ) -> Result<(u16, String)> {
+    let script = build_ensure_script(workspace_dir, release_repo);
+    let out = run_remote_python(ssh_host, ssh_key, &script)?;
+    parse_ensure_output(&out)
+}
+
+fn build_ensure_script(workspace_dir: &str, release_repo: &str) -> String {
     let ws = serde_json::to_string(workspace_dir.trim()).unwrap_or_else(|_| "\"\"".to_owned());
-    let script = format!(
-        r#"import json, os, sys, time, shutil, subprocess, shlex
-ws = os.path.expanduser({ws})
-lock = os.path.join(ws, '.inductor.lock')
+    let repo = serde_json::to_string(release_repo.trim()).unwrap_or_else(|_| "\"\"".to_owned());
+    r#"import json, os, sys, time, shutil, subprocess, shlex, platform, tempfile, tarfile, hashlib, urllib.request
+ws = os.path.expanduser(__WS__)
+lock = os.path.join(ws, '.conductor.lock')
 def read_lock():
     try:
         with open(lock) as fh:
@@ -285,10 +292,110 @@ prefix = [
 ]
 env = dict(os.environ)
 env['PATH'] = ':'.join(prefix) + ':' + env.get('PATH', '')
+release_repo = __REPO__
+def http_get(url, timeout):
+    req = urllib.request.Request(url, headers={'User-Agent': 'storycast-app', 'Accept': 'application/vnd.github+json'})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+def download(url, dest):
+    req = urllib.request.Request(url, headers={'User-Agent': 'storycast-app'})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(dest, 'wb') as fh:
+        shutil.copyfileobj(resp, fh)
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+def normalize_target():
+    sysname = platform.system()
+    mach = platform.machine().lower()
+    if sysname == 'Linux':
+        if mach in ('aarch64', 'arm64'):
+            return 'linux-arm64'
+        if mach in ('x86_64', 'amd64'):
+            return 'linux-x86_64'
+    elif sysname == 'Darwin':
+        if mach in ('arm64', 'aarch64'):
+            return 'darwin-arm64'
+        if mach == 'x86_64':
+            return 'darwin-x86_64'
+    return None
+def extract_bm(tar_path, dest_dir):
+    os.makedirs(dest_dir, exist_ok=True)
+    member = None
+    with tarfile.open(tar_path, 'r:*') as tf:
+        for m in tf.getmembers():
+            if m.isfile() and os.path.basename(m.name) == 'bm':
+                member = m
+                break
+        if member is None:
+            raise RuntimeError('archive does not contain bm')
+        src = tf.extractfile(member)
+        dest = os.path.join(dest_dir, 'bm')
+        with open(dest, 'wb') as out:
+            shutil.copyfileobj(src, out)
+    os.chmod(dest, 0o755)
+    return dest
+def bootstrap_bm(repo):
+    target = normalize_target()
+    if not target:
+        raise RuntimeError('unsupported platform ' + platform.system() + '/' + platform.machine() + ' for ' + repo)
+    api = 'https://api.github.com/repos/' + repo + '/releases?per_page=10'
+    releases = json.loads(http_get(api, 30).decode('utf-8'))
+    if not isinstance(releases, list):
+        raise RuntimeError('unexpected GitHub releases response for ' + repo)
+    chosen = None
+    direct = None
+    for rel in releases:
+        assets = rel.get('assets') or []
+        manifest_asset = None
+        direct_asset = None
+        for asset in assets:
+            if asset.get('name') == 'manifest.json':
+                manifest_asset = asset
+            elif asset.get('name') == 'bm-' + target + '.tar.gz':
+                direct_asset = asset
+        if manifest_asset is not None:
+            chosen = manifest_asset
+            direct = None
+            break
+        if direct_asset is not None:
+            chosen = None
+            direct = direct_asset
+            break
+    if chosen is None and direct is None:
+        raise RuntimeError('no GitHub release asset for ' + target + ' in ' + repo)
+    dest_dir = os.path.join(home, '.local', 'bin')
+    fd, tmp_path = tempfile.mkstemp(prefix='bm-bootstrap-', suffix='.tar.gz')
+    os.close(fd)
+    try:
+        if chosen is not None:
+            manifest = json.loads(http_get(chosen.get('browser_download_url'), 30).decode('utf-8'))
+            entry = (manifest.get('assets') or {}).get(target)
+            if not entry or not entry.get('url'):
+                raise RuntimeError('manifest for ' + target + ' missing in ' + repo)
+            download(entry['url'], tmp_path)
+            expected = str(entry.get('sha256') or '').lower()
+            actual = sha256_of(tmp_path)
+            if not expected or actual != expected:
+                raise RuntimeError('sha256 mismatch for ' + target + ' from ' + repo + ': expected ' + expected + ', got ' + actual)
+        else:
+            download(direct.get('browser_download_url'), tmp_path)
+        return extract_bm(tmp_path, dest_dir)
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 bm = shutil.which('bm', path=env['PATH'])
 if not bm:
-    print('bm not found on remote host', file=sys.stderr)
-    sys.exit(3)
+    try:
+        bm = bootstrap_bm(release_repo)
+    except Exception as exc:
+        print('bm bootstrap failed: ' + str(exc), file=sys.stderr)
+        sys.exit(3)
+    env['PATH'] = os.path.dirname(bm) + ':' + env['PATH']
 ws_abs = os.path.abspath(ws)
 parent = os.path.dirname(ws_abs)
 if os.path.basename(parent) == 'workspaces':
@@ -315,9 +422,8 @@ except Exception:
     pass
 sys.exit(4)
 "#
-    );
-    let out = run_remote_python(ssh_host, ssh_key, &script)?;
-    parse_ensure_output(&out)
+    .replace("__WS__", &ws)
+    .replace("__REPO__", &repo)
 }
 
 fn run_remote_python(ssh_host: &str, ssh_key: Option<&str>, script: &str) -> Result<String> {
@@ -454,5 +560,34 @@ shell noise line
 
         assert!(parse_ensure_output("TOKEN=abc").is_err());
         assert!(parse_ensure_output("PORT=51234").is_err());
+    }
+
+    #[test]
+    fn ensure_script_compiles_as_python() {
+        let script = build_ensure_script("/home/u/.storycast/workspaces/demo", "lhuthng/storycast");
+        assert!(script.contains("\"lhuthng/storycast\""));
+        assert!(script.contains("/home/u/.storycast/workspaces/demo"));
+
+        let mut child = match Command::new("python3")
+            .arg("-c")
+            .arg("import ast,sys; ast.parse(sys.stdin.read())")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("spawning python3: {e}"),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(script.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "python syntax error: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

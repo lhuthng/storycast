@@ -111,7 +111,7 @@ impl TaskStage {
     }
 }
 
-/// One-shot wire flash from Inductor → Worker when a job is assigned.
+/// One-shot wire flash from Conductor → Worker when a job is assigned.
 #[derive(Debug, Clone)]
 pub struct WireFlash {
     pub worker_alias: String,
@@ -119,7 +119,7 @@ pub struct WireFlash {
     pub started_at: Instant,
 }
 
-/// Musical note flying from Worker → Inductor when a job finishes or fails.
+/// Musical note flying from Worker → Conductor when a job finishes or fails.
 #[derive(Debug, Clone)]
 pub struct FlyingNote {
     pub worker_alias: String,
@@ -142,7 +142,7 @@ pub struct FleetAnimState {
     pub wire_flashes: Vec<WireFlash>,
     pub flying_notes: Vec<FlyingNote>,
     pub worker_squash: BTreeMap<String, Instant>,
-    pub inductor_squash: Option<Instant>,
+    pub conductor_squash: Option<Instant>,
     pub node_colors: BTreeMap<String, gpui::Rgba>,
     pub ring_states: BTreeMap<String, RingAnim>,
     last_tick: Option<Instant>,
@@ -201,7 +201,7 @@ impl FleetAnimState {
     }
 
     /// Advances active animations and smooth color/ring transitions; returns `true` if another frame should paint.
-    pub fn tick(&mut self, snap: &WorkspaceSnapshot, starting_inductor: bool) -> bool {
+    pub fn tick(&mut self, snap: &WorkspaceSnapshot, starting_conductor: bool) -> bool {
         let now = Instant::now();
         let dt = self
             .last_tick
@@ -215,23 +215,23 @@ impl FleetAnimState {
             let t = now.duration_since(note.started_at).as_secs_f32() / Self::NOTE_SECS;
             if t >= 1.0 && !note.arrived {
                 note.arrived = true;
-                self.inductor_squash = Some(now);
+                self.conductor_squash = Some(now);
             }
         }
         self.flying_notes
             .retain(|n| now.duration_since(n.started_at).as_secs_f32() < Self::NOTE_SECS);
         self.worker_squash
             .retain(|_, t| now.duration_since(*t).as_secs_f32() < Self::SQUASH_SECS);
-        if let Some(t) = self.inductor_squash {
+        if let Some(t) = self.conductor_squash {
             if now.duration_since(t).as_secs_f32() >= Self::SQUASH_SECS {
-                self.inductor_squash = None;
+                self.conductor_squash = None;
             }
         }
 
         // Smoothly blend node fill colors toward their current state targets.
         let blend_alpha = 1.0 - (-dt * 11.0).exp();
         let mut any_color_moving = false;
-        let conductor_target = snap.conductor_target_color(starting_inductor);
+        let conductor_target = snap.conductor_target_color(starting_conductor);
         if step_color(&mut self.node_colors, Self::CONDUCTOR_KEY, conductor_target, blend_alpha) {
             any_color_moving = true;
         }
@@ -278,7 +278,7 @@ impl FleetAnimState {
         !self.wire_flashes.is_empty()
             || !self.flying_notes.is_empty()
             || !self.worker_squash.is_empty()
-            || self.inductor_squash.is_some()
+            || self.conductor_squash.is_some()
             || self.color_blending
             || !self.ring_states.is_empty()
     }
@@ -332,16 +332,16 @@ pub enum CastPicker {
     Merge { from_id: String },
 }
 
-/// Live workspace snapshot synced from its Inductor (or empty when detached).
+/// Live workspace snapshot synced from its Conductor (or empty when detached).
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceSnapshot {
     pub settings: serde_json::Value,
     pub run_state: String,
-    pub inductor_online: bool,
-    pub inductor_connecting: bool,
-    pub inductor_planning: bool,
-    pub inductor_url: Option<String>,
-    pub inductor_version: Option<String>,
+    pub conductor_online: bool,
+    pub conductor_connecting: bool,
+    pub conductor_planning: bool,
+    pub conductor_url: Option<String>,
+    pub conductor_version: Option<String>,
     pub join_info: Option<JoinInfo>,
     pub workers: Vec<WorkerSummary>,
     pub configured_workers: Vec<ConfiguredWorker>,
@@ -365,7 +365,7 @@ pub struct WorkspaceSnapshot {
 
 impl WorkspaceSnapshot {
     pub fn is_running(&self) -> bool {
-        self.inductor_online && self.run_state == "running"
+        self.conductor_online && self.run_state == "running"
     }
 
     pub fn active_worker_count(&self) -> usize {
@@ -374,14 +374,14 @@ impl WorkspaceSnapshot {
 
     /// Target fill color for the Conductor node (yellow while loading/planning,
     /// blue while idle/waiting, green while actively orchestrating tasks).
-    pub fn conductor_target_color(&self, starting_inductor: bool) -> gpui::Rgba {
-        if starting_inductor
-            || self.inductor_connecting
-            || self.inductor_planning
+    pub fn conductor_target_color(&self, starting_conductor: bool) -> gpui::Rgba {
+        if starting_conductor
+            || self.conductor_connecting
+            || self.conductor_planning
             || self.run_state == "stopping"
         {
             crate::theme::status_warn()
-        } else if !self.inductor_online {
+        } else if !self.conductor_online {
             crate::theme::bg_surface()
         } else if self.is_running() && !self.worker_active_stage.is_empty() {
             crate::theme::status_ok()
@@ -435,7 +435,7 @@ impl WorkspaceSnapshot {
     }
 
     pub fn status_label(&self) -> &'static str {
-        if !self.inductor_online {
+        if !self.conductor_online {
             return "Offline";
         }
         match self.run_state.as_str() {
@@ -455,7 +455,7 @@ mod tests {
     fn snapshot_status_label_reflects_online_and_state() {
         let mut s = WorkspaceSnapshot::default();
         assert_eq!(s.status_label(), "Offline");
-        s.inductor_online = true;
+        s.conductor_online = true;
         s.run_state = "running".to_owned();
         assert_eq!(s.status_label(), "Running");
         assert!(s.is_running());

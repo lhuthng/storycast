@@ -1,4 +1,4 @@
-//! Real `wire.rs` TLS fleet listener hosted by `InductorServer`, accepting
+//! Real `wire.rs` TLS fleet listener hosted by `ConductorServer`, accepting
 //! local and remote `bm worker` connections and pushing live control messages.
 
 use anyhow::{Context, Result};
@@ -45,7 +45,7 @@ struct LivePeer {
     outbound: Sender<Vec<u8>>,
 }
 
-/// Live TLS fleet bridge owned by `InductorState`.
+/// Live TLS fleet bridge owned by `ConductorState`.
 pub(super) struct FleetBridge {
     fleet_addr: String,
     local_addr: String,
@@ -61,7 +61,7 @@ pub(super) struct FleetBridge {
 
 impl FleetBridge {
     pub(super) fn start(
-        inductor_id: String,
+        conductor_id: String,
         join_secret: String,
         workers: Arc<RwLock<BTreeMap<String, WorkerSummary>>>,
         events: broadcast::Sender<ControlEvent>,
@@ -110,7 +110,7 @@ impl FleetBridge {
 
         let stop_flag = Arc::clone(&stop);
         thread::Builder::new()
-            .name("inductor-fleet-accept".to_owned())
+            .name("conductor-fleet-accept".to_owned())
             .spawn(move || {
                 while !stop_flag.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -119,7 +119,7 @@ impl FleetBridge {
                             let _ = stream.set_nonblocking(false);
                             let tls_cfg = Arc::clone(&tls_cfg);
                             let secret = join_secret.clone();
-                            let ind_id = inductor_id.clone();
+                            let cond_id = conductor_id.clone();
                             let workers = Arc::clone(&workers);
                             let links = Arc::clone(&links);
                             let peers = Arc::clone(&peers);
@@ -128,10 +128,10 @@ impl FleetBridge {
                             let events = events.clone();
                             let log_bus = log_bus.clone();
                             let _ = thread::Builder::new()
-                                .name("inductor-fleet-peer".to_owned())
+                                .name("conductor-fleet-peer".to_owned())
                                 .spawn(move || {
                                     serve_peer(
-                                        stream, tls_cfg, secret, ind_id, workers, links, peers,
+                                        stream, tls_cfg, secret, cond_id, workers, links, peers,
                                         disconnected, active_tx, events, log_bus,
                                     );
                                 });
@@ -348,9 +348,9 @@ impl FleetBridge {
     pub(super) fn shutdown_with_workers(&self, shutdown_workers: bool) {
         self.stop.store(true, Ordering::SeqCst);
         let why = if shutdown_workers {
-            "shutdown: inductor shutting down".to_owned()
+            "shutdown: conductor shutting down".to_owned()
         } else {
-            "inductor shutting down".to_owned()
+            "conductor shutting down".to_owned()
         };
         let mut bye = Vec::new();
         let _ = protocol::send(&mut bye, &Message::Bye { why });
@@ -375,7 +375,7 @@ fn serve_peer(
     stream: TcpStream,
     tls_cfg: Arc<rustls::ServerConfig>,
     expected_secret: String,
-    inductor_id: String,
+    conductor_id: String,
     workers: Arc<RwLock<BTreeMap<String, WorkerSummary>>>,
     links: Arc<RwLock<BTreeMap<String, Sender<Vec<u8>>>>>,
     peers: Arc<RwLock<BTreeMap<String, LivePeer>>>,
@@ -412,7 +412,7 @@ fn serve_peer(
         emit_log(
             &log_bus,
             &events,
-            &inductor_id,
+            &conductor_id,
             None,
             Some(&name),
             "worker.refused",
@@ -430,7 +430,7 @@ fn serve_peer(
         emit_log(
             &log_bus,
             &events,
-            &inductor_id,
+            &conductor_id,
             None,
             Some(&name),
             "worker.refused",
@@ -549,7 +549,7 @@ fn serve_peer(
     emit_log(
         &log_bus,
         &events,
-        &inductor_id,
+        &conductor_id,
         Some(&wid),
         Some(&name),
         "worker.join",
@@ -724,7 +724,7 @@ fn serve_peer(
     emit_log(
         &log_bus,
         &events,
-        &inductor_id,
+        &conductor_id,
         Some(&wid),
         Some(&name),
         "worker.leave",
@@ -774,7 +774,7 @@ fn send_raw(tx: &Sender<Vec<u8>>, msg: &Message) -> Result<()> {
 fn emit_log(
     log_bus: &LogBus,
     events: &broadcast::Sender<ControlEvent>,
-    inductor_id: &str,
+    conductor_id: &str,
     worker_id: Option<&str>,
     worker_alias: Option<&str>,
     kind: &str,
@@ -784,10 +784,10 @@ fn emit_log(
         seq: 0,
         ts: String::new(),
         level: LogLevel::Info,
-        source: LogSource::Inductor,
+        source: LogSource::Conductor,
         worker_id: worker_id.map(str::to_owned),
         worker_alias: worker_alias.map(str::to_owned),
-        inductor_id: Some(inductor_id.to_owned()),
+        conductor_id: Some(conductor_id.to_owned()),
         chapter: None,
         step: None,
         unit: None,

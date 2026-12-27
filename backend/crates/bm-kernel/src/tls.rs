@@ -79,12 +79,12 @@ pub fn client_config(pin: &str) -> Result<Arc<ClientConfig>> {
 /// Connects a client TLS 1.3 stream pinned to `pin`.
 pub fn connect(tcp: TcpStream, pin: &str) -> Result<StreamOwned<ClientConnection, TcpStream>> {
     let config = client_config(pin)?;
-    let server_name = ServerName::try_from("bm-inductor").expect("static server name");
+    let server_name = ServerName::try_from("bm-conductor").expect("static server name");
     let conn = ClientConnection::new(config, server_name).context("starting TLS client")?;
     let mut stream = StreamOwned::new(conn, tcp);
     stream
         .flush()
-        .context("completing TLS handshake with inductor")?;
+        .context("completing TLS handshake with conductor")?;
     Ok(stream)
 }
 
@@ -100,7 +100,7 @@ pub struct ClientLink {
 impl ClientLink {
     pub fn connect(tcp: TcpStream, pin: &str, rx: mpsc::Receiver<Vec<u8>>) -> Result<ClientLink> {
         let config = client_config(pin)?;
-        let server_name = ServerName::try_from("bm-inductor").expect("static server name");
+        let server_name = ServerName::try_from("bm-conductor").expect("static server name");
         tcp.set_read_timeout(Some(Duration::from_millis(20)))?;
         let conn = ClientConnection::new(config, server_name).context("starting TLS client")?;
         Ok(ClientLink {
@@ -309,7 +309,7 @@ impl ServerCertVerifier for PinnedCertVerifier {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(TlsError::General(
-                "inductor TLS certificate pin mismatch".to_owned(),
+                "conductor TLS certificate pin mismatch".to_owned(),
             ))
         }
     }
@@ -351,7 +351,7 @@ const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
 
 fn self_signed_ed25519_cert(key_pair: &Ed25519KeyPair) -> Vec<u8> {
     let alg = der_seq(&der_oid(OID_ED25519));
-    let cn_attr = der_seq(&[der_oid(OID_CN), der_tlv(0x0c, b"bm-inductor")].concat());
+    let cn_attr = der_seq(&[der_oid(OID_CN), der_tlv(0x0c, b"bm-conductor")].concat());
     let name = der_seq(&der_tlv(0x31, &cn_attr));
     let validity = der_seq(
         &[

@@ -1,7 +1,7 @@
 //! Direct Worker HTTP/JSON + SSE inspection and control server, authorized
-//! by Inductor-minted Worker Grants and strictly scoped per `inductor_id`.
+//! by Conductor-minted Worker Grants and strictly scoped per `conductor_id`.
 
-use super::inductor::apply_policy_patch;
+use super::conductor::apply_policy_patch;
 use super::{bearer_token, sse_event, LogQuery, SseStream};
 use anyhow::{Context, Result};
 use axum::extract::{Query, State};
@@ -61,15 +61,15 @@ impl WorkerServerHandle {
         &self.state.log_bus
     }
 
-    /// Emits a log record tagged with `record.inductor_id` and pushes it only to
-    /// SSE subscribers authorized for that same inductor.
+    /// Emits a log record tagged with `record.conductor_id` and pushes it only to
+    /// SSE subscribers authorized for that same conductor.
     pub fn emit_log(&self, record: LogRecord) -> LogRecord {
-        let inductor_id = record.inductor_id.clone();
+        let conductor_id = record.conductor_id.clone();
         let emitted = self.state.log_bus.emit(record);
         let _ = self
             .state
             .events
-            .send((inductor_id, ControlEvent::Log(emitted.clone())));
+            .send((conductor_id, ControlEvent::Log(emitted.clone())));
         emitted
     }
 
@@ -204,8 +204,8 @@ async fn logs(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    // Strictly isolate worker logs to the inductor that minted this grant.
-    let filter = query.into_filter(Some(claims.inductor_id));
+    // Strictly isolate worker logs to the conductor that minted this grant.
+    let filter = query.into_filter(Some(claims.conductor_id));
     Json(state.log_bus.query(&filter)).into_response()
 }
 
@@ -214,12 +214,12 @@ async fn events_sse(State(state): State<WorkerState>, headers: HeaderMap) -> Res
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let scope_inductor = claims.inductor_id;
+    let scope_conductor = claims.conductor_id;
     let mut rx = state.events.subscribe();
     let (tx, out_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        while let Ok((inductor_id, ev)) = rx.recv().await {
-            if inductor_id.as_deref() != Some(scope_inductor.as_str()) {
+        while let Ok((conductor_id, ev)) = rx.recv().await {
+            if conductor_id.as_deref() != Some(scope_conductor.as_str()) {
                 continue;
             }
             if let Some(sse) = sse_event(&ev) {
@@ -251,7 +251,7 @@ async fn update_policy(
         summary.clone()
     };
     let _ = state.events.send((
-        Some(claims.inductor_id),
+        Some(claims.conductor_id),
         ControlEvent::WorkerUpdated(updated.clone()),
     ));
     Json(updated).into_response()
@@ -274,7 +274,7 @@ async fn recheck_capabilities(State(state): State<WorkerState>, headers: HeaderM
         summary.clone()
     };
     let _ = state.events.send((
-        Some(claims.inductor_id),
+        Some(claims.conductor_id),
         ControlEvent::WorkerUpdated(updated.clone()),
     ));
     Json(updated).into_response()
@@ -293,7 +293,7 @@ async fn toggle_drain(State(state): State<WorkerState>, headers: HeaderMap) -> R
         summary.clone()
     };
     let _ = state.events.send((
-        Some(claims.inductor_id),
+        Some(claims.conductor_id),
         ControlEvent::WorkerUpdated(updated.clone()),
     ));
     Json(updated).into_response()
