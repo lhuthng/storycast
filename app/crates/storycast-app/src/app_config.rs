@@ -55,6 +55,8 @@ pub struct RemoteConductor {
     pub ssh_key: Option<String>,
     #[serde(default)]
     pub remote_port: Option<u16>,
+    #[serde(default)]
+    pub remote_workspace: Option<String>,
 }
 
 /// Desktop app preferences stored in `<store_dir>/app.json`.
@@ -239,6 +241,7 @@ mod tests {
             ssh_host: Some("ubuntu@130.61.42.68".to_owned()),
             ssh_key: Some("~/.ssh/id_ed25519".to_owned()),
             remote_port: Some(9876),
+            remote_workspace: Some("~/.storycast/workspaces/demo".to_owned()),
         };
         cfg.upsert_remote(entry.clone());
         cfg.save_to(&path).unwrap();
@@ -267,6 +270,27 @@ mod tests {
         }"#;
         let parsed: AppConfig = serde_json::from_str(legacy).unwrap();
         assert!(parsed.remote_conductors.is_empty());
+
+        // Remote conductors saved before remote_workspace existed still parse.
+        let legacy_remote = r#"{
+            "store_dir": "/tmp/store",
+            "registry_url": null,
+            "editor": "zed",
+            "keep_awake": false,
+            "sidebar_open": true,
+            "recent_workspaces": [],
+            "remote_conductors": [{
+                "name": "gpu",
+                "url": "http://130.61.42.68:9876",
+                "token": "secret",
+                "ssh_host": "ubuntu@130.61.42.68",
+                "ssh_key": "~/.ssh/id_ed25519",
+                "remote_port": 9876
+            }]
+        }"#;
+        let parsed_remote: AppConfig = serde_json::from_str(legacy_remote).unwrap();
+        assert_eq!(parsed_remote.remote_conductors.len(), 1);
+        assert_eq!(parsed_remote.remote_conductors[0].remote_workspace, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

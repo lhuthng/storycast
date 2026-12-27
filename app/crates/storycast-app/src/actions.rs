@@ -394,6 +394,18 @@ impl StorycastApp {
                     }
                     self.set_status(StatusTone::Error, format!("Remote connect failed: {msg}"));
                 }
+                UiUpdate::RemoteWorkspacesFound { host, entries } => {
+                    self.remote_form.searching = false;
+                    if self.remote_form.ssh_host.trim() == host {
+                        self.remote_form.discovered = entries;
+                    }
+                }
+                UiUpdate::RemoteWorkspacesFailed { host, msg } => {
+                    self.remote_form.searching = false;
+                    if self.remote_form.ssh_host.trim() == host {
+                        self.remote_form.error = Some(msg);
+                    }
+                }
             }
         }
         changed

@@ -686,6 +686,7 @@ impl Render for StorycastApp {
             Some(Overlay::ConnectRemote) => {
                 let entity_mode = cx.entity().downgrade();
                 let entity_field = cx.entity().downgrade();
+                let entity_ws = cx.entity().downgrade();
                 root = root.child(ui::connect_remote::render_connect_remote(
                     &self.remote_form,
                     &self.modal_focus,
@@ -704,6 +705,11 @@ impl Render for StorycastApp {
                         this.modal_focus.focus(window);
                         cx.notify();
                     }),
+                    cx.listener(|this, _, _, cx| this.find_remote_workspaces(cx)),
+                    move |dir, app| {
+                        let _ = entity_ws
+                            .update(app, |this, cx| this.select_remote_workspace(dir, cx));
+                    },
                     cx.listener(|this, _, _, cx| this.submit_connect_remote(cx)),
                     cx.listener(|this, _, _, cx| this.close_connect_remote(cx)),
                 ));

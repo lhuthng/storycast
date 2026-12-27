@@ -71,6 +71,14 @@ pub(crate) enum UiUpdate {
         from_modal: bool,
         msg: String,
     },
+    RemoteWorkspacesFound {
+        host: String,
+        entries: Vec<crate::remote_tunnel::RemoteWorkspaceEntry>,
+    },
+    RemoteWorkspacesFailed {
+        host: String,
+        msg: String,
+    },
 }
 
 /// In-memory cache of a previously opened workspace so switching back is instant.

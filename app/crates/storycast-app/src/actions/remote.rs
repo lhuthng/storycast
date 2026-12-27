@@ -4,6 +4,7 @@ use super::*;
 
 use anyhow::Context as _;
 use app_config::RemoteConductor;
+use remote_tunnel::{discover_remote_workspaces, ensure_remote_conductor};
 use ui::connect_remote::{ConnectMode, RemoteField};
 
 impl StorycastApp {
@@ -37,7 +38,63 @@ impl StorycastApp {
         if let Some(path) = launcher::pick_ssh_key_file() {
             self.remote_form.ssh_key = path;
             self.remote_form.error = None;
+            self.remote_form.discovered.clear();
+            self.remote_form.selected_workspace = None;
         }
+        cx.notify();
+    }
+
+    pub(crate) fn find_remote_workspaces(&mut self, cx: &mut Context<Self>) {
+        if self.remote_form.searching {
+            return;
+        }
+        let host = self.remote_form.ssh_host.trim().to_owned();
+        if host.is_empty() {
+            self.remote_form.error = Some("SSH host is required.".to_owned());
+            cx.notify();
+            return;
+        }
+        let key = self.remote_form.ssh_key.trim().to_owned();
+        let base = self.remote_form.remote_workspace.trim().to_owned();
+        self.remote_form.error = None;
+        self.remote_form.searching = true;
+        self.remote_form.discovered.clear();
+        self.remote_form.selected_workspace = None;
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let host_task = host.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                discover_remote_workspaces(
+                    &host_task,
+                    if key.is_empty() { None } else { Some(key.as_str()) },
+                    if base.is_empty() {
+                        None
+                    } else {
+                        Some(base.as_str())
+                    },
+                )
+            })
+            .await;
+            let update = match res {
+                Ok(Ok(entries)) => UiUpdate::RemoteWorkspacesFound { host, entries },
+                Ok(Err(e)) => UiUpdate::RemoteWorkspacesFailed {
+                    host,
+                    msg: format!("{e:#}"),
+                },
+                Err(e) => UiUpdate::RemoteWorkspacesFailed {
+                    host,
+                    msg: format!("discovery task failed: {e}"),
+                },
+            };
+            let _ = tx.send(update);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn select_remote_workspace(&mut self, dir: String, cx: &mut Context<Self>) {
+        self.remote_form.selected_workspace = Some(dir.clone());
+        self.remote_form.remote_workspace = dir;
+        self.remote_form.error = None;
         cx.notify();
     }
 
@@ -78,6 +135,7 @@ impl StorycastApp {
             cx.notify();
             return;
         }
+        let editing_workspace = self.remote_form.field == RemoteField::RemoteWorkspace;
         let accel = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
         if accel && key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
@@ -90,6 +148,9 @@ impl StorycastApp {
                 }
                 if let Some(buf) = self.remote_form.active_mut() {
                     buf.push_str(&clean);
+                }
+                if editing_workspace {
+                    self.remote_form.selected_workspace = None;
                 }
                 self.remote_form.error = None;
             }
@@ -109,6 +170,9 @@ impl StorycastApp {
                 } else if let Some(buf) = self.remote_form.active_mut() {
                     buf.pop();
                 }
+                if editing_workspace {
+                    self.remote_form.selected_workspace = None;
+                }
             }
             _ => {
                 if let Some(ch) = &ev.keystroke.key_char {
@@ -120,6 +184,9 @@ impl StorycastApp {
                     }
                     if let Some(buf) = self.remote_form.active_mut() {
                         buf.push_str(ch);
+                    }
+                    if editing_workspace {
+                        self.remote_form.selected_workspace = None;
                     }
                 }
             }
@@ -229,9 +296,9 @@ impl StorycastApp {
         self.rt.spawn(async move {
             let result = connect_remote_inner(&entry).await;
             let update = match result {
-                Ok((client, tunnel)) => UiUpdate::RemoteConnected {
+                Ok((resolved, client, tunnel)) => UiUpdate::RemoteConnected {
                     from_modal,
-                    entry,
+                    entry: resolved,
                     client,
                     tunnel,
                 },
@@ -247,28 +314,51 @@ impl StorycastApp {
 
 async fn connect_remote_inner(
     entry: &RemoteConductor,
-) -> anyhow::Result<(InductorClient, Option<SshTunnel>)> {
-    let (base_url, tunnel) = if let Some(host) = entry.ssh_host.clone() {
-        let remote_port = entry.remote_port.unwrap_or(9876);
-        let key = entry.ssh_key.clone().filter(|k| !k.trim().is_empty());
-        let tunnel =
-            tokio::task::spawn_blocking(move || SshTunnel::open(&host, key.as_deref(), remote_port))
+) -> anyhow::Result<(RemoteConductor, InductorClient, Option<SshTunnel>)> {
+    let mut resolved = entry.clone();
+    let (base_url, tunnel) =
+        if let Some(host) = entry.ssh_host.clone().filter(|h| !h.trim().is_empty()) {
+            let key = entry.ssh_key.clone().filter(|k| !k.trim().is_empty());
+            let remote_port = if let Some(ws) = entry
+                .remote_workspace
+                .clone()
+                .filter(|w| !w.trim().is_empty())
+            {
+                let host_task = host.clone();
+                let key_task = key.clone();
+                let (port, token) = tokio::task::spawn_blocking(move || {
+                    ensure_remote_conductor(&host_task, key_task.as_deref(), &ws)
+                })
                 .await
-                .map_err(|e| anyhow::anyhow!("ssh tunnel task failed: {e}"))??;
-        let url = format!("http://127.0.0.1:{}", tunnel.local_port());
-        (url, Some(tunnel))
-    } else {
-        (entry.url.clone(), None)
-    };
-    let client = InductorClient::new(base_url, entry.token.clone())
-        .with_context(|| format!("building client for {}", entry.name))?;
+                .map_err(|e| anyhow::anyhow!("remote conductor task failed: {e}"))??;
+                resolved.token = token;
+                resolved.remote_port = Some(port);
+                resolved.url = format!("http://127.0.0.1:{port}");
+                port
+            } else {
+                let port = entry.remote_port.unwrap_or(9876);
+                resolved.remote_port = Some(port);
+                port
+            };
+            let tunnel = tokio::task::spawn_blocking(move || {
+                SshTunnel::open(&host, key.as_deref(), remote_port)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("ssh tunnel task failed: {e}"))??;
+            let url = format!("http://127.0.0.1:{}", tunnel.local_port());
+            (url, Some(tunnel))
+        } else {
+            (entry.url.clone(), None)
+        };
+    let client = InductorClient::new(base_url, resolved.token.clone())
+        .with_context(|| format!("building client for {}", resolved.name))?;
     client
         .health()
         .await
-        .with_context(|| format!("health check failed for {}", entry.name))?;
+        .with_context(|| format!("health check failed for {}", resolved.name))?;
     client
         .workspace()
         .await
-        .with_context(|| format!("auth/workspace check failed for {}", entry.name))?;
-    Ok((client, tunnel))
+        .with_context(|| format!("auth/workspace check failed for {}", resolved.name))?;
+    Ok((resolved, client, tunnel))
 }

@@ -1,7 +1,7 @@
 //! Managed local SSH port-forward tunnel for remote Conductor connections.
 
 use anyhow::{bail, Context, Result};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -135,5 +135,324 @@ fn detail_suffix(msg: &str) -> String {
         String::new()
     } else {
         format!(": {msg}")
+    }
+}
+
+/// A Storycast workspace folder discovered on a remote SSH host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteWorkspaceEntry {
+    pub name: String,
+    pub title: String,
+    pub dir: String,
+    pub running: bool,
+}
+
+/// Lists workspace folders on `ssh_host`, diving into `base_dir` when given.
+pub fn discover_remote_workspaces(
+    ssh_host: &str,
+    ssh_key: Option<&str>,
+    base_dir: Option<&str>,
+) -> Result<Vec<RemoteWorkspaceEntry>> {
+    let base = base_dir
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(|b| serde_json::to_string(b).unwrap_or_else(|_| "null".to_owned()))
+        .unwrap_or_else(|| "null".to_owned());
+    let script = format!(
+        r#"import json, os, glob, sys
+base = {base}
+home = os.path.expanduser('~')
+def expand(p):
+    return os.path.expanduser(p)
+def has_ws(d):
+    if not os.path.isdir(d):
+        return False
+    if os.path.isfile(os.path.join(d, 'settings.json')):
+        return True
+    return bool(glob.glob(os.path.join(d, '*.storycast')))
+def read_title(d, name):
+    for f in sorted(glob.glob(os.path.join(d, '*.storycast'))):
+        try:
+            with open(f) as fh:
+                t = json.load(fh).get('title')
+            if t:
+                return str(t)
+        except Exception:
+            pass
+    sp = os.path.join(d, 'settings.json')
+    if os.path.isfile(sp):
+        try:
+            with open(sp) as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                t = data.get('title') or data.get('name')
+                if t:
+                    return str(t)
+        except Exception:
+            pass
+    return name
+def is_running(d):
+    lp = os.path.join(d, '.inductor.lock')
+    if not os.path.isfile(lp):
+        return False
+    try:
+        with open(lp) as fh:
+            pid = int(json.load(fh).get('pid', 0))
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+candidates = []
+if base:
+    b = expand(base)
+    if has_ws(b):
+        candidates.append(b)
+    elif os.path.isdir(b):
+        for sub in sorted(os.listdir(b)):
+            p = os.path.join(b, sub)
+            if has_ws(p):
+                candidates.append(p)
+    else:
+        print('remote folder not found: ' + b, file=sys.stderr)
+        sys.exit(2)
+else:
+    for root in [os.path.join(home, '.storycast', 'workspaces'), os.path.join(home, 'workspaces')]:
+        if has_ws(root):
+            candidates.append(root)
+        if os.path.isdir(root):
+            for sub in sorted(os.listdir(root)):
+                p = os.path.join(root, sub)
+                if has_ws(p):
+                    candidates.append(p)
+seen = set()
+for d in candidates:
+    d = os.path.abspath(d)
+    if d in seen:
+        continue
+    seen.add(d)
+    name = os.path.basename(d)
+    print(json.dumps({{'name': name, 'title': read_title(d, name), 'dir': d, 'running': is_running(d)}}))
+"#
+    );
+    let out = run_remote_python(ssh_host, ssh_key, &script)?;
+    Ok(parse_discover_output(&out))
+}
+
+/// Ensures the remote Conductor for `workspace_dir` is running and returns `(port, token)`.
+pub fn ensure_remote_conductor(
+    ssh_host: &str,
+    ssh_key: Option<&str>,
+    workspace_dir: &str,
+) -> Result<(u16, String)> {
+    let ws = serde_json::to_string(workspace_dir.trim()).unwrap_or_else(|_| "\"\"".to_owned());
+    let script = format!(
+        r#"import json, os, sys, time, shutil, subprocess, shlex
+ws = os.path.expanduser({ws})
+lock = os.path.join(ws, '.inductor.lock')
+def read_lock():
+    try:
+        with open(lock) as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+def alive(pid):
+    try:
+        pid = int(pid)
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+lk = read_lock()
+if lk and lk.get('port') and lk.get('auth_token') and alive(lk.get('pid', 0)):
+    print('PORT=' + str(lk['port']))
+    print('TOKEN=' + str(lk['auth_token']))
+    sys.exit(0)
+try:
+    os.remove(lock)
+except OSError:
+    pass
+home = os.path.expanduser('~')
+prefix = [
+    os.path.join(home, '.local', 'bin'),
+    os.path.join(home, '.bm', 'bin'),
+    os.path.join(home, '.cargo', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+]
+env = dict(os.environ)
+env['PATH'] = ':'.join(prefix) + ':' + env.get('PATH', '')
+bm = shutil.which('bm', path=env['PATH'])
+if not bm:
+    print('bm not found on remote host', file=sys.stderr)
+    sys.exit(3)
+ws_abs = os.path.abspath(ws)
+parent = os.path.dirname(ws_abs)
+if os.path.basename(parent) == 'workspaces':
+    root = os.path.dirname(parent)
+else:
+    root = os.path.join(home, '.storycast')
+safe = ''.join(c if (c.isalnum() or c in '-_.') else '-' for c in (os.path.basename(ws_abs) or 'workspace'))
+log = '/tmp/bm-conductor-' + safe + '.log'
+cmd = 'nohup ' + shlex.quote(bm) + ' --home ' + shlex.quote(root) + ' --root ' + shlex.quote(root) + ' conductor --workspace ' + shlex.quote(ws_abs) + ' --bind 127.0.0.1:0 > ' + shlex.quote(log) + ' 2>&1 </dev/null &'
+subprocess.Popen(['sh', '-c', cmd], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+deadline = time.time() + 10.0
+while time.time() < deadline:
+    lk = read_lock()
+    if lk and lk.get('port') and lk.get('auth_token'):
+        print('PORT=' + str(lk['port']))
+        print('TOKEN=' + str(lk['auth_token']))
+        sys.exit(0)
+    time.sleep(0.25)
+print('conductor did not start; log tail:', file=sys.stderr)
+try:
+    with open(log) as fh:
+        print('\n'.join(fh.read().splitlines()[-20:]), file=sys.stderr)
+except Exception:
+    pass
+sys.exit(4)
+"#
+    );
+    let out = run_remote_python(ssh_host, ssh_key, &script)?;
+    parse_ensure_output(&out)
+}
+
+fn run_remote_python(ssh_host: &str, ssh_key: Option<&str>, script: &str) -> Result<String> {
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=6")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new");
+    if let Some(key) = ssh_key.map(str::trim).filter(|k| !k.is_empty()) {
+        cmd.arg("-i").arg(key);
+    }
+    cmd.arg(ssh_host)
+        .arg("python3")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning ssh to {ssh_host}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .with_context(|| format!("sending script to {ssh_host}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .with_context(|| format!("waiting for ssh to {ssh_host}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
+        bail!("remote command on {ssh_host} failed ({}){suffix}", out.status);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn parse_discover_output(text: &str) -> Vec<RemoteWorkspaceEntry> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(dir) = value.get("dir").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let name = value
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(dir)
+            .to_owned();
+        let title = value
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&name)
+            .to_owned();
+        let running = value
+            .get("running")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        entries.push(RemoteWorkspaceEntry {
+            name,
+            title,
+            dir: dir.to_owned(),
+            running,
+        });
+    }
+    entries
+}
+
+fn parse_ensure_output(text: &str) -> Result<(u16, String)> {
+    let mut port = None;
+    let mut token = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("PORT=") {
+            port = rest.trim().parse::<u16>().ok();
+        } else if let Some(rest) = line.strip_prefix("TOKEN=") {
+            token = Some(rest.trim().to_owned());
+        }
+    }
+    let port = port.context("remote conductor output did not include a valid PORT")?;
+    let token = token
+        .filter(|t| !t.is_empty())
+        .context("remote conductor output did not include a TOKEN")?;
+    Ok((port, token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_discover_output() {
+        let text = "\
+{\"name\": \"demo\", \"title\": \"Demo Book\", \"dir\": \"/home/u/.storycast/workspaces/demo\", \"running\": true}
+{\"name\": \"gpu\", \"title\": \"GPU\", \"dir\": \"/home/u/.storycast/workspaces/gpu\", \"running\": false}
+shell noise line
+";
+        let entries = parse_discover_output(text);
+        assert_eq!(
+            entries,
+            vec![
+                RemoteWorkspaceEntry {
+                    name: "demo".to_owned(),
+                    title: "Demo Book".to_owned(),
+                    dir: "/home/u/.storycast/workspaces/demo".to_owned(),
+                    running: true,
+                },
+                RemoteWorkspaceEntry {
+                    name: "gpu".to_owned(),
+                    title: "GPU".to_owned(),
+                    dir: "/home/u/.storycast/workspaces/gpu".to_owned(),
+                    running: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_ensure_output() {
+        let (port, token) = parse_ensure_output("PORT=51234\nTOKEN=abc=def\n").unwrap();
+        assert_eq!(port, 51234);
+        assert_eq!(token, "abc=def");
+
+        assert!(parse_ensure_output("TOKEN=abc").is_err());
+        assert!(parse_ensure_output("PORT=51234").is_err());
     }
 }
