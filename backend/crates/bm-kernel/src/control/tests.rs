@@ -316,3 +316,74 @@ async fn install_engine_rejects_unknown_offline_and_missing_engine() {
 
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn retry_chapter_finds_part_failure_and_clears_it() {
+    use crate::book::{Book, Node, NodeId, NodeKind};
+    use crate::failure::{Failure, FailureKind};
+    use crate::ids::{ChapterId, PartId, Unit};
+    use crate::keys::KeyBuilder;
+    use crate::ledger::LogKind;
+    use crate::steps::StepId;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_dir = tmp.path().join("demo");
+    let mut ws = Workspace::create_at(&ws_dir, "demo", &json!({})).unwrap();
+    let ch_id = ChapterId::from_url("https://example.test/ch12");
+    let book = Book {
+        title: "Demo".to_owned(),
+        source: "https://example.test".to_owned(),
+        tree: vec![Node {
+            id: NodeId::Chapter { id: ch_id },
+            kind: NodeKind::Chapter,
+            ordinal: 1,
+            title: "Chapter 12".to_owned(),
+            url: Some("https://example.test/ch12".to_owned()),
+            chapter: None,
+            children: vec![],
+        }],
+    };
+    ws.put(&Unit::Book, &book).unwrap();
+    ws.ledger_mut()
+        .append(LogKind::Failed {
+            unit: Unit::Part {
+                id: PartId {
+                    chapter: ch_id,
+                    index: 0,
+                },
+            },
+            key: KeyBuilder::new().finish(),
+            failure: Failure::new(
+                FailureKind::Contract,
+                "budget_spent",
+                "4 asks spent on digest.attribution",
+                StepId::DigestAttribution,
+                4,
+            ),
+        })
+        .unwrap();
+    drop(ws);
+
+    let server = ConductorServer::new(
+        ws_dir,
+        StorePaths::new(tmp.path()),
+        "join-secret-retry".to_owned(),
+    )
+    .unwrap();
+    let handle = server.bind("127.0.0.1:0").await.unwrap();
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", handle.addr());
+    let resp = client
+        .post(format!("{base}/chapters/{ch_id}/retry"))
+        .bearer_auth(handle.auth_token())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["from"], "digest.attribution");
+    assert_eq!(body["cleared"], 1);
+
+    handle.shutdown();
+}

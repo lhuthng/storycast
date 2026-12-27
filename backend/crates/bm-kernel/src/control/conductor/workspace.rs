@@ -188,7 +188,36 @@ pub(super) async fn retry_chapter(
     use crate::ledger::{at_or_after, covers, LogKind};
     use crate::ops::{Op, OpClass};
 
-    if state.run_active.load(Ordering::SeqCst) {
+    // Validate the chapter and locate its unresolved failure before stopping any active run.
+    let (ch_id, from, waits_for_inputs) = {
+        let ws = Workspace::open_dir(&state.workspace_dir)?;
+        let ch_id = ws
+            .chapter(&id)
+            .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
+        let unit = crate::ids::Unit::Chapter { id: ch_id };
+        let units = [unit];
+        let (from, waits_for_inputs) = ws
+            .ledger()
+            .events()
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(at, ev)| match &ev.kind {
+                LogKind::Failed {
+                    failure,
+                    unit: ev_unit,
+                    ..
+                } if covers(&units, ev_unit) && !ws.ledger().redone(at, ev_unit, failure.blame) => {
+                    Some((failure.blame, failure.why.contains("waits for what it reads")))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| ApiError::bad_request(format!("chapter {id} has no failure to retry")))?;
+        (ch_id, from, waits_for_inputs)
+    };
+
+    let was_running = state.run_active.load(Ordering::SeqCst);
+    if was_running {
         state.run_pause.store(false, Ordering::SeqCst);
         state.run_stop.store(true, Ordering::SeqCst);
         for _ in 0..60 {
@@ -204,23 +233,7 @@ pub(super) async fn retry_chapter(
         }
     }
     let mut ws = Workspace::open_dir(&state.workspace_dir)?;
-    let ch_id = ws
-        .chapter(&id)
-        .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
     let unit = crate::ids::Unit::Chapter { id: ch_id };
-    let (from, waits_for_inputs) = ws
-        .ledger()
-        .events()
-        .iter()
-        .rev()
-        .find_map(|ev| match &ev.kind {
-            LogKind::Failed {
-                failure, unit: at, ..
-            } if *at == unit => Some((failure.blame, failure.why.contains("waits for what it reads"))),
-            _ => None,
-        })
-        .ok_or_else(|| ApiError::bad_request(format!("chapter {id} has no failure to retry")))?;
-
     let units = vec![unit];
     let mut stale: Vec<String> = Vec::new();
     for (at, event) in ws.ledger().events().iter().enumerate() {
@@ -262,7 +275,8 @@ pub(super) async fn retry_chapter(
         format!("Retrying chapter {id} from {from} (cleared {} record(s))", stale.len()),
     );
     if !state.run_active.load(Ordering::SeqCst) {
-        let _ = run::resume_run_inner(state, waits_for_inputs, Some(ch_id.to_string()));
+        let only_chapter = (!was_running).then(|| ch_id.to_string());
+        let _ = run::resume_run_inner(state, waits_for_inputs, only_chapter);
     }
     Ok(Json(json!({
         "ok": true,
