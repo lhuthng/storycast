@@ -52,18 +52,20 @@ pub(super) fn resume_run_inner(
     run_stale: bool,
     only_chapter: Option<String>,
 ) -> Json<Value> {
-    state.run_pause.store(false, Ordering::SeqCst);
-    state.run_stop.store(false, Ordering::SeqCst);
-
     if state
         .run_active
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        set_run_state_inner(&state, "running");
-        return Json(json!({ "state": "running" }));
+        let current = state
+            .run_state
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "running".to_owned());
+        return Json(json!({ "state": current }));
     }
-
+    state.run_pause.store(false, Ordering::SeqCst);
+    state.run_stop.store(false, Ordering::SeqCst);
     set_run_state_inner(&state, "running");
     let bg = state.clone();
     std::thread::Builder::new()
@@ -73,11 +75,11 @@ pub(super) fn resume_run_inner(
             impl Drop for RunGuard {
                 fn drop(&mut self) {
                     self.0.fleet.detach_run();
-                    self.0.run_active.store(false, Ordering::SeqCst);
-                    self.0.run_pause.store(false, Ordering::SeqCst);
-                    self.0.run_stop.store(false, Ordering::SeqCst);
                     cast::invalidate_character_index(&self.0);
                     set_run_state_inner(&self.0, "idle");
+                    self.0.run_pause.store(false, Ordering::SeqCst);
+                    self.0.run_stop.store(false, Ordering::SeqCst);
+                    self.0.run_active.store(false, Ordering::SeqCst);
                 }
             }
             let _guard = RunGuard(bg.clone());
@@ -213,6 +215,7 @@ pub(super) fn resume_run_inner(
                 stop: Arc::clone(&bg.run_stop),
                 on_event: Some(Box::new(move |ev: FleetEvent| match ev {
                     FleetEvent::Started { worker, unit, step } => {
+                        adjust_active_jobs(&obs_state, &worker, 1);
                         let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
                             id: cid.to_string(),
                             ordinal: ordinals_cb.get(&cid).map(|n| *n as u32),
@@ -241,6 +244,7 @@ pub(super) fn resume_run_inner(
                         step,
                         took_secs,
                     } => {
+                        adjust_active_jobs(&obs_state, &worker, -1);
                         if matches!(
                             step,
                             StepId::DigestAssemble | StepId::RenderCast | StepId::MergeMix
@@ -270,6 +274,7 @@ pub(super) fn resume_run_inner(
                         to,
                         took_secs,
                     } => {
+                        adjust_active_jobs(&obs_state, &worker, -1);
                         let label = format_unit_label(&unit, &ordinals_cb);
                         let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
                             id: cid.to_string(),
@@ -294,6 +299,7 @@ pub(super) fn resume_run_inner(
                         why,
                         fatal,
                     } => {
+                        adjust_active_jobs(&obs_state, &worker, -1);
                         fail_emitted_cb.fetch_add(1, Ordering::SeqCst);
                         let kind = if fatal { "job.stop" } else { "job.fail" };
                         let label = format_unit_label(&unit, &ordinals_cb);
@@ -311,6 +317,25 @@ pub(super) fn resume_run_inner(
                             chapter_ref,
                             Some(step.to_string()),
                             format!("@{worker} · {step} · {label}: {short_why}"),
+                        );
+                    }
+                    FleetEvent::Quarantined {
+                        worker,
+                        step,
+                        code,
+                        why,
+                    } => {
+                        let short_why = shorten_failure_reason(&code, &why);
+                        emit_job_log(
+                            &obs_state,
+                            LogLevel::Warn,
+                            "worker.quarantined",
+                            Some(worker.clone()),
+                            None,
+                            Some(step.to_string()),
+                            format!(
+                                "@{worker} · {step} quarantined after repeated failure: {short_why}"
+                            ),
                         );
                     }
                 })),
@@ -346,7 +371,9 @@ pub(super) fn resume_run_inner(
                             );
                         }
                     }
-                    if report.ran == 0
+                    if let Some(reason) = &report.blocked {
+                        emit_conductor_log(&bg, LogLevel::Warn, "run.blocked", reason.clone());
+                    } else if report.ran == 0
                         && report.failed.is_empty()
                         && report.stopped_by.is_none()
                     {
@@ -480,6 +507,27 @@ fn format_unit_label(
             }
         }
     }
+}
+
+fn adjust_active_jobs(state: &ConductorState, worker: &str, delta: isize) {
+    let updated = {
+        let Ok(mut map) = state.workers.write() else {
+            return;
+        };
+        let Some(w) = map
+            .values_mut()
+            .find(|w| w.alias == worker || w.worker_id == worker)
+        else {
+            return;
+        };
+        if delta >= 0 {
+            w.active_jobs = w.active_jobs.saturating_add(delta as usize);
+        } else {
+            w.active_jobs = w.active_jobs.saturating_sub((-delta) as usize);
+        }
+        w.clone()
+    };
+    let _ = state.events.send(ControlEvent::WorkerUpdated(updated));
 }
 
 fn shorten_failure_reason(code: &str, why: &str) -> String {

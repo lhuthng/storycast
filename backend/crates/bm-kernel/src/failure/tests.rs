@@ -6,6 +6,8 @@ fn transport_rate_and_timeout_come_back_and_nothing_else_does() {
         FailureKind::Transport,
         FailureKind::Rate,
         FailureKind::Timeout,
+        FailureKind::Capability,
+        FailureKind::Resource,
     ];
     for kind in back {
         assert!(
@@ -17,8 +19,6 @@ fn transport_rate_and_timeout_come_back_and_nothing_else_does() {
         FailureKind::Context,
         FailureKind::Content,
         FailureKind::Contract,
-        FailureKind::Capability,
-        FailureKind::Resource,
         FailureKind::Config,
         FailureKind::Permanent,
     ];

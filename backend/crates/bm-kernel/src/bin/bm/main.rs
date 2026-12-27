@@ -745,14 +745,22 @@ fn main() -> Result<()> {
                     match from {
                         Some(from) => from,
                         None => {
-                            let newest = ws.ledger().events().iter().rev().find_map(|event| {
-                                match &event.kind {
+                            let ledger = ws.ledger();
+                            let newest = ledger.events().iter().enumerate().rev().find_map(
+                                |(at, event)| match &event.kind {
                                     LogKind::Failed {
-                                        failure, unit: at, ..
-                                    } if *at == unit => Some(failure.blame),
+                                        failure,
+                                        unit: ev_unit,
+                                        ..
+                                    } if (*ev_unit == unit
+                                        || ev_unit.chapter() == Some(id))
+                                        && !ledger.redone(at, ev_unit, failure.blame) =>
+                                    {
+                                        Some(failure.blame)
+                                    }
                                     _ => None,
-                                }
-                            });
+                                },
+                            );
                             match newest {
                                 Some(step) => step,
                                 None => bail!("chapter {chapter} has nothing to retry"),

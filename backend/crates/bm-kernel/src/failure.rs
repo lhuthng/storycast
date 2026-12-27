@@ -87,7 +87,11 @@ impl Failure {
     pub fn comes_back(&self) -> bool {
         matches!(
             self.kind,
-            FailureKind::Transport | FailureKind::Rate | FailureKind::Timeout
+            FailureKind::Transport
+                | FailureKind::Rate
+                | FailureKind::Timeout
+                | FailureKind::Capability
+                | FailureKind::Resource
         )
     }
 }

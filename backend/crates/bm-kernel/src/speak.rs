@@ -82,7 +82,10 @@ fn failed(kind: FailureKind, code: &str, why: String) -> Failure {
 
 fn driver_failure(error: DriverError) -> Failure {
     match error {
-        DriverError::Transport(message) => failed(FailureKind::Transport, "driver", message),
+        DriverError::Transport(message) => {
+            let kind = driver_transport_kind(&message);
+            failed(kind, "driver", message)
+        }
         DriverError::Refused { code, message } => {
             let kind = match code.as_deref() {
                 Some("rate_limited") => FailureKind::Rate,
@@ -93,6 +96,22 @@ fn driver_failure(error: DriverError) -> Failure {
             let code = code.unwrap_or_else(|| "engine".to_owned());
             failed(kind, &code, message)
         }
+    }
+}
+
+/// Worker-local driver failures: a missing binary/spawn is a capability, an
+/// exit, OOM or readiness timeout is a resource problem.
+fn driver_transport_kind(message: &str) -> FailureKind {
+    let lower = message.to_lowercase();
+    let missing = lower.contains("not found")
+        || lower.contains("no such file")
+        || lower.contains("missing")
+        || lower.contains("cannot spawn")
+        || (lower.contains("bm-tts") && lower.contains("not found"));
+    if missing {
+        FailureKind::Capability
+    } else {
+        FailureKind::Resource
     }
 }
 

@@ -3,7 +3,7 @@
 
 mod run_loop;
 
-use run_loop::{land, run_loop, settled, what};
+use run_loop::{run_loop, what};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,6 +100,12 @@ pub enum FleetEvent {
         code: String,
         why: String,
         fatal: bool,
+    },
+    Quarantined {
+        worker: String,
+        step: StepId,
+        code: String,
+        why: String,
     },
 }
 
@@ -249,6 +255,10 @@ struct Remote {
     draining: bool,
     /// The jobs it ran to a published result.
     taken: usize,
+    /// Consecutive worker-local driver failures per step.
+    consecutive_driver_fails: BTreeMap<StepId, u32>,
+    /// Steps this worker is auto-quarantined from after repeated driver failures.
+    quarantined_steps: BTreeSet<StepId>,
 }
 
 /// One job in flight on a worker.
@@ -269,8 +279,8 @@ struct Track {
     tries: u32,
     /// Nothing is done for the job before this.
     not_before: Option<Instant>,
-    /// The worker that lost it, which another is preferred to.
-    avoid: Option<usize>,
+    /// Workers that failed this job locally, hard-excluded from it.
+    failed_workers: BTreeSet<usize>,
     /// Currently leased to a worker.
     in_flight: bool,
     done: bool,
@@ -529,6 +539,8 @@ impl BridgeState {
                     quiet: false,
                     draining: false,
                     taken: 0,
+                    consecutive_driver_fails: BTreeMap::new(),
+                    quarantined_steps: BTreeSet::new(),
                 });
                 None
             }
@@ -658,6 +670,28 @@ pub fn can_run_for(runtimes: &[String], step: StepId, engine: Option<&str>) -> b
             runtime == need || (need == "tts:" && runtime.starts_with("tts:"))
         })
     })
+}
+
+/// Whether a failure is one that came from the worker itself rather than the job.
+fn is_worker_local(failure: &Failure) -> bool {
+    matches!(
+        failure.kind,
+        FailureKind::Transport | FailureKind::Capability | FailureKind::Resource
+    ) || matches!(
+        failure.code.as_str(),
+        "worker_error" | "lease_expired" | "worker_gone" | "past_cap"
+    )
+}
+
+/// Whether a worker-local failure counts toward auto-quarantining a step.
+fn raises_quarantine(failure: &Failure) -> bool {
+    matches!(failure.kind, FailureKind::Capability | FailureKind::Resource)
+        || failure.code == "worker_error"
+}
+
+/// Whether a step needs any capability at all.
+fn needs_worker(step: StepId, engine: Option<&str>) -> bool {
+    !requirements(step, engine).is_empty()
 }
 
 /// `can_run_for` without a known engine; `render.speak` accepts any `tts:`.

@@ -131,7 +131,9 @@ impl Fleet {
                     .position(|lease| lease.remote == id && lease.job == job)
                 {
                     let lease = self.leases.remove(pos);
-                    run.track[lease.at].in_flight = false;
+                    if let Some(track) = run.track.get_mut(lease.at) {
+                        track.in_flight = false;
+                    }
                 }
                 Ok(())
             }
@@ -148,6 +150,9 @@ impl Fleet {
                 if let Some(remote) = self.remotes.iter_mut().find(|remote| remote.id == id) {
                     remote.runtimes = runtimes.clone();
                     remote.beat = Instant::now();
+                    remote.quiet = false;
+                    remote.consecutive_driver_fails.clear();
+                    remote.quarantined_steps.clear();
                     let name = remote.name.clone();
                     let _ = self.boxes.note(
                         &name,
@@ -255,6 +260,8 @@ impl Fleet {
             quiet: false,
             draining: false,
             taken: 0,
+            consecutive_driver_fails: BTreeMap::new(),
+            quarantined_steps: BTreeSet::new(),
         });
         if let Some(remote) = self.remotes.iter_mut().find(|remote| remote.id == id) {
             let heartbeat_ms = (run.timing.expiry.as_millis() / 6) as u64;

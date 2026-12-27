@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
@@ -18,7 +19,7 @@ use crate::logbus::LogBus;
 use crate::protocol::{self, Message, INTERFACE};
 use crate::wire::{self, Frame};
 
-use super::{forward_event, LivePeer};
+use super::{forward_event, LiveLink, LivePeer};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve_peer(
@@ -27,10 +28,11 @@ pub(super) fn serve_peer(
     expected_secret: String,
     conductor_id: String,
     workers: Arc<RwLock<BTreeMap<String, WorkerSummary>>>,
-    links: Arc<RwLock<BTreeMap<String, Sender<Vec<u8>>>>>,
+    links: Arc<RwLock<BTreeMap<String, LiveLink>>>,
     peers: Arc<RwLock<BTreeMap<String, LivePeer>>>,
     disconnected: Arc<RwLock<BTreeSet<String>>>,
     active_tx: Arc<RwLock<Option<Sender<BridgeWorkerEvent>>>>,
+    next_conn: Arc<AtomicU64>,
     events: broadcast::Sender<ControlEvent>,
     log_bus: LogBus,
 ) {
@@ -160,13 +162,21 @@ pub(super) fn serve_peer(
         .filter(|e| e.state == TaskState::Disabled)
         .map(|e| e.step.clone())
         .collect();
+    let conn_id = next_conn.fetch_add(1, Ordering::Relaxed) + 1;
     if let Ok(mut map) = links.write() {
-        map.insert(wid.clone(), out_tx.clone());
+        map.insert(
+            wid.clone(),
+            LiveLink {
+                conn_id,
+                tx: out_tx.clone(),
+            },
+        );
     }
     if let Ok(mut map) = peers.write() {
         map.insert(
             wid.clone(),
             LivePeer {
+                conn_id,
                 alias: name.clone(),
                 runtimes: summary.capabilities.clone(),
                 max_jobs,
@@ -268,6 +278,12 @@ pub(super) fn serve_peer(
                         if let Ok(mut map) = peers.write() {
                             if let Some(p) = map.get_mut(&wid) {
                                 p.runtimes = runtimes.clone();
+                                let order = p.priority_chain.clone();
+                                let mut chain = build_priority_chain(&p.runtimes);
+                                if !order.is_empty() {
+                                    chain.reorder(&order);
+                                }
+                                p.priority_chain = chain.entries.iter().map(|e| e.step.clone()).collect();
                             }
                         }
                         forward_event(
@@ -282,7 +298,29 @@ pub(super) fn serve_peer(
                             workers.write().ok().and_then(|mut map| {
                                 let w = map.get_mut(&wid)?;
                                 w.capabilities = runtimes;
-                                w.priority_chain = build_priority_chain(&w.capabilities);
+                                let order: Vec<String> = w
+                                    .priority_chain
+                                    .entries
+                                    .iter()
+                                    .map(|e| e.step.clone())
+                                    .collect();
+                                let disabled: Vec<String> = w
+                                    .priority_chain
+                                    .entries
+                                    .iter()
+                                    .filter(|e| e.state == TaskState::Disabled)
+                                    .map(|e| e.step.clone())
+                                    .collect();
+                                let mut chain = build_priority_chain(&w.capabilities);
+                                if !order.is_empty() {
+                                    chain.reorder(&order);
+                                }
+                                for entry in &mut chain.entries {
+                                    if disabled.iter().any(|s| s == &entry.step) {
+                                        entry.state = TaskState::Disabled;
+                                    }
+                                }
+                                w.priority_chain = chain;
                                 Some(w.clone())
                             })
                         };
@@ -381,6 +419,17 @@ pub(super) fn serve_peer(
         }
     }
 
+    let link_ours = links
+        .read()
+        .ok()
+        .is_some_and(|map| map.get(&wid).is_some_and(|link| link.conn_id == conn_id));
+    let peer_ours = peers
+        .read()
+        .ok()
+        .is_some_and(|map| map.get(&wid).is_some_and(|peer| peer.conn_id == conn_id));
+    if !link_ours && !peer_ours {
+        return;
+    }
     forward_event(
         &active_tx,
         BridgeWorkerEvent::Gone {
@@ -388,11 +437,15 @@ pub(super) fn serve_peer(
             why: gone_why.clone(),
         },
     );
-    if let Ok(mut map) = links.write() {
-        map.remove(&wid);
+    if link_ours {
+        if let Ok(mut map) = links.write() {
+            map.remove(&wid);
+        }
     }
-    if let Ok(mut map) = peers.write() {
-        map.remove(&wid);
+    if peer_ours {
+        if let Ok(mut map) = peers.write() {
+            map.remove(&wid);
+        }
     }
     if let Ok(mut map) = workers.write() {
         map.remove(&wid);

@@ -464,3 +464,31 @@ fn a_step_off_the_path_is_not_after() {
     assert!(!at_or_after(StepId::CrawlFetch, StepId::CrawlClean));
     assert!(!at_or_after(StepId::RenderCast, StepId::CrawlClean));
 }
+
+#[test]
+fn covers_reaches_a_chapters_parts_and_takes() {
+    use crate::ids::{EventId, PartId, TakeId};
+    let a = ChapterId::from_url("https://e.com/a");
+    let b = ChapterId::from_url("https://e.com/b");
+    let chapter = Unit::Chapter { id: a };
+    let part = Unit::Part {
+        id: PartId { chapter: a, index: 1 },
+    };
+    let take = Unit::Take {
+        id: TakeId::Line {
+            chapter: a,
+            line: EventId { chapter: a, n: 1 },
+        },
+    };
+    let other_take = Unit::Take {
+        id: TakeId::Title { chapter: b },
+    };
+    assert!(covers(&[chapter], &chapter));
+    assert!(covers(&[chapter], &part));
+    assert!(covers(&[chapter], &take));
+    assert!(covers(&[take], &take));
+    assert!(!covers(&[take], &part));
+    assert!(!covers(&[take], &chapter));
+    assert!(!covers(&[chapter], &other_take));
+    assert!(!covers(&[chapter], &Unit::Book));
+}

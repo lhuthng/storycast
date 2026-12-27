@@ -224,9 +224,6 @@ impl Ledger {
         Ok(event)
     }
 
-    /// Whether a redo after the event at `at` forgot, for `unit`, what
-    /// `step` wrote: an artifact, an attempt or a failure.
-    /// True when an explicit `Op::Redo` invalidated `(unit, step)` after `at`.
     fn redone_by_op(&self, at: usize, unit: &Unit, step: StepId) -> bool {
         self.events.iter().skip(at + 1).any(|event| match &event.kind {
             LogKind::Op {
@@ -269,7 +266,9 @@ impl Ledger {
                     to,
                     feedback,
                     ..
-                } if at == unit && *to == step => Some(feedback.clone()),
+                } if covers(std::slice::from_ref(at), unit) && *to == step => {
+                    Some(feedback.clone())
+                }
                 _ => None,
             })
     }
@@ -284,7 +283,9 @@ impl Ledger {
                     to,
                     feedback,
                     ..
-                } if at == unit && *to == step => return Some(feedback.clone()),
+                } if covers(std::slice::from_ref(at), unit) && *to == step => {
+                    return Some(feedback.clone())
+                }
                 LogKind::Artifact { record }
                     if record.status == Status::Accepted
                         && record.unit == *unit
@@ -384,9 +385,7 @@ impl Ledger {
                         && record.unit == *unit
                         && record.step == Some(step)
                         && record.key == *key
-                        && !record
-                            .step
-                            .is_some_and(|at_step| self.redone_by_op(*at, unit, at_step))
+                        && !self.redone_by_op(*at, unit, step)
                 }
                 _ => false,
             })
@@ -454,7 +453,9 @@ impl Ledger {
 /// Whether a redo of `units` covers `unit`: a chapter covers its parts.
 pub(crate) fn covers(units: &[Unit], unit: &Unit) -> bool {
     units.contains(unit)
-        || matches!(unit, Unit::Part { id } if units.contains(&Unit::Chapter { id: id.chapter }))
+        || unit
+            .chapter()
+            .is_some_and(|chapter| units.contains(&Unit::Chapter { id: chapter }))
 }
 
 /// Whether `step` is `from` or comes after it on the path.

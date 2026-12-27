@@ -72,7 +72,9 @@ pub(super) async fn get_chapters(
                     !(crate::ledger::covers(units, u) && crate::ledger::at_or_after(*step, *from))
                 });
             }
-            crate::ledger::LogKind::Artifact { record } => {
+            crate::ledger::LogKind::Artifact { record }
+                if record.status == crate::ledger::Status::Accepted =>
+            {
                 if let Some(rec_step) = record.step {
                     unit_failures.remove(&(record.unit, rec_step));
                 }
@@ -80,12 +82,23 @@ pub(super) async fn get_chapters(
             _ => {}
         }
     }
+    let failed_units: BTreeSet<crate::ids::Unit> =
+        unit_failures.keys().map(|(unit, _)| *unit).collect();
+    let mut failed_takes: BTreeMap<crate::ids::ChapterId, BTreeSet<crate::ids::Unit>> =
+        BTreeMap::new();
+    for (unit, _) in unit_failures.keys() {
+        if let crate::ids::Unit::Take { .. } = unit {
+            if let Some(cid) = unit.chapter() {
+                failed_takes.entry(cid).or_default().insert(*unit);
+            }
+        }
+    }
     let mut active_failures: BTreeMap<crate::ids::ChapterId, (String, String)> = BTreeMap::new();
-    for ((unit, step), why) in unit_failures {
+    for ((unit, step), why) in &unit_failures {
         if let Some(cid) = unit.chapter() {
             active_failures
                 .entry(cid)
-                .or_insert_with(|| (step.to_string(), why));
+                .or_insert_with(|| (step.to_string(), why.clone()));
         }
     }
     // Map each chapter ID to its reading-order ordinal and enclosing volume/section label.
@@ -150,7 +163,21 @@ pub(super) async fn get_chapters(
             let mixed = mixed_audio.is_some();
             let audio_hash = mixed_audio.as_ref().map(|a| a.audio.hash.to_string());
             let duration = mixed_audio.as_ref().map(|a| a.duration);
-            let spoken = mixed || ledger.current("TakeSpec", &unit).is_some();
+            let take_ids = crate::lines::known_takes(&ws, id);
+            let total_takes = take_ids.len();
+            let spoken_takes = take_ids
+                .iter()
+                .filter(|take_id| {
+                    let take_unit = crate::ids::Unit::Take { id: **take_id };
+                    ledger
+                        .latest("Take", &take_unit, Some(StepId::RenderSpeak))
+                        .is_some()
+                        && !failed_units.contains(&take_unit)
+                })
+                .count();
+            let failed_takes = failed_takes.get(&id).map_or(0, BTreeSet::len);
+            let spoken =
+                mixed || (total_takes > 0 && spoken_takes == total_takes && failed_takes == 0);
             let failure = active_failures.get(&id);
             let status = if failure.is_some() {
                 "failed"
@@ -170,6 +197,9 @@ pub(super) async fn get_chapters(
                 "digested": digested,
                 "spoken": spoken,
                 "mixed": mixed,
+                "total_takes": total_takes,
+                "spoken_takes": spoken_takes,
+                "failed_takes": failed_takes,
                 "audio_hash": audio_hash,
                 "duration": duration,
                 "status": status,
@@ -236,37 +266,79 @@ pub(super) async fn retry_chapter(
     let mut ws = Workspace::open_dir(&state.workspace_dir)?;
     let unit = crate::ids::Unit::Chapter { id: ch_id };
     let units = vec![unit];
-    let mut stale: Vec<String> = Vec::new();
-    for (at, event) in ws.ledger().events().iter().enumerate() {
-        let (ev_unit, step) = match &event.kind {
-            LogKind::Artifact { record } => (record.unit, record.step),
-            LogKind::Failed { failure, unit, .. } => (*unit, Some(failure.blame)),
-            _ => continue,
-        };
-        let Some(step) = step else {
-            continue;
-        };
-        if !covers(&units, &ev_unit)
-            || !at_or_after(step, from)
-            || ws.ledger().redone(at, &ev_unit, step)
-        {
-            continue;
-        }
-        let line = format!("{ev_unit} at {step}");
-        if !stale.contains(&line) {
-            stale.push(line);
+    let mut unresolved: BTreeSet<(crate::ids::Unit, StepId)> = BTreeSet::new();
+    {
+        let ledger = ws.ledger();
+        for (at, event) in ledger.events().iter().enumerate() {
+            match &event.kind {
+                LogKind::Failed {
+                    failure,
+                    unit: ev_unit,
+                    ..
+                } if covers(&units, ev_unit)
+                    && !ledger.redone(at, ev_unit, failure.blame) =>
+                {
+                    unresolved.insert((*ev_unit, failure.blame));
+                }
+                LogKind::Artifact { record }
+                    if record.status == crate::ledger::Status::Accepted =>
+                {
+                    if let Some(ev_step) = record.step {
+                        if !ledger.redone(at, &record.unit, ev_step) {
+                            unresolved.retain(|(ev_unit, step)| {
+                                !(*ev_unit == record.unit && *step == ev_step)
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    let op = Op::Redo {
-        workspace: state.workspace_name.clone(),
-        from,
-        units,
-    };
-    ws.ledger_mut().append(LogKind::Op {
-        class: OpClass::Redo,
-        op,
-        result: json!({ "stale": stale.clone() }),
-    })?;
+    let mut failing: BTreeMap<StepId, Vec<crate::ids::Unit>> = BTreeMap::new();
+    for (ev_unit, step) in unresolved {
+        failing.entry(step).or_default().push(ev_unit);
+    }
+    if failing.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "chapter {id} has no failure to retry"
+        )));
+    }
+    let mut stale: Vec<String> = Vec::new();
+    for (step, group_units) in &failing {
+        for (at, event) in ws.ledger().events().iter().enumerate() {
+            let (ev_unit, ev_step) = match &event.kind {
+                LogKind::Artifact { record } => (record.unit, record.step),
+                LogKind::Failed { failure, unit, .. } => (*unit, Some(failure.blame)),
+                _ => continue,
+            };
+            let Some(ev_step) = ev_step else {
+                continue;
+            };
+            if !covers(group_units, &ev_unit)
+                || !at_or_after(ev_step, *step)
+                || ws.ledger().redone(at, &ev_unit, ev_step)
+            {
+                continue;
+            }
+            let line = format!("{ev_unit} at {ev_step}");
+            if !stale.contains(&line) {
+                stale.push(line);
+            }
+        }
+    }
+    for (step, group_units) in failing {
+        let op = Op::Redo {
+            workspace: state.workspace_name.clone(),
+            from: step,
+            units: group_units,
+        };
+        ws.ledger_mut().append(LogKind::Op {
+            class: OpClass::Redo,
+            op,
+            result: json!({ "stale": stale }),
+        })?;
+    }
     let _ = crate::bible::rebuild(&mut ws);
 
     emit_conductor_log(
@@ -284,6 +356,7 @@ pub(super) async fn retry_chapter(
         "from": from.to_string(),
         "cleared": stale.len(),
         "state": "running",
+        "started": true,
     })))
 }
 

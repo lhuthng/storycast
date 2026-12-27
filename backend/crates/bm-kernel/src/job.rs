@@ -355,7 +355,7 @@ pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Resul
                 class: OpClass::Redo,
                 op: Op::Redo { units, .. },
                 ..
-            } if units.contains(unit)
+            } if crate::ledger::covers(units, unit)
                 || (step == StepId::MergeMix
                     && merge_chapter.is_some()
                     && units.iter().any(|at| {

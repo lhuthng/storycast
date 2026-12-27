@@ -149,9 +149,12 @@ pub enum Message {
     },
 }
 
-/// Writes one message.
+/// Writes one message as a single complete frame.
 pub fn send(to: &mut impl Write, message: &Message) -> std::io::Result<()> {
-    wire::write_message(to, &serde_json::to_value(message)?)
+    let value = serde_json::to_value(message)?;
+    let mut buf = Vec::new();
+    wire::write_message(&mut buf, &value)?;
+    to.write_all(&buf)
 }
 
 /// Reads one message. Anything else on the wire is an error that says what came.

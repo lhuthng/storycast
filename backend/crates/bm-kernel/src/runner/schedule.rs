@@ -114,6 +114,8 @@ pub struct Report {
     pub workers: BTreeMap<String, usize>,
     /// What asked for the run to stop: `"stop"` for a stop op.
     pub stopped_by: Option<String>,
+    /// Why the run stopped with work still blocked, when it did.
+    pub blocked: Option<String>,
 }
 
 /// Opens a workspace and loads its functions: what a run needs before it

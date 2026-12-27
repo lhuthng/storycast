@@ -6,7 +6,7 @@ use bm_protocol::{ControlEvent, WorkerSummary};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, TcpListener, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -31,14 +31,21 @@ pub struct JoinInfo {
     pub command: String,
 }
 
-struct LivePeer {
-    alias: String,
-    runtimes: Vec<String>,
-    max_jobs: Option<u16>,
-    prefer: Vec<Tier>,
-    priority_chain: Vec<String>,
-    disabled_steps: Vec<String>,
-    outbound: Sender<Vec<u8>>,
+pub(super) struct LivePeer {
+    pub conn_id: u64,
+    pub alias: String,
+    pub runtimes: Vec<String>,
+    pub max_jobs: Option<u16>,
+    pub prefer: Vec<Tier>,
+    pub priority_chain: Vec<String>,
+    pub disabled_steps: Vec<String>,
+    pub outbound: Sender<Vec<u8>>,
+}
+
+#[derive(Clone)]
+pub(super) struct LiveLink {
+    pub conn_id: u64,
+    pub tx: Sender<Vec<u8>>,
 }
 
 /// Live TLS fleet bridge owned by `ConductorState`.
@@ -48,7 +55,7 @@ pub(super) struct FleetBridge {
     tls_pin: String,
     join_token: String,
     local_token: String,
-    links: Arc<RwLock<BTreeMap<String, Sender<Vec<u8>>>>>,
+    links: Arc<RwLock<BTreeMap<String, LiveLink>>>,
     peers: Arc<RwLock<BTreeMap<String, LivePeer>>>,
     disconnected: Arc<RwLock<BTreeSet<String>>>,
     active_tx: Arc<RwLock<Option<Sender<BridgeWorkerEvent>>>>,
@@ -81,7 +88,7 @@ impl FleetBridge {
             JoinToken::new(&local_addr, &join_secret, &tls_pin, &tag, crate::build_info::REPO)
                 .encode();
 
-        let links: Arc<RwLock<BTreeMap<String, Sender<Vec<u8>>>>> =
+        let links: Arc<RwLock<BTreeMap<String, LiveLink>>> =
             Arc::new(RwLock::new(BTreeMap::new()));
         let peers: Arc<RwLock<BTreeMap<String, LivePeer>>> =
             Arc::new(RwLock::new(BTreeMap::new()));
@@ -89,6 +96,7 @@ impl FleetBridge {
             Arc::new(RwLock::new(BTreeSet::new()));
         let active_tx: Arc<RwLock<Option<Sender<BridgeWorkerEvent>>>> =
             Arc::new(RwLock::new(None));
+        let next_conn = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
         let bridge = Arc::new(Self {
@@ -121,6 +129,7 @@ impl FleetBridge {
                             let peers = Arc::clone(&peers);
                             let disconnected = Arc::clone(&disconnected);
                             let active_tx = Arc::clone(&active_tx);
+                            let next_conn = Arc::clone(&next_conn);
                             let events = events.clone();
                             let log_bus = log_bus.clone();
                             let _ = thread::Builder::new()
@@ -128,7 +137,7 @@ impl FleetBridge {
                                 .spawn(move || {
                                     peer::serve_peer(
                                         stream, tls_cfg, secret, cond_id, workers, links, peers,
-                                        disconnected, active_tx, events, log_bus,
+                                        disconnected, active_tx, next_conn, events, log_bus,
                                     );
                                 });
                         }
@@ -211,7 +220,7 @@ impl FleetBridge {
             .links
             .read()
             .ok()
-            .and_then(|map| map.get(worker_id).cloned());
+            .and_then(|map| map.get(worker_id).map(|link| link.tx.clone()));
         sender.is_some_and(|tx| tx.send(buf).is_ok())
     }
 
@@ -328,7 +337,7 @@ impl FleetBridge {
             .links
             .write()
             .ok()
-            .and_then(|mut map| map.remove(worker_id));
+            .and_then(|mut map| map.remove(worker_id).map(|link| link.tx));
         if let Some(tx) = sender {
             let _ = tx.send(bye);
             drop(tx);
@@ -351,8 +360,8 @@ impl FleetBridge {
         let mut bye = Vec::new();
         let _ = protocol::send(&mut bye, &Message::Bye { why });
         if let Ok(mut map) = self.links.write() {
-            for (_, tx) in std::mem::take(&mut *map) {
-                let _ = tx.send(bye.clone());
+            for (_, link) in std::mem::take(&mut *map) {
+                let _ = link.tx.send(bye.clone());
             }
         }
     }

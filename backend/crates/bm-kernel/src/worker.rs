@@ -6,7 +6,7 @@ use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -242,6 +242,25 @@ impl Worker {
         let log_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let active_cancels: Arc<Mutex<BTreeMap<u64, Arc<AtomicBool>>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
+        let active_jobs = Arc::new(AtomicUsize::new(0));
+        let (stop_hb_tx, stop_hb_rx) = mpsc::channel::<()>();
+        {
+            let tx = out_tx.clone();
+            let active = Arc::clone(&active_jobs);
+            let every = heartbeat.max(Duration::from_millis(10));
+            thread::spawn(move || loop {
+                match stop_hb_rx.recv_timeout(every) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if active.load(Ordering::SeqCst) == 0
+                            && send_msg(&tx, &Message::Beat { job: None }).is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
         let mut jobs: Vec<thread::JoinHandle<()>> = Vec::new();
         let ended = loop {
             flush_logs(&log_lines, log)?;
@@ -339,7 +358,16 @@ impl Worker {
                             map.insert(job, Arc::clone(&cancel_flag));
                         }
                         let cancels_ref = Arc::clone(&active_cancels);
+                        active_jobs.fetch_add(1, Ordering::SeqCst);
+                        let active = Arc::clone(&active_jobs);
                         let handle = thread::spawn(move || {
+                            struct ActiveGuard(Arc<AtomicUsize>);
+                            impl Drop for ActiveGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::SeqCst);
+                                }
+                            }
+                            let _active = ActiveGuard(active);
                             let outcome = thread::scope(|scope| {
                                 let exec = scope.spawn(|| {
                                     job::execute_with_origins(
@@ -531,6 +559,7 @@ impl Worker {
                 other => break Ended::Lost(format!("expected an offer, got {other:?}")),
             }
         };
+        drop(stop_hb_tx);
         for handle in jobs {
             let _ = handle.join();
         }

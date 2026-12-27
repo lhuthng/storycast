@@ -1,6 +1,9 @@
 //! Run scheduling loop, job readiness, landing/retry, and chapter relayout.
 
 use super::*;
+use crate::fleet::lease::step_disabled;
+
+mod relayout;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_loop(
@@ -90,7 +93,7 @@ pub(super) fn run_loop(
             .is_some_and(|c| c.pause.load(Ordering::SeqCst));
         if !run.stop && !paused && run.report.stopped.is_none() {
             if run.refresh && fleet.leases.is_empty() {
-                refresh_chapters(ws, chain, &mut run, &mut plan, &mut owners)?;
+                fleet.refresh_chapters(ws, chain, &mut run, &mut plan, &mut owners)?;
                 run.refresh = false;
             }
             let wants_cast = matches!(
@@ -127,7 +130,7 @@ pub(super) fn run_loop(
                         });
                         run.report.ran += 1;
                         for owner in 0..run.chapters.len() {
-                            relayout(ws, chain, &mut run, &mut plan, &mut owners, owner)?;
+                            fleet.relayout(ws, chain, &mut run, &mut plan, &mut owners, owner)?;
                         }
                         continue;
                     }
@@ -179,9 +182,9 @@ pub(super) fn run_loop(
                     let idle = run.idle_since.get_or_insert(now);
                     run.patient && now.duration_since(*idle) < wait
                 };
-                if fleet.remotes.iter().any(|r| !r.quiet) {
+                if fleet.any_worker_for(&run, &plan, &candidates) {
                     fleet.refresh_reservations(&run, &plan, &candidates);
-                    fleet.dispatch(ws, chain, &mut run, &plan, &candidates)?;
+                    fleet.dispatch(ws, chain, &mut run, &mut plan, &mut owners, &candidates)?;
                 } else if fleet.leases.is_empty() && !waiting {
                     let at = candidates[0];
                     run.idle_since = None;
@@ -248,7 +251,7 @@ pub(super) fn run_loop(
                             });
                         }
                     }
-                    land(
+                    fleet.land(
                         ws,
                         chain,
                         &mut run,
@@ -258,6 +261,7 @@ pub(super) fn run_loop(
                         outcome,
                         logs,
                         key,
+                        None,
                     )?;
                     continue;
                 }
@@ -280,6 +284,16 @@ pub(super) fn run_loop(
             }
         } else if let Ok(incoming) = fleet.rx.recv_timeout(sleep_for) {
             fleet.hear(ws, chain, &mut run, &mut plan, &mut owners, incoming)?;
+        }
+    }
+    if !run.stop
+        && run.report.stopped.is_none()
+        && run.report.stopped_by.is_none()
+        && fleet.leases.is_empty()
+    {
+        if let Some(reason) = fleet.blocked_reason(&run, &plan) {
+            eprintln!("[run] {reason}");
+            run.report.blocked = Some(reason);
         }
     }
     if !keep_workers {
@@ -411,269 +425,314 @@ fn busy(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn land(
-    ws: &mut Workspace,
-    chain: &Chain,
-    run: &mut Run,
-    plan: &mut Plan,
-    owners: &mut Vec<usize>,
-    at: usize,
-    outcome: Outcome,
-    logs: Vec<String>,
-    key: Key,
-) -> Result<()> {
-    if let Outcome::Fail(failure) = &outcome {
-        if failure.comes_back() {
-            return again(ws, run, plan, owners, at, failure.clone(), key);
-        }
-    }
-    settled(ws, chain, run, plan, owners, at, outcome, logs)
-}
-
-fn again(
-    ws: &mut Workspace,
-    run: &mut Run,
-    plan: &Plan,
-    owners: &mut [usize],
-    at: usize,
-    failure: Failure,
-    key: Key,
-) -> Result<()> {
-    if run.track[at].tries < run.timing.tries {
-        let wait = failure.retry_after.map_or(run.timing.backoff, |secs| {
-            Duration::from_secs(secs).max(run.timing.backoff)
-        });
-        run.track[at].not_before = Some(Instant::now() + wait);
-        return Ok(());
-    }
-    let unit = plan.jobs[at].unit;
-    ws.ledger_mut().append(LogKind::Failed {
-        failure: failure.clone(),
-        unit,
-        key,
-    })?;
-    run.report.failed.push((unit, failure));
-    run.chapters[owners[at]].open = false;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn settled(
-    ws: &mut Workspace,
-    chain: &Chain,
-    run: &mut Run,
-    plan: &mut Plan,
-    owners: &mut Vec<usize>,
-    at: usize,
-    outcome: Outcome,
-    logs: Vec<String>,
-) -> Result<()> {
-    run.track[at].done = true;
-    run.report.logs.extend(logs);
-    let unit = plan.jobs[at].unit;
-    let step = plan.jobs[at].step;
-    let owner = owners[at];
-    match outcome {
-        Outcome::Next => {
-            run.report.ran += 1;
-            if matches!(step, StepId::DigestAssemble | StepId::DigestBible) {
-                run.cast_dirty = true;
-            }
-            if step == StepId::MergeMix {
-                run.refresh = true;
-            }
-            // Individual render.speak takes do not change chapter job layout until the
-            // last take in the chapter finishes, so skip expensive per-take relayout.
-            let more_takes_left = step == StepId::RenderSpeak
-                && plan.jobs.iter().enumerate().any(|(i, j)| {
-                    owners[i] == owner
-                        && j.step == StepId::RenderSpeak
-                        && !run.track[i].done
-                        && !run.track[i].excluded
-                });
-            if !more_takes_left {
-                relayout(ws, chain, run, plan, owners, owner)?;
-            }
-            if step == StepId::DigestBible && owner + 1 < run.chapters.len() {
-                relayout(ws, chain, run, plan, owners, owner + 1)?;
-            }
-        }
-        Outcome::Fail(failure) if failure.stops_the_run() => {
-            run.report.stopped = Some((unit, failure));
-            for chapter in &mut run.chapters {
-                chapter.open = false;
-            }
-        }
-        Outcome::Fail(failure) => {
-            run.report.failed.push((unit, failure));
-            run.chapters[owner].open = false;
-        }
-        Outcome::Jump { to, scope, .. } => {
-            let target = match scope {
-                Scope::Part => unit,
-                Scope::Chapter => Unit::Chapter {
-                    id: unit
-                        .chapter()
-                        .context("a chapter jump starts on a chapter or part")?,
-                },
+impl Fleet {
+    pub(super) fn any_worker_for(&self, run: &Run, plan: &Plan, candidates: &[usize]) -> bool {
+        let engine = self.speak_engine.as_deref();
+        candidates.iter().any(|&at| {
+            let Some(job) = plan.jobs.get(at) else {
+                return false;
             };
-            let start = relayout(ws, chain, run, plan, owners, owner)?;
-            for (at, job) in plan.jobs.iter().enumerate().skip(start) {
-                if owners[at] != owner {
-                    break;
-                }
-                let targeted = job.unit == target && job.step == to;
-                if crate::ledger::covers(std::slice::from_ref(&target), &job.unit)
-                    && at_or_after(job.step, to)
-                    && (!run.track[at].excluded || targeted)
-                {
-                    run.track[at].done = false;
-                    if targeted {
-                        run.track[at].excluded = false;
-                    }
-                }
+            let track = run.track.get(at);
+            if track.is_some_and(|track| track.in_flight) {
+                return false;
             }
-            crate::bible::rebuild(ws)?;
-            let cursor = plan
-                .jobs
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take_while(|(at, _)| owners[*at] == owner)
-                .find(|(_, job)| job.unit == target && job.step == to)
-                .map(|(at, _)| at)
-                .with_context(|| format!("the target job {to} on {target} is not in the plan"))?;
-            run.chapters[owner].open = true;
-            run.chapters[owner].next = Some(cursor);
-        }
-    }
-    Ok(())
-}
-
-/// Replaces one chapter's range of jobs with what it holds now, keeping
-/// done marks by `(unit, step)` and moving later chapter cursors.
-fn relayout(
-    ws: &Workspace,
-    chain: &Chain,
-    run: &mut Run,
-    plan: &mut Plan,
-    owners: &mut Vec<usize>,
-    owner: usize,
-) -> Result<usize> {
-    let start = owners
-        .iter()
-        .position(|at| *at == owner)
-        .context("a chapter owns jobs")?;
-    let old_len = owners[start..]
-        .iter()
-        .take_while(|at| **at == owner)
-        .count();
-    let planned_steps: BTreeSet<StepId> = plan.jobs[start..start + old_len]
-        .iter()
-        .zip(&run.track[start..start + old_len])
-        .filter(|(_, track)| !track.excluded)
-        .map(|(job, _)| job.step)
-        .collect();
-    let chapter = plan.chapters[owner];
-    let cutoff = schedule::cutoff_for(ws, plan)?;
-    let jobs = schedule::chapter_jobs_at(
-        ws,
-        chain,
-        chapter,
-        plan.first_ordinal + owner as u32,
-        plan.until,
-        cutoff,
-    )?;
-    let new_len = jobs.len();
-    let mut marks: BTreeMap<(Unit, StepId), Track> = plan
-        .jobs
-        .iter()
-        .zip(run.track.drain(..))
-        .map(|(job, track)| ((job.unit, job.step), track))
-        .collect();
-    plan.jobs.splice(start..start + old_len, jobs);
-    owners.splice(start..start + old_len, std::iter::repeat_n(owner, new_len));
-    run.track = plan
-        .jobs
-        .iter()
-        .enumerate()
-        .map(|(at, job)| {
-            marks.remove(&(job.unit, job.step)).unwrap_or_else(|| {
-                let mut track = Track::default();
-                if owners[at] == owner && !planned_steps.contains(&job.step) {
-                    track.excluded = true;
-                }
-                track
+            self.remotes.iter().any(|remote| {
+                !remote.quiet
+                    && !remote.draining
+                    && remote.syncing.is_none()
+                    && !track.is_some_and(|track| track.failed_workers.contains(&remote.id))
+                    && !remote.quarantined_steps.contains(&job.step)
+                    && !step_disabled(&remote.disabled_steps, job.step)
+                    && can_run_for(&remote.runtimes, job.step, engine)
             })
         })
-        .collect();
-    let delta = new_len as isize - old_len as isize;
-    for chapter in &mut run.chapters[owner + 1..] {
-        if let Some(next) = chapter.next {
-            chapter.next = Some((next as isize + delta) as usize);
-        }
     }
-    run.chapters[owner].open = true;
-    run.chapters[owner].next = (new_len > 0).then_some(start);
-    Ok(start)
+
+    pub(super) fn blocked_reason(&self, run: &Run, plan: &Plan) -> Option<String> {
+        let engine = self.speak_engine.as_deref();
+        let mut failed_ordinals: Vec<u32> = run
+            .report
+            .failed
+            .iter()
+            .filter_map(|(unit, _)| unit.chapter())
+            .filter_map(|cid| {
+                plan.chapters
+                    .iter()
+                    .position(|c| *c == cid)
+                    .map(|i| plan.first_ordinal as usize + i + 1)
+            })
+            .map(|n| n as u32)
+            .collect();
+        failed_ordinals.sort_unstable();
+        failed_ordinals.dedup();
+        let remaining: Vec<usize> = plan
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(at, job)| {
+                !run
+                    .track
+                    .get(*at)
+                    .is_some_and(|track| track.done || track.excluded)
+                    && matches!(
+                        job.state,
+                        State::Failed | State::Waiting | State::Missing
+                    )
+            })
+            .map(|(at, _)| at)
+            .collect();
+        let waiting = remaining
+            .iter()
+            .filter(|&&at| plan.jobs[at].state == State::Waiting)
+            .count();
+        let failed_jobs = remaining
+            .iter()
+            .filter(|&&at| plan.jobs[at].state == State::Failed)
+            .count();
+        if failed_ordinals.is_empty() && failed_jobs == 0 && waiting == 0 && remaining.is_empty() {
+            return None;
+        }
+        if !failed_ordinals.is_empty() && waiting > 0 {
+            return Some(format!(
+                "Run paused/stopped: chapters {} have failed jobs blocking crawl_ahead ({waiting} waiting job(s))",
+                ordinals_text(&failed_ordinals)
+            ));
+        }
+        for &at in &remaining {
+            let step = plan.jobs[at].step;
+            if !needs_worker(step, engine) {
+                continue;
+            }
+            let capable: Vec<&Remote> = self
+                .remotes
+                .iter()
+                .filter(|remote| {
+                    !remote.draining
+                        && !step_disabled(&remote.disabled_steps, step)
+                        && can_run_for(&remote.runtimes, step, engine)
+                })
+                .collect();
+            let capable_ok = capable
+                .iter()
+                .any(|remote| !remote.quiet && !remote.quarantined_steps.contains(&step));
+            if !capable_ok {
+                let reason = if !capable.is_empty()
+                    && capable
+                        .iter()
+                        .all(|remote| remote.quarantined_steps.contains(&step))
+                {
+                    format!("All capable workers quarantined for {step}")
+                } else {
+                    format!("No capable non-quarantined worker online for {step}")
+                };
+                return Some(format!(
+                    "Run paused/stopped: {reason} ({} blocked job(s))",
+                    remaining.len()
+                ));
+            }
+        }
+        if !failed_ordinals.is_empty() {
+            return Some(format!(
+                "Run paused/stopped: chapters {} have failed jobs ({failed_jobs} failed, {waiting} waiting)",
+                ordinals_text(&failed_ordinals)
+            ));
+        }
+        if failed_jobs > 0 || waiting > 0 || !remaining.is_empty() {
+            return Some(format!(
+                "Run paused/stopped: {failed_jobs} failed and {waiting} waiting job(s) cannot run ({} remaining)",
+                remaining.len()
+            ));
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn land(
+        &mut self,
+        ws: &mut Workspace,
+        chain: &Chain,
+        run: &mut Run,
+        plan: &mut Plan,
+        owners: &mut Vec<usize>,
+        at: usize,
+        outcome: Outcome,
+        logs: Vec<String>,
+        key: Key,
+        worker: Option<usize>,
+    ) -> Result<()> {
+        if let Outcome::Fail(failure) = &outcome {
+            if failure.comes_back() {
+                return self.again(ws, run, plan, owners, at, failure.clone(), key, worker);
+            }
+        }
+        self.settled(ws, chain, run, plan, owners, at, outcome, logs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn again(
+        &mut self,
+        ws: &mut Workspace,
+        run: &mut Run,
+        plan: &Plan,
+        owners: &mut [usize],
+        at: usize,
+        failure: Failure,
+        key: Key,
+        worker: Option<usize>,
+    ) -> Result<()> {
+        let worker_local = worker.is_some_and(|_| is_worker_local(&failure));
+        if let Some(id) = worker {
+            if is_worker_local(&failure) {
+                if let Some(track) = run.track.get_mut(at) {
+                    track.failed_workers.insert(id);
+                }
+            }
+            if raises_quarantine(&failure) {
+                self.note_worker_failure(id, plan.jobs[at].step, &failure);
+            }
+        }
+        let tries = run.track.get(at).map_or(0, |track| track.tries);
+        let eligible = self.eligible_workers(run, plan, at);
+        if worker_local && eligible > 0 {
+            if let Some(track) = run.track.get_mut(at) {
+                track.not_before = None;
+            }
+            return Ok(());
+        }
+        if tries < run.timing.tries {
+            let wait = failure.retry_after.map_or(run.timing.backoff, |secs| {
+                Duration::from_secs(secs).max(run.timing.backoff)
+            });
+            if let Some(track) = run.track.get_mut(at) {
+                track.not_before = Some(Instant::now() + wait);
+            }
+            return Ok(());
+        }
+        let unit = plan.jobs[at].unit;
+        ws.ledger_mut().append(LogKind::Failed {
+            failure: failure.clone(),
+            unit,
+            key,
+        })?;
+        run.report.failed.push((unit, failure));
+        run.chapters[owners[at]].open = false;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn settled(
+        &mut self,
+        ws: &mut Workspace,
+        chain: &Chain,
+        run: &mut Run,
+        plan: &mut Plan,
+        owners: &mut Vec<usize>,
+        at: usize,
+        outcome: Outcome,
+        logs: Vec<String>,
+    ) -> Result<()> {
+        run.track[at].done = true;
+        run.report.logs.extend(logs);
+        let unit = plan.jobs[at].unit;
+        let step = plan.jobs[at].step;
+        let owner = owners[at];
+        match outcome {
+            Outcome::Next => {
+                run.track[at].failed_workers.clear();
+                run.track[at].not_before = None;
+                run.report.ran += 1;
+                if matches!(step, StepId::DigestAssemble | StepId::DigestBible) {
+                    run.cast_dirty = true;
+                }
+                if step == StepId::MergeMix {
+                    run.refresh = true;
+                }
+                // Individual render.speak takes do not change chapter job layout until the
+                // last take in the chapter finishes, so skip expensive per-take relayout.
+                let more_takes_left = step == StepId::RenderSpeak
+                    && plan.jobs.iter().enumerate().any(|(i, j)| {
+                        owners[i] == owner
+                            && j.step == StepId::RenderSpeak
+                            && !run.track[i].done
+                            && !run.track[i].excluded
+                    });
+                if !more_takes_left {
+                    self.relayout(ws, chain, run, plan, owners, owner)?;
+                }
+                if step == StepId::DigestBible && owner + 1 < run.chapters.len() {
+                    self.relayout(ws, chain, run, plan, owners, owner + 1)?;
+                }
+            }
+            Outcome::Fail(failure) if failure.stops_the_run() => {
+                run.report.stopped = Some((unit, failure));
+                for chapter in &mut run.chapters {
+                    chapter.open = false;
+                }
+            }
+            Outcome::Fail(failure) => {
+                run.report.failed.push((unit, failure));
+                run.chapters[owner].open = false;
+            }
+            Outcome::Jump { to, scope, .. } => {
+                let target = match scope {
+                    Scope::Part => unit,
+                    Scope::Chapter => Unit::Chapter {
+                        id: unit
+                            .chapter()
+                            .context("a chapter jump starts on a chapter or part")?,
+                    },
+                };
+                let start = self.relayout(ws, chain, run, plan, owners, owner)?;
+                for (at, job) in plan.jobs.iter().enumerate().skip(start) {
+                    if owners[at] != owner {
+                        break;
+                    }
+                    let targeted = job.unit == target && job.step == to;
+                    if crate::ledger::covers(std::slice::from_ref(&target), &job.unit)
+                        && at_or_after(job.step, to)
+                        && (!run.track[at].excluded || targeted)
+                    {
+                        run.track[at].done = false;
+                        run.track[at].failed_workers.clear();
+                        if targeted {
+                            run.track[at].excluded = false;
+                        }
+                    }
+                }
+                crate::bible::rebuild(ws)?;
+                let cursor = plan
+                    .jobs
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take_while(|(at, _)| owners[*at] == owner)
+                    .find(|(_, job)| job.unit == target && job.step == to)
+                    .map(|(at, _)| at)
+                    .with_context(|| format!("the target job {to} on {target} is not in the plan"))?;
+                run.chapters[owner].open = true;
+                run.chapters[owner].next = Some(cursor);
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Rebuilds every chapter's jobs after the mixed watermark moved, keeping
-/// done marks by `(unit, step)`. Only called with no leases in flight.
-fn refresh_chapters(
-    ws: &mut Workspace,
-    chain: &Chain,
-    run: &mut Run,
-    plan: &mut Plan,
-    owners: &mut Vec<usize>,
-) -> Result<()> {
-    let cutoff = schedule::cutoff_for(ws, plan)?;
-    let old_tracks = std::mem::take(&mut run.track);
-    let mut marks: BTreeMap<(Unit, StepId), Track> = plan
-        .jobs
-        .iter()
-        .zip(old_tracks)
-        .map(|(job, track)| ((job.unit, job.step), track))
-        .collect();
-    let failed: BTreeSet<crate::ids::ChapterId> = run
-        .report
-        .failed
-        .iter()
-        .filter_map(|(unit, _)| unit.chapter())
-        .collect();
-    let stopped = run.report.stopped.is_some();
-    let mut new_jobs = Vec::new();
-    let mut new_owners = Vec::new();
-    let mut starts = Vec::with_capacity(plan.chapters.len());
-    let mut counts = Vec::with_capacity(plan.chapters.len());
-    for (owner, &chapter) in plan.chapters.iter().enumerate() {
-        let jobs = schedule::chapter_jobs_at(
-            ws,
-            chain,
-            chapter,
-            plan.first_ordinal + owner as u32,
-            plan.until,
-            cutoff,
-        )?;
-        starts.push(new_jobs.len());
-        counts.push(jobs.len());
-        new_owners.extend(std::iter::repeat_n(owner, jobs.len()));
-        new_jobs.extend(jobs);
+fn ordinals_text(ordinals: &[u32]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < ordinals.len() {
+        let start = ordinals[i];
+        let mut end = start;
+        while i + 1 < ordinals.len() && ordinals[i + 1] == end + 1 {
+            i += 1;
+            end = ordinals[i];
+        }
+        parts.push(if start == end {
+            start.to_string()
+        } else {
+            format!("{start}–{end}")
+        });
+        i += 1;
     }
-    plan.jobs = new_jobs;
-    *owners = new_owners;
-    run.track = plan
-        .jobs
-        .iter()
-        .map(|job| marks.remove(&(job.unit, job.step)).unwrap_or_default())
-        .collect();
-    for owner in 0..run.chapters.len() {
-        let open = !stopped && !failed.contains(&plan.chapters[owner]);
-        run.chapters[owner] = Chapter {
-            next: (counts[owner] > 0).then_some(starts[owner]),
-            open,
-        };
-    }
-    Ok(())
+    parts.join(", ")
 }
