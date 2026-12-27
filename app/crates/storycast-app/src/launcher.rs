@@ -119,33 +119,6 @@ pub fn reveal_in_finder(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Tests whether `host` is reachable over non-interactive SSH (`ConnectTimeout=5`).
-pub fn test_ssh_host(host: &str, identity_file: Option<&str>) -> Result<String> {
-    let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=5",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-    ]);
-    if let Some(key) = identity_file.map(str::trim).filter(|k| !k.is_empty()) {
-        cmd.args(["-i", key]);
-    }
-    let out = cmd
-        .args([host, "uname -sm"])
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("running ssh to {host}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        bail!("{}", if err.is_empty() { "unreachable".to_owned() } else { err })
-    }
-}
-
 /// Opens a native file picker for choosing an SSH private key file.
 pub fn pick_ssh_key_file() -> Option<String> {
     #[cfg(target_os = "macos")]

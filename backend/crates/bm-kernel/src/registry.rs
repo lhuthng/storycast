@@ -15,6 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::NamedTempFile;
 
+mod bundle;
+mod install;
+pub use bundle::{stage_store, StageReport};
+pub use install::InstallReport;
+
 use crate::host;
 use crate::keys::{sha256, Hash32};
 use crate::library::{Library, Package};
@@ -393,11 +398,14 @@ fn scan_origin(kind: PackKind, id: &str, dir: &Path) -> Result<Option<CatalogEnt
         }
         PackKind::Adapters | PackKind::Engines => {
             let listed = field_string_list(&table, "functions");
-            if listed.is_empty() {
+            let count = if listed.is_empty() {
                 count_lua_files(&dir.join("functions"))?
             } else {
                 listed.len() as u64
-            }
+            };
+            // Script edits in `functions/` must change the manifest hash.
+            append_lua_contents(&dir.join("functions"), &mut hashed)?;
+            count
         }
         PackKind::Scripts => 0,
     };
@@ -411,7 +419,7 @@ fn scan_origin(kind: PackKind, id: &str, dir: &Path) -> Result<Option<CatalogEnt
         language,
         tags,
         item_count,
-        total_bytes: dir_bytes(dir)?,
+        total_bytes: pack_bytes(dir, kind)?,
         manifest_hash: sha256(&hashed).to_string(),
         updated_at: timestamp(dir_modified(dir)),
     }))
@@ -438,7 +446,7 @@ fn scan_scripts(library_root: &Path) -> Result<Vec<CatalogEntry>> {
             language: None,
             tags: package.tags.clone(),
             item_count: package.scripts.len() as u64,
-            total_bytes: dir_bytes(&package.dir)?,
+            total_bytes: pack_bytes(&package.dir, PackKind::Scripts)?,
             manifest_hash: package.hash.to_string(),
             updated_at: timestamp(dir_modified(&package.dir)),
         });
@@ -497,46 +505,56 @@ fn subdirs(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(dirs)
 }
 
-fn dir_bytes(dir: &Path) -> Result<u64> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error).with_context(|| format!("listing {}", dir.display())),
-    };
+/// Sum of the files `stage_store` would publish for this pack.
+fn pack_bytes(dir: &Path, kind: PackKind) -> Result<u64> {
     let mut total = 0u64;
-    for entry in entries {
-        let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            total += dir_bytes(&entry.path())?;
-        } else if file_type.is_file() {
-            total += entry.metadata()?.len();
+    for rel in bundle::collect_pack_files(dir, kind)? {
+        let mut path = dir.to_path_buf();
+        for part in rel.split('/') {
+            path.push(part);
         }
+        total += fs::metadata(&path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .len();
     }
     Ok(total)
 }
 
 fn count_lua_files(dir: &Path) -> Result<u64> {
+    let mut files = Vec::new();
+    collect_lua_files(dir, &mut files)?;
+    Ok(files.len() as u64)
+}
+
+fn collect_lua_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     if !dir.is_dir() {
-        return Ok(0);
+        return Ok(());
     }
-    let mut count = 0u64;
     for entry in fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
         let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            count += count_lua_files(&entry.path())?;
-        } else if file_type.is_file()
-            && entry
-                .path()
-                .extension()
-                .and_then(|extension| extension.to_str())
-                == Some("lua")
-        {
-            count += 1;
+            collect_lua_files(&entry.path(), out)?;
+        } else if file_type.is_file() && name.ends_with(".lua") {
+            out.push(entry.path());
         }
     }
-    Ok(count)
+    Ok(())
+}
+
+fn append_lua_contents(dir: &Path, out: &mut Vec<u8>) -> Result<()> {
+    let mut files = Vec::new();
+    collect_lua_files(dir, &mut files)?;
+    files.sort();
+    for path in files {
+        let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        out.extend(&bytes);
+    }
+    Ok(())
 }
 
 fn dir_modified(dir: &Path) -> SystemTime {

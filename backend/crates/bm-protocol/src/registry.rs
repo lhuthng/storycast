@@ -24,6 +24,34 @@ impl PackKind {
             PackKind::Engines => "engines",
         }
     }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "voices" => Some(PackKind::Voices),
+            "packs" => Some(PackKind::Packs),
+            "scripts" => Some(PackKind::Scripts),
+            "adapters" => Some(PackKind::Adapters),
+            "engines" => Some(PackKind::Engines),
+            _ => None,
+        }
+    }
+}
+
+/// One file inside a published pack, addressed by its SHA-256 blob.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackFile {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// The manifest served at `<registry_url>/<kind>/<id>/manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackManifest {
+    pub id: String,
+    pub kind: PackKind,
+    pub version: String,
+    pub files: Vec<PackFile>,
 }
 
 /// How a local store's pack relates to the remote registry entry.

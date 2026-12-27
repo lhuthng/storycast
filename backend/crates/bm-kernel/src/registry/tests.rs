@@ -1,4 +1,8 @@
 use super::*;
+
+mod install;
+use bm_protocol::{PackFile, PackManifest};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -134,6 +138,11 @@ impl TestServer {
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
 }
 
 fn index_bytes(index: &RegistryIndex) -> Vec<u8> {
@@ -461,3 +470,225 @@ fn preview_downloads_once_caches_by_hash_and_rejects_bad_bytes() {
     assert!(format!("{error:#}").contains("arrived as"), "{error:#}");
     assert!(!bad.preview_path(&expected).exists());
 }
+
+#[test]
+fn stage_store_skips_engine_heavy_dirs_and_hidden_files() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path();
+    let engine = store.join("origins/engines/chatterbox");
+    write(
+        &engine.join("model.lua"),
+        r#"return { name = "chatterbox", runtime = { kind = "onnx", languages = { "en-US" } } }"#,
+    );
+    write(&engine.join("functions/retag.lua"), "return { tag = 'mood' }");
+    for heavy in [
+        "models/weights.bin",
+        "runtime/python/lib.so",
+        "venv/bin/python",
+        ".venv/bin/python",
+        "__pycache__/x.pyc",
+        "node_modules/pkg/index.js",
+        "target/debug/engine",
+    ] {
+        write(&engine.join(heavy), "heavy");
+    }
+    write(&engine.join(".DS_Store"), "junk");
+    write(&engine.join("functions/.hidden.lua"), "return {}");
+
+    let voices = store.join("origins/voices/narrator");
+    write(
+        &voices.join("manifest.lua"),
+        r#"return { name = "Narrator", version = "1.0.0" }"#,
+    );
+    write(&voices.join(".DS_Store"), "junk");
+
+    let out = tempfile::tempdir().unwrap();
+    let report = stage_store(store, out.path(), &[]).unwrap();
+    assert_eq!(report.packs, 2);
+    assert_eq!(report.blobs_written, 3);
+    assert_eq!(report.blobs_reused, 0);
+
+    let engine_manifest: PackManifest = serde_json::from_slice(
+        &fs::read(out.path().join("engines/chatterbox/manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(engine_manifest.id, "chatterbox");
+    assert_eq!(engine_manifest.kind, PackKind::Engines);
+    assert_eq!(engine_manifest.version, "1.0.0");
+    let paths: Vec<&str> = engine_manifest
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    assert_eq!(paths, ["functions/retag.lua", "model.lua"]);
+    for file in &engine_manifest.files {
+        let bytes = fs::read(out.path().join("blobs").join(&file.sha256)).unwrap();
+        assert_eq!(bytes.len() as u64, file.size);
+        assert_eq!(sha256(&bytes).to_string(), file.sha256);
+    }
+
+    let voices_manifest: PackManifest = serde_json::from_slice(
+        &fs::read(out.path().join("voices/narrator/manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        voices_manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        ["manifest.lua"]
+    );
+
+    let index: RegistryIndex =
+        serde_json::from_slice(&fs::read(out.path().join("index.json")).unwrap()).unwrap();
+    assert_eq!(index.packs.len(), 2);
+    let engine_entry = index
+        .packs
+        .iter()
+        .find(|entry| entry.kind == PackKind::Engines)
+        .unwrap();
+    let engine_bytes: u64 = engine_manifest.files.iter().map(|file| file.size).sum();
+    assert_eq!(engine_entry.total_bytes, engine_bytes);
+    let voices_bytes: u64 = voices_manifest.files.iter().map(|file| file.size).sum();
+    assert_eq!(report.total_bytes, engine_bytes + voices_bytes);
+}
+
+#[test]
+fn stage_and_install_round_trip_over_http() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path();
+    let voice_manifest = r#"return { name = "Narrator", version = "1.0.0", voices = {} }"#;
+    write(
+        &store.join("origins/voices/narrator/manifest.lua"),
+        voice_manifest,
+    );
+    let clip = b"clip-bytes".to_vec();
+    write_bytes(&store.join("origins/voices/narrator/clips/clip-1"), &clip);
+    write(
+        &store.join("library/scripts/demo/1.0.0/functions/repair.lua"),
+        REPAIR,
+    );
+
+    let staged = tempfile::tempdir().unwrap();
+    let report = stage_store(store, staged.path(), &[]).unwrap();
+    assert_eq!(report.packs, 2);
+
+    let staged_dir = staged.path().to_path_buf();
+    let server = TestServer::start(move |_, request| {
+        let rel = request.path.trim_start_matches('/');
+        match fs::read(staged_dir.join(rel)) {
+            Ok(bytes) => Response::ok(bytes),
+            Err(_) => Response::status(404),
+        }
+    });
+
+    let target = tempfile::tempdir().unwrap();
+    let registry = Registry::new(target.path(), &server.base);
+    let index = registry.fetch_index().unwrap();
+    assert_eq!(index.packs.len(), 2);
+
+    let voices = registry.install_pack(PackKind::Voices, "narrator").unwrap();
+    assert_eq!(voices.kind, PackKind::Voices);
+    assert_eq!(voices.version, "1.0.0");
+    assert_eq!(voices.downloaded, 2);
+    assert_eq!(voices.reused, 0);
+    assert_eq!(voices.dest, target.path().join("origins/voices/narrator"));
+
+    let scripts = registry.install_pack(PackKind::Scripts, "demo").unwrap();
+    assert_eq!(scripts.kind, PackKind::Scripts);
+    assert_eq!(scripts.version, "1.0.0");
+    assert_eq!(scripts.downloaded, 1);
+    assert_eq!(scripts.reused, 0);
+    assert_eq!(
+        scripts.dest,
+        target.path().join("library/scripts/demo/1.0.0")
+    );
+
+    assert_eq!(
+        fs::read(target.path().join("origins/voices/narrator/manifest.lua")).unwrap(),
+        voice_manifest.as_bytes()
+    );
+    assert_eq!(
+        fs::read(target.path().join("origins/voices/narrator/clips/clip-1")).unwrap(),
+        clip
+    );
+    assert_eq!(
+        fs::read(
+            target
+                .path()
+                .join("library/scripts/demo/1.0.0/functions/repair.lua")
+        )
+        .unwrap(),
+        REPAIR.as_bytes()
+    );
+
+    let blob_hits = |server: &TestServer| {
+        server
+            .requests()
+            .iter()
+            .filter(|request| request.path.starts_with("/blobs/"))
+            .count()
+    };
+    let before = blob_hits(&server);
+    let voices_again = registry.install_pack(PackKind::Voices, "narrator").unwrap();
+    assert_eq!(voices_again.downloaded, 0);
+    assert_eq!(voices_again.reused, 2);
+    assert_eq!(voices_again.total_bytes, voices.total_bytes);
+    let scripts_again = registry.install_pack(PackKind::Scripts, "demo").unwrap();
+    assert_eq!(scripts_again.downloaded, 0);
+    assert_eq!(scripts_again.reused, 1);
+    assert_eq!(blob_hits(&server), before);
+}
+
+#[test]
+fn install_rejects_path_traversal_and_bad_blob_hash() {
+    let evil_hash = sha256(b"evil").to_string();
+    let good_hash = sha256(b"expected").to_string();
+    let good_blob = format!("/blobs/{good_hash}");
+    let evil_manifest = PackManifest {
+        id: "evil".to_owned(),
+        kind: PackKind::Voices,
+        version: "1.0.0".to_owned(),
+        files: vec![PackFile {
+            path: "../evil".to_owned(),
+            size: 4,
+            sha256: evil_hash,
+        }],
+    };
+    let bad_manifest = PackManifest {
+        id: "bad".to_owned(),
+        kind: PackKind::Voices,
+        version: "1.0.0".to_owned(),
+        files: vec![PackFile {
+            path: "manifest.lua".to_owned(),
+            size: 8,
+            sha256: good_hash,
+        }],
+    };
+    let server = TestServer::start(move |_, request| match request.path.as_str() {
+        "/voices/evil/manifest.json" => Response::ok(serde_json::to_vec(&evil_manifest).unwrap()),
+        "/voices/bad/manifest.json" => Response::ok(serde_json::to_vec(&bad_manifest).unwrap()),
+        path if path == good_blob => Response::ok(b"other".to_vec()),
+        _ => Response::status(404),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let registry = Registry::new(root.path(), &server.base);
+
+    let error = registry
+        .install_pack(PackKind::Voices, "evil")
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unsafe pack file path"),
+        "{error:#}"
+    );
+    assert!(!root.path().join("origins/voices/evil").exists());
+
+    let error = registry.install_pack(PackKind::Voices, "bad").unwrap_err();
+    assert!(format!("{error:#}").contains("arrived as"), "{error:#}");
+    assert!(!root
+        .path()
+        .join("origins/voices/bad/manifest.lua")
+        .exists());
+}
+

@@ -76,24 +76,32 @@ impl StorycastApp {
         cx.notify();
     }
 
-    pub(crate) fn test_ssh_form(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn check_ssh_form(&mut self, cx: &mut Context<Self>) {
         let host = self.add_worker.host.trim().to_owned();
         if host.is_empty() {
             return;
         }
-        let key = {
+        let identity_file = {
             let k = self.add_worker.key_path.trim().to_owned();
             if k.is_empty() { None } else { Some(k) }
         };
         self.add_worker.test_state = Some(ui::add_worker::HostTestState::Testing);
-        let tx = self.ui_tx.clone();
-        self.rt.spawn_blocking(move || {
-            let state = match launcher::test_ssh_host(&host, key.as_deref()) {
-                Ok(uname) => ui::add_worker::HostTestState::Ok(uname),
+        let started = self.spawn_inductor_task(move |client, tx| async move {
+            let req = bm_protocol::ProbeRequest {
+                host,
+                identity_file,
+            };
+            let state = match client.probe_host(&req).await {
+                Ok(probe) => ui::add_worker::HostTestState::Ok(probe),
                 Err(e) => ui::add_worker::HostTestState::Err(format!("{e:#}")),
             };
             let _ = tx.send(UiUpdate::HostTest(state));
         });
+        if !started {
+            self.add_worker.test_state = Some(ui::add_worker::HostTestState::Err(
+                "Conductor is offline.".to_owned(),
+            ));
+        }
         cx.notify();
     }
 

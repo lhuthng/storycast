@@ -3,8 +3,9 @@
 
 use anyhow::{bail, Context, Result};
 use bm_protocol::{
-    CatalogEntry, ConfiguredWorker, ControlEvent, GrantScope, HealthResponse, InductorLock,
-    LogFilter, LogRecord, RegistryIndex, WorkerGrantResponse, WorkerPolicyPatch, WorkerSummary,
+    CatalogEntry, ConfiguredWorker, ControlEvent, GrantScope, HealthResponse, HostProbe,
+    InductorLock, LogFilter, LogRecord, ProbeRequest, RegistryIndex, WorkerGrantResponse,
+    WorkerPolicyPatch, WorkerSummary,
 };
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -249,6 +250,10 @@ impl InductorClient {
         });
         let _: Value = self.post_json("/workers/provision", &body).await?;
         Ok(())
+    }
+
+    pub async fn probe_host(&self, req: &ProbeRequest) -> Result<HostProbe> {
+        self.post_json("/workers/probe", req).await
     }
 
     pub async fn mint_worker_token(

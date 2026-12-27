@@ -3,8 +3,8 @@
 use super::*;
 use crate::grant;
 use bm_protocol::{
-    ConfiguredWorker, GrantScope, WorkerGrantClaims, WorkerGrantResponse, WorkerKind,
-    WorkerPolicyPatch,
+    ConfiguredWorker, GrantScope, HostProbe, ProbeRequest, WorkerGrantClaims,
+    WorkerGrantResponse, WorkerKind, WorkerPolicyPatch,
 };
 use serde::Deserialize;
 
@@ -74,6 +74,26 @@ pub(super) async fn delete_configured_worker(
         }
     }
     Ok(Json(list))
+}
+
+pub(super) async fn probe_worker_host(
+    _auth: Authed,
+    Json(req): Json<ProbeRequest>,
+) -> ApiResult<Json<HostProbe>> {
+    let host = req.host.trim().to_owned();
+    if host.is_empty() {
+        return Err(ApiError::bad_request("host (user@host) is required"));
+    }
+    let identity_file = req
+        .identity_file
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let probe = tokio::task::spawn_blocking(move || {
+        crate::probe::probe_ssh(&host, identity_file.as_deref())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("probe task failed: {e}")))??;
+    Ok(Json(probe))
 }
 
 #[derive(Debug, Deserialize)]

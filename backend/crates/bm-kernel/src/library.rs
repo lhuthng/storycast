@@ -225,6 +225,9 @@ fn files_under(dir: &Path, prefix: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
         let rel = format!("{prefix}{name}");
         if entry.file_type()?.is_dir() {
             out.extend(files_under(&entry.path(), &format!("{rel}/"))?);

@@ -651,7 +651,7 @@ impl Render for StorycastApp {
                         this.modal_focus.focus(window);
                         cx.notify();
                     }),
-                    cx.listener(|this, _, _, cx| this.test_ssh_form(cx)),
+                    cx.listener(|this, _, _, cx| this.check_ssh_form(cx)),
                     cx.listener(|this, _, _, cx| this.submit_ssh_form(cx)),
                     cx.listener(|this, _, _, cx| this.add_local_worker(cx)),
                     cx.listener(|this, _, _, cx| this.copy_join_command(cx)),

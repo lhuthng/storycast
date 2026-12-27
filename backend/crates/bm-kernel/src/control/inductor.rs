@@ -318,6 +318,7 @@ impl InductorServer {
                 delete(workers::delete_configured_worker),
             )
             .route("/workers/local", post(workers::spawn_local_worker))
+            .route("/workers/probe", post(workers::probe_worker_host))
             .route("/workers/provision", post(workers::provision_ssh_worker))
             .route("/workers/{id}/token", post(workers::mint_worker_token))
             .route("/workers/{id}/policy", post(workers::update_worker_policy))

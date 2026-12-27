@@ -6,6 +6,7 @@ mod control;
 mod descriptor;
 mod logs;
 mod mix;
+mod probe;
 mod registry;
 mod worker;
 
@@ -21,5 +22,8 @@ pub use descriptor::{
 };
 pub use logs::{ChapterRef, LogFilter, LogLevel, LogRecord, LogSource};
 pub use mix::{MixOutputConfig, MixOutputFormat};
-pub use registry::{CatalogEntry, MergedPack, PackKind, PackStatus, RegistryIndex};
+pub use probe::{HostProbe, ProbeRequest};
+pub use registry::{
+    CatalogEntry, MergedPack, PackFile, PackKind, PackManifest, PackStatus, RegistryIndex,
+};
 pub use worker::{AutoOffMode, AutoOffPolicy, PriorityChain, TaskPriorityEntry, TaskState};

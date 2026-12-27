@@ -23,11 +23,11 @@ pub enum SshField {
     KeyPath,
 }
 
-/// Result of testing SSH reachability from the modal.
+/// Result of probing SSH host readiness from the modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostTestState {
     Testing,
-    Ok(String),
+    Ok(bm_protocol::HostProbe),
     Err(String),
 }
 
@@ -178,18 +178,29 @@ pub fn render_add_worker_modal(
                             .child("Testing…"),
                     )
                     .into_any_element(),
-                Some(HostTestState::Ok(uname)) => div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(status_dot(theme::status_ok()))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme::status_ok())
-                            .child(format!("Reachable ({uname})")),
-                    )
-                    .into_any_element(),
+                Some(HostTestState::Ok(probe)) => {
+                    let ready = probe.missing_conductor.is_empty()
+                        && probe.missing_worker.is_empty()
+                        && probe.warnings.is_empty();
+                    let color = if ready {
+                        theme::status_ok()
+                    } else {
+                        theme::status_warn()
+                    };
+                    let label = if ready { "Ready" } else { "Checked" };
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(status_dot(color))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(color)
+                                .child(format!("{label} ({})", probe.target)),
+                        )
+                        .into_any_element()
+                }
                 Some(HostTestState::Err(err)) => div()
                     .flex()
                     .items_center()
@@ -234,7 +245,7 @@ pub fn render_add_worker_modal(
                             })
                             .cursor_pointer()
                             .on_click(on_test_host)
-                            .child("Test"),
+                            .child("Check"),
                     )
                     .child(
                         div()
@@ -259,8 +270,13 @@ pub fn render_add_worker_modal(
                             .child("Connect"),
                     ),
             );
+            let probe_strip: Option<AnyElement> = match &form.test_state {
+                Some(HostTestState::Ok(probe)) => Some(render_probe_strip(probe)),
+                Some(HostTestState::Err(err)) => Some(render_probe_error(err)),
+                _ => None,
+            };
 
-            div()
+            let mut ssh_body = div()
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
@@ -338,8 +354,11 @@ pub fn render_add_worker_modal(
                                 ),
                         ),
                 )
-                .child(footer)
-                .into_any_element()
+                .child(footer);
+            if let Some(strip) = probe_strip {
+                ssh_body = ssh_body.child(strip);
+            }
+            ssh_body.into_any_element()
         }
         AddWorkerTab::Token => div()
             .flex()
@@ -459,6 +478,93 @@ pub fn render_add_worker_modal(
                 .child(body),
         )
         .into_any_element()
+}
+
+fn render_probe_strip(probe: &bm_protocol::HostProbe) -> AnyElement {
+    let mut missing: Vec<&str> = Vec::new();
+    for name in probe
+        .missing_conductor
+        .iter()
+        .chain(probe.missing_worker.iter())
+    {
+        if !missing.contains(&name.as_str()) {
+            missing.push(name.as_str());
+        }
+    }
+    let ready = missing.is_empty() && probe.warnings.is_empty();
+    let mut strip = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(7.0))
+        .bg(theme::bg_base())
+        .border_1()
+        .border_color(theme::border())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(status_dot(if ready {
+                    theme::status_ok()
+                } else {
+                    theme::status_warn()
+                }))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme::text_primary())
+                        .child(format!(
+                            "{} · {} free",
+                            probe.target,
+                            gib(probe.disk_free_bytes)
+                        )),
+                ),
+        );
+    if !missing.is_empty() {
+        strip = strip.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme::status_warn())
+                .child(format!("Missing: {}", missing.join(", "))),
+        );
+    }
+    for warning in &probe.warnings {
+        strip = strip.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme::status_warn())
+                .child(warning.clone()),
+        );
+    }
+    strip.into_any_element()
+}
+
+fn render_probe_error(err: &str) -> AnyElement {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(6.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(7.0))
+        .bg(theme::bg_base())
+        .border_1()
+        .border_color(theme::border())
+        .child(status_dot(theme::status_err()))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme::status_err())
+                .child(err.to_owned()),
+        )
+        .into_any_element()
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
 fn render_field(

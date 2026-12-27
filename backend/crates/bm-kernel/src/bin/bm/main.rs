@@ -6,6 +6,8 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 
 pub(crate) mod ctl;
+pub(crate) mod host;
+pub(crate) mod pack;
 pub(crate) mod worker;
 
 use ctl::{run_ctl, CtlCmd};
@@ -239,6 +241,16 @@ enum Command {
         #[command(subcommand)]
         command: Bible,
     },
+    /// List, stage, and install R2 registry packs.
+    Pack {
+        #[command(subcommand)]
+        command: pack::PackCmd,
+    },
+    /// Preflight host resources and required tools.
+    Host {
+        #[command(subcommand)]
+        command: host::HostCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -365,6 +377,15 @@ fn main() -> Result<()> {
                 let resolved = store_paths.config()?;
                 println!("{}", serde_json::to_string_pretty(&resolved)?);
                 return Ok(());
+            }
+            Command::Pack { command } => {
+                let store_dir = store_paths.store_dir.clone();
+                let registry_url =
+                    bm_protocol::resolve_config(Some(&store_dir))?.registry_url;
+                return pack::run(command, &store_dir, registry_url);
+            }
+            Command::Host { command } => {
+                return host::run(command);
             }
             Command::Conductor { workspace, bind } => {
                 let ws_dir = if workspace.is_file() {
