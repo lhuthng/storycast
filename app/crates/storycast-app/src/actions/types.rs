@@ -83,6 +83,16 @@ pub(crate) enum UiUpdate {
         host: String,
         msg: String,
     },
+    RemoteBmMissing {
+        from_modal: bool,
+        entry: crate::app_config::RemoteConductor,
+    },
+    BmInstallDone {
+        msg: String,
+    },
+    BmInstallFailed {
+        msg: String,
+    },
 }
 
 /// In-memory cache of a previously opened workspace so switching back is instant.

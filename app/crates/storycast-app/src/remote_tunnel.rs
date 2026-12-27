@@ -157,7 +157,7 @@ pub fn discover_remote_workspaces(
         .map(str::trim)
         .filter(|b| !b.is_empty())
         .map(|b| serde_json::to_string(b).unwrap_or_else(|_| "null".to_owned()))
-        .unwrap_or_else(|| "null".to_owned());
+        .unwrap_or_else(|| "None".to_owned());
     let script = format!(
         r#"import json, os, glob, sys
 base = {base}
@@ -240,16 +240,34 @@ for d in candidates:
     Ok(parse_discover_output(&out))
 }
 
-/// Ensures the remote Conductor for `workspace_dir` is running and returns `(port, token)`.
+/// Result of ensuring a remote Conductor is running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartRemoteOutcome {
+    Started { port: u16, token: String },
+    BmMissing,
+}
+
+/// Ensures the remote Conductor for `workspace_dir` is running.
+/// Never downloads `bm`; reports [`StartRemoteOutcome::BmMissing`] when it is absent.
 pub fn ensure_remote_conductor(
     ssh_host: &str,
     ssh_key: Option<&str>,
     workspace_dir: &str,
-    release_repo: &str,
-) -> Result<(u16, String)> {
-    let script = build_ensure_script(workspace_dir, release_repo);
+) -> Result<StartRemoteOutcome> {
+    let script = build_ensure_script(workspace_dir);
     let out = run_remote_python(ssh_host, ssh_key, &script)?;
     parse_ensure_output(&out)
+}
+
+/// Downloads the newest GitHub Release `bm` onto `ssh_host` at `~/.local/bin/bm`.
+pub fn install_remote_bm(
+    ssh_host: &str,
+    ssh_key: Option<&str>,
+    release_repo: &str,
+) -> Result<String> {
+    let script = build_install_script(release_repo);
+    let out = run_remote_python(ssh_host, ssh_key, &script)?;
+    parse_install_output(&out)
 }
 
 /// Reads the remote `.conductor.lock` without starting or downloading anything.
@@ -285,10 +303,9 @@ print('TOKEN=' + str(token))
     .replace("__WS__", &ws)
 }
 
-fn build_ensure_script(workspace_dir: &str, release_repo: &str) -> String {
+fn build_ensure_script(workspace_dir: &str) -> String {
     let ws = serde_json::to_string(workspace_dir.trim()).unwrap_or_else(|_| "\"\"".to_owned());
-    let repo = serde_json::to_string(release_repo.trim()).unwrap_or_else(|_| "\"\"".to_owned());
-    r#"import json, os, sys, time, shutil, subprocess, shlex, platform, tempfile, tarfile, hashlib, urllib.request
+    r#"import json, os, sys, time, shutil, subprocess, shlex
 ws = os.path.expanduser(__WS__)
 lock = os.path.join(ws, '.conductor.lock')
 def read_lock():
@@ -325,6 +342,43 @@ prefix = [
 ]
 env = dict(os.environ)
 env['PATH'] = ':'.join(prefix) + ':' + env.get('PATH', '')
+bm = shutil.which('bm', path=env['PATH'])
+if not bm:
+    print('BM_MISSING')
+    sys.exit(0)
+ws_abs = os.path.abspath(ws)
+parent = os.path.dirname(ws_abs)
+if os.path.basename(parent) == 'workspaces':
+    root = os.path.dirname(parent)
+else:
+    root = os.path.join(home, '.storycast')
+safe = ''.join(c if (c.isalnum() or c in '-_.') else '-' for c in (os.path.basename(ws_abs) or 'workspace'))
+log = '/tmp/bm-conductor-' + safe + '.log'
+cmd = 'nohup ' + shlex.quote(bm) + ' --home ' + shlex.quote(root) + ' --root ' + shlex.quote(root) + ' conductor --workspace ' + shlex.quote(ws_abs) + ' --bind 127.0.0.1:0 > ' + shlex.quote(log) + ' 2>&1 </dev/null &'
+subprocess.Popen(['sh', '-c', cmd], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+deadline = time.time() + 10.0
+while time.time() < deadline:
+    lk = read_lock()
+    if lk and lk.get('port') and lk.get('auth_token'):
+        print('PORT=' + str(lk['port']))
+        print('TOKEN=' + str(lk['auth_token']))
+        sys.exit(0)
+    time.sleep(0.25)
+print('conductor did not start; log tail:', file=sys.stderr)
+try:
+    with open(log) as fh:
+        print('\n'.join(fh.read().splitlines()[-20:]), file=sys.stderr)
+except Exception:
+    pass
+sys.exit(4)
+"#
+    .replace("__WS__", &ws)
+}
+
+fn build_install_script(release_repo: &str) -> String {
+    let repo = serde_json::to_string(release_repo.trim()).unwrap_or_else(|_| "\"\"".to_owned());
+    r#"import json, os, sys, shutil, platform, tempfile, tarfile, hashlib, urllib.request
+home = os.path.expanduser('~')
 release_repo = __REPO__
 def http_get(url, timeout):
     req = urllib.request.Request(url, headers={'User-Agent': 'storycast-app', 'Accept': 'application/vnd.github+json'})
@@ -380,6 +434,7 @@ def bootstrap_bm(repo):
         raise RuntimeError('unexpected GitHub releases response for ' + repo)
     chosen = None
     direct = None
+    chosen_tag = ''
     for rel in releases:
         assets = rel.get('assets') or []
         manifest_asset = None
@@ -392,10 +447,12 @@ def bootstrap_bm(repo):
         if manifest_asset is not None:
             chosen = manifest_asset
             direct = None
+            chosen_tag = str(rel.get('tag_name') or '')
             break
         if direct_asset is not None:
             chosen = None
             direct = direct_asset
+            chosen_tag = str(rel.get('tag_name') or '')
             break
     if chosen is None and direct is None:
         raise RuntimeError('no GitHub release asset for ' + target + ' in ' + repo)
@@ -415,47 +472,24 @@ def bootstrap_bm(repo):
                 raise RuntimeError('sha256 mismatch for ' + target + ' from ' + repo + ': expected ' + expected + ', got ' + actual)
         else:
             download(direct.get('browser_download_url'), tmp_path)
-        return extract_bm(tmp_path, dest_dir)
+        return extract_bm(tmp_path, dest_dir), target, chosen_tag
     finally:
         try:
             os.remove(tmp_path)
         except OSError:
             pass
-bm = shutil.which('bm', path=env['PATH'])
-if not bm:
-    try:
-        bm = bootstrap_bm(release_repo)
-    except Exception as exc:
-        print('bm bootstrap failed: ' + str(exc), file=sys.stderr)
-        sys.exit(3)
-    env['PATH'] = os.path.dirname(bm) + ':' + env['PATH']
-ws_abs = os.path.abspath(ws)
-parent = os.path.dirname(ws_abs)
-if os.path.basename(parent) == 'workspaces':
-    root = os.path.dirname(parent)
-else:
-    root = os.path.join(home, '.storycast')
-safe = ''.join(c if (c.isalnum() or c in '-_.') else '-' for c in (os.path.basename(ws_abs) or 'workspace'))
-log = '/tmp/bm-conductor-' + safe + '.log'
-cmd = 'nohup ' + shlex.quote(bm) + ' --home ' + shlex.quote(root) + ' --root ' + shlex.quote(root) + ' conductor --workspace ' + shlex.quote(ws_abs) + ' --bind 127.0.0.1:0 > ' + shlex.quote(log) + ' 2>&1 </dev/null &'
-subprocess.Popen(['sh', '-c', cmd], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-deadline = time.time() + 10.0
-while time.time() < deadline:
-    lk = read_lock()
-    if lk and lk.get('port') and lk.get('auth_token'):
-        print('PORT=' + str(lk['port']))
-        print('TOKEN=' + str(lk['auth_token']))
-        sys.exit(0)
-    time.sleep(0.25)
-print('conductor did not start; log tail:', file=sys.stderr)
 try:
-    with open(log) as fh:
-        print('\n'.join(fh.read().splitlines()[-20:]), file=sys.stderr)
-except Exception:
-    pass
-sys.exit(4)
+    dest, target, tag = bootstrap_bm(release_repo)
+except Exception as exc:
+    print('bm bootstrap failed: ' + str(exc), file=sys.stderr)
+    sys.exit(3)
+disp = dest
+if disp.startswith(home):
+    disp = '~' + disp[len(home):]
+print('TAG=' + tag)
+print('TARGET=' + target)
+print('PATH=' + disp)
 "#
-    .replace("__WS__", &ws)
     .replace("__REPO__", &repo)
 }
 
@@ -553,7 +587,10 @@ fn parse_check_output(text: &str) -> Option<(u16, String)> {
     Some((port?, token?))
 }
 
-fn parse_ensure_output(text: &str) -> Result<(u16, String)> {
+fn parse_ensure_output(text: &str) -> Result<StartRemoteOutcome> {
+    if text.lines().any(|line| line.trim() == "BM_MISSING") {
+        return Ok(StartRemoteOutcome::BmMissing);
+    }
     let mut port = None;
     let mut token = None;
     for line in text.lines() {
@@ -567,7 +604,32 @@ fn parse_ensure_output(text: &str) -> Result<(u16, String)> {
     let token = token
         .filter(|t| !t.is_empty())
         .context("remote conductor output did not include a TOKEN")?;
-    Ok((port, token))
+    Ok(StartRemoteOutcome::Started { port, token })
+}
+
+fn parse_install_output(text: &str) -> Result<String> {
+    let mut tag = None;
+    let mut target = None;
+    let mut path = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("TAG=") {
+            tag = Some(rest.trim().to_owned());
+        } else if let Some(rest) = line.strip_prefix("TARGET=") {
+            target = Some(rest.trim().to_owned());
+        } else if let Some(rest) = line.strip_prefix("PATH=") {
+            path = Some(rest.trim().to_owned());
+        }
+    }
+    let tag = tag
+        .filter(|t| !t.is_empty())
+        .context("remote bm install output did not include a TAG")?;
+    let target = target
+        .filter(|t| !t.is_empty())
+        .context("remote bm install output did not include a TARGET")?;
+    let path = path
+        .filter(|p| !p.is_empty())
+        .context("remote bm install output did not include a PATH")?;
+    Ok(format!("installed {tag} ({target}) -> {path}"))
 }
 
 #[cfg(test)]
@@ -603,12 +665,30 @@ shell noise line
 
     #[test]
     fn parses_ensure_output() {
-        let (port, token) = parse_ensure_output("PORT=51234\nTOKEN=abc=def\n").unwrap();
-        assert_eq!(port, 51234);
-        assert_eq!(token, "abc=def");
+        assert_eq!(
+            parse_ensure_output("PORT=51234\nTOKEN=abc=def\n").unwrap(),
+            StartRemoteOutcome::Started {
+                port: 51234,
+                token: "abc=def".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_ensure_output("BM_MISSING\n").unwrap(),
+            StartRemoteOutcome::BmMissing
+        );
 
         assert!(parse_ensure_output("TOKEN=abc").is_err());
         assert!(parse_ensure_output("PORT=51234").is_err());
+    }
+
+    #[test]
+    fn parses_install_output() {
+        let out = "TAG=dev-4ad5cac\nTARGET=linux-arm64\nPATH=~/.local/bin/bm\n";
+        assert_eq!(
+            parse_install_output(out).unwrap(),
+            "installed dev-4ad5cac (linux-arm64) -> ~/.local/bin/bm"
+        );
+        assert!(parse_install_output("TAG=dev\nTARGET=linux-arm64").is_err());
     }
 
     #[test]
@@ -637,9 +717,20 @@ shell noise line
 
     #[test]
     fn ensure_script_compiles_as_python() {
-        let script = build_ensure_script("/home/u/.storycast/workspaces/demo", "lhuthng/storycast");
-        assert!(script.contains("\"lhuthng/storycast\""));
+        let script = build_ensure_script("/home/u/.storycast/workspaces/demo");
         assert!(script.contains("/home/u/.storycast/workspaces/demo"));
+        assert!(script.contains("BM_MISSING"));
+        assert!(!script.contains("bootstrap_bm"));
+        assert_python_syntax(&script);
+    }
+
+    #[test]
+    fn install_script_compiles_as_python() {
+        let script = build_install_script("lhuthng/storycast");
+        assert!(script.contains("\"lhuthng/storycast\""));
+        assert!(script.contains("manifest.json"));
+        assert!(script.contains("sha256"));
+        assert!(script.contains("os.chmod(dest, 0o755)"));
         assert_python_syntax(&script);
     }
 

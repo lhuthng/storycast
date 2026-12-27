@@ -361,6 +361,9 @@ pub struct WorkspaceSnapshot {
     pub live_packs: Vec<CatalogEntry>,
     pub stale_notice: Option<String>,
     pub stale_ignored: bool,
+    pub bm_missing: bool,
+    pub bm_downloading: bool,
+    pub bm_missing_msg: Option<String>,
 }
 
 impl WorkspaceSnapshot {

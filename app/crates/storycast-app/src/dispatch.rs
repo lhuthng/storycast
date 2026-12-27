@@ -38,6 +38,7 @@ pub enum AppAction {
 
     // Conductor & pipeline transport
     StartConductor,
+    DownloadBm,
     ShutdownConductor { shutdown_workers: bool },
     ResumeRun,
     PauseRun,

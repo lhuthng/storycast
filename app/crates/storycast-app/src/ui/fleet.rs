@@ -12,7 +12,7 @@ use crate::state::{
     FleetAnimState, FleetLogFilter, WorkerVisualState, WorkspaceSnapshot,
 };
 use crate::theme;
-use crate::ui::widgets::empty_state;
+use crate::ui::widgets::{bm_missing_card, empty_state};
 use bm_protocol::ConfiguredWorker;
 use gpui::{
     div, prelude::*, px, AnyElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -559,7 +559,7 @@ pub fn render_fleet(
         dispatch,
     );
 
-    div()
+    let mut canvas = div()
         .id("fleet-canvas")
         .flex_1()
         .min_w_0()
@@ -582,9 +582,28 @@ pub fn render_fleet(
                 .items_center()
                 .child(conductor_node)
                 .child(workers_section),
-        )
-        .child(log_panel)
-        .into_any_element()
+        );
+    if snap.bm_missing {
+        let msg = snap.bm_missing_msg.as_deref().unwrap_or(
+            "bm is not installed on this target — needed to run a conductor or worker.",
+        );
+        canvas = canvas.child(
+            div()
+                .absolute()
+                .top(px(12.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .flex()
+                .justify_center()
+                .child(bm_missing_card(
+                    "fleet-bm-download",
+                    msg,
+                    snap.bm_downloading,
+                    dispatch,
+                )),
+        );
+    }
+    canvas.child(log_panel).into_any_element()
 }
 
 fn point_along_wire(worker_x: f32, center_x: f32, spine_h: f32, stem_h: f32, t: f32) -> (f32, f32) {

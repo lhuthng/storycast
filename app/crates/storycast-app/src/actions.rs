@@ -414,9 +414,47 @@ impl StorycastApp {
                         self.remote_form.error = Some(msg);
                     }
                 }
+                UiUpdate::RemoteBmMissing { from_modal, entry } => {
+                    if from_modal {
+                        self.remote_form.connecting = false;
+                    }
+                    self.snapshot.conductor_connecting = false;
+                    let host = entry
+                        .ssh_host
+                        .clone()
+                        .filter(|h| !h.trim().is_empty())
+                        .unwrap_or_else(|| entry.name.clone());
+                    self.snapshot.bm_missing = true;
+                    self.snapshot.bm_missing_msg = Some(format!(
+                        "bm is not installed on {host} — needed to run the conductor or worker."
+                    ));
+                    self.set_status(
+                        StatusTone::Error,
+                        format!("bm is not installed on {host} — click Download bm."),
+                    );
+                }
+                UiUpdate::BmInstallDone { msg } => {
+                    self.snapshot.bm_missing = false;
+                    self.snapshot.bm_downloading = false;
+                    self.snapshot.bm_missing_msg = None;
+                    self.set_status(
+                        StatusTone::Ok,
+                        format!("bm installed — click Start to launch. {msg}"),
+                    );
+                }
+                UiUpdate::BmInstallFailed { msg } => {
+                    self.snapshot.bm_downloading = false;
+                    self.set_status(StatusTone::Error, format!("bm download failed: {msg}"));
+                }
             }
         }
         changed
+    }
+
+    pub(crate) fn clear_bm_missing(&mut self) {
+        self.snapshot.bm_missing = false;
+        self.snapshot.bm_downloading = false;
+        self.snapshot.bm_missing_msg = None;
     }
 
     pub(crate) fn activate_workspace(&mut self, entry: RecentWorkspace) {
@@ -458,6 +496,7 @@ impl StorycastApp {
             self.ws_form = ui::settings::WorkspaceSettingsForm::default();
         }
         self.active_workspace = Some(entry);
+        self.clear_bm_missing();
         self.refresh_from_lock();
     }
 

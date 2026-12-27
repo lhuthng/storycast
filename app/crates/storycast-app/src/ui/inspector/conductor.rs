@@ -4,7 +4,9 @@ use crate::dispatch::{AppAction, Dispatch};
 use crate::entity::Tone;
 use crate::state::WorkspaceSnapshot;
 use crate::theme;
-use crate::ui::widgets::{action_btn, badge, chip, panel_card, section_title};
+use crate::ui::widgets::{
+    action_btn, badge, bm_missing_card, chip, panel_card, section_title,
+};
 use gpui::{div, prelude::*, px, AnyElement};
 
 pub fn render(snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement {
@@ -82,6 +84,18 @@ pub fn render(snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement {
                 AppAction::StartConductor,
             )),
         );
+    }
+
+    if snap.bm_missing {
+        let msg = snap.bm_missing_msg.as_deref().unwrap_or(
+            "bm is not installed on this target — needed to run a conductor or worker.",
+        );
+        col = col.child(bm_missing_card(
+            "insp-bm-download",
+            msg,
+            snap.bm_downloading,
+            dispatch,
+        ));
     }
 
     if let Some(notice) = &snap.stale_notice {

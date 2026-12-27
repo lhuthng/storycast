@@ -91,6 +91,52 @@ pub fn empty_state(icon_name: &'static str, title: impl Into<SharedString>) -> g
         )
 }
 
+/// Compact warning card shown when `bm` is missing on the active target.
+pub fn bm_missing_card(
+    id: &'static str,
+    msg: &str,
+    downloading: bool,
+    dispatch: &Dispatch,
+) -> gpui::Div {
+    let mut card = panel_card()
+        .p(px(10.0))
+        .border_color(theme::status_warn())
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(badge("bm missing", theme::status_warn()))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme::text_secondary())
+                .child(msg.to_owned()),
+        );
+    if downloading {
+        card = card.child(
+            div()
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(5.0))
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_strong())
+                .text_size(px(11.0))
+                .text_color(theme::status_warn())
+                .child("Downloading…"),
+        );
+    } else {
+        card = card.child(action_btn(
+            id,
+            "package",
+            "Download bm",
+            Tone::Accent,
+            dispatch,
+            AppAction::DownloadBm,
+        ));
+    }
+    card
+}
+
 /// Compact bordered button with icon + label wired to `Dispatch`.
 pub fn action_btn(
     id: impl Into<SharedString>,

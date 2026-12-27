@@ -6,6 +6,7 @@ use anyhow::Context as _;
 use app_config::RemoteConductor;
 use remote_tunnel::{
     check_remote_conductor, discover_remote_workspaces, ensure_remote_conductor,
+    StartRemoteOutcome,
 };
 use ui::connect_remote::{ConnectMode, RemoteField};
 
@@ -257,6 +258,7 @@ impl StorycastApp {
         self.remote_tunnel = None;
         self.remote_client = None;
         self.active_remote = None;
+        self.clear_bm_missing();
     }
 
     pub(super) fn attach_remote(
@@ -361,9 +363,8 @@ impl StorycastApp {
 
     fn spawn_remote_connect(&self, entry: RemoteConductor, from_modal: bool, force_start: bool) {
         let tx = self.ui_tx.clone();
-        let release_repo = self.config.resolved_config().release_repo;
         self.rt.spawn(async move {
-            let result = connect_remote_inner(&entry, &release_repo, force_start).await;
+            let result = connect_remote_inner(&entry, force_start).await;
             let update = match result {
                 Ok(RemoteConnectOutcome::Online(entry, client, tunnel)) => {
                     UiUpdate::RemoteConnected {
@@ -374,6 +375,10 @@ impl StorycastApp {
                     }
                 }
                 Ok(RemoteConnectOutcome::Offline(entry)) => UiUpdate::RemoteOffline {
+                    from_modal,
+                    entry,
+                },
+                Ok(RemoteConnectOutcome::BmMissing(entry)) => UiUpdate::RemoteBmMissing {
                     from_modal,
                     entry,
                 },
@@ -390,11 +395,11 @@ impl StorycastApp {
 enum RemoteConnectOutcome {
     Online(RemoteConductor, ConductorClient, Option<SshTunnel>),
     Offline(RemoteConductor),
+    BmMissing(RemoteConductor),
 }
 
 async fn connect_remote_inner(
     entry: &RemoteConductor,
-    release_repo: &str,
     force_start: bool,
 ) -> anyhow::Result<RemoteConnectOutcome> {
     let mut resolved = entry.clone();
@@ -410,17 +415,17 @@ async fn connect_remote_inner(
                     let host_task = host.clone();
                     let key_task = key.clone();
                     let ws_task = ws.clone();
-                    let repo_task = release_repo.to_owned();
-                    tokio::task::spawn_blocking(move || {
-                        ensure_remote_conductor(
-                            &host_task,
-                            key_task.as_deref(),
-                            &ws_task,
-                            &repo_task,
-                        )
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        ensure_remote_conductor(&host_task, key_task.as_deref(), &ws_task)
                     })
                     .await
-                    .map_err(|e| anyhow::anyhow!("remote conductor task failed: {e}"))??
+                    .map_err(|e| anyhow::anyhow!("remote conductor task failed: {e}"))??;
+                    match outcome {
+                        StartRemoteOutcome::Started { port, token } => (port, token),
+                        StartRemoteOutcome::BmMissing => {
+                            return Ok(RemoteConnectOutcome::BmMissing(resolved));
+                        }
+                    }
                 } else {
                     let host_task = host.clone();
                     let key_task = key.clone();

@@ -247,6 +247,7 @@ impl StorycastApp {
                 cx.notify();
             }
             AppAction::StartConductor => self.start_or_refresh_local(cx),
+            AppAction::DownloadBm => self.download_bm(cx),
             AppAction::ShutdownConductor { shutdown_workers } => {
                 self.shutdown_conductor_action(shutdown_workers, cx);
             }

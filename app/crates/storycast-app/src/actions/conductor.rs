@@ -46,6 +46,8 @@ impl StorycastApp {
             return;
         }
         if self.snapshot.conductor_online {
+            self.snapshot.bm_missing = false;
+            self.snapshot.bm_missing_msg = None;
             self.refresh_from_lock();
             cx.notify();
             return;
@@ -62,10 +64,20 @@ impl StorycastApp {
             return;
         }
         let Some(bm_bin) = launcher::find_bm_binary(&self.config.store_dir) else {
-            self.set_status(StatusTone::Error, "bm binary missing.");
+            self.snapshot.bm_missing = true;
+            self.snapshot.bm_missing_msg = Some(
+                "bm is not installed on this device — needed to run a local conductor or worker."
+                    .to_owned(),
+            );
+            self.set_status(
+                StatusTone::Error,
+                "bm is not installed on this device — click Download bm.",
+            );
             cx.notify();
             return;
         };
+        self.snapshot.bm_missing = false;
+        self.snapshot.bm_missing_msg = None;
         match launcher::spawn_local_conductor(&bm_bin, &self.config.store_dir, &ws.dir) {
             Ok(child) => {
                 self.snapshot.conductor_connecting = true;
@@ -75,6 +87,49 @@ impl StorycastApp {
             }
             Err(e) => {
                 self.set_status(StatusTone::Error, format!("Start failed: {e:#}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn download_bm(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot.bm_downloading {
+            return;
+        }
+        self.snapshot.bm_downloading = true;
+        self.set_status(StatusTone::Working, "Downloading bm…");
+        let tx = self.ui_tx.clone();
+        let release_repo = self.config.resolved_config().release_repo;
+        let remote = self.active_remote.as_ref().and_then(|r| {
+            r.ssh_host
+                .clone()
+                .filter(|h| !h.trim().is_empty())
+                .map(|host| (host, r.ssh_key.clone()))
+        });
+        match remote {
+            Some((host, key)) => {
+                std::thread::spawn(move || {
+                    let update =
+                        match remote_tunnel::install_remote_bm(&host, key.as_deref(), &release_repo) {
+                            Ok(msg) => UiUpdate::BmInstallDone { msg },
+                            Err(e) => UiUpdate::BmInstallFailed {
+                                msg: format!("{e:#}"),
+                            },
+                        };
+                    let _ = tx.send(update);
+                });
+            }
+            None => {
+                let store_dir = self.config.store_dir.clone();
+                std::thread::spawn(move || {
+                    let update = match launcher::install_local_bm(&store_dir, &release_repo) {
+                        Ok(msg) => UiUpdate::BmInstallDone { msg },
+                        Err(e) => UiUpdate::BmInstallFailed {
+                            msg: format!("{e:#}"),
+                        },
+                    };
+                    let _ = tx.send(update);
+                });
             }
         }
         cx.notify();

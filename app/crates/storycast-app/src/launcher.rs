@@ -3,8 +3,10 @@
 use crate::app_config::ExternalEditor;
 use anyhow::{bail, Context, Result};
 use bm_protocol::ConductorLock;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Result of checking a workspace's `.conductor.lock` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +84,246 @@ pub fn spawn_local_conductor(
     }
     cmd.spawn()
         .with_context(|| format!("spawning {} conductor", bm_bin.display()))
+}
+
+/// Downloads the newest release `bm` for this platform into `<store_dir>/bin/bm`.
+pub fn install_local_bm(store_dir: &Path, release_repo: &str) -> Result<String> {
+    let target = local_release_target().context("unsupported platform for bm download")?;
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("storycast-app")
+        .timeout(Duration::from_secs(180))
+        .build()
+        .context("building HTTP client")?;
+    let api = format!("https://api.github.com/repos/{release_repo}/releases?per_page=10");
+    let releases: serde_json::Value = client
+        .get(&api)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .with_context(|| format!("fetching releases for {release_repo}"))?
+        .error_for_status()
+        .with_context(|| format!("releases request for {release_repo}"))?
+        .json()
+        .context("parsing GitHub releases response")?;
+    let releases = releases
+        .as_array()
+        .context("unexpected GitHub releases response")?;
+    let picked = pick_release(releases, target).with_context(|| {
+        format!("no GitHub release asset for {target} in {release_repo}")
+    })?;
+    let (bytes, expected) = fetch_release_asset(&client, &picked, target)?;
+    let actual = sha256_hex(&bytes);
+    if !actual.eq_ignore_ascii_case(&expected) {
+        bail!(
+            "checksum mismatch for {}: expected {expected}, got {actual}",
+            picked.asset_name
+        );
+    }
+    let binary = extract_bm_binary(&bytes, &picked.asset_name)?;
+    let bin_dir = store_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).with_context(|| format!("creating {}", bin_dir.display()))?;
+    let dest = bin_dir.join(if cfg!(windows) { "bm.exe" } else { "bm" });
+    let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, &binary).with_context(|| format!("writing {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&tmp, &dest).with_context(|| format!("installing {}", dest.display()))?;
+    Ok(format!(
+        "installed {} ({target}) -> {}",
+        picked.tag,
+        dest.display()
+    ))
+}
+
+struct PickedRelease {
+    tag: String,
+    asset_name: String,
+    manifest_url: Option<String>,
+    direct_url: Option<String>,
+    sums_url: Option<String>,
+}
+
+fn pick_release(releases: &[serde_json::Value], target: &str) -> Option<PickedRelease> {
+    let asset_name = if target.starts_with("windows") {
+        format!("bm-{target}.zip")
+    } else {
+        format!("bm-{target}.tar.gz")
+    };
+    for rel in releases {
+        let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let tag = rel
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let mut manifest_url = None;
+        let mut direct_url = None;
+        let mut sums_url = None;
+        for asset in assets {
+            let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let url = asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            match name {
+                "manifest.json" => manifest_url = url,
+                "SHA256SUMS" => sums_url = url,
+                _ if name == asset_name => direct_url = url,
+                _ => {}
+            }
+        }
+        if direct_url.is_some() {
+            return Some(PickedRelease {
+                tag,
+                asset_name,
+                manifest_url,
+                direct_url,
+                sums_url,
+            });
+        }
+    }
+    None
+}
+
+fn fetch_release_asset(
+    client: &reqwest::blocking::Client,
+    picked: &PickedRelease,
+    target: &str,
+) -> Result<(Vec<u8>, String)> {
+    if let Some(manifest_url) = &picked.manifest_url {
+        let manifest: serde_json::Value = client
+            .get(manifest_url)
+            .send()
+            .with_context(|| format!("downloading {manifest_url}"))?
+            .error_for_status()
+            .with_context(|| format!("downloading {manifest_url}"))?
+            .json()
+            .context("parsing release manifest")?;
+        let entry = manifest
+            .get("assets")
+            .and_then(|a| a.get(target))
+            .with_context(|| format!("manifest for {target} missing"))?;
+        let sha = entry
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .context("manifest entry missing sha256")?
+            .to_owned();
+        let url = entry
+            .get("url")
+            .and_then(|v| v.as_str())
+            .context("manifest entry missing url")?;
+        let bytes = fetch_bytes(client, url)?;
+        return Ok((bytes, sha));
+    }
+    let url = picked
+        .direct_url
+        .as_deref()
+        .context("release has neither manifest nor direct asset")?;
+    let bytes = fetch_bytes(client, url)?;
+    let sums = match &picked.sums_url {
+        Some(url) => fetch_bytes(client, url)?,
+        None => bail!("release {} has no SHA256SUMS asset", picked.tag),
+    };
+    let sha = parse_sha256_sums(&String::from_utf8_lossy(&sums), &picked.asset_name)
+        .with_context(|| format!("{} is in SHA256SUMS", picked.asset_name))?;
+    Ok((bytes, sha))
+}
+
+fn fetch_bytes(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>> {
+    let response = client
+        .get(url)
+        .send()
+        .with_context(|| format!("downloading {url}"))?;
+    if !response.status().is_success() {
+        bail!("{url} answered {}", response.status());
+    }
+    Ok(response
+        .bytes()
+        .with_context(|| format!("reading {url}"))?
+        .to_vec())
+}
+
+fn parse_sha256_sums(text: &str, file: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        (name == file).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn local_release_target() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        ("macos", "x86_64") => Some("darwin-x86_64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        ("linux", "x86_64") => Some("linux-x86_64"),
+        ("windows", "x86_64") => Some("windows-x86_64"),
+        _ => None,
+    }
+}
+
+fn extract_bm_binary(bytes: &[u8], asset_name: &str) -> Result<Vec<u8>> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "storycast-bm-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir)
+        .with_context(|| format!("creating {}", tmp_dir.display()))?;
+    let result = (|| -> Result<Vec<u8>> {
+        let archive = tmp_dir.join(asset_name);
+        std::fs::write(&archive, bytes)
+            .with_context(|| format!("writing {}", archive.display()))?;
+        let wanted = if asset_name.ends_with(".zip") {
+            "bm.exe"
+        } else {
+            "bm"
+        };
+        let status = if asset_name.ends_with(".zip") {
+            Command::new("unzip")
+                .arg("-o")
+                .arg("-q")
+                .arg(&archive)
+                .arg("-d")
+                .arg(&tmp_dir)
+                .status()
+                .context("running unzip")?
+        } else {
+            Command::new("tar")
+                .arg("-xzf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&tmp_dir)
+                .status()
+                .context("running tar")?
+        };
+        if !status.success() {
+            bail!("could not extract {asset_name} ({status})");
+        }
+        let extracted = tmp_dir.join(wanted);
+        std::fs::read(&extracted)
+            .with_context(|| format!("{asset_name} holds no {wanted}"))
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result
 }
 
 /// Opens a script file or directory in the user's configured external editor.
@@ -402,6 +644,53 @@ mod tests {
         stale.write(&dir).unwrap();
         assert_eq!(inspect_lock(&dir), LockStatus::Stale(stale));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_sums_and_pick_release() {
+        let sums = "abc123  bm-darwin-arm64.tar.gz\ndef456 *bm-linux-x86_64.tar.gz\n";
+        assert_eq!(
+            parse_sha256_sums(sums, "bm-darwin-arm64.tar.gz"),
+            Some("abc123".to_owned())
+        );
+        assert_eq!(
+            parse_sha256_sums(sums, "bm-linux-x86_64.tar.gz"),
+            Some("def456".to_owned())
+        );
+        assert_eq!(parse_sha256_sums(sums, "missing"), None);
+
+        let releases = vec![
+            serde_json::json!({
+                "tag_name": "new",
+                "assets": [
+                    {"name": "manifest.json", "browser_download_url": "https://example/manifest.json"},
+                    {"name": "SHA256SUMS", "browser_download_url": "https://example/SHA256SUMS"},
+                    {"name": "bm-darwin-arm64.tar.gz", "browser_download_url": "https://example/new.tar.gz"}
+                ]
+            }),
+            serde_json::json!({
+                "tag_name": "old",
+                "assets": [
+                    {"name": "bm-darwin-arm64.tar.gz", "browser_download_url": "https://example/old.tar.gz"}
+                ]
+            }),
+        ];
+        let picked = pick_release(&releases, "darwin-arm64").unwrap();
+        assert_eq!(picked.tag, "new");
+        assert_eq!(picked.asset_name, "bm-darwin-arm64.tar.gz");
+        assert_eq!(
+            picked.manifest_url.as_deref(),
+            Some("https://example/manifest.json")
+        );
+        assert_eq!(picked.sums_url.as_deref(), Some("https://example/SHA256SUMS"));
+
+        let direct = pick_release(&releases[1..], "darwin-arm64").unwrap();
+        assert!(direct.manifest_url.is_none());
+        assert_eq!(
+            direct.direct_url.as_deref(),
+            Some("https://example/old.tar.gz")
+        );
+        assert!(pick_release(&releases, "linux-arm64").is_none());
     }
 
     #[test]
