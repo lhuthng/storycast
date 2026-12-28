@@ -15,8 +15,11 @@ use serde_json::{json, Value};
 use crate::keys::{Hash32, Key, KeyBuilder};
 use crate::secrets::Secrets;
 
+mod load;
 mod onnx;
 pub(crate) mod voice_pack;
+
+pub(crate) use load::load_engine;
 
 /// One voice of the registry: the driver's own, or one of a voice pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

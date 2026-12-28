@@ -1,7 +1,10 @@
 //! Persistent per-workspace Conductor HTTP/JSON + SSE control server.
 
+mod audition;
 mod cast;
+mod providers;
 mod run;
+mod stats;
 mod workers;
 mod workspace;
 
@@ -15,7 +18,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use bm_protocol::{
     ControlEvent, HealthResponse, ConductorLock, LogLevel, LogRecord, LogSource, WorkerSummary,
@@ -25,7 +28,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, RwLock};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -55,11 +59,16 @@ struct ConductorState {
     run_active: Arc<AtomicBool>,
     run_pause: Arc<AtomicBool>,
     run_stop: Arc<AtomicBool>,
+    run_retry: Arc<Mutex<Option<Sender<crate::fleet::RetryRequest>>>>,
     workers: Arc<RwLock<BTreeMap<String, WorkerSummary>>>,
     in_flight: Arc<RwLock<Vec<InFlightJob>>>,
     local_worker_pid: Arc<RwLock<Option<u32>>>,
     provisioning: Arc<RwLock<BTreeSet<String>>>,
     character_index: Arc<RwLock<Option<CharacterIndex>>>,
+    audition: audition::AuditionCache,
+    model_health: Arc<RwLock<crate::health::ModelHealth>>,
+    provider_models: Arc<RwLock<BTreeMap<String, providers::CachedModels>>>,
+    stats_cache: Arc<RwLock<Option<stats::StatsCache>>>,
     events: broadcast::Sender<ControlEvent>,
     fleet: Arc<FleetBridge>,
     shutdown_notify: Arc<tokio::sync::Notify>,
@@ -271,11 +280,16 @@ impl ConductorServer {
             run_active: Arc::new(AtomicBool::new(false)),
             run_pause: Arc::new(AtomicBool::new(false)),
             run_stop: Arc::new(AtomicBool::new(false)),
+            run_retry: Arc::new(Mutex::new(None)),
             workers,
             in_flight: Arc::new(RwLock::new(Vec::new())),
             local_worker_pid: Arc::new(RwLock::new(None)),
             provisioning: Arc::new(RwLock::new(BTreeSet::new())),
             character_index: Arc::new(RwLock::new(None)),
+            audition: Default::default(),
+            model_health: Arc::new(RwLock::new(Default::default())),
+            provider_models: Arc::new(RwLock::new(BTreeMap::new())),
+            stats_cache: Arc::new(RwLock::new(None)),
             events,
             fleet,
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
@@ -305,8 +319,27 @@ impl ConductorServer {
                 get(workspace::get_settings).patch(workspace::patch_settings),
             )
             .route("/chapters", get(workspace::get_chapters))
+            .route(
+                "/chapters/{id}/composition",
+                get(workspace::get_chapter_composition),
+            )
+            .route("/chapters/retry", post(workspace::retry_failed))
             .route("/chapters/{id}/retry", post(workspace::retry_chapter))
             .route("/voices", get(workspace::get_voices))
+            .route("/audition", post(audition::audition))
+            .route("/providers", get(providers::list_providers))
+            .route(
+                "/providers/{id}",
+                put(providers::put_provider).delete(providers::delete_provider),
+            )
+            .route("/providers/{id}/test", post(providers::test_provider))
+            .route("/providers/{id}/models", get(providers::provider_models))
+            .route("/provider-models/search", post(providers::search_provider_models_draft))
+            .route(
+                "/providers/{id}/health/clear",
+                post(providers::clear_provider_health),
+            )
+            .route("/stats", get(stats::get_stats))
             .route("/scripts", get(workspace::get_scripts))
             .route("/characters", get(cast::get_characters))
             .route(

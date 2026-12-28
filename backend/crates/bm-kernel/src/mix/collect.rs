@@ -1,4 +1,52 @@
 use super::*;
+use crate::keys::Key;
+use crate::steps::StepId;
+use serde_json::json;
+
+/// Whether the accepted `ChapterAudio` was mixed from the current inputs and settings.
+pub(crate) fn chapter_audio_current(ws: &Workspace, chapter: ChapterId) -> bool {
+    let unit = Unit::Chapter { id: chapter };
+    let Some(record) = ws
+        .ledger()
+        .latest("ChapterAudio", &unit, Some(StepId::MergeMix))
+    else {
+        return false;
+    };
+    let Ok(Some(collected)) = collect(ws, chapter) else {
+        return false;
+    };
+    let mut keys: Vec<Key> = collected
+        .records
+        .iter()
+        .map(|record| Key::from(record.hash))
+        .collect();
+    let raw_mix = ws
+        .settings()
+        .get("mix")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let Ok(bytes) = serde_json::to_vec(&raw_mix) else {
+        return false;
+    };
+    keys.push(Key::from(crate::keys::sha256(&bytes)));
+    let Ok(rel) = crate::mix::output_rel_path(ws, chapter) else {
+        return false;
+    };
+    keys.push(Key::from(crate::keys::sha256(rel.as_bytes())));
+    if let Some(feedback) = ws.ledger().jump_feedback(&unit, StepId::MergeMix) {
+        keys.push(Key::from(crate::keys::sha256(feedback.as_bytes())));
+    }
+    let implementation = crate::keys::impl_hash(
+        StepId::MergeMix,
+        crate::decl(StepId::MergeMix).version,
+        &[],
+    );
+    let Ok(version) = crate::contracts::version("ChapterAudio") else {
+        return false;
+    };
+    let key = crate::keys::artifact_key("ChapterAudio", version[0], &keys, implementation, None);
+    record.key == key
+}
 
 fn announce_title(settings: &Settings) -> bool {
     settings

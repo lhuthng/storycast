@@ -99,6 +99,198 @@ impl Drop for SshTunnel {
     }
 }
 
+/// A detached SSH tunnel process that keeps running after the app quits.
+#[derive(Debug, Clone, Copy)]
+pub struct DetachedSshTunnel {
+    pub pid: u32,
+    pub port: u16,
+}
+
+/// Opens a loopback tunnel to `127.0.0.1:<remote_port>` on `ssh_host` and detaches it.
+pub fn open_forward_detached(
+    ssh_host: &str,
+    ssh_key: Option<&str>,
+    remote_port: u16,
+) -> Result<DetachedSshTunnel> {
+    let local_port = free_local_port()?;
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
+        .arg("-o")
+        .arg("ExitOnForwardFailure=yes")
+        .arg("-o")
+        .arg("ServerAliveInterval=15")
+        .arg("-o")
+        .arg("ServerAliveCountMax=3")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-N")
+        .arg("-L")
+        .arg(format!(
+            "127.0.0.1:{local_port}:127.0.0.1:{remote_port}"
+        ));
+    if let Some(key) = ssh_key.map(str::trim).filter(|k| !k.is_empty()) {
+        cmd.arg("-i").arg(key);
+    }
+    cmd.arg(ssh_host)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning detached ssh tunnel to {ssh_host}"))?;
+    let stderr = Arc::new(Mutex::new(String::new()));
+    let reader = child.stderr.take().map(|pipe| {
+        let stderr = Arc::clone(&stderr);
+        std::thread::spawn(move || drain_stderr(pipe, stderr))
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let msg = finish_stderr(reader, &stderr);
+            bail!(
+                "ssh tunnel to {ssh_host} exited early ({status}){}",
+                detail_suffix(&msg)
+            );
+        }
+        if TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], local_port)),
+            Duration::from_millis(200),
+        )
+        .is_ok()
+        {
+            let pid = child.id();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Ok(DetachedSshTunnel {
+                pid,
+                port: local_port,
+            });
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let msg = finish_stderr(reader, &stderr);
+            bail!(
+                "ssh tunnel to {ssh_host} did not open local port {local_port} in time{}",
+                detail_suffix(&msg)
+            );
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Opens a detached reverse tunnel on `ssh_host` that forwards an allocated
+/// loopback port back to `127.0.0.1:<forward_port>` on this machine.
+pub fn open_reverse_detached(
+    ssh_host: &str,
+    ssh_key: Option<&str>,
+    forward_port: u16,
+) -> Result<DetachedSshTunnel> {
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-v")
+        .arg("-N")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
+        .arg("-o")
+        .arg("ExitOnForwardFailure=yes")
+        .arg("-o")
+        .arg("ServerAliveInterval=15")
+        .arg("-o")
+        .arg("ServerAliveCountMax=3")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-R")
+        .arg(format!(
+            "127.0.0.1:0:127.0.0.1:{forward_port}"
+        ));
+    if let Some(key) = ssh_key.map(str::trim).filter(|k| !k.is_empty()) {
+        cmd.arg("-i").arg(key);
+    }
+    cmd.arg(ssh_host)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning reverse ssh tunnel to {ssh_host}"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("opening reverse tunnel stderr")?;
+    let (line_tx, line_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let text = line.trim().to_owned();
+                    let port = text
+                        .strip_prefix("Allocated port ")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|n| n.parse::<u16>().ok());
+                    let done = port.is_some();
+                    let _ = line_tx.send((text, port));
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut sink = [0u8; 512];
+        while reader.read(&mut sink).map(|n| n > 0).unwrap_or(false) {}
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut lines: Vec<String> = Vec::new();
+    let port = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match line_rx.recv_timeout(left) {
+            Ok((_, Some(port))) => break Some(port),
+            Ok((line, None)) => {
+                if !line.is_empty() {
+                    lines.push(line);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+        }
+    };
+    let Some(port) = port else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader.join();
+        let msg = lines.join(" | ");
+        bail!(
+            "ssh reverse tunnel to {ssh_host} failed{}",
+            detail_suffix(&msg)
+        );
+    };
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(DetachedSshTunnel { pid, port })
+}
+
 fn free_local_port() -> Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).context("binding local ephemeral port")?;
     let port = listener.local_addr()?.port();

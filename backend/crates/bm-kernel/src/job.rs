@@ -3,6 +3,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 #[cfg(test)]
 use std::fmt;
 use std::fs;
@@ -37,6 +38,9 @@ pub struct Packet {
     pub events: Vec<LogKind>,
     /// Every blob: the function files, the settings, the input, the book and the cast.
     pub entries: Vec<Entry>,
+    /// Route health snapshot for model routing on the worker.
+    #[serde(default)]
+    pub route_health: Value,
 }
 
 /// How a job ended and what it wrote.
@@ -86,7 +90,7 @@ impl AtHand {
         let llm_bytes = ws
             .root()
             .ok()
-            .and_then(|root| crate::provider::active_llm_json(root, ws.settings()).ok().flatten());
+            .and_then(|root| crate::provider::referenced_llm_json(root, ws.settings()).ok().flatten());
         AtHand {
             home: ws.dir().to_path_buf(),
             library: library.to_path_buf(),
@@ -124,7 +128,19 @@ impl Source for AtHand {
 
 /// What `step` needs to run on `unit`: the blobs, the key and the ledger
 /// lines it starts from.
+#[allow(dead_code)]
 pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Result<Packet> {
+    packet_with(ws, chain, unit, step, None)
+}
+
+/// Like `packet`, with the conductor's current route health snapshot for model jobs.
+pub fn packet_with(
+    ws: &Workspace,
+    chain: &Chain,
+    unit: &Unit,
+    step: StepId,
+    health: Option<&crate::models::RouteHealth>,
+) -> Result<Packet> {
     let laid = match lay(ws, chain, unit, step)? {
         Laying::Ready(laid) => laid,
         Laying::Waiting => {
@@ -185,7 +201,7 @@ pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Resul
     origins::add(ws, chain, step, unit, &mut entries)?;
     if crate::steps::kind(step) == crate::steps::Kind::Model {
         if let Ok(root) = ws.root() {
-            if let Some(bytes) = crate::provider::active_llm_json(root, ws.settings())? {
+            if let Some(bytes) = crate::provider::referenced_llm_json(root, ws.settings())? {
                 push_entry(
                     &mut entries,
                     Entry {
@@ -385,6 +401,9 @@ pub fn packet(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> Resul
         key,
         events,
         entries,
+        route_health: health
+            .and_then(|snapshot| serde_json::to_value(snapshot).ok())
+            .unwrap_or(Value::Null),
     })
 }
 
@@ -449,6 +468,7 @@ pub(crate) fn execute_with_origins<S: Source>(
         &packet.workspace,
         packet.step,
     )?;
+    chain.set_route_health(packet.route_health.clone())?;
     let (outcome, logs) = {
         let mut runner = Runner::new(&mut ws, &chain)?;
         let outcome = runner.run(packet.step, &packet.unit)?;

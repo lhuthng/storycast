@@ -35,10 +35,18 @@ pub struct SegmentItem {
     pub chapter_ordinal: usize,
     pub chapter_title: String,
     pub line_id: String,
+    #[serde(default)]
+    pub speaker: String,
+    #[serde(default)]
+    pub speaker_name: String,
+    #[serde(default)]
+    pub voice: Option<String>,
     pub text: String,
     pub mood: Vec<String>,
     pub audio_hash: Option<String>,
     pub duration: Option<f64>,
+    #[serde(default)]
+    pub stale: bool,
 }
 
 /// Cursor-paginated slice of a character's dialogue segments.
@@ -56,6 +64,8 @@ pub struct ImpactPreview {
     pub affected_segments: usize,
     pub affected_chapters: usize,
     pub affected_chapter_ids: Vec<String>,
+    #[serde(default)]
+    pub affected_takes: usize,
 }
 
 /// Incremental `character -> segments` index for fast UI browsing on large books.
@@ -63,14 +73,26 @@ pub struct ImpactPreview {
 pub struct CharacterIndex {
     characters: BTreeMap<String, CharacterSummary>,
     segments_by_char: BTreeMap<String, Vec<SegmentItem>>,
+    /// Current cast voice per speaker key.
+    cast_voices: BTreeMap<String, String>,
     /// Tracks which chapter each segment came from for incremental updates.
     chapter_ordinals: BTreeMap<ChapterId, (usize, String)>,
+    /// Chapters that carry a script.
+    scripted_chapters: BTreeSet<ChapterId>,
+    announce_title: bool,
 }
 
 impl CharacterIndex {
     /// Builds the full index from a workspace's current book, bible, cast, and scripts.
     pub fn build(ws: &Workspace) -> Result<Self> {
-        let mut idx = Self::default();
+        let mut idx = Self {
+            announce_title: ws
+                .settings()
+                .get("book.announce_title")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true),
+            ..Self::default()
+        };
         let book = ws.tree()?;
         let bible: Bible = ws.get(&Unit::Book, None)?.unwrap_or_else(Bible::empty);
         let cast: Cast = ws
@@ -83,6 +105,18 @@ impl CharacterIndex {
             .iter()
             .map(|e| (e.entity.to_string(), e))
             .collect();
+        for entry in &cast.entries {
+            idx.cast_voices
+                .insert(entry.entity.to_string(), entry.voice.clone());
+        }
+        if let Some(slot) = cast
+            .slots
+            .iter()
+            .find(|slot| slot.profile == "Narrator" && slot.n == 1)
+        {
+            idx.cast_voices
+                .insert("narrator".to_owned(), slot.voice.clone());
+        }
 
         for entity in &bible.entities {
             if entity.kind != EntityKind::Character {
@@ -164,6 +198,7 @@ impl CharacterIndex {
         else {
             return Ok(());
         };
+        self.scripted_chapters.insert(chapter);
         let (ordinal, title) = self
             .chapter_ordinals
             .get(&chapter)
@@ -191,18 +226,30 @@ impl CharacterIndex {
                     chapter_count: 0,
                 }
             });
+            let speaker_name = self
+                .characters
+                .get(&char_id)
+                .map(|summary| summary.name.clone())
+                .unwrap_or_else(|| char_id.clone());
+            let voice = self.cast_voices.get(&char_id).cloned();
+            let stale = take.is_some()
+                && !crate::lines::saved_take_current(ws, &take_unit);
             self.segments_by_char
-                .entry(char_id)
+                .entry(char_id.clone())
                 .or_default()
                 .push(SegmentItem {
                     chapter_id: ch_str.clone(),
                     chapter_ordinal: ordinal,
                     chapter_title: title.clone(),
                     line_id: line.id.to_string(),
+                    speaker: char_id,
+                    speaker_name,
+                    voice,
                     text: line.text.clone(),
                     mood: line.mood.clone(),
                     audio_hash: take.as_ref().map(|t| t.audio.hash.to_string()),
                     duration: take.as_ref().map(|t| t.duration),
+                    stale,
                 });
         }
         Ok(())
@@ -260,11 +307,22 @@ impl CharacterIndex {
             .get(character_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let chapter_ids: BTreeSet<String> = segs.iter().map(|s| s.chapter_id.clone()).collect();
+        let mut chapter_ids: BTreeSet<String> =
+            segs.iter().map(|s| s.chapter_id.clone()).collect();
+        let mut affected_takes = segs.len();
+        if character_id.eq_ignore_ascii_case("narrator") {
+            for chapter in &self.scripted_chapters {
+                chapter_ids.insert(chapter.to_string());
+            }
+            if self.announce_title {
+                affected_takes += self.scripted_chapters.len();
+            }
+        }
         ImpactPreview {
             affected_segments: segs.len(),
             affected_chapters: chapter_ids.len(),
             affected_chapter_ids: chapter_ids.into_iter().collect(),
+            affected_takes,
         }
     }
 }

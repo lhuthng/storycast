@@ -276,6 +276,7 @@ impl Actionable for EntityRef {
                     action: AppAction::SetCastPicker(Some(
                         crate::state::CastPicker::Voice {
                             character_id: cid.clone(),
+                            selected: None,
                         },
                     )),
                 },

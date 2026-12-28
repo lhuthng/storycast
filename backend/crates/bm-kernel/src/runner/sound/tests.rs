@@ -7,6 +7,7 @@ use crate::contracts::{
     Anchor, CueKind, Edge, Event, EventType, LinePos, PreparedPart, Script, SoundCues, Warning,
 };
 use crate::ids::{PartId, Speaker};
+use crate::keys::Key;
 use crate::ledger::{LogKind, Status};
 use crate::runner::schedule::{self, State};
 use crate::runner::{lay, Laying};
@@ -44,7 +45,11 @@ fn digest_sound_asks_once_with_every_staged_line_and_fills_cues_from_the_pack_vo
     let Laying::Ready(laid) = lay(&ws, &pool, &unit(chapter), StepId::DigestSound).unwrap() else {
         panic!("digest.sound is ready")
     };
-    assert_eq!(laid.inputs, [s1, s2]);
+    let model_key = Key::from(
+        crate::models::model_plan_key(ws.settings(), Some(pool.providers()), StepId::DigestSound)
+            .unwrap(),
+    );
+    assert_eq!(laid.inputs, [s1, s2, model_key]);
     let outcome = Runner::new(&mut ws, &pool)
         .unwrap()
         .run(StepId::DigestSound, &unit(chapter))

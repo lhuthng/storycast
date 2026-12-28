@@ -142,6 +142,31 @@ pub enum LogKind {
         call: Hash32,
         answer: Hash32,
         verdict: Action,
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        tier: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latency_ms: Option<u64>,
+    },
+    /// One failed route attempt during model failover.
+    RouteAttempt {
+        unit: Unit,
+        step: StepId,
+        part: u16,
+        attempt: u32,
+        key: Key,
+        provider: String,
+        model: String,
+        tier: String,
+        error_kind: String,
+        error_code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after: Option<u64>,
+        #[serde(default)]
+        latency_ms: u64,
     },
 }
 

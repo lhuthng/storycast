@@ -175,6 +175,7 @@ pub enum ControlEvent {
     WorkerUpdated(WorkerSummary),
     WorkerLeft { worker_id: String },
     RunState { state: String },
+    ProviderHealth,
 }
 
 #[cfg(test)]

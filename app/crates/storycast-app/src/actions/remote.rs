@@ -271,6 +271,10 @@ impl StorycastApp {
 
     /// Drops any active remote client and SSH tunnel; the ssh child dies on Drop.
     pub(crate) fn clear_active_remote(&mut self) {
+        if self.active_remote.is_some() {
+            self.stop_device_worker();
+            self.stop_ssh_workers();
+        }
         self.remote_tunnel = None;
         self.remote_client = None;
         self.active_remote = None;

@@ -27,6 +27,7 @@ impl Fleet {
             conductor_file: None,
             speak_engine: None,
             observer: None,
+            health: Arc::new(std::sync::RwLock::new(Default::default())),
         };
         if let Some(listen) = listen {
             let identity = crate::tls::Identity::generate()?;

@@ -4,14 +4,100 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{tag_list, Clip, Material, Voice};
 use crate::keys::Hash32;
 use crate::lua::Vm;
+use crate::settings::Settings;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceClipListing {
+    pub hash: String,
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceListing {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub pack: String,
+    pub languages: Vec<String>,
+    pub tags: Vec<String>,
+    pub clips: Vec<VoiceClipListing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+/// The configured voice packs' voices with their metadata, without starting
+/// the engine driver.
+pub fn catalog(origins: &Path, settings: &Settings) -> Result<Vec<VoiceListing>> {
+    let mut out = Vec::new();
+    for pack in crate::origins::voice_packs(origins, settings)? {
+        let vm = Vm::new(crate::lua::Limits::default())?;
+        crate::host::globals(&vm)?;
+        for (voice, raw) in parse(&pack.manifest, &vm)? {
+            let (clips, prompt) = match raw {
+                RawVoice::Clips(clips) => (
+                    clips
+                        .into_iter()
+                        .map(|clip| VoiceClipListing {
+                            hash: clip.hash.to_string(),
+                            format: clip.format,
+                            text: clip.text,
+                        })
+                        .collect(),
+                    None,
+                ),
+                RawVoice::Prompt(text) => (Vec::new(), Some(text)),
+            };
+            out.push(VoiceListing {
+                id: voice.id,
+                name: voice.name,
+                pack: pack.name.clone(),
+                languages: voice.languages,
+                tags: voice.tags,
+                clips,
+                prompt,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(out)
+}
 
 /// Reads one voice pack's `manifest.lua` and its clip files.
 pub(crate) fn load(dir: &Path, manifest: &Path, vm: &Vm) -> Result<Vec<(Voice, Material)>> {
+    let mut out = Vec::new();
+    for (voice, raw) in parse(manifest, vm)? {
+        let material = match raw {
+            RawVoice::Clips(clips) => {
+                let mut items = Vec::with_capacity(clips.len());
+                for clip in clips {
+                    let path = dir.join("clips").join(clip.hash.to_string());
+                    let bytes = std::fs::read(&path)
+                        .with_context(|| format!("reading {}", path.display()))?;
+                    items.push((clip, bytes));
+                }
+                Material::Clips(items)
+            }
+            RawVoice::Prompt(text) => Material::Prompt(text),
+        };
+        out.push((voice, material));
+    }
+    Ok(out)
+}
+
+enum RawVoice {
+    Clips(Vec<Clip>),
+    Prompt(String),
+}
+
+fn parse(manifest: &Path, vm: &Vm) -> Result<Vec<(Voice, RawVoice)>> {
     let at = manifest.display().to_string();
     let source = std::fs::read_to_string(manifest).with_context(|| format!("reading {at}"))?;
     let chunk = vm.load(&at, &source)?;
@@ -60,13 +146,13 @@ pub(crate) fn load(dir: &Path, manifest: &Path, vm: &Vm) -> Result<Vec<(Voice, M
         let material = match (clips, prompt) {
             (Some(_), Some(_)) => return Err(fail("has both `clips` and `prompt`")),
             (None, None) => return Err(fail("has `clips` or `prompt`")),
-            (Some(clips), None) => Material::Clips(parse_clips(&at, index + 1, dir, clips)?),
+            (Some(clips), None) => RawVoice::Clips(parse_clips(&at, index + 1, clips)?),
             (None, Some(prompt)) => {
                 let text = prompt
                     .as_str()
                     .filter(|text| !text.trim().is_empty())
                     .ok_or_else(|| fail("`prompt` is a non-empty string"))?;
-                Material::Prompt(text.to_owned())
+                RawVoice::Prompt(text.to_owned())
             }
         };
         out.push((
@@ -82,7 +168,7 @@ pub(crate) fn load(dir: &Path, manifest: &Path, vm: &Vm) -> Result<Vec<(Voice, M
     Ok(out)
 }
 
-fn parse_clips(at: &str, index: usize, dir: &Path, value: &Value) -> Result<Vec<(Clip, Vec<u8>)>> {
+fn parse_clips(at: &str, index: usize, value: &Value) -> Result<Vec<Clip>> {
     let fail = |why: String| anyhow!("{at}: voice {index}: {why}");
     let list = value
         .as_array()
@@ -110,9 +196,7 @@ fn parse_clips(at: &str, index: usize, dir: &Path, value: &Value) -> Result<Vec<
             Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
             Some(_) => return Err(fail(format!("clip {} `text` is a string", k + 1))),
         };
-        let path = dir.join("clips").join(hash.to_string());
-        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        out.push((Clip { hash, format, text }, bytes));
+        out.push(Clip { hash, format, text });
     }
     Ok(out)
 }

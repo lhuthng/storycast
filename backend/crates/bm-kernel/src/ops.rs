@@ -145,6 +145,18 @@ pub(crate) fn apply_in(
                 .context("settings set needs payload.value")?;
             let mut settings = ws.settings().clone();
             let changed = settings.set(&path, value)?;
+            if path == "models" || path.starts_with("models.") {
+                let ids = ws.root().ok().map(|root| {
+                    crate::provider::registry::load_providers(root)
+                        .map(|providers| providers.into_keys().collect::<std::collections::BTreeSet<_>>())
+                });
+                let provider_ids = match ids {
+                    Some(result) => Some(result?),
+                    None => None,
+                };
+                crate::models::validate(&settings, provider_ids.as_ref())
+                    .map_err(anyhow::Error::msg)?;
+            }
             let summary = if changed {
                 format!("set {path}")
             } else {

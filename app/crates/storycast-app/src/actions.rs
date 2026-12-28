@@ -1,8 +1,11 @@
 //! Control-plane actions, live SSE subscription, and shared async helpers for `StorycastApp`.
 
 mod cast;
+mod events;
 mod conductor;
+mod models;
 mod preflight;
+mod providers;
 mod remote;
 mod settings;
 mod snapshot;
@@ -12,7 +15,7 @@ mod workers;
 pub(crate) use types::*;
 
 use super::*;
-use bm_protocol::{ControlEvent, WorkspaceDescriptor};
+use bm_protocol::WorkspaceDescriptor;
 use std::future::Future;
 
 impl StorycastApp {
@@ -86,291 +89,6 @@ impl StorycastApp {
             self.set_status(StatusTone::Error, "Conductor is offline.");
         }
         cx.notify();
-    }
-
-    pub(crate) fn drain_sse_events(&mut self) -> bool {
-        let Some(rx) = self.sse_rx.as_mut() else {
-            return false;
-        };
-        let mut changed = false;
-        let mut disconnected = false;
-        let mut should_refresh = false;
-        loop {
-            match rx.try_recv() {
-                Ok(ev) => {
-                    changed = true;
-                    match ev {
-                        ControlEvent::RunState { state } => {
-                            if state != "running" {
-                                self.snapshot.conductor_planning = false;
-                                self.snapshot.worker_active_stage.clear();
-                                self.snapshot.worker_active_counts.clear();
-                                self.snapshot.chapter_active_stage.clear();
-                                self.snapshot.chapter_active_counts.clear();
-                            }
-                            self.snapshot.run_state = state;
-                        }
-                        ControlEvent::Log(rec) => {
-                            let stage =
-                                rec.step.as_deref().and_then(state::TaskStage::from_step);
-                            let ch_ord = rec
-                                .chapter
-                                .as_ref()
-                                .and_then(|c| c.ordinal)
-                                .map(|n| n as usize);
-
-                            if rec.kind == "job.run" {
-                                if let (Some(alias), Some(st)) = (&rec.worker_alias, stage) {
-                                    *self
-                                        .snapshot
-                                        .worker_active_counts
-                                        .entry(alias.clone())
-                                        .or_insert(0) += 1;
-                                    self.snapshot.worker_active_stage.insert(alias.clone(), st);
-                                    self.fleet_anim.trigger_assign(alias.clone(), st);
-                                }
-                                if let (Some(ord), Some(st)) = (ch_ord, stage) {
-                                    *self
-                                        .snapshot
-                                        .chapter_active_counts
-                                        .entry(ord)
-                                        .or_insert(0) += 1;
-                                    self.snapshot.chapter_active_stage.insert(ord, st);
-                                    self.snapshot.retrying_chapters.remove(&ord);
-                                }
-                                continue;
-                            } else if rec.kind == "job.ok" || rec.kind == "job.jump" {
-                                if let Some(alias) = &rec.worker_alias {
-                                    let left = self
-                                        .snapshot
-                                        .worker_active_counts
-                                        .get_mut(alias)
-                                        .map(|n| {
-                                            *n = n.saturating_sub(1);
-                                            *n
-                                        })
-                                        .unwrap_or(0);
-                                    if left == 0 {
-                                        self.snapshot.worker_active_counts.remove(alias);
-                                        self.snapshot.worker_active_stage.remove(alias);
-                                    }
-                                    self.fleet_anim.trigger_finish(alias.clone(), stage, false);
-                                }
-                                if let Some(ord) = ch_ord {
-                                    let left = self
-                                        .snapshot
-                                        .chapter_active_counts
-                                        .get_mut(&ord)
-                                        .map(|n| {
-                                            *n = n.saturating_sub(1);
-                                            *n
-                                        })
-                                        .unwrap_or(0);
-                                    if left == 0 {
-                                        self.snapshot.chapter_active_counts.remove(&ord);
-                                        self.snapshot.chapter_active_stage.remove(&ord);
-                                    }
-                                    self.snapshot.retrying_chapters.remove(&ord);
-                                    let mut needs_refresh = false;
-                                    if let Some(ch) =
-                                        self.snapshot.chapters.iter_mut().find(|c| c.ordinal == ord)
-                                    {
-                                        match stage {
-                                            Some(state::TaskStage::Crawl) => ch.crawled = true,
-                                            Some(state::TaskStage::Digest) => ch.digested = true,
-                                            Some(state::TaskStage::Speak) => {
-                                                let step = rec.step.as_deref();
-                                                if step == Some("render.speak") {
-                                                    if ch.total_takes > 0 {
-                                                        ch.spoken_takes = (ch.spoken_takes + 1)
-                                                            .min(ch.total_takes);
-                                                        if ch.spoken_takes >= ch.total_takes
-                                                            && ch.failed_takes == 0
-                                                        {
-                                                            ch.spoken = true;
-                                                        }
-                                                    } else {
-                                                        ch.spoken_takes += 1;
-                                                        needs_refresh = true;
-                                                    }
-                                                } else if step == Some("render.lines") {
-                                                    needs_refresh = true;
-                                                }
-                                                if ch.failed_takes > 0
-                                                    || self
-                                                        .snapshot
-                                                        .chapter_failures
-                                                        .contains_key(&ord)
-                                                {
-                                                    needs_refresh = true;
-                                                }
-                                            }
-                                            Some(state::TaskStage::Mix) => {
-                                                ch.spoken = true;
-                                                ch.mixed = true;
-                                                ch.failed_takes = 0;
-                                                ch.failed_step = None;
-                                                ch.failed_reason = None;
-                                                ch.status = "done".to_owned();
-                                                self.snapshot.chapter_failures.remove(&ord);
-                                                self.snapshot.chapter_retry_errors.remove(&ord);
-                                                needs_refresh = true;
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                    if needs_refresh {
-                                        should_refresh = true;
-                                    }
-                                }
-                            } else if rec.kind == "job.fail" || rec.kind == "job.stop" {
-                                if let Some(alias) = &rec.worker_alias {
-                                    let left = self
-                                        .snapshot
-                                        .worker_active_counts
-                                        .get_mut(alias)
-                                        .map(|n| {
-                                            *n = n.saturating_sub(1);
-                                            *n
-                                        })
-                                        .unwrap_or(0);
-                                    if left == 0 {
-                                        self.snapshot.worker_active_counts.remove(alias);
-                                        self.snapshot.worker_active_stage.remove(alias);
-                                    }
-                                    self.fleet_anim.trigger_finish(alias.clone(), stage, true);
-                                }
-                                if let Some(ord) = ch_ord {
-                                    let left = self
-                                        .snapshot
-                                        .chapter_active_counts
-                                        .get_mut(&ord)
-                                        .map(|n| {
-                                            *n = n.saturating_sub(1);
-                                            *n
-                                        })
-                                        .unwrap_or(0);
-                                    if left == 0 {
-                                        self.snapshot.chapter_active_counts.remove(&ord);
-                                        self.snapshot.chapter_active_stage.remove(&ord);
-                                    }
-                                    self.snapshot.retrying_chapters.remove(&ord);
-                                    self.snapshot
-                                        .chapter_failures
-                                        .insert(ord, rec.message.clone());
-                                }
-                            } else if rec.kind == "run.plan" || rec.kind == "run.retry" {
-                                self.snapshot.conductor_planning = true;
-                            } else if rec.kind == "run.plan.ok" || rec.kind == "run.fail" {
-                                self.snapshot.conductor_planning = false;
-                            } else if rec.kind == "run.done" {
-                                self.snapshot.conductor_planning = false;
-                                launcher::notify_os("Storycast", &rec.message);
-                                should_refresh = true;
-                            }
-                            if rec.kind == "worker.provision.start"
-                                || rec.kind == "worker.provision.step"
-                            {
-                                if let Some(alias) = &rec.worker_alias {
-                                    self.snapshot.worker_states.insert(
-                                        alias.clone(),
-                                        state::WorkerVisualState::Provisioning,
-                                    );
-                                }
-                            } else if rec.kind == "worker.provision.ok" {
-                                if let Some(alias) = &rec.worker_alias {
-                                    if self.snapshot.worker_states.get(alias)
-                                        == Some(&state::WorkerVisualState::Provisioning)
-                                    {
-                                        self.snapshot.worker_states.remove(alias);
-                                    }
-                                }
-                            } else if rec.kind == "worker.provision.fail" {
-                                if let Some(alias) = &rec.worker_alias {
-                                    self.snapshot.worker_states.insert(
-                                        alias.clone(),
-                                        state::WorkerVisualState::Failed,
-                                    );
-                                }
-                            }
-                            let max_y = f32::from(self.fleet_log_scroll.max_offset().height);
-                            let cur_y = -f32::from(self.fleet_log_scroll.offset().y);
-                            let was_at_bottom = max_y <= 1.0 || (max_y - cur_y) <= 24.0;
-                            self.snapshot.logs.push(rec);
-                            if self.snapshot.logs.len() > 500 {
-                                let drop_n = self.snapshot.logs.len() - 500;
-                                self.snapshot.logs.drain(..drop_n);
-                            }
-                            if was_at_bottom {
-                                self.fleet_log_scroll.scroll_to_bottom();
-                                self.fleet_log_unread = 0;
-                            } else {
-                                self.fleet_log_unread = self.fleet_log_unread.saturating_add(1);
-                            }
-                        }
-                        ControlEvent::WorkerUpdated(summary) => {
-                            self.workers_sse_seq = self.workers_sse_seq.wrapping_add(1);
-                            self.snapshot.worker_states.remove(&summary.alias);
-                            if !summary.online || summary.active_jobs == 0 {
-                                self.snapshot.worker_active_counts.remove(&summary.alias);
-                                self.snapshot.worker_active_stage.remove(&summary.alias);
-                            } else {
-                                self.snapshot
-                                    .worker_active_counts
-                                    .insert(summary.alias.clone(), summary.active_jobs);
-                                if let Some(st) = summary
-                                    .active_step
-                                    .as_deref()
-                                    .and_then(state::TaskStage::from_step)
-                                {
-                                    self.snapshot
-                                        .worker_active_stage
-                                        .insert(summary.alias.clone(), st);
-                                }
-                            }
-                            if let Some(slot) = self
-                                .snapshot
-                                .workers
-                                .iter_mut()
-                                .find(|w| w.worker_id == summary.worker_id)
-                            {
-                                *slot = summary;
-                            } else {
-                                self.selected_entity =
-                                    Some(entity::EntityRef::Worker(summary.worker_id.clone()));
-                                self.snapshot.workers.push(summary);
-                            }
-                        }
-                        ControlEvent::WorkerLeft { worker_id } => {
-                            self.workers_sse_seq = self.workers_sse_seq.wrapping_add(1);
-                            if let Some(alias) = self
-                                .snapshot
-                                .workers
-                                .iter()
-                                .find(|w| w.worker_id == worker_id)
-                                .map(|w| w.alias.clone())
-                            {
-                                self.snapshot.worker_active_counts.remove(&alias);
-                                self.snapshot.worker_active_stage.remove(&alias);
-                            }
-                            self.snapshot.workers.retain(|w| w.worker_id != worker_id);
-                        }
-                    }
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-            }
-        }
-        if disconnected {
-            self.sse_rx = None;
-        }
-        if should_refresh {
-            self.refresh_from_lock();
-        }
-        changed
     }
 
     pub(crate) fn set_status(&mut self, tone: StatusTone, msg: impl Into<String>) {
@@ -451,6 +169,15 @@ impl StorycastApp {
                         .insert(alias, state::WorkerVisualState::Failed);
                     self.set_status(StatusTone::Error, msg);
                 }
+                UiUpdate::ProvisionSucceeded { alias, msg } => {
+                    if self.snapshot.worker_states.get(&alias)
+                        == Some(&state::WorkerVisualState::Provisioning)
+                    {
+                        self.snapshot.worker_states.remove(&alias);
+                    }
+                    self.set_status(StatusTone::Ok, msg);
+                    self.refresh_from_lock();
+                }
                 UiUpdate::RetryFinished(ordinal) => {
                     self.snapshot.chapter_retry_errors.remove(&ordinal);
                 }
@@ -461,6 +188,37 @@ impl StorycastApp {
                         .insert(ordinal, msg.clone());
                     self.set_status(StatusTone::Error, msg);
                     self.refresh_from_lock();
+                }
+                UiUpdate::DeviceWorkerStarted {
+                    generation,
+                    tunnel_pid,
+                    pid,
+                } => {
+                    if generation == self.device_worker_gen {
+                        self.device_worker_pid = Some(pid);
+                        let path = workers::device_worker_pids_path(&self.config.store_dir);
+                        let mut pids = vec![pid];
+                        if let Some(tunnel_pid) = tunnel_pid {
+                            pids.push(tunnel_pid);
+                        }
+                        let _ = launcher::write_pid_file(&path, &pids);
+                        self.snapshot.bm_missing = false;
+                        self.snapshot.bm_missing_msg = None;
+                        self.add_worker.clear();
+                        self.overlay = None;
+                        self.set_status(StatusTone::Working, "Starting worker on this device…");
+                    } else {
+                        launcher::terminate_process(pid);
+                        if let Some(tunnel_pid) = tunnel_pid {
+                            launcher::terminate_process(tunnel_pid);
+                        }
+                    }
+                }
+                UiUpdate::DeviceWorkerExited { pid, msg } => {
+                    if self.device_worker_pid == Some(pid) {
+                        self.device_worker_pid = None;
+                        self.set_status(StatusTone::Error, msg);
+                    }
                 }
                 UiUpdate::RefreshConfigured => self.refresh_from_lock(),
                 UiUpdate::SnapshotLoaded(data) => self.apply_fetched_snapshot(*data),
@@ -478,8 +236,178 @@ impl StorycastApp {
                 UiUpdate::SettingsSaved(settings) => {
                     self.snapshot.settings = settings;
                     self.ws_form.sync(&self.snapshot.settings);
+                    self.sync_models_form(true);
                     self.set_status(StatusTone::Ok, "Workspace settings saved.");
                     self.fetch_preflight();
+                }
+                UiUpdate::ProvidersLoaded(providers) => {
+                    self.providers = providers;
+                    self.providers.sort_by(|a, b| a.id.cmp(&b.id));
+                    self.providers_loaded = true;
+                    self.providers_loading = false;
+                    self.sync_models_form(true);
+                }
+                UiUpdate::ProvidersLoadFailed(msg) => {
+                    self.providers_loaded = true;
+                    self.providers_loading = false;
+                    self.set_status(StatusTone::Error, format!("Load providers failed: {msg}"));
+                }
+                UiUpdate::ProviderSaved(provider) => {
+                    self.providers_loading = false;
+                    if let Some(slot) = self.providers.iter_mut().find(|p| p.id == provider.id) {
+                        *slot = provider;
+                    } else {
+                        self.providers.push(provider);
+                    }
+                    self.providers.sort_by(|a, b| a.id.cmp(&b.id));
+                    self.provider_form = None;
+                    self.settings_input = None;
+                    self.provider_delete_error = None;
+                    self.set_status(StatusTone::Ok, "Provider saved.");
+                }
+                UiUpdate::ProviderDeleted(id) => {
+                    self.providers.retain(|p| p.id != id);
+                    if self
+                        .provider_form
+                        .as_ref()
+                        .is_some_and(|form| form.editing.as_deref() == Some(id.as_str()) || form.id == id)
+                    {
+                        self.provider_form = None;
+                    }
+                    if self
+                        .provider_models
+                        .as_ref()
+                        .is_some_and(|panel| panel.provider_id == id)
+                    {
+                        self.provider_models = None;
+                    }
+                    self.provider_delete_error = None;
+                    self.set_status(StatusTone::Ok, format!("Deleted provider {id}."));
+                }
+                UiUpdate::ProviderDeleteFailed { id, msg } => {
+                    self.provider_delete_error = Some((id.clone(), msg.clone()));
+                    self.set_status(StatusTone::Error, format!("Delete provider failed: {msg}"));
+                }
+                UiUpdate::ModelsSaved(settings) => {
+                    self.snapshot.settings = settings;
+                    self.ws_form.sync(&self.snapshot.settings);
+                    self.models_form.dirty = false;
+                    self.sync_models_form(false);
+                    self.set_status(StatusTone::Ok, "Model settings saved.");
+                    self.fetch_preflight();
+                }
+                UiUpdate::ProviderTestDone { id, result } => {
+                    if result.ok {
+                        let detail = match result.mode.as_str() {
+                            "chat" => format!(
+                                "chat {} OK in {} ms",
+                                result.model.as_deref().unwrap_or("model"),
+                                result.latency_ms
+                            ),
+                            _ => format!(
+                                "{} models in {} ms",
+                                result.models_count.unwrap_or(0),
+                                result.latency_ms
+                            ),
+                        };
+                        self.set_status(StatusTone::Ok, format!("Provider {id}: {detail}"));
+                    } else {
+                        let model_note = result
+                            .model
+                            .as_deref()
+                            .map(|model| format!(" ({model})"))
+                            .unwrap_or_default();
+                        self.set_status(
+                            StatusTone::Error,
+                            format!(
+                                "Provider {id}{model_note} test failed: {} {}",
+                                result.error_code.as_deref().unwrap_or("error"),
+                                result.message.as_deref().unwrap_or("")
+                            ),
+                        );
+                    }
+                    self.provider_test = Some((id, result));
+                }
+                UiUpdate::ProviderModelsLoaded { id, response } => {
+                    if let Some(panel) = self.provider_models.as_mut() {
+                        if panel.provider_id == id {
+                            panel.loading = false;
+                            panel.error = None;
+                            panel.response = Some(response);
+                        }
+                    }
+                }
+                UiUpdate::ProviderModelSearchLoaded(response) => {
+                    if let Some(search) = self
+                        .provider_form
+                        .as_mut()
+                        .and_then(|form| form.model_search.as_mut())
+                    {
+                        search.loading = false;
+                        search.error = None;
+                        search.warning = response.warning.clone();
+                        search.models = response.models;
+                    }
+                }
+                UiUpdate::ProviderModelSearchFailed(msg) => {
+                    if let Some(search) = self
+                        .provider_form
+                        .as_mut()
+                        .and_then(|form| form.model_search.as_mut())
+                    {
+                        search.loading = false;
+                        search.error = Some(msg.clone());
+                    }
+                    self.set_status(
+                        StatusTone::Error,
+                        format!("Search provider models failed: {msg}"),
+                    );
+                }
+                UiUpdate::ProviderModelsFailed { id, msg } => {
+                    if let Some(panel) = self.provider_models.as_mut() {
+                        if panel.provider_id == id {
+                            panel.loading = false;
+                            panel.error = Some(msg.clone());
+                        }
+                    }
+                    self.set_status(StatusTone::Error, format!("Provider models failed: {msg}"));
+                }
+                UiUpdate::PickerModelsLoaded { provider, response } => {
+                    if let Some(picker) = self.model_picker.as_mut() {
+                        if picker.provider.as_deref() == Some(provider.as_str()) {
+                            picker.loading = false;
+                            picker.error = None;
+                            picker.warning = response.warning.clone();
+                            picker.models = response.models;
+                        }
+                    }
+                }
+                UiUpdate::PickerModelsFailed { provider, msg } => {
+                    if let Some(picker) = self.model_picker.as_mut() {
+                        if picker.provider.as_deref() == Some(provider.as_str()) {
+                            picker.loading = false;
+                            picker.error = Some(msg.clone());
+                        }
+                    }
+                    self.set_status(StatusTone::Error, format!("Model search failed: {msg}"));
+                }
+                UiUpdate::ProviderHealthCleared => {
+                    self.provider_test = None;
+                    self.providers_loaded = false;
+                    self.providers_loading = false;
+                    self.set_status(StatusTone::Ok, "Provider health flags cleared.");
+                }
+                UiUpdate::StatsLoaded(stats) => {
+                    self.stats = Some(stats);
+                    self.stats_loaded = true;
+                    self.stats_loading = false;
+                    self.stats_last_refresh = Some(std::time::Instant::now());
+                }
+                UiUpdate::StatsLoadFailed(msg) => {
+                    self.stats_loading = false;
+                    self.stats_loaded = true;
+                    self.stats_last_refresh = Some(std::time::Instant::now());
+                    self.set_status(StatusTone::Error, format!("Load stats failed: {msg}"));
                 }
                 UiUpdate::RunState(next) => self.snapshot.run_state = next,
                 UiUpdate::WorkerUpdated(updated) => {
@@ -506,6 +434,38 @@ impl StorycastApp {
                         }
                     } else {
                         self.snapshot.segments = Some(next_page);
+                    }
+                }
+                UiUpdate::CompositionLoaded(composition) => {
+                    self.apply_composition_loaded(composition);
+                }
+                UiUpdate::CompositionFailed { chapter_id, msg } => {
+                    if self
+                        .snapshot
+                        .chapters
+                        .iter()
+                        .any(|chapter| chapter.id == chapter_id)
+                    {
+                        self.set_status(StatusTone::Error, msg);
+                    }
+                }
+                UiUpdate::AuditionReady {
+                    line_key,
+                    title,
+                    subtitle,
+                    path,
+                    duration,
+                } => {
+                    if self.snapshot.audition_line.as_deref() == Some(line_key.as_str()) {
+                        self.snapshot.audition_line = None;
+                        self.player
+                            .load_track(title, subtitle, Some(path), duration);
+                    }
+                }
+                UiUpdate::AuditionFailed { line_key, msg } => {
+                    if self.snapshot.audition_line.as_deref() == Some(line_key.as_str()) {
+                        self.snapshot.audition_line = None;
+                        self.set_status(StatusTone::Error, msg);
                     }
                 }
                 UiUpdate::ImpactReady { label, op, impact } => {

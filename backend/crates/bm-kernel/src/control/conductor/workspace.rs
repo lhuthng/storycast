@@ -1,9 +1,15 @@
 //! Workspace metadata, settings, chapters, voices, scripts, and registry pack handlers.
 
 use super::*;
+use crate::bible::Bible;
+use crate::book::Book;
+use crate::cast_studio::SegmentItem;
+use crate::contracts::{Cast, CueSheet, Script, Take, TakeSpec};
+use crate::ids::{ChapterId, Speaker, TakeId, Unit};
 use crate::runner::schedule;
 use crate::settings::Settings;
 use crate::steps::StepId;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 
 pub(super) async fn get_workspace(
@@ -40,10 +46,21 @@ pub(super) async fn patch_settings(
         .ok_or_else(|| ApiError::bad_request("patch must be a JSON object"))?;
     let mut ws = Workspace::open_dir(&state.workspace_dir)?;
     let mut settings: Settings = ws.settings().clone();
+    let touches_models = obj
+        .keys()
+        .any(|key| key == "models" || key.starts_with("models."));
     for (k, v) in obj {
         settings
             .set(k, v.clone())
             .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    }
+    if touches_models {
+        let ids: std::collections::BTreeSet<String> =
+            crate::provider::registry::load_providers(&state.store_dir)?
+                .into_keys()
+                .collect();
+        crate::models::validate(&settings, Some(&ids))
+            .map_err(|why| ApiError::bad_request(format!("models: {why}")))?;
     }
     ws.set_settings(settings.clone())?;
     Ok(Json(settings.to_json()))
@@ -102,40 +119,7 @@ pub(super) async fn get_chapters(
         }
     }
     // Map each chapter ID to its reading-order ordinal and enclosing volume/section label.
-    let mut ordinal_map: BTreeMap<crate::ids::ChapterId, (usize, Option<String>)> = BTreeMap::new();
-    let mut next_ord = 1usize;
-    fn index_tree(
-        nodes: &[crate::book::Node],
-        current_group: Option<&str>,
-        next_ord: &mut usize,
-        out: &mut BTreeMap<crate::ids::ChapterId, (usize, Option<String>)>,
-    ) {
-        for node in nodes {
-            match node.id {
-                crate::book::NodeId::Volume { n } => {
-                    let label = if node.title.is_empty() {
-                        format!("Volume {n}")
-                    } else {
-                        node.title.clone()
-                    };
-                    index_tree(&node.children, Some(&label), next_ord, out);
-                }
-                crate::book::NodeId::Section { n } => {
-                    let label = if node.title.is_empty() {
-                        format!("Section {n}")
-                    } else {
-                        node.title.clone()
-                    };
-                    index_tree(&node.children, Some(&label), next_ord, out);
-                }
-                crate::book::NodeId::Chapter { id } => {
-                    out.insert(id, (*next_ord, current_group.map(str::to_owned)));
-                    *next_ord += 1;
-                }
-            }
-        }
-    }
-    index_tree(&book.tree, None, &mut next_ord, &mut ordinal_map);
+    let ordinal_map = chapter_index(&book);
 
     // Snapshot live in-flight jobs for currently connected workers so fresh UI clients
     // immediately see which chapters are actively being processed.
@@ -189,30 +173,36 @@ pub(super) async fn get_chapters(
                         .flatten()
                 });
             let mixed = mixed_audio.is_some();
+            let stale_audio = mixed && !crate::mix::chapter_audio_current(&ws, id);
             let audio_hash = mixed_audio.as_ref().map(|a| a.audio.hash.to_string());
             let duration = mixed_audio.as_ref().map(|a| a.duration);
             let take_ids = crate::lines::known_takes(&ws, id);
             let total_takes = take_ids.len();
-            let spoken_takes = take_ids
-                .iter()
-                .filter(|take_id| {
-                    let take_unit = crate::ids::Unit::Take { id: **take_id };
-                    ledger
-                        .latest("Take", &take_unit, Some(StepId::RenderSpeak))
-                        .is_some()
-                        && !failed_units.contains(&take_unit)
-                })
-                .count();
+            let mut spoken_takes = 0usize;
+            let mut stale_takes = 0usize;
+            for take_id in &take_ids {
+                let take_unit = crate::ids::Unit::Take { id: *take_id };
+                let has_take = ledger
+                    .latest("Take", &take_unit, Some(StepId::RenderSpeak))
+                    .is_some()
+                    && !failed_units.contains(&take_unit);
+                if has_take {
+                    spoken_takes += 1;
+                    if !crate::lines::saved_take_current(&ws, &take_unit) {
+                        stale_takes += 1;
+                    }
+                }
+            }
             let failed_takes = failed_takes.get(&id).map_or(0, BTreeSet::len);
             let spoken =
-                mixed || (total_takes > 0 && spoken_takes == total_takes && failed_takes == 0);
+                (mixed && !stale_audio) || (total_takes > 0 && spoken_takes == total_takes && failed_takes == 0);
             let failure = active_failures.get(&id);
             let active = chapter_in_flight.get(&id);
             let status = if failure.is_some() {
                 "failed"
-            } else if mixed {
+            } else if mixed && !stale_audio {
                 "done"
-            } else if active.is_some() || spoken || digested || crawled {
+            } else if active.is_some() || spoken || digested || crawled || stale_audio {
                 "in_progress"
             } else {
                 "pending"
@@ -228,6 +218,8 @@ pub(super) async fn get_chapters(
                 "mixed": mixed,
                 "total_takes": total_takes,
                 "spoken_takes": spoken_takes,
+                "stale_takes": stale_takes,
+                "stale_audio": stale_audio,
                 "failed_takes": failed_takes,
                 "active_jobs": active.map_or(0, |(n, _)| *n),
                 "active_step": active.map(|(_, s)| s.as_str()),
@@ -242,47 +234,70 @@ pub(super) async fn get_chapters(
     Ok(Json(json!({ "chapters": chapters })))
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub(super) struct RetryFailedRequest {
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
 pub(super) async fn retry_chapter(
     _auth: Authed,
     State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    use crate::ledger::{at_or_after, covers, LogKind};
-    use crate::ops::{Op, OpClass};
+    retry_chapters(state, vec![id], true).await
+}
 
-    // Validate the chapter and locate its unresolved failure before stopping any active run.
-    let (ch_id, from, waits_for_inputs) = {
+pub(super) async fn retry_failed(
+    _auth: Authed,
+    State(state): State<ConductorState>,
+    body: Option<Json<RetryFailedRequest>>,
+) -> ApiResult<Json<Value>> {
+    let ids = body.map(|Json(req)| req.ids).unwrap_or_default();
+    retry_chapters(state, ids, false).await
+}
+
+async fn retry_chapters(
+    state: ConductorState,
+    mut ids: Vec<String>,
+    only_named: bool,
+) -> ApiResult<Json<Value>> {
+    if ids.is_empty() {
         let ws = Workspace::open_dir(&state.workspace_dir)?;
-        let ch_id = ws
-            .chapter(&id)
-            .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
-        let unit = crate::ids::Unit::Chapter { id: ch_id };
-        let units = [unit];
-        let (from, waits_for_inputs) = ws
-            .ledger()
-            .events()
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(at, ev)| match &ev.kind {
-                LogKind::Failed {
-                    failure,
-                    unit: ev_unit,
-                    ..
-                } if covers(&units, ev_unit) && !ws.ledger().redone(at, ev_unit, failure.blame) => {
-                    Some((failure.blame, failure.why.contains("waits for what it reads")))
-                }
-                _ => None,
-            })
-            .ok_or_else(|| ApiError::bad_request(format!("chapter {id} has no failure to retry")))?;
-        (ch_id, from, waits_for_inputs)
-    };
+        ids = crate::retry::failed_chapters(&ws)?
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect();
+    }
+    if ids.is_empty() {
+        return Err(ApiError::bad_request("no chapter has a failure to retry"));
+    }
+    {
+        let ws = Workspace::open_dir(&state.workspace_dir)?;
+        for id in &ids {
+            ws.chapter(id)
+                .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
+        }
+    }
 
-    let was_running = state.run_active.load(Ordering::SeqCst);
-    if was_running {
-        state.run_pause.store(false, Ordering::SeqCst);
-        state.run_stop.store(true, Ordering::SeqCst);
-        for _ in 0..60 {
+    if state.run_stop.load(Ordering::SeqCst) {
+        return Err(ApiError::conflict(
+            "Pipeline is stopping — try Retry again in a moment",
+        ));
+    }
+
+    if state.run_active.load(Ordering::SeqCst) {
+        for _ in 0..40 {
+            if let Some(applied) = live_retry(&state, ids.clone()).await? {
+                log_retries(&state, &ids, &applied);
+                return Ok(Json(json!({
+                    "ok": true,
+                    "from": applied.from,
+                    "cleared": applied.cleared,
+                    "state": "running",
+                    "started": false,
+                })));
+            }
             if !state.run_active.load(Ordering::SeqCst) {
                 break;
             }
@@ -290,168 +305,343 @@ pub(super) async fn retry_chapter(
         }
         if state.run_active.load(Ordering::SeqCst) {
             return Err(ApiError::conflict(
-                "Pipeline is still stopping — try Retry again in a moment",
+                "Pipeline is busy — try Retry again in a moment",
             ));
         }
     }
-    let mut ws = Workspace::open_dir(&state.workspace_dir)?;
-    let unit = crate::ids::Unit::Chapter { id: ch_id };
-    let units = vec![unit];
-    let mut unresolved: BTreeSet<(crate::ids::Unit, StepId)> = BTreeSet::new();
-    {
-        let ledger = ws.ledger();
-        for (at, event) in ledger.events().iter().enumerate() {
-            match &event.kind {
-                LogKind::Failed {
-                    failure,
-                    unit: ev_unit,
-                    ..
-                } if covers(&units, ev_unit)
-                    && !ledger.redone(at, ev_unit, failure.blame) =>
-                {
-                    unresolved.insert((*ev_unit, failure.blame));
-                }
-                LogKind::Artifact { record }
-                    if record.status == crate::ledger::Status::Accepted =>
-                {
-                    if let Some(ev_step) = record.step {
-                        if !ledger.redone(at, &record.unit, ev_step) {
-                            unresolved.retain(|(ev_unit, step)| {
-                                !(*ev_unit == record.unit && *step == ev_step)
-                            });
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut failing: BTreeMap<StepId, Vec<crate::ids::Unit>> = BTreeMap::new();
-    for (ev_unit, step) in unresolved {
-        failing.entry(step).or_default().push(ev_unit);
-    }
-    if failing.is_empty() {
-        return Err(ApiError::bad_request(format!(
-            "chapter {id} has no failure to retry"
-        )));
-    }
-    let mut stale: Vec<String> = Vec::new();
-    for (step, group_units) in &failing {
-        for (at, event) in ws.ledger().events().iter().enumerate() {
-            let (ev_unit, ev_step) = match &event.kind {
-                LogKind::Artifact { record } => (record.unit, record.step),
-                LogKind::Failed { failure, unit, .. } => (*unit, Some(failure.blame)),
-                _ => continue,
-            };
-            let Some(ev_step) = ev_step else {
-                continue;
-            };
-            if !covers(group_units, &ev_unit)
-                || !at_or_after(ev_step, *step)
-                || ws.ledger().redone(at, &ev_unit, ev_step)
-            {
-                continue;
-            }
-            let line = format!("{ev_unit} at {ev_step}");
-            if !stale.contains(&line) {
-                stale.push(line);
-            }
-        }
-    }
-    for (step, group_units) in failing {
-        let op = Op::Redo {
-            workspace: state.workspace_name.clone(),
-            from: step,
-            units: group_units,
-        };
-        ws.ledger_mut().append(LogKind::Op {
-            class: OpClass::Redo,
-            op,
-            result: json!({ "stale": stale }),
-        })?;
-    }
-    let _ = crate::bible::rebuild(&mut ws);
 
-    emit_conductor_log(
-        &state,
-        LogLevel::Info,
-        "chapter.retry",
-        format!("Retrying chapter {id} from {from} (cleared {} record(s))", stale.len()),
-    );
+    let mut ws = Workspace::open_dir(&state.workspace_dir)?;
+    let mut cleared = 0usize;
+    let mut waits_for_inputs = false;
+    let mut from = None;
+    for id in &ids {
+        let retried = crate::retry::retry_chapter(&mut ws, id)
+            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+        cleared += retried.cleared;
+        waits_for_inputs |= retried.waits_for_inputs;
+        if from.is_none() {
+            from = Some(retried.from);
+        }
+        emit_conductor_log(
+            &state,
+            LogLevel::Info,
+            "chapter.retry",
+            format!(
+                "Retrying chapter {id} from {} (cleared {} record(s))",
+                retried.from, retried.cleared
+            ),
+        );
+    }
+    let only_chapter = (only_named && ids.len() == 1).then(|| ids[0].clone());
     if !state.run_active.load(Ordering::SeqCst) {
-        let only_chapter = (!was_running).then(|| ch_id.to_string());
         let _ = run::resume_run_inner(state, waits_for_inputs, only_chapter);
     }
     Ok(Json(json!({
         "ok": true,
-        "from": from.to_string(),
-        "cleared": stale.len(),
+        "from": from.map(|step| step.to_string()).unwrap_or_default(),
+        "cleared": cleared,
         "state": "running",
         "started": true,
     })))
 }
 
+async fn live_retry(
+    state: &ConductorState,
+    chapters: Vec<String>,
+) -> ApiResult<Option<crate::fleet::RetryApplied>> {
+    let tx = state
+        .run_retry
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    let Some(tx) = tx else {
+        return Ok(None);
+    };
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    if tx
+        .send(crate::fleet::RetryRequest {
+            chapters,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let applied = tokio::task::spawn_blocking(move || {
+        reply_rx.recv_timeout(std::time::Duration::from_secs(15))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("retry wait failed: {e}")))?;
+    match applied {
+        Ok(Ok(applied)) => Ok(Some(applied)),
+        Ok(Err(why)) => Err(ApiError::bad_request(why)),
+        Err(_) => Err(ApiError::conflict(
+            "Pipeline did not take the retry — try again in a moment",
+        )),
+    }
+}
+
+fn log_retries(state: &ConductorState, ids: &[String], applied: &crate::fleet::RetryApplied) {
+    for id in ids {
+        emit_conductor_log(
+            state,
+            LogLevel::Info,
+            "chapter.retry",
+            format!(
+                "Retrying chapter {id} from {} (cleared {} record(s))",
+                applied.from, applied.cleared
+            ),
+        );
+    }
+}
+
 pub(super) async fn get_voices(
     _auth: Authed,
     State(state): State<ConductorState>,
-) -> Json<Value> {
+) -> ApiResult<Json<Value>> {
+    let ws = Workspace::open_dir(&state.workspace_dir)?;
     let store = StorePaths::new(&state.store_dir);
-    let voices_root = store.origins.join("voices");
-    let mut voices: Vec<String> = Vec::new();
-    let configured_packs: Vec<String> = Workspace::open_dir(&state.workspace_dir)
-        .ok()
-        .and_then(|ws| {
-            ws.settings()
-                .get("casting.voice_packs")
-                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
-        })
-        .unwrap_or_default();
-
-    let pack_dirs: Vec<String> = if !configured_packs.is_empty() {
-        configured_packs
-    } else if let Ok(rd) = std::fs::read_dir(&voices_root) {
-        rd.filter_map(|e| e.ok())
-            .filter(|e| e.path().is_dir())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    for pack in pack_dirs {
-        let pack_dir = voices_root.join(&pack);
-        let Ok(rd) = std::fs::read_dir(&pack_dir) else {
+    let mut voices = crate::engine::voice_pack::catalog(&store.origins, ws.settings())?;
+    let known: BTreeSet<String> = voices.iter().map(|voice| voice.id.clone()).collect();
+    for voice in super::audition::engine_voices(&state).await.unwrap_or_default() {
+        if known.contains(&voice.id) {
             continue;
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
-                    if matches!(ext, "wav" | "mp3" | "ogg" | "flac" | "json") {
-                        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                            if stem != "manifest" && stem != "pack" {
-                                let name = format!("{pack}/{stem}");
-                                if !voices.contains(&name) {
-                                    voices.push(name);
-                                }
-                            }
-                        }
-                    }
+        }
+        voices.push(crate::engine::voice_pack::VoiceListing {
+            id: voice.id,
+            name: voice.name,
+            pack: "engine".to_owned(),
+            languages: voice.languages,
+            tags: voice.tags,
+            clips: Vec::new(),
+            prompt: None,
+        });
+    }
+    voices.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(Json(json!({ "voices": voices })))
+}
+
+fn chapter_index(book: &Book) -> BTreeMap<ChapterId, (usize, Option<String>)> {
+    let mut map = BTreeMap::new();
+    let mut next_ord = 1usize;
+    fn walk(
+        nodes: &[crate::book::Node],
+        group: Option<&str>,
+        next_ord: &mut usize,
+        out: &mut BTreeMap<ChapterId, (usize, Option<String>)>,
+    ) {
+        for node in nodes {
+            match node.id {
+                crate::book::NodeId::Volume { n } => {
+                    let label = if node.title.is_empty() {
+                        format!("Volume {n}")
+                    } else {
+                        node.title.clone()
+                    };
+                    walk(&node.children, Some(&label), next_ord, out);
                 }
-            } else if p.is_dir() {
-                if let Some(sub) = p.file_name().and_then(|s| s.to_str()) {
-                    if !sub.starts_with('.') {
-                        let name = format!("{pack}/{sub}");
-                        if !voices.contains(&name) {
-                            voices.push(name);
-                        }
-                    }
+                crate::book::NodeId::Section { n } => {
+                    let label = if node.title.is_empty() {
+                        format!("Section {n}")
+                    } else {
+                        node.title.clone()
+                    };
+                    walk(&node.children, Some(&label), next_ord, out);
+                }
+                crate::book::NodeId::Chapter { id } => {
+                    out.insert(id, (*next_ord, group.map(str::to_owned)));
+                    *next_ord += 1;
                 }
             }
         }
     }
-    voices.sort();
-    Json(json!({ "voices": voices }))
+    walk(&book.tree, None, &mut next_ord, &mut map);
+    map
+}
+
+fn speaker_name(speaker: Speaker, bible: &Bible) -> (String, String) {
+    match speaker {
+        Speaker::Narrator => ("narrator".to_owned(), "Narrator".to_owned()),
+        Speaker::Entity { id } => {
+            let name = bible
+                .entities
+                .iter()
+                .find(|entity| entity.id == id)
+                .and_then(|entity| {
+                    entity
+                        .names
+                        .iter()
+                        .find(|name| name.primary)
+                        .or_else(|| entity.names.first())
+                        .map(|name| name.text.clone())
+                })
+                .unwrap_or_else(|| id.to_string());
+            (id.to_string(), name)
+        }
+        Speaker::Anonymous { n, .. } | Speaker::Unnumbered { n } => {
+            (format!("anon:{n}"), format!("Anonymous {n}"))
+        }
+    }
+}
+
+fn voice_for(speaker: Speaker, cast: &Cast) -> Option<String> {
+    match speaker {
+        Speaker::Narrator => cast
+            .slots
+            .iter()
+            .find(|slot| slot.profile == "Narrator" && slot.n == 1)
+            .map(|slot| slot.voice.clone()),
+        Speaker::Entity { id } => cast
+            .entries
+            .iter()
+            .find(|entry| entry.entity == id)
+            .map(|entry| entry.voice.clone()),
+        Speaker::Anonymous { .. } | Speaker::Unnumbered { .. } => None,
+    }
+}
+
+pub(super) async fn get_chapter_composition(
+    _auth: Authed,
+    State(state): State<ConductorState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    let ws_dir = state.workspace_dir.clone();
+    let value = tokio::task::spawn_blocking(move || compose_chapter(&ws_dir, &id))
+        .await
+        .map_err(|e| ApiError::internal(format!("composition task failed: {e}")))??;
+    Ok(Json(value))
+}
+
+fn compose_chapter(ws_dir: &Path, id: &str) -> ApiResult<Value> {
+    let ws = Workspace::open_dir(ws_dir)?;
+    let chapter = ws
+        .chapter(id)
+        .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
+    let book = ws.tree()?;
+    let ordinals = chapter_index(&book);
+    let (ordinal, group) = ordinals
+        .get(&chapter)
+        .cloned()
+        .unwrap_or((0, None));
+    let title = book
+        .find(crate::book::NodeId::Chapter { id: chapter })
+        .map(|node| node.title.clone())
+        .unwrap_or_default();
+    let bible = ws
+        .get::<Bible>(&Unit::Book, None)?
+        .unwrap_or_else(Bible::empty);
+    let cast = ws
+        .get::<Cast>(&Unit::Book, Some(StepId::RenderCast))?
+        .or(ws.get::<Cast>(&Unit::Book, None)?)
+        .unwrap_or_else(Cast::empty);
+    let unit = Unit::Chapter { id: chapter };
+    let script = ws
+        .get::<Script>(&unit, Some(StepId::DigestAssemble))?
+        .or(ws.get::<Script>(&unit, None)?);
+
+    let mut items: Vec<SegmentItem> = Vec::new();
+    let mut push_item = |take_id: TakeId,
+                         speaker: Speaker,
+                         text: String,
+                         mood: Vec<String>| {
+        let take_unit = Unit::Take { id: take_id };
+        let spec = ws
+            .get::<TakeSpec>(&take_unit, Some(StepId::RenderLines))
+            .ok()
+            .flatten()
+            .or_else(|| ws.get::<TakeSpec>(&take_unit, None).ok().flatten());
+        let take = ws
+            .get::<Take>(&take_unit, Some(StepId::RenderSpeak))
+            .ok()
+            .flatten();
+        let voice = voice_for(speaker, &cast)
+            .or_else(|| spec.as_ref().map(|spec| spec.voice.clone()));
+        let (speaker_id, speaker_display) = speaker_name(speaker, &bible);
+        let stale = take.is_some() && !crate::lines::saved_take_current(&ws, &take_unit);
+        items.push(SegmentItem {
+            chapter_id: chapter.to_string(),
+            chapter_ordinal: ordinal,
+            chapter_title: title.clone(),
+            line_id: take_id.to_string(),
+            speaker: speaker_id,
+            speaker_name: speaker_display,
+            voice,
+            text: spec.as_ref().map(|spec| spec.text.clone()).unwrap_or(text),
+            mood,
+            audio_hash: take.as_ref().map(|take| take.audio.hash.to_string()),
+            duration: take.as_ref().map(|take| take.duration),
+            stale,
+        });
+    };
+
+    if let Some(script) = &script {
+        let title_id = TakeId::Title { chapter };
+        let title_unit = Unit::Take { id: title_id };
+        let has_title = ws
+            .get::<TakeSpec>(&title_unit, Some(StepId::RenderLines))?
+            .is_some()
+            || ws
+                .get::<Take>(&title_unit, Some(StepId::RenderSpeak))?
+                .is_some();
+        if has_title {
+            push_item(
+                title_id,
+                Speaker::Narrator,
+                title.clone(),
+                Vec::new(),
+            );
+        }
+        for line in &script.lines {
+            push_item(
+                TakeId::Line {
+                    chapter,
+                    line: line.id,
+                },
+                line.speaker,
+                line.text.clone(),
+                line.mood.clone(),
+            );
+        }
+    }
+
+    let mixed = ws
+        .get::<crate::contracts::ChapterAudio>(&unit, Some(StepId::MergeMix))?
+        .or(ws.get::<crate::contracts::ChapterAudio>(&unit, None)?);
+    let stale_audio = mixed.is_some() && !crate::mix::chapter_audio_current(&ws, chapter);
+    let cues: Vec<Value> = ws
+        .get::<CueSheet>(&unit, Some(StepId::MergeMix))?
+        .or(ws.get::<CueSheet>(&unit, None)?)
+        .map(|sheet| {
+            sheet
+                .cues
+                .iter()
+                .filter_map(|timed| {
+                    Some(json!({
+                        "at": timed.at,
+                        "kind": serde_json::to_value(timed.cue.kind).ok()?,
+                        "tags": timed.cue.tags,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let total_takes = items.len();
+    let stale_takes = items.iter().filter(|item| item.stale).count();
+    Ok(json!({
+        "chapter": {
+            "id": chapter.to_string(),
+            "ordinal": ordinal,
+            "title": title,
+            "group": group,
+            "audio_hash": mixed.as_ref().map(|audio| audio.audio.hash.to_string()),
+            "duration": mixed.as_ref().map(|audio| audio.duration),
+            "stale_audio": stale_audio,
+        },
+        "items": items,
+        "cues": cues,
+        "total_takes": total_takes,
+        "stale_takes": stale_takes,
+    }))
 }
 
 pub(super) async fn get_scripts(

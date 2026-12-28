@@ -46,6 +46,12 @@ pub(crate) enum WorkerCmd {
         /// Install or restart a user service for the worker.
         #[arg(long)]
         service: bool,
+        /// The SSH private key path (`-i <path>`).
+        #[arg(long)]
+        identity_file: Option<String>,
+        /// A join token to use instead of `<root>/conductor.json`.
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Check this worker has a TTS engine's models and `bm-tts`.
     Setup {
@@ -211,17 +217,25 @@ pub(crate) fn worker_command(
             dir,
             repo,
             service,
+            identity_file,
+            token,
         } => {
-            let report = bm_kernel::provision(&ProvisionOptions {
+            let options = ProvisionOptions {
                 host,
                 name,
                 at,
                 dir,
                 repo,
                 service,
-                identity_file: None,
+                identity_file,
                 root: root.to_path_buf(),
-            })?;
+            };
+            let report = if let Some(token) = token {
+                let token = JoinToken::decode(&token)?;
+                bm_kernel::provision_with_token(&options, &token)?
+            } else {
+                bm_kernel::provision(&options)?
+            };
             println!("{report}");
             Ok(())
         }

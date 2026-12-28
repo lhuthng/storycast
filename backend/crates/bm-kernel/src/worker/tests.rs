@@ -95,6 +95,7 @@ fn run_offer(
                 step: packet.step,
                 key: packet.key,
                 events: packet.events.clone(),
+                route_health: serde_json::Value::Null,
             },
         )
         .unwrap();
@@ -273,6 +274,7 @@ fn an_offer_is_answered_with_what_the_cache_lacks_and_the_result_comes_back() {
                 step: packet.step,
                 key: packet.key,
                 events: packet.events.clone(),
+                route_health: serde_json::Value::Null,
             },
         )
         .unwrap();
@@ -375,6 +377,7 @@ fn a_worker_that_holds_everything_answers_accepted_and_runs_the_job() {
                 step: packet.step,
                 key: packet.key,
                 events: packet.events.clone(),
+                route_health: serde_json::Value::Null,
             },
         )
         .unwrap();
@@ -445,6 +448,7 @@ fn a_blob_that_arrives_broken_ends_the_connection() {
                 step: packet.step,
                 key: packet.key,
                 events: packet.events.clone(),
+                route_health: serde_json::Value::Null,
             },
         )
         .unwrap();

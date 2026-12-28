@@ -66,6 +66,10 @@ pub(super) fn resume_run_inner(
     }
     state.run_pause.store(false, Ordering::SeqCst);
     state.run_stop.store(false, Ordering::SeqCst);
+    let (retry_tx, retry_rx) = std::sync::mpsc::channel();
+    if let Ok(mut slot) = state.run_retry.lock() {
+        *slot = Some(retry_tx);
+    }
     set_run_state_inner(&state, "running");
     let bg = state.clone();
     std::thread::Builder::new()
@@ -80,6 +84,9 @@ pub(super) fn resume_run_inner(
                     set_run_state_inner(&self.0, "idle");
                     self.0.run_pause.store(false, Ordering::SeqCst);
                     self.0.run_stop.store(false, Ordering::SeqCst);
+                    if let Ok(mut slot) = self.0.run_retry.lock() {
+                        *slot = None;
+                    }
                     self.0.run_active.store(false, Ordering::SeqCst);
                 }
             }
@@ -214,6 +221,8 @@ pub(super) fn resume_run_inner(
             let controls = RunControls {
                 pause: Arc::clone(&bg.run_pause),
                 stop: Arc::clone(&bg.run_stop),
+                retry: Some(retry_rx),
+                health: Some(Arc::clone(&bg.model_health)),
                 on_event: Some(Box::new(move |ev: FleetEvent| match ev {
                     FleetEvent::Started { worker, unit, step } => {
                         record_job_started(&obs_state, &worker, unit, step);
@@ -338,6 +347,9 @@ pub(super) fn resume_run_inner(
                                 "@{worker} · {step} quarantined after repeated failure: {short_why}"
                             ),
                         );
+                    }
+                    FleetEvent::Health => {
+                        let _ = obs_state.events.send(ControlEvent::ProviderHealth);
                     }
                 })),
             };

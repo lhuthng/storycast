@@ -1,6 +1,7 @@
 //! Chapter playback/retry and Cast Studio segment browsing, voice replacement, and merge.
 
 use super::*;
+use sha2::Digest as _;
 
 impl StorycastApp {
     pub(crate) fn load_character_segments(
@@ -137,14 +138,17 @@ impl StorycastApp {
             }
         }
         let started = self.spawn_conductor_task(move |client, tx| async move {
-            for (chapter_id, ordinal) in targets {
-                match client.retry_chapter(&chapter_id).await {
-                    Ok(()) => {
-                        let _ = tx.send(UiUpdate::RetryFinished(ordinal));
+            let ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+            match client.retry_failed(&ids).await {
+                Ok(()) => {
+                    for (_, ordinal) in &targets {
+                        let _ = tx.send(UiUpdate::RetryFinished(*ordinal));
                     }
-                    Err(e) => {
+                }
+                Err(e) => {
+                    for (_, ordinal) in &targets {
                         let _ = tx.send(UiUpdate::RetryFailed {
-                            ordinal,
+                            ordinal: *ordinal,
                             msg: format!("Retry #{ordinal} failed: {e:#}"),
                         });
                     }
@@ -266,6 +270,115 @@ impl StorycastApp {
                 }
             }
         });
+        cx.notify();
+    }
+
+    pub(crate) fn apply_composition_loaded(
+        &mut self,
+        composition: crate::client::ChapterComposition,
+    ) {
+        let selected_chapter = self.selected_entity.as_ref().and_then(|entity| match entity {
+            crate::entity::EntityRef::Chapter(ordinal) => self
+                .snapshot
+                .chapters
+                .iter()
+                .find(|chapter| chapter.ordinal == *ordinal)
+                .map(|chapter| chapter.id.clone()),
+            _ => None,
+        });
+        if selected_chapter.as_deref() == Some(composition.chapter.id.as_str()) {
+            self.snapshot.chapter_composition = Some(composition);
+        }
+    }
+
+    pub(crate) fn load_chapter_composition(
+        &mut self,
+        chapter_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_conductor_task(move |client, tx| async move {
+            match client.chapter_composition(&chapter_id).await {
+                Ok(composition) => {
+                    let _ = tx.send(UiUpdate::CompositionLoaded(composition));
+                }
+                Err(e) => {
+                    let _ = tx.send(UiUpdate::CompositionFailed {
+                        chapter_id,
+                        msg: format!("Composition fetch failed: {e:#}"),
+                    });
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn audition_segment(
+        &mut self,
+        voice: String,
+        chapter_id: String,
+        line_id: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let line_key = format!("{chapter_id}:{line_id}");
+        if self.snapshot.audition_line.as_deref() == Some(line_key.as_str()) {
+            return;
+        }
+        self.snapshot.audition_line = Some(line_key.clone());
+        let cache_dir = self.config.store_dir.join("cache").join("preview");
+        let started = self.spawn_conductor_task(move |client, tx| async move {
+            let request = crate::client::AuditionRequest {
+                voice: voice.clone(),
+                text: text.clone(),
+                chapter: Some(chapter_id),
+                line_id: Some(line_id),
+            };
+            match client.audition(&request).await {
+                Ok(audio) => {
+                    let mut hasher = sha2::Sha256::new();
+                    hasher.update(&audio.bytes);
+                    let digest: String = hasher
+                        .finalize()
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect();
+                    let path = cache_dir.join(format!("audition-{digest}.wav"));
+                    if let Err(e) = std::fs::create_dir_all(&cache_dir)
+                        .and_then(|_| std::fs::write(&path, &audio.bytes))
+                    {
+                        let _ = tx.send(UiUpdate::AuditionFailed {
+                            line_key,
+                            msg: format!("Audition cache write failed: {e}"),
+                        });
+                        return;
+                    }
+                    let _ = tx.send(UiUpdate::AuditionReady {
+                        line_key,
+                        title: format!("Audition · {voice}"),
+                        subtitle: text,
+                        path,
+                        duration: audio
+                            .duration
+                            .map(std::time::Duration::from_secs_f64),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(UiUpdate::AuditionFailed {
+                        line_key,
+                        msg: format!("Audition failed: {e:#}"),
+                    });
+                }
+            }
+        });
+        if !started {
+            self.snapshot.audition_line = None;
+            let msg = if self.snapshot.conductor_connecting || self.starting_conductor.is_some() {
+                "Conductor is starting…"
+            } else {
+                "Conductor is offline."
+            };
+            self.set_status(StatusTone::Error, msg);
+        }
         cx.notify();
     }
 }

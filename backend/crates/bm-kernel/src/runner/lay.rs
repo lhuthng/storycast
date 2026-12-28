@@ -511,7 +511,12 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
         None
     };
     let part_count = if row.writes_parts {
-        let provider = chain.provider();
+        let context_provider = if kind(step) == Kind::Model {
+            crate::models::provider_with_min_context(ws.settings(), chain.providers(), step)
+        } else {
+            chain.provider().cloned()
+        };
+        let provider = context_provider.as_ref().or_else(|| chain.provider());
         let spec = provider.map(|p| p.spec(step)).unwrap_or_default();
         let fixed = if kind(step) == Kind::Model {
             super::model::fixed_chars(chain, step, provider)
@@ -523,6 +528,17 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
     } else {
         None
     };
+    if crate::models::is_model_step(step) {
+        if let Some(model_key) = crate::models::model_plan_key(
+            ws.settings(),
+            Some(chain.providers()),
+            step,
+        ) {
+            let key = Key::from(model_key);
+            keys.push(key);
+            legacy.push(key);
+        }
+    }
     let implementation = chain.implementation(step, row.version);
     if let Some(feedback) = ws.ledger().jump_feedback(unit, step) {
         let feedback_key = Key::from(sha256(feedback.as_bytes()));

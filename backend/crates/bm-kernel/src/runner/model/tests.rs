@@ -19,6 +19,15 @@ fn replying(content: &str) -> Answer {
     }
 }
 
+fn error(status: u16, body: &str) -> Answer {
+    Answer {
+        path: "/v1/chat/completions",
+        status,
+        headers: Vec::new(),
+        body: body.as_bytes().to_vec(),
+    }
+}
+
 fn with_provider(rig: &Rig, server: &Server) {
     rig.provider_at(&format!("{}/v1", server.base));
     for language in ["en", "vi"] {
@@ -471,4 +480,248 @@ fn the_judge_is_skipped_while_the_feature_is_off() {
         .find(|job| job.step == StepId::DigestJudge)
         .unwrap();
     assert_eq!(job.state, State::Waiting);
+}
+
+#[test]
+fn a_rate_limited_designated_route_fails_over_without_spending_a_retry() {
+    let rig = Rig::new();
+    let primary = Server::start(|_| {
+        vec![error(
+            429,
+            r#"{"error":{"message":"rate limited"}}"#,
+        )]
+    });
+    let fallback = Server::start(|_| vec![replying(r#"{"text":"Bản dịch."}"#)]);
+    with_provider(&rig, &primary);
+    let dir = rig.root.path().join(".bm");
+    std::fs::write(
+        dir.join("llm.json"),
+        json!({
+            "providers": {
+                "test": {
+                    "kind": "openai",
+                    "base_url": format!("{}/v1", primary.base),
+                    "api_key": "sk-test",
+                    "model": "x/a"
+                },
+                "backup": {
+                    "kind": "openai",
+                    "base_url": format!("{}/v1", fallback.base),
+                    "api_key": "sk-test",
+                    "model": "x/a"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    rig.function("translate", TRANSLATE);
+    rig.setting("language.target", json!("en"));
+    rig.setting(
+        "models.default",
+        json!({ "provider": "test", "model": "x/a" }),
+    );
+    rig.setting(
+        "models.steps",
+        json!({
+            "digest.translate": {
+                "model": { "provider": "test", "model": "x/a" },
+                "fallback": { "provider": "backup", "model": "x/a" }
+            }
+        }),
+    );
+    let id = rig.seed_source("Câu thứ nhất.");
+    let (mut ws, pool) = rig.open();
+    let mut runner = Runner::new(&mut ws, &pool).unwrap();
+    assert_eq!(
+        runner.run(StepId::DigestTranslate, &unit(id)).unwrap(),
+        Outcome::Next
+    );
+    drop(runner);
+    assert_eq!(primary.hits(), 1);
+    assert_eq!(fallback.hits(), 1);
+    let events = ws.ledger().events();
+    let route_attempts: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            LogKind::RouteAttempt {
+                error_code,
+                provider,
+                ..
+            } => Some((provider.as_str(), error_code.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(route_attempts, [("test", "rate_limited")]);
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            LogKind::Call {
+                provider,
+                tier,
+                requested_model,
+                verdict,
+                ..
+            } => Some((
+                provider.as_str(),
+                tier.as_str(),
+                requested_model.as_deref(),
+                *verdict,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [("backup", "fallback", Some("x/a"), Action::Next)]
+    );
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event.kind, LogKind::Call { verdict: Action::Retry, .. })));
+}
+
+#[test]
+fn all_rate_limited_routes_return_a_rate_failure_with_both_attempts_recorded() {
+    let rig = Rig::new();
+    let primary = Server::start(|_| {
+        vec![error(
+            429,
+            r#"{"error":{"message":"rate limited"}}"#,
+        )]
+    });
+    let backup = Server::start(|_| {
+        vec![error(
+            429,
+            r#"{"error":{"message":"rate limited"}}"#,
+        )]
+    });
+    with_provider(&rig, &primary);
+    let dir = rig.root.path().join(".bm");
+    std::fs::write(
+        dir.join("llm.json"),
+        json!({
+            "providers": {
+                "test": {
+                    "kind": "openai",
+                    "base_url": format!("{}/v1", primary.base),
+                    "api_key": "sk-test",
+                    "model": "x/a"
+                },
+                "backup": {
+                    "kind": "openai",
+                    "base_url": format!("{}/v1", backup.base),
+                    "api_key": "sk-test",
+                    "model": "x/a"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    rig.function("translate", TRANSLATE);
+    rig.setting("language.target", json!("en"));
+    rig.setting(
+        "models.default",
+        json!({ "provider": "test", "model": "x/a" }),
+    );
+    rig.setting(
+        "models.steps",
+        json!({
+            "digest.translate": {
+                "model": { "provider": "test", "model": "x/a" },
+                "fallback": { "provider": "backup", "model": "x/a" }
+            }
+        }),
+    );
+    let id = rig.seed_source("Câu thứ nhất.");
+    let (mut ws, pool) = rig.open();
+    let mut runner = Runner::new(&mut ws, &pool).unwrap();
+    let Outcome::Fail(failure) = runner.run(StepId::DigestTranslate, &unit(id)).unwrap() else {
+        panic!("expected failure");
+    };
+    drop(runner);
+    assert_eq!(failure.kind, FailureKind::Rate);
+    assert!(failure.comes_back());
+    assert_eq!(primary.hits(), 1);
+    assert_eq!(backup.hits(), 1);
+    let attempts = ws
+        .ledger()
+        .events()
+        .iter()
+        .filter(|event| matches!(event.kind, LogKind::RouteAttempt { .. }))
+        .count();
+    assert_eq!(attempts, 2);
+}
+
+#[test]
+fn a_preblocked_route_is_skipped_without_a_call() {
+    let rig = Rig::new();
+    let primary = Server::start(|_| vec![replying(r#"{"text":"Bản dịch."}"#)]);
+    let backup = Server::start(|_| vec![replying(r#"{"text":"Bản dịch dự phòng."}"#)]);
+    with_provider(&rig, &primary);
+    let dir = rig.root.path().join(".bm");
+    std::fs::write(
+        dir.join("llm.json"),
+        json!({
+            "providers": {
+                "test": {
+                    "kind": "openai",
+                    "base_url": format!("{}/v1", primary.base),
+                    "api_key": "sk-test",
+                    "model": "x/a"
+                },
+                "backup": {
+                    "kind": "openai",
+                    "base_url": format!("{}/v1", backup.base),
+                    "api_key": "sk-test",
+                    "model": "x/a"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    rig.function("translate", TRANSLATE);
+    rig.setting("language.target", json!("en"));
+    rig.setting(
+        "models.default",
+        json!({ "provider": "test", "model": "x/a" }),
+    );
+    rig.setting(
+        "models.steps",
+        json!({
+            "digest.translate": {
+                "model": { "provider": "test", "model": "x/a" },
+                "fallback": { "provider": "backup", "model": "x/a" }
+            }
+        }),
+    );
+    let id = rig.seed_source("Câu thứ nhất.");
+    let (mut ws, pool) = rig.open();
+    pool.set_route_health(json!({
+        "providers": {
+            "test": { "key": { "kind": "invalid" } }
+        }
+    }))
+    .unwrap();
+    let mut runner = Runner::new(&mut ws, &pool).unwrap();
+    assert_eq!(
+        runner.run(StepId::DigestTranslate, &unit(id)).unwrap(),
+        Outcome::Next
+    );
+    drop(runner);
+    assert_eq!(primary.hits(), 0);
+    assert_eq!(backup.hits(), 1);
+    let calls: Vec<_> = ws
+        .ledger()
+        .events()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            LogKind::Call { provider, tier, .. } => {
+                Some((provider.as_str(), tier.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, [("backup", "fallback")]);
 }

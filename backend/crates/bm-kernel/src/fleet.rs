@@ -107,6 +107,31 @@ pub enum FleetEvent {
         code: String,
         why: String,
     },
+    Health,
+}
+
+impl Fleet {
+    pub(super) fn update_health(&mut self, events: &[LogKind]) {
+        let changed = self
+            .health
+            .write()
+            .map(|mut health| health.apply_events(events))
+            .unwrap_or(false);
+        if changed {
+            self.emit(FleetEvent::Health);
+        }
+    }
+
+    pub(super) fn refresh_chain_health(&self, chain: &Chain) {
+        let snapshot = self
+            .health
+            .read()
+            .map(|health| health.snapshot(chain.providers()))
+            .unwrap_or_default();
+        if let Ok(value) = serde_json::to_value(snapshot) {
+            let _ = chain.set_route_health(value);
+        }
+    }
 }
 
 /// Worker events forwarded into `go_with_bridge` by `control::FleetBridge`.
@@ -155,11 +180,27 @@ pub enum BridgeWorkerEvent {
     },
 }
 
+/// A live retry asked of a running pipeline. The run thread applies it.
+pub struct RetryRequest {
+    pub chapters: Vec<String>,
+    pub reply: mpsc::Sender<std::result::Result<RetryApplied, String>>,
+}
+
+/// What a live retry cleared.
+#[derive(Debug, Clone)]
+pub struct RetryApplied {
+    pub from: String,
+    pub cleared: usize,
+    pub waits_for_inputs: bool,
+}
+
 /// Cooperative pause/stop flags and live event hook for a bridge-backed run.
 pub struct RunControls {
     pub pause: Arc<AtomicBool>,
     pub stop: Arc<AtomicBool>,
+    pub retry: Option<mpsc::Receiver<RetryRequest>>,
     pub on_event: Option<Box<dyn FnMut(FleetEvent) + Send>>,
+    pub health: Option<Arc<std::sync::RwLock<crate::health::ModelHealth>>>,
 }
 
 impl Default for RunControls {
@@ -167,7 +208,9 @@ impl Default for RunControls {
         Self {
             pause: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
+            retry: None,
             on_event: None,
+            health: None,
         }
     }
 }
@@ -277,6 +320,8 @@ struct Lease {
 #[derive(Default, Clone)]
 struct Track {
     tries: u32,
+    /// Rate-limited waits already taken beyond the normal offer tries.
+    rate_waits: u32,
     /// Nothing is done for the job before this.
     not_before: Option<Instant>,
     /// Workers that failed this job locally, hard-excluded from it.
@@ -288,6 +333,7 @@ struct Track {
     excluded: bool,
 }
 
+#[derive(Clone, Copy)]
 struct Chapter {
     /// Where the next job of the chapter is in the plan; `None` past its end.
     next: Option<usize>,
@@ -336,6 +382,8 @@ struct Fleet {
     speak_engine: Option<String>,
     /// Optional observer for live UI/SSE streaming.
     observer: Option<Box<dyn FnMut(FleetEvent) + Send>>,
+    /// Shared model-provider health flags.
+    health: Arc<std::sync::RwLock<crate::health::ModelHealth>>,
 }
 
 /// What the conductor answers a hello with.
@@ -456,6 +504,38 @@ pub fn go(
     )
 }
 
+#[cfg(test)]
+pub fn go_with_controls(
+    ws: &mut Workspace,
+    chain: &Chain,
+    plan: &Plan,
+    timing: &Timing,
+    stale: bool,
+    controls: RunControls,
+) -> Result<Report> {
+    let mut plan = plan.clone();
+    let mut report = Report::default();
+    if prepare_outline(ws, chain, &mut plan, &mut report, timing, stale)? {
+        return Ok(report);
+    }
+    let source = job::AtHand::with_origins(ws, chain.library_root(), chain.origins_root());
+    let mut fleet = Fleet::open(ws, None, source)?;
+    fleet.speak_engine = chain.engine().map(|engine| engine.name.clone());
+    run_loop(
+        ws,
+        chain,
+        plan,
+        &mut fleet,
+        report,
+        None,
+        timing,
+        stale,
+        None,
+        Some(controls),
+        false,
+    )
+}
+
 /// Runs what is due using workers already connected to `control::FleetBridge`,
 /// keeping their TLS sessions alive when the run finishes or stops.
 #[allow(clippy::too_many_arguments)]
@@ -478,6 +558,9 @@ pub fn go_with_bridge(
     let mut fleet = Fleet::open(ws, None, source)?;
     fleet.speak_engine = chain.engine().map(|engine| engine.name.clone());
     fleet.observer = controls.on_event.take();
+    if let Some(health) = controls.health.clone() {
+        fleet.health = health;
+    }
 
     let mut bridge_state = BridgeState::default();
     for ev in initial_workers {

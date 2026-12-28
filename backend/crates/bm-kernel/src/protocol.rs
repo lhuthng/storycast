@@ -3,6 +3,7 @@
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::io::{Read, Write};
 
 use crate::hex;
@@ -69,6 +70,8 @@ pub enum Message {
         step: StepId,
         key: Key,
         events: Vec<LogKind>,
+        #[serde(default)]
+        route_health: Value,
     },
     /// The worker has every blob of the offer.
     Accepted,

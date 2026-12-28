@@ -5390,6 +5390,7 @@ name = "storycast-app"
 version = "0.2.4"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bm-protocol",
  "dirs 6.0.0",
  "futures-util",

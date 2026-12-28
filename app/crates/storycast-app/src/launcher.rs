@@ -87,7 +87,11 @@ pub fn spawn_local_conductor(
 }
 
 /// Spawns a detached local `bm worker join` process for this device.
-pub fn spawn_device_worker(bm_bin: &Path, store_dir: &Path, join_token: &str) -> Result<u32> {
+pub fn spawn_device_worker(
+    bm_bin: &Path,
+    store_dir: &Path,
+    join_token: &str,
+) -> Result<Child> {
     let log_dir = store_dir.join("logs");
     let _ = std::fs::create_dir_all(&log_dir);
     let stderr = std::fs::OpenOptions::new()
@@ -111,14 +115,169 @@ pub fn spawn_device_worker(bm_bin: &Path, store_dir: &Path, join_token: &str) ->
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawning {} worker", bm_bin.display()))?;
-    let pid = child.id();
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(pid)
+    cmd.spawn()
+        .with_context(|| format!("spawning {} worker", bm_bin.display()))
+}
+
+/// Expands a leading `~/` against the current home directory.
+pub fn expand_tilde(path: &str) -> String {
+    let path = path.trim();
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).display().to_string();
+        }
+    }
+    path.to_owned()
+}
+
+/// Reads PIDs saved one per line, skipping invalid entries.
+pub fn read_pid_file(path: &Path) -> Vec<u32> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+        .collect()
+}
+
+/// Writes PIDs one per line, creating parent folders.
+pub fn write_pid_file(path: &Path, pids: &[u32]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let text = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(path, format!("{text}\n"))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Installs and starts a worker over SSH from this machine, using an explicit token.
+pub fn provision_remote_worker(
+    bm_bin: &Path,
+    store_dir: &Path,
+    host: &str,
+    alias: &str,
+    identity_file: Option<&str>,
+    token: &str,
+) -> Result<String> {
+    let mut cmd = Command::new(bm_bin);
+    cmd.arg("--home")
+        .arg(store_dir)
+        .arg("worker")
+        .arg("provision")
+        .arg(host)
+        .arg("--name")
+        .arg(alias)
+        .arg("--token")
+        .arg(token)
+        .arg("--dir")
+        .arg("~/bm-worker");
+    if let Some(key) = identity_file.map(str::trim).filter(|k| !k.is_empty()) {
+        cmd.arg("--identity-file").arg(key);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = cmd
+        .output()
+        .with_context(|| format!("running {} worker provision", bm_bin.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let msg = if stderr.is_empty() { stdout } else { stderr };
+        bail!("worker provision failed: {msg}");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Probes an SSH host from this machine through `bm host probe --json`.
+pub fn probe_remote_host(
+    bm_bin: &Path,
+    store_dir: &Path,
+    host: &str,
+    identity_file: Option<&str>,
+) -> Result<bm_protocol::HostProbe> {
+    let mut cmd = Command::new(bm_bin);
+    cmd.arg("--home")
+        .arg(store_dir)
+        .arg("host")
+        .arg("probe")
+        .arg(host)
+        .arg("--json");
+    if let Some(key) = identity_file.map(str::trim).filter(|k| !k.is_empty()) {
+        cmd.arg("--identity-file").arg(key);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = cmd
+        .output()
+        .with_context(|| format!("running {} host probe", bm_bin.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        bail!("{stderr}");
+    }
+    serde_json::from_slice(&out.stdout).context("parsing host probe JSON")
+}
+
+/// Stops the worker recorded in `<dir>/worker.pid` on an SSH host.
+pub fn stop_remote_worker(host: &str, identity_file: Option<&str>, dir: &str) -> Result<()> {
+    let dest = match dir.strip_prefix("~/") {
+        Some(rest) => format!("\"$HOME\"/{}", shell_single_quote(rest)),
+        None => shell_single_quote(dir),
+    };
+    let script = format!(
+        "if [ -f {dest}/worker.pid ]; then old=$(cat {dest}/worker.pid 2>/dev/null || true); if [ -n \"$old\" ]; then kill \"$old\" 2>/dev/null || true; fi; rm -f {dest}/worker.pid; fi"
+    );
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+    ]);
+    if let Some(key) = identity_file.map(str::trim).filter(|k| !k.is_empty()) {
+        cmd.arg("-i").arg(key);
+    }
+    cmd.arg(host).arg(&script);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let out = cmd
+        .output()
+        .with_context(|| format!("running ssh to {host}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        bail!("ssh {host} failed: {err}");
+    }
+    Ok(())
+}
+
+fn shell_single_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Returns a copy of `token` whose `at` address points to `addr`.
+pub fn retarget_join_token(token: &str, addr: &str) -> Result<String> {
+    use base64::Engine as _;
+    let text = token.trim();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(text)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(text))
+        .context("decoding join token")?;
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&bytes).context("parsing join token")?;
+    let object = value
+        .as_object_mut()
+        .context("join token is not a JSON object")?;
+    object.insert(
+        "at".to_owned(),
+        serde_json::Value::String(addr.to_owned()),
+    );
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&value).context("encoding join token")?))
 }
 
 /// Downloads the newest release `bm` for this platform into `<store_dir>/bin/bm`.
@@ -619,6 +778,25 @@ fn which_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Sends SIGTERM to a detached process on Unix; no-op elsewhere.
+pub fn terminate_process(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
 #[cfg(unix)]
 fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -726,6 +904,21 @@ mod tests {
             Some("https://example/old.tar.gz")
         );
         assert!(pick_release(&releases, "linux-arm64").is_none());
+    }
+
+    #[test]
+    fn retarget_join_token_rewrites_address() {
+        use base64::Engine as _;
+        let token = "eyJhdCI6IjEwLjAuMC4xNDozNDM4NyIsInNlY3JldCI6InMiLCJwaW4iOiJwIn0";
+        let retargeted = retarget_join_token(token, "127.0.0.1:45678").unwrap();
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(retargeted)
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(value["at"], "127.0.0.1:45678");
+        assert_eq!(value["secret"], "s");
+        assert_eq!(value["pin"], "p");
+        assert!(retarget_join_token("not-a-token", "127.0.0.1:1").is_err());
     }
 
     #[test]

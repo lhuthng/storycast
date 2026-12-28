@@ -17,7 +17,7 @@ use crate::ids::{ChapterId, PartId, Unit};
 use crate::ledger::{ArtifactRecord, LogKind, Status};
 use crate::lua::Said;
 use crate::parts;
-use crate::provider::{self, CallSpec, Message, Provider};
+use crate::provider::{CallSpec, Message, Provider};
 use crate::script::{Block, Prompt};
 use crate::settings::Settings;
 use crate::steps::{Hook, StepId};
@@ -37,8 +37,9 @@ pub(super) fn step(
     mapped: &Value,
     said: &SaidBy,
 ) -> Result<Tried> {
-    let Some(provider) = r.chain.provider().cloned() else {
-        bail!("{} has no provider", frame.step);
+    let (provider, designated) = match designated_setup(r, frame) {
+        Ok(found) => found,
+        Err(failure) => return r.stopped(frame, said, failure),
     };
     let Some(text) = parts::text_of(mapped) else {
         bail!("{} has no text to cut in its input", frame.step);
@@ -53,8 +54,15 @@ pub(super) fn step(
             Err(failure) => return r.stopped(frame, said, failure),
         }
     };
-    let spec = provider.spec(frame.step);
-    let mut chars = parts::part_chars(r.ws.settings(), Some(&provider), &spec, fixed);
+    let context_provider = crate::models::provider_with_min_context(
+        r.ws.settings(),
+        r.chain.providers(),
+        frame.step,
+    )
+    .unwrap_or_else(|| provider.clone());
+    let mut spec = provider.spec(frame.step);
+    spec.model = Some(designated);
+    let mut chars = parts::part_chars(r.ws.settings(), Some(&context_provider), &spec, fixed);
     let mut shrinks = 0u8;
     let mut warnings: Vec<Value> = Vec::new();
     loop {
@@ -373,8 +381,9 @@ pub(super) fn one_call(
     said: &SaidBy,
     user: &str,
 ) -> Result<Asked> {
-    let Some(provider) = r.chain.provider().cloned() else {
-        bail!("{} has no provider", frame.step);
+    let (provider, designated) = match designated_setup(r, frame) {
+        Ok(found) => found,
+        Err(failure) => return stopped(r, frame, said, failure),
     };
     let system = match system_message(r, &provider, frame, said) {
         Ok(system) => system,
@@ -393,6 +402,7 @@ pub(super) fn one_call(
         },
     ];
     let mut spec = provider.spec(frame.step);
+    spec.model = Some(designated);
     let request = json!({
         "model": spec.model,
         "temperature": spec.temperature,
@@ -415,29 +425,19 @@ pub(super) fn one_call(
     if let Some(reasoning) = request.get("reasoning").and_then(Value::as_u64) {
         spec.reasoning = reasoning.min(u32::MAX as u64) as u32;
     }
-    let secret = provider.api_key.clone().or_else(|| {
-        provider
-            .endpoint
-            .auth
-            .as_ref()
-            .and_then(|auth| r.ws.secrets().get(&auth.secret))
-    });
-    let answer = match provider::call(
-        &provider,
-        secret.as_deref(),
-        &spec,
-        frame.step,
-        &messages,
-        None,
-    ) {
-        Ok(answer) => answer,
-        Err(failure) if failure.kind == FailureKind::Content => {
-            let refused = match failure.code.as_str() {
+    let outcome = routed_call(r, frame, 0, frame.attempt, &spec, &messages, None)?;
+    let (answer, cost_in, cost_out) = match outcome {
+        RoutedCall::Answer(answer, used) => (answer, used.cost_in, used.cost_out),
+        RoutedCall::Failure(failed) if failed.failure.kind == FailureKind::Content => {
+            let refused = match failed.failure.code.as_str() {
                 "no_answer" => "The answer was not one JSON value.".to_owned(),
                 "truncated" => "The answer was cut off; answer more shortly.".to_owned(),
-                _ => failure.why.clone(),
+                _ => failed.failure.why.clone(),
             };
-            let model = spec.model.clone().unwrap_or_default();
+            let model = failed
+                .requested_model
+                .clone()
+                .unwrap_or_else(|| spec.model.clone().unwrap_or_default());
             let blob = call_blob(&model, &spec, &messages)?;
             record_call(
                 r,
@@ -449,16 +449,16 @@ pub(super) fn one_call(
                 0,
                 0.0,
                 &blob,
-                &failure.why,
+                &failed.failure.why,
                 Action::Retry,
             )?;
             return Ok(Asked::Again(Some(refused)));
         }
-        Err(failure) => return stopped(r, frame, said, failure),
+        RoutedCall::Failure(failed) => return stopped(r, frame, said, failed.failure),
     };
     let raw = answer.json.clone();
-    let cost = answer.tokens_in as f64 / 1_000_000.0 * provider.cost.r#in
-        + answer.tokens_out as f64 / 1_000_000.0 * provider.cost.out;
+    let cost = answer.tokens_in as f64 / 1_000_000.0 * cost_in
+        + answer.tokens_out as f64 / 1_000_000.0 * cost_out;
     let blob = call_blob(&answer.model, &spec, &messages)?;
     let output = match r.maps(frame, Hook::Post, raw, said) {
         Ok(output) => output,
@@ -717,6 +717,7 @@ pub(super) fn record_call(
 ) -> Result<()> {
     let call = r.ws.store().put_json(blob)?;
     let answer = r.ws.store().put(BlobKind::Text, answer.as_bytes())?.hash;
+    let meta = r.call_meta.clone().unwrap_or_default();
     r.ws.ledger_mut().append(LogKind::Call {
         unit: *frame.unit,
         step: frame.step,
@@ -730,11 +731,18 @@ pub(super) fn record_call(
         call,
         answer,
         verdict,
+        provider: meta.provider,
+        tier: meta.tier,
+        requested_model: meta.requested_model,
+        latency_ms: meta.latency_ms,
     })?;
     Ok(())
 }
 
+mod call;
 mod part;
+
+pub(super) use call::{designated_model, designated_setup, routed_call, RoutedCall};
 
 #[cfg(test)]
 mod tests;

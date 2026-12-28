@@ -16,6 +16,7 @@ fn a_message_round_trips_through_a_frame() {
         key: "00".repeat(32).parse().unwrap(),
         events: Vec::new(),
         entries: Vec::new(),
+        route_health: serde_json::Value::Null,
     };
     let done = job::broke(&packet, "disk full");
     let messages = vec![
@@ -54,6 +55,7 @@ fn a_message_round_trips_through_a_frame() {
             step: packet.step,
             key: packet.key,
             events: done.events.clone(),
+            route_health: serde_json::Value::Null,
         },
         Message::Accepted,
         Message::Beat { job: Some(7) },

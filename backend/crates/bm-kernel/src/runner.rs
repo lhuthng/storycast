@@ -88,6 +88,14 @@ pub(crate) enum Tried {
 
 pub(crate) type SaidBy = Rc<RefCell<Said>>;
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CallMeta {
+    pub provider: String,
+    pub tier: String,
+    pub requested_model: Option<String>,
+    pub latency_ms: Option<u64>,
+}
+
 /// One step run: the workspace, its functions, and what the functions may see.
 pub struct Runner<'a> {
     pub(crate) ws: &'a mut Workspace,
@@ -99,6 +107,7 @@ pub struct Runner<'a> {
     /// What `ctx.log` said, for the run's log.
     logs: Vec<String>,
     net: std::rc::Rc<std::cell::RefCell<crate::host::Net>>,
+    pub(crate) call_meta: Option<CallMeta>,
 }
 
 impl<'a> Runner<'a> {
@@ -120,7 +129,10 @@ impl<'a> Runner<'a> {
             None => net,
         };
         let net = Rc::new(RefCell::new(net));
-        let model = match chain.provider() {
+        let model = match crate::models::effective_default(ws.settings(), Some(chain.providers()))
+            .and_then(|default| chain.providers().get(&default.provider))
+            .or_else(|| chain.provider())
+        {
             Some(provider) => serde_json::to_value(provider)?,
             None => json!({}),
         };
@@ -135,6 +147,7 @@ impl<'a> Runner<'a> {
             engine_model,
             logs: Vec::new(),
             net,
+            call_meta: None,
         })
     }
 
@@ -574,11 +587,19 @@ impl<'a> Runner<'a> {
         let book = self
             .book_for(frame)
             .map_err(|e| broke(frame, name(hook), Some(function), e))?;
-        let model = if frame.step.stage() == crate::steps::Stage::Render {
-            &self.engine_model
+        let model_value = if frame.step.stage() == crate::steps::Stage::Render {
+            self.engine_model.clone()
         } else {
-            &self.model
+            crate::models::primary_provider(
+                self.ws.settings(),
+                self.chain.providers(),
+                frame.step,
+            )
+            .or_else(|| self.chain.provider())
+            .and_then(|provider| serde_json::to_value(provider).ok())
+            .unwrap_or_else(|| self.model.clone())
         };
+        let model = &model_value;
         let jumps_value = Value::Array(
             self.chain
                 .jumps(frame.step)

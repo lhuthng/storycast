@@ -161,6 +161,7 @@ impl StorycastApp {
         if self.ws_form.field.is_none() && !self.ws_form.dirty {
             self.ws_form.sync(&self.snapshot.settings);
         }
+        self.sync_models_form(true);
         self.snapshot.chapters = data.chapters;
         // Hydrate in-flight worker and chapter stages so fresh connections immediately
         // reflect running work instead of waiting for the next SSE job event.

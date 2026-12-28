@@ -21,7 +21,7 @@ mod path;
 mod plan;
 mod render;
 
-pub(crate) use collect::collect;
+pub(crate) use collect::{chapter_audio_current, collect};
 pub(crate) use path::{output_path, output_rel_path, write_output};
 pub(crate) use plan::{decode, plan, PlanOutcome};
 pub(crate) use render::{

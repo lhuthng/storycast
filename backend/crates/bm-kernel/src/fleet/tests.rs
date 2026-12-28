@@ -7,6 +7,7 @@ use crate::testkit::{prose, text_of, unit, Answer, Rig, Server, BROKEN, PAGE, SL
 use crate::worker::Worker;
 use serde_json::json;
 use std::net::TcpListener;
+use std::sync::Arc;
 
 mod workers;
 
@@ -320,6 +321,74 @@ fn a_stop_offers_nothing_more_and_leaves_the_job_in_flight_to_land() {
         })
         .count();
     assert_eq!(offered, 1);
+}
+
+#[test]
+fn a_live_retry_reopens_the_failed_chapter_without_stopping_the_run() {
+    use crate::failure::{Failure, FailureKind};
+    use crate::fleet::{go_with_controls, RetryRequest, RunControls};
+    use crate::ledger::LogKind;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let rig = Rig::new();
+    let first = rig.chapter("https://x/1", "One", "text one");
+    let second = rig.chapter("https://x/2", "Two", "text two");
+    rig.function("slow", SLOW);
+    {
+        let mut ws = Workspace::open(rig.root.path(), "mybook").unwrap();
+        ws.ledger_mut()
+            .append(LogKind::Failed {
+                unit: unit(first),
+                key: crate::keys::KeyBuilder::new().finish(),
+                failure: Failure::new(
+                    FailureKind::Contract,
+                    "budget_spent",
+                    "4 asks spent on crawl.clean",
+                    StepId::CrawlClean,
+                    4,
+                ),
+            })
+            .unwrap();
+    }
+    let (tx, rx) = mpsc::channel();
+    let controls = RunControls {
+        retry: Some(rx),
+        ..RunControls::default()
+    };
+    controls.pause.store(true, std::sync::atomic::Ordering::SeqCst);
+    let pause = Arc::clone(&controls.pause);
+    let root = rig.root.path().to_path_buf();
+    let runner = thread::spawn(move || {
+        let library = root.join("library");
+        let (mut ws, chain) = schedule::open(&root, &library, "mybook").unwrap();
+        let plan = schedule::plan(&ws, &chain, None, None, StepId::CrawlClean).unwrap();
+        go_with_controls(&mut ws, &chain, &plan, &fast(), false, controls).unwrap()
+    });
+    let (reply_tx, reply_rx) = mpsc::channel();
+    tx.send(RetryRequest {
+        chapters: vec![first.to_string()],
+        reply: reply_tx,
+    })
+    .unwrap();
+    let applied = reply_rx
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    assert_eq!(applied.from, "crawl.clean");
+    pause.store(false, std::sync::atomic::Ordering::SeqCst);
+    let report = runner.join().unwrap();
+    assert_eq!(report.stopped_by, None);
+    let ws = Workspace::open(rig.root.path(), "mybook").unwrap();
+    assert!(ws
+        .ledger()
+        .current("SourceText", &unit(first))
+        .is_some());
+    assert!(ws
+        .ledger()
+        .current("SourceText", &unit(second))
+        .is_some());
 }
 
 #[test]

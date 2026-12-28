@@ -10,6 +10,9 @@ use crate::paths::StorePaths;
 use crate::store::BlobKind;
 use crate::workspace::Workspace;
 
+mod providers;
+mod remaining;
+
 fn make_log(conductor_id: &str, msg: &str) -> LogRecord {
     LogRecord {
         seq: 0,
@@ -520,82 +523,100 @@ async fn retry_chapter_only_redoes_the_failed_take() {
 }
 
 #[tokio::test]
-async fn chapters_report_accurate_take_progress_and_failures() {
+async fn retry_failed_redoes_every_failed_chapter_once() {
     use crate::book::{Book, Node, NodeId, NodeKind};
     use crate::failure::{Failure, FailureKind};
-    use crate::ids::{ChapterId, EventId, TakeId, Unit};
+    use crate::ids::{ChapterId, Unit};
+    use crate::keys::KeyBuilder;
     use crate::ledger::LogKind;
     use crate::steps::StepId;
 
     let tmp = tempfile::tempdir().unwrap();
     let ws_dir = tmp.path().join("demo");
     let mut ws = Workspace::create_at(&ws_dir, "demo", &json!({})).unwrap();
-    let ch_id = ChapterId::from_url("https://example.test/ch14");
+    let ch_a = ChapterId::from_url("https://example.test/ch-a");
+    let ch_b = ChapterId::from_url("https://example.test/ch-b");
     let book = Book {
         title: "Demo".to_owned(),
         source: "https://example.test".to_owned(),
-        tree: vec![Node {
-            id: NodeId::Chapter { id: ch_id },
-            kind: NodeKind::Chapter,
-            ordinal: 1,
-            title: "Chapter 14".to_owned(),
-            url: Some("https://example.test/ch14".to_owned()),
-            chapter: None,
-            children: vec![],
-        }],
+        tree: vec![
+            Node {
+                id: NodeId::Chapter { id: ch_a },
+                kind: NodeKind::Chapter,
+                ordinal: 1,
+                title: "A".to_owned(),
+                url: Some("https://example.test/ch-a".to_owned()),
+                chapter: None,
+                children: vec![],
+            },
+            Node {
+                id: NodeId::Chapter { id: ch_b },
+                kind: NodeKind::Chapter,
+                ordinal: 2,
+                title: "B".to_owned(),
+                url: Some("https://example.test/ch-b".to_owned()),
+                chapter: None,
+                children: vec![],
+            },
+        ],
     };
     ws.put(&Unit::Book, &book).unwrap();
-    let take_a = TakeId::Line {
-        chapter: ch_id,
-        line: EventId { chapter: ch_id, n: 1 },
-    };
-    let take_b = TakeId::Line {
-        chapter: ch_id,
-        line: EventId { chapter: ch_id, n: 2 },
-    };
-    let unit_a = Unit::Take { id: take_a };
-    let unit_b = Unit::Take { id: take_b };
-    append_test_artifact(&mut ws, "TakeSpec", StepId::RenderLines, unit_a, "spec-a");
-    append_test_artifact(&mut ws, "TakeSpec", StepId::RenderLines, unit_b, "spec-b");
-    append_test_artifact(&mut ws, "Take", StepId::RenderSpeak, unit_b, "take-b");
-    ws.ledger_mut()
-        .append(LogKind::Failed {
-            unit: unit_a,
-            key: crate::keys::artifact_key("Take", 1, &[], crate::keys::sha256(b"take-a"), None),
-            failure: Failure::new(
-                FailureKind::Permanent,
-                "budget_spent",
-                "4 asks spent on render.speak",
-                StepId::RenderSpeak,
-                4,
-            ),
-        })
-        .unwrap();
+    for (id, step) in [
+        (ch_a, StepId::DigestAttribution),
+        (ch_b, StepId::DigestSound),
+    ] {
+        ws.ledger_mut()
+            .append(LogKind::Failed {
+                unit: Unit::Chapter { id },
+                key: KeyBuilder::new().finish(),
+                failure: Failure::new(
+                    FailureKind::Contract,
+                    "budget_spent",
+                    format!("4 asks spent on {step}"),
+                    step,
+                    4,
+                ),
+            })
+            .unwrap();
+    }
     drop(ws);
 
     let server = ConductorServer::new(
-        ws_dir,
+        ws_dir.clone(),
         StorePaths::new(tmp.path()),
-        "join-secret-chapters".to_owned(),
+        "join-secret-retry-all".to_owned(),
     )
     .unwrap();
     let handle = server.bind("127.0.0.1:0").await.unwrap();
     let client = reqwest::Client::new();
     let base = format!("http://{}", handle.addr());
-    let body: Value = client
-        .get(format!("{base}/chapters"))
+    let resp = client
+        .post(format!("{base}/chapters/retry"))
         .bearer_auth(handle.auth_token())
+        .json(&json!({ "ids": [ch_a.to_string(), ch_b.to_string()] }))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    let chapter = &body["chapters"][0];
-    assert_eq!(chapter["total_takes"], 2);
-    assert_eq!(chapter["spoken_takes"], 1);
-    assert_eq!(chapter["failed_takes"], 1);
-    assert_eq!(chapter["spoken"], false);
-    assert_eq!(chapter["failed_step"], "render.speak");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["started"], true);
     handle.shutdown();
+
+    let reopened = Workspace::open_dir(&ws_dir).unwrap();
+    let redos = reopened
+        .ledger()
+        .events()
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                LogKind::Op {
+                    op: crate::ops::Op::Redo { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(redos, 2);
 }
+

@@ -4,6 +4,7 @@ use super::*;
 use crate::fleet::lease::step_disabled;
 
 mod relayout;
+mod retry;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_loop(
@@ -14,7 +15,7 @@ pub(super) fn run_loop(
     report: Report,
     listen_wait: Option<Duration>,
     timing: &Timing,
-    stale: bool,
+    mut stale: bool,
     mut bridge: Option<(mpsc::Receiver<BridgeWorkerEvent>, BridgeState)>,
     controls: Option<RunControls>,
     keep_workers: bool,
@@ -86,6 +87,13 @@ pub(super) fn run_loop(
                 for job in jobs {
                     fleet.cancel_lease(&mut run, job, "stopped by user");
                 }
+            }
+            if let Some(ctrl) = controls.as_ref() {
+                fleet.reject_retries(ctrl, "the run is stopping");
+            }
+        } else if let Some(ctrl) = controls.as_ref() {
+            if fleet.apply_retries(ws, chain, &mut run, &mut plan, &mut owners, ctrl)? {
+                stale = true;
             }
         }
         let paused = controls
@@ -198,7 +206,14 @@ pub(super) fn run_loop(
                         step,
                     });
                     let started = Instant::now();
+                    fleet.refresh_chain_health(chain);
+                    let before = ws.ledger().events().len();
                     let (outcome, logs, key) = schedule::run_here(ws, chain, &unit, step)?;
+                    let new_events: Vec<LogKind> = ws.ledger().events()[before..]
+                        .iter()
+                        .map(|event| event.kind.clone())
+                        .collect();
+                    fleet.update_health(&new_events);
                     let took = started.elapsed().as_secs_f32();
                     match &outcome {
                         Outcome::Next => {
@@ -599,21 +614,53 @@ impl Fleet {
             }
             return Ok(());
         }
-        if tries < run.timing.tries {
-            let wait = failure.retry_after.map_or(run.timing.backoff, |secs| {
-                Duration::from_secs(secs).max(run.timing.backoff)
-            });
+        let wait = failure.retry_after.map_or(run.timing.backoff, |secs| {
+            Duration::from_secs(secs).max(run.timing.backoff)
+        });
+        let all_routes = failure.code.starts_with("all_routes_");
+        if failure.kind == FailureKind::Rate || all_routes {
+            let waits = run.track.get(at).map_or(0, |track| track.rate_waits);
+            let limit = if all_routes { 3 } else { 5 };
+            if waits < limit {
+                if let Some(track) = run.track.get_mut(at) {
+                    track.rate_waits += 1;
+                    track.not_before = Some(Instant::now() + wait);
+                }
+                return Ok(());
+            }
+        } else if tries < run.timing.tries {
             if let Some(track) = run.track.get_mut(at) {
                 track.not_before = Some(Instant::now() + wait);
             }
             return Ok(());
         }
         let unit = plan.jobs[at].unit;
+        let step = plan.jobs[at].step;
         ws.ledger_mut().append(LogKind::Failed {
             failure: failure.clone(),
             unit,
             key,
         })?;
+        if all_routes || failure.kind == FailureKind::Rate {
+            let mut why = failure.why.clone();
+            if all_routes {
+                why.push_str("; model routes are unavailable — run parked after repeated waits");
+            }
+            let stopped = Failure {
+                why,
+                ..failure
+            };
+            self.emit(FleetEvent::Fail {
+                worker: "conductor".to_owned(),
+                unit,
+                step,
+                code: stopped.code.clone(),
+                why: stopped.why.clone(),
+                fatal: true,
+            });
+            run.report.stopped = Some((unit, stopped));
+            return Ok(());
+        }
         run.report.failed.push((unit, failure));
         run.chapters[owners[at]].open = false;
         Ok(())

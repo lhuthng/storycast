@@ -286,6 +286,7 @@ impl Worker {
                     step,
                     key,
                     events,
+                    route_health,
                 } => {
                     let flow = (|| -> Result<Flow> {
                         let entries = match wire::read_frame(&mut link)? {
@@ -303,6 +304,7 @@ impl Worker {
                             key,
                             events,
                             entries,
+                            route_health,
                         };
                         let mut wanted = Vec::new();
                         let mut wanted_hashes = BTreeSet::new();

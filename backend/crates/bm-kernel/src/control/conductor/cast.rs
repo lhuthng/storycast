@@ -82,6 +82,36 @@ pub(super) async fn replace_character_voice(
     Json(req): Json<VoiceReplaceRequest>,
 ) -> ApiResult<Json<cast_studio::ImpactPreview>> {
     let mut ws = Workspace::open_dir(&state.workspace_dir)?;
+    let store = StorePaths::new(&state.store_dir);
+    let catalog = crate::engine::voice_pack::catalog(&store.origins, ws.settings())?;
+    let engine_voices = super::audition::engine_voices(&state).await.unwrap_or_default();
+    let languages = catalog
+        .iter()
+        .find(|voice| voice.id == req.voice)
+        .map(|voice| voice.languages.clone())
+        .or_else(|| {
+            engine_voices
+                .iter()
+                .find(|voice| voice.id == req.voice)
+                .map(|voice| voice.languages.clone())
+        })
+        .ok_or_else(|| ApiError::bad_request(format!("unknown voice {:?}", req.voice)))?;
+    let target = ws
+        .settings()
+        .get("language.target")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !target.is_empty()
+        && !languages.iter().any(|language| {
+            language == target
+                || crate::engine::base_tag(language) == crate::engine::base_tag(target)
+        })
+    {
+        return Err(ApiError::bad_request(format!(
+            "voice {:?} does not speak the target language {target:?}",
+            req.voice
+        )));
+    }
     if req.dry_run {
         return Ok(Json(CharacterIndex::build(&ws)?.impact_for(&id)));
     }

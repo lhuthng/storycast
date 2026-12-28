@@ -4,6 +4,9 @@ use crate::client::{ChapterSummary, SegmentItem};
 use crate::entity::EntityRef;
 use crate::state::{CastPicker, CenterView, FleetLogFilter, PackSource};
 use crate::ui::inspector::ChainAction;
+use crate::ui::settings::{
+    ModelPickerTarget, ProviderField, SettingsTab, StatsFilterField, WorkspaceField,
+};
 use bm_protocol::AutoOffPolicy;
 use gpui::{ClickEvent, Point, Pixels, Window};
 use std::rc::Rc;
@@ -74,6 +77,12 @@ pub enum AppAction {
     // Cast Studio
     SelectCharacter(String),
     PlaySegment(SegmentItem),
+    AuditionSegment {
+        voice: String,
+        chapter_id: String,
+        line_id: String,
+        text: String,
+    },
     LoadMoreSegments,
     SetCastPicker(Option<CastPicker>),
     PreviewVoiceReplace { character_id: String, voice: String },
@@ -101,6 +110,50 @@ pub enum AppAction {
     },
     CycleEditor,
     ToggleKeepAwake,
+    ChangeStoreFolder,
+    RevealStoreFolder,
+    ClearPreviewCache,
+    FocusWsField(WorkspaceField),
+    SaveWorkspaceSettings,
+
+    // Settings: providers, models, stats
+    SetSettingsTab(SettingsTab),
+    RefreshProviders,
+    OpenProviderForm(Option<String>),
+    ProviderFormField(ProviderField),
+    ProviderSetKind(String),
+    OpenProviderModelSearch,
+    ProviderModelQueryField,
+    SearchProviderFormModels,
+    ProviderPickModel(String),
+    ProviderToggleEnabled,
+    ProviderClearKeyToggle,
+    SaveProviderForm,
+    CancelProviderForm,
+    TestProvider { id: String, mode: String, model: Option<String> },
+    OpenProviderModels(String),
+    CloseProviderModels,
+    ProviderModelsQueryField,
+    RefreshProviderModels,
+    AddModelToShortlist(String),
+    ClearProviderHealth { id: String, scope: String, model: Option<String> },
+    DeleteProvider { id: String, force: bool },
+    OpenModelPicker(ModelPickerTarget),
+    CloseModelPicker,
+    ModelPickerProvider(String),
+    ModelPickerQueryField,
+    PickerManualField,
+    SearchModelPicker { refresh: bool },
+    PickModel(String),
+    PickManualModel,
+    ClearStepModel { step: String, fallback: bool },
+    RemoveShortlist(usize),
+    SaveModelsSettings,
+    RefreshStats,
+    StatsFilterField(StatsFilterField),
+    ClearStatsFilters,
+    DismissModelsError,
+
     PlayerToggle,
     PlayerSeekDelta(i64),
     PlayerSeekRatio(f64),

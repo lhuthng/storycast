@@ -1,7 +1,8 @@
 //! Shared UI state types for the Storycast 3-pane obsidian studio.
 
 use crate::client::{
-    ChapterSummary, CharacterSummary, ImpactPreview, JoinInfo, ScriptEntry, SegmentPage,
+    ChapterComposition, ChapterSummary, CharacterSummary, ImpactPreview, JoinInfo, ScriptEntry,
+    SegmentPage, VoiceInfo,
 };
 use bm_protocol::{CatalogEntry, ConfiguredWorker, LogRecord, PreflightReport, WorkerSummary};
 use std::collections::BTreeMap;
@@ -328,7 +329,10 @@ pub enum WorkerVisualState {
 /// Active inline picker in Cast Studio.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CastPicker {
-    Voice { character_id: String },
+    Voice {
+        character_id: String,
+        selected: Option<String>,
+    },
     Merge { from_id: String },
 }
 
@@ -356,9 +360,11 @@ pub struct WorkspaceSnapshot {
     pub last_error: Option<String>,
     pub chapters: Vec<ChapterSummary>,
     pub characters: Vec<CharacterSummary>,
-    pub voices: Vec<String>,
+    pub voices: Vec<VoiceInfo>,
     pub scripts: Vec<ScriptEntry>,
     pub segments: Option<SegmentPage>,
+    pub chapter_composition: Option<ChapterComposition>,
+    pub audition_line: Option<String>,
     pub pending_impact: Option<(String, ImpactPreview)>,
     pub logs: Vec<LogRecord>,
     pub packs: Vec<CatalogEntry>,
@@ -450,8 +456,22 @@ impl WorkspaceSnapshot {
             };
             return (label, crate::theme::status_err());
         }
-        if ch.mixed {
+        if ch.mixed && !ch.stale_audio && ch.stale_takes == 0 {
             return ("Done".to_owned(), crate::theme::status_ok());
+        }
+        if ch.stale_audio {
+            return ("Stale mix".to_owned(), crate::theme::status_warn());
+        }
+        if ch.total_takes > 0 && ch.stale_takes > 0 {
+            let label = if ch.spoken_takes < ch.total_takes {
+                format!(
+                    "{}/{} takes · {} stale",
+                    ch.spoken_takes, ch.total_takes, ch.stale_takes
+                )
+            } else {
+                format!("{} stale take(s)", ch.stale_takes)
+            };
+            return (label, crate::theme::status_warn());
         }
         if ch.total_takes > 0 && ch.spoken_takes < ch.total_takes {
             return (
@@ -512,6 +532,8 @@ mod tests {
             mixed: false,
             total_takes: 0,
             spoken_takes: 0,
+            stale_takes: 0,
+            stale_audio: false,
             failed_takes: 0,
             active_jobs: 0,
             active_step: None,

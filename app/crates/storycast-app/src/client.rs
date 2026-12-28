@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use anyhow::{bail, Context, Result};
+use base64::Engine as _;
 use bm_protocol::{
     CatalogEntry, ConfiguredWorker, ControlEvent, GrantScope, HealthResponse, HostProbe,
     ConductorLock, InstallPackRequest, LogFilter, LogRecord, PackKind, PreflightReport,
@@ -11,9 +12,12 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+mod conductor;
 
 /// Fleet join info returned by `GET /join`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +50,10 @@ pub struct ChapterSummary {
     #[serde(default)]
     pub spoken_takes: usize,
     #[serde(default)]
+    pub stale_takes: usize,
+    #[serde(default)]
+    pub stale_audio: bool,
+    #[serde(default)]
     pub failed_takes: usize,
     #[serde(default)]
     pub active_jobs: usize,
@@ -61,6 +69,133 @@ pub struct ChapterSummary {
     pub failed_step: Option<String>,
     #[serde(default)]
     pub failed_reason: Option<String>,
+}
+
+/// One provider/model reference in workspace settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRef {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+impl ModelRef {
+    pub fn label(&self) -> String {
+        format!("{} / {}", self.provider, self.model)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KeyHealthInfo {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub until_ms: Option<u64>,
+    #[serde(default)]
+    pub fails: u32,
+    #[serde(default)]
+    pub last_error_kind: Option<String>,
+    #[serde(default)]
+    pub last_error_code: Option<String>,
+    #[serde(default)]
+    pub last_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelHealthInfo {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub until_ms: Option<u64>,
+    #[serde(default)]
+    pub last_error_code: Option<String>,
+    #[serde(default)]
+    pub last_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderHealthInfo {
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub key: KeyHealthInfo,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelHealthInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub context: u64,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub has_key: bool,
+    #[serde(default)]
+    pub key_hint: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub health: ProviderHealthInfo,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderModel {
+    pub id: String,
+    #[serde(default)]
+    pub context_length: Option<u64>,
+    #[serde(default)]
+    pub owned_by: Option<String>,
+    #[serde(default)]
+    pub pricing: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderModelsResponse {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub models: Vec<ProviderModel>,
+    #[serde(default)]
+    pub fetched_at: u64,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderTestResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub status: u16,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub models_count: Option<u64>,
+    #[serde(default)]
+    pub tokens_in: Option<u64>,
+    #[serde(default)]
+    pub tokens_out: Option<u64>,
+    #[serde(default)]
+    pub error_kind: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 /// Script/package layer entry returned by `GET /scripts`.
@@ -90,9 +225,98 @@ pub struct SegmentItem {
     pub chapter_ordinal: usize,
     pub chapter_title: String,
     pub line_id: String,
+    #[serde(default)]
+    pub speaker: String,
+    #[serde(default)]
+    pub speaker_name: String,
+    #[serde(default)]
+    pub voice: Option<String>,
     pub text: String,
     pub mood: Vec<String>,
     pub audio_hash: Option<String>,
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub stale: bool,
+}
+
+/// One voice of the configured voice packs, returned by `GET /voices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceClipInfo {
+    pub hash: String,
+    pub format: String,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub pack: String,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub clips: Vec<VoiceClipInfo>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+/// Chapter metadata in a composition response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompositionChapter {
+    pub id: String,
+    pub ordinal: usize,
+    pub title: String,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub audio_hash: Option<String>,
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub stale_audio: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CueItem {
+    pub at: f64,
+    pub kind: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// Full chapter composition returned by `GET /chapters/{id}/composition`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChapterComposition {
+    pub chapter: CompositionChapter,
+    #[serde(default)]
+    pub items: Vec<SegmentItem>,
+    #[serde(default)]
+    pub cues: Vec<CueItem>,
+    #[serde(default)]
+    pub total_takes: usize,
+    #[serde(default)]
+    pub stale_takes: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditionRequest {
+    pub voice: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditionAudio {
+    pub bytes: Vec<u8>,
+    pub format: String,
     pub duration: Option<f64>,
 }
 
@@ -111,6 +335,8 @@ pub struct ImpactPreview {
     pub affected_segments: usize,
     pub affected_chapters: usize,
     pub affected_chapter_ids: Vec<String>,
+    #[serde(default)]
+    pub affected_takes: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,343 +359,6 @@ pub struct ConductorClient {
     base_url: String,
     auth_token: String,
     http: Client,
-}
-
-impl ConductorClient {
-    pub fn from_lock(lock: &ConductorLock) -> Result<Self> {
-        Self::new(format!("http://127.0.0.1:{}", lock.port), lock.auth_token.clone())
-    }
-
-    pub fn from_workspace_dir(workspace_dir: &Path) -> Result<Self> {
-        let lock = ConductorLock::read(workspace_dir)?;
-        Self::from_lock(&lock)
-    }
-
-    pub fn new(base_url: impl Into<String>, auth_token: String) -> Result<Self> {
-        let http = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .context("building HTTP client")?;
-        Ok(Self {
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
-            auth_token,
-            http,
-        })
-    }
-
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
-
-    pub async fn health(&self) -> Result<HealthResponse> {
-        let resp = self
-            .http
-            .get(format!("{}/health", self.base_url))
-            .send()
-            .await
-            .context("querying conductor /health")?
-            .error_for_status()?;
-        Ok(resp.json().await?)
-    }
-
-    pub async fn workspace(&self) -> Result<WorkspaceInfo> {
-        self.get_json("/workspace").await
-    }
-
-    pub async fn settings(&self) -> Result<Value> {
-        self.get_json("/settings").await
-    }
-
-    pub async fn patch_settings(&self, patch: &Value) -> Result<Value> {
-        let resp = self
-            .http
-            .patch(format!("{}/settings", self.base_url))
-            .bearer_auth(&self.auth_token)
-            .json(patch)
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(resp.json().await?)
-    }
-
-    pub async fn chapters(&self) -> Result<Vec<ChapterSummary>> {
-        let data: ChaptersResponse = self.get_json("/chapters").await?;
-        Ok(data.chapters)
-    }
-
-    pub async fn retry_chapter(&self, id: &str) -> Result<()> {
-        let _: Value = self
-            .post_json(&format!("/chapters/{id}/retry"), &json!({}))
-            .await?;
-        Ok(())
-    }
-
-    pub async fn voices(&self) -> Result<Vec<String>> {
-        let v: Value = self.get_json("/voices").await?;
-        Ok(v.get("voices")
-            .and_then(|a| serde_json::from_value(a.clone()).ok())
-            .unwrap_or_default())
-    }
-
-    pub async fn scripts(&self) -> Result<Vec<ScriptEntry>> {
-        let v: Value = self.get_json("/scripts").await?;
-        Ok(v.get("scripts")
-            .and_then(|a| serde_json::from_value(a.clone()).ok())
-            .unwrap_or_default())
-    }
-
-    pub async fn fetch_media_blob(&self, kind: &str, hash: &str) -> Result<Vec<u8>> {
-        let resp = self
-            .http
-            .get(format!("{}/media/blob/{kind}/{hash}", self.base_url))
-            .bearer_auth(&self.auth_token)
-            .send()
-            .await
-            .context("fetching media blob")?
-            .error_for_status()?;
-        Ok(resp.bytes().await?.to_vec())
-    }
-
-    pub async fn join_info(&self) -> Result<JoinInfo> {
-        self.get_json("/join").await
-    }
-
-    pub async fn workers(&self) -> Result<Vec<WorkerSummary>> {
-        self.get_json("/workers").await
-    }
-
-    pub async fn configured_workers(&self) -> Result<Vec<ConfiguredWorker>> {
-        self.get_json("/workers/configured").await
-    }
-
-    pub async fn spawn_local_worker(&self) -> Result<()> {
-        let _: Value = self.post_json("/workers/local", &json!({})).await?;
-        Ok(())
-    }
-
-    pub async fn provision_ssh_worker(
-        &self,
-        host: &str,
-        alias: Option<&str>,
-        identity_file: Option<&str>,
-    ) -> Result<()> {
-        let body = json!({
-            "host": host,
-            "alias": alias,
-            "identity_file": identity_file,
-        });
-        let _: Value = self.post_json("/workers/provision", &body).await?;
-        Ok(())
-    }
-
-    pub async fn probe_host(&self, req: &ProbeRequest) -> Result<HostProbe> {
-        self.post_json("/workers/probe", req).await
-    }
-
-    pub async fn mint_worker_token(
-        &self,
-        worker_id_or_alias: &str,
-        scope: GrantScope,
-        ttl_secs: Option<u64>,
-    ) -> Result<WorkerGrantResponse> {
-        let body = json!({ "scope": scope, "ttl_secs": ttl_secs });
-        self.post_json(&format!("/workers/{worker_id_or_alias}/token"), &body)
-            .await
-    }
-
-    pub async fn update_worker_policy(
-        &self,
-        worker_id_or_alias: &str,
-        patch: &WorkerPolicyPatch,
-    ) -> Result<WorkerSummary> {
-        self.post_json(&format!("/workers/{worker_id_or_alias}/policy"), patch)
-            .await
-    }
-
-    pub async fn recheck_worker(&self, worker_id_or_alias: &str) -> Result<WorkerSummary> {
-        self.post_json(&format!("/workers/{worker_id_or_alias}/recheck"), &json!({}))
-            .await
-    }
-
-    pub async fn drain_worker(&self, worker_id_or_alias: &str) -> Result<WorkerSummary> {
-        self.post_json(&format!("/workers/{worker_id_or_alias}/drain"), &json!({}))
-            .await
-    }
-
-    pub async fn install_worker_engine(
-        &self,
-        worker_id: &str,
-        engine: Option<&str>,
-    ) -> Result<Value> {
-        self.post_json(
-            &format!("/workers/{worker_id}/install-engine"),
-            &json!({ "engine": engine }),
-        )
-        .await
-    }
-
-    pub async fn connect_worker(&self, worker_id: &str) -> Result<()> {
-        let _: Value = self
-            .post_json(&format!("/workers/{worker_id}/connect"), &json!({}))
-            .await?;
-        Ok(())
-    }
-
-    pub async fn disconnect_worker(&self, worker_id: &str, shutdown: bool) -> Result<()> {
-        let action = if shutdown { "shutdown" } else { "disconnect" };
-        let _: Value = self
-            .post_json(&format!("/workers/{worker_id}/{action}"), &json!({}))
-            .await?;
-        Ok(())
-    }
-
-    pub async fn delete_configured_worker(&self, alias: &str) -> Result<Vec<ConfiguredWorker>> {
-        let resp = self
-            .http
-            .delete(format!("{}/workers/configured/{alias}", self.base_url))
-            .bearer_auth(&self.auth_token)
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(resp.json().await?)
-    }
-
-    pub async fn shutdown_conductor(&self, shutdown_workers: bool) -> Result<()> {
-        let _: Value = self
-            .post_json("/shutdown", &json!({ "shutdown_workers": shutdown_workers }))
-            .await?;
-        Ok(())
-    }
-
-    pub async fn logs(&self, filter: &LogFilter) -> Result<Vec<LogRecord>> {
-        let mut req = self
-            .http
-            .get(format!("{}/logs", self.base_url))
-            .bearer_auth(&self.auth_token);
-        for (k, v) in log_filter_params(filter) {
-            req = req.query(&[(k, v)]);
-        }
-        let resp = req.send().await?.error_for_status()?;
-        Ok(resp.json().await?)
-    }
-
-    pub async fn registry_packs(&self) -> Result<Vec<CatalogEntry>> {
-        self.get_json("/registry/packs").await
-    }
-
-    pub async fn preflight(&self) -> Result<PreflightReport> {
-        self.get_json("/preflight").await
-    }
-
-    pub async fn install_pack(&self, kind: PackKind, id: &str) -> Result<()> {
-        let body = InstallPackRequest {
-            kind,
-            id: id.to_owned(),
-            registry_url: None,
-        };
-        let _: Value = self.post_json("/packs/install", &body).await?;
-        Ok(())
-    }
-
-    pub async fn characters(&self) -> Result<Vec<CharacterSummary>> {
-        self.get_json("/characters").await
-    }
-
-    pub async fn character_segments(
-        &self,
-        character_id: &str,
-        cursor: usize,
-        limit: usize,
-    ) -> Result<SegmentPage> {
-        let resp = self
-            .http
-            .get(format!("{}/characters/{character_id}/segments", self.base_url))
-            .bearer_auth(&self.auth_token)
-            .query(&[("cursor", cursor), ("limit", limit)])
-            .send()
-            .await
-            .with_context(|| format!("GET /characters/{character_id}/segments"))?
-            .error_for_status()?;
-        Ok(resp.json().await?)
-    }
-
-    pub async fn replace_character_voice(
-        &self,
-        character_id: &str,
-        voice: &str,
-        pinned: bool,
-        dry_run: bool,
-    ) -> Result<ImpactPreview> {
-        let body = json!({ "voice": voice, "pinned": pinned, "dry_run": dry_run });
-        self.post_json(&format!("/characters/{character_id}/voice"), &body)
-            .await
-    }
-
-    pub async fn merge_characters(
-        &self,
-        from: &str,
-        into: &str,
-        dry_run: bool,
-    ) -> Result<ImpactPreview> {
-        let body = json!({ "from": from, "into": into, "dry_run": dry_run });
-        self.post_json("/characters/merge", &body).await
-    }
-
-    pub async fn pause(&self) -> Result<String> {
-        self.run_action("/pause").await
-    }
-
-    pub async fn resume(&self) -> Result<String> {
-        self.run_action("/resume").await
-    }
-
-    pub async fn stop(&self) -> Result<String> {
-        self.run_action("/stop").await
-    }
-
-    /// Subscribes to `GET /events` and forwards decoded `ControlEvent`s until closed.
-    pub async fn subscribe_events(&self, tx: mpsc::UnboundedSender<ControlEvent>) -> Result<()> {
-        let sse_http = Client::builder().build()?;
-        subscribe_sse(&sse_http, &format!("{}/events", self.base_url), &self.auth_token, tx).await
-    }
-
-    async fn run_action(&self, path: &str) -> Result<String> {
-        let val: Value = self.post_json(path, &json!({})).await?;
-        Ok(val
-            .get("state")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_owned())
-    }
-
-    async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.base_url))
-            .bearer_auth(&self.auth_token)
-            .send()
-            .await
-            .with_context(|| format!("GET {path}"))?;
-        let resp = check_status(resp).await?;
-        Ok(resp.json().await?)
-    }
-
-    async fn post_json<B: Serialize, T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> Result<T> {
-        let resp = self
-            .http
-            .post(format!("{}{path}", self.base_url))
-            .bearer_auth(&self.auth_token)
-            .json(body)
-            .send()
-            .await
-            .with_context(|| format!("POST {path}"))?;
-        let resp = check_status(resp).await?;
-        Ok(resp.json().await?)
-    }
 }
 
 async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response> {
@@ -726,4 +615,52 @@ mod tests {
         };
         assert!(WorkerClient::from_grant(&grant).is_err());
     }
+    #[test]
+    fn provider_types_deserialize_with_missing_defaults_and_no_key() {
+        let provider: ProviderInfo = serde_json::from_value(json!({
+            "id": "p",
+            "kind": "openai",
+            "base_url": "http://127.0.0.1:1/v1",
+            "model": "m1",
+            "context": 4096,
+            "enabled": true,
+            "has_key": true,
+            "key_hint": "••••1234",
+            "health": {
+                "key": { "state": "cooling", "until_ms": 123456 },
+                "models": { "m1": { "state": "unavailable" } }
+            }
+        }))
+        .unwrap();
+        assert_eq!(provider.id, "p");
+        assert_eq!(provider.key_hint.as_deref(), Some("••••1234"));
+        assert_eq!(provider.health.models["m1"].state, "unavailable");
+
+        let models: ProviderModelsResponse = serde_json::from_value(json!({
+            "provider": "p",
+            "models": [{ "id": "m1", "context_length": 4096 }]
+        }))
+        .unwrap();
+        assert_eq!(models.models[0].id, "m1");
+        assert_eq!(models.models[0].context_length, Some(4096));
+    }
+
+    #[test]
+    fn provider_health_and_models_events_parse() {
+        let event = parse_sse_data_line(r#"data: {"event":"provider_health"}"#).unwrap();
+        assert_eq!(event, ControlEvent::ProviderHealth);
+
+        let result: ProviderTestResult = serde_json::from_value(json!({
+            "ok": true,
+            "mode": "chat",
+            "status": 200,
+            "model": "m1",
+            "latency_ms": 42
+        }))
+        .unwrap();
+        assert!(result.ok);
+        assert_eq!(result.model.as_deref(), Some("m1"));
+    }
+
 }
+

@@ -3,13 +3,16 @@
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use super::model::{call_blob, record_call, system_message};
+use super::model::{
+    call_blob, designated_model, designated_setup, record_call, routed_call, system_message,
+    RoutedCall,
+};
 use super::{feedback_tail, Frame, Outcome, Runner, SaidBy, Tried};
 use crate::contracts::{shaped, Attribution, EventType, PreparedPart};
 use crate::failure::{Action, Failure, FailureKind};
 use crate::ids::{Speaker, Unit};
 use crate::ledger::Status;
-use crate::provider::{self, Message};
+use crate::provider::Message;
 use crate::steps::{Hook, StepId};
 
 fn kind_name(kind: EventType) -> &'static str {
@@ -81,8 +84,9 @@ pub(super) fn step(
     mapped: &Value,
     said: &SaidBy,
 ) -> Result<Tried> {
-    let Some(provider) = r.chain.provider().cloned() else {
-        bail!("{} has no provider", frame.step);
+    let (provider, _designated) = match designated_setup(r, frame) {
+        Ok(found) => found,
+        Err(failure) => return r.stopped(frame, said, failure),
     };
     if !matches!(frame.unit, Unit::Part { .. }) {
         bail!("{} runs on a part", frame.step);
@@ -103,6 +107,7 @@ pub(super) fn step(
         },
     ];
     let mut spec = provider.spec(frame.step);
+    spec.model = Some(designated_model(r, frame, &provider));
     let request = json!({
         "model": spec.model,
         "temperature": spec.temperature,
@@ -125,29 +130,19 @@ pub(super) fn step(
     if let Some(reasoning) = request.get("reasoning").and_then(Value::as_u64) {
         spec.reasoning = reasoning.min(u32::MAX as u64) as u32;
     }
-    let secret = provider.api_key.clone().or_else(|| {
-        provider
-            .endpoint
-            .auth
-            .as_ref()
-            .and_then(|auth| r.ws.secrets().get(&auth.secret))
-    });
-    let answer = match provider::call(
-        &provider,
-        secret.as_deref(),
-        &spec,
-        frame.step,
-        &messages,
-        None,
-    ) {
-        Ok(answer) => answer,
-        Err(failure) if failure.kind == FailureKind::Content => {
-            let refused = match failure.code.as_str() {
+    let outcome = routed_call(r, frame, 0, frame.attempt, &spec, &messages, None)?;
+    let (answer, cost_in, cost_out) = match outcome {
+        RoutedCall::Answer(answer, used) => (answer, used.cost_in, used.cost_out),
+        RoutedCall::Failure(failed) if failed.failure.kind == FailureKind::Content => {
+            let refused = match failed.failure.code.as_str() {
                 "no_answer" => "The answer was not one JSON value.".to_owned(),
                 "truncated" => "The answer was cut off; answer more shortly.".to_owned(),
-                _ => failure.why.clone(),
+                _ => failed.failure.why.clone(),
             };
-            let model = spec.model.clone().unwrap_or_default();
+            let model = failed
+                .requested_model
+                .clone()
+                .unwrap_or_else(|| spec.model.clone().unwrap_or_default());
             let blob = call_blob(&model, &spec, &messages)?;
             record_call(
                 r,
@@ -159,16 +154,16 @@ pub(super) fn step(
                 0,
                 0.0,
                 &blob,
-                &failure.why,
+                &failed.failure.why,
                 Action::Retry,
             )?;
             return Ok(Tried::Again(Some(refused)));
         }
-        Err(failure) => return r.stopped(frame, said, failure),
+        RoutedCall::Failure(failed) => return r.stopped(frame, said, failed.failure),
     };
     let raw = answer.json.clone();
-    let cost = answer.tokens_in as f64 / 1_000_000.0 * provider.cost.r#in
-        + answer.tokens_out as f64 / 1_000_000.0 * provider.cost.out;
+    let cost = answer.tokens_in as f64 / 1_000_000.0 * cost_in
+        + answer.tokens_out as f64 / 1_000_000.0 * cost_out;
     let blob = call_blob(&answer.model, &spec, &messages)?;
     let output = match r.maps(frame, Hook::Post, raw, said) {
         Ok(output) => output,

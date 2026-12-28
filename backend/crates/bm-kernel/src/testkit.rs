@@ -910,6 +910,7 @@ pub(crate) fn kinds(events: &[LogEvent]) -> Vec<String> {
             LogKind::Failed { failure, .. } => format!("failed:{}", failure.code),
             LogKind::Job { worker, state, .. } => format!("job:{}:{worker}", state.name()),
             LogKind::Call { verdict, .. } => format!("call:{}", verdict.name()),
+            LogKind::RouteAttempt { error_kind, error_code, .. } => format!("route_attempt:{error_kind}:{error_code}"),
             LogKind::Jump { from, to, .. } => format!("jump:{from}->{to}"),
         })
         .collect()

@@ -32,6 +32,7 @@ fn test_provider(base: &str) -> Provider {
         policy: Policy::default(),
         calls: BTreeMap::new(),
         allow_private: true,
+        enabled: true,
         api_key: Some("sk-test".to_owned()),
     }
 }
@@ -279,4 +280,75 @@ fn a_private_address_is_refused_when_the_provider_does_not_allow_it() {
     assert_eq!(failure.kind, FailureKind::Config);
     assert_eq!(failure.code, "private_address");
     assert_eq!(server.hits(), 0);
+}
+
+#[test]
+fn all_providers_load_with_enabled_context_and_referenced_packing() {
+    let rig = Rig::new();
+    let dir = rig.root.path().join(".bm");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("llm.json"),
+        json!({
+            "providers": {
+                "a": {
+                    "kind": "openai",
+                    "base_url": "http://127.0.0.1:1/v1",
+                    "api_key": "sk-a",
+                    "model": "ma",
+                    "context": 4096
+                },
+                "b": {
+                    "kind": "openai",
+                    "base_url": "http://127.0.0.1:1/v1",
+                    "api_key": "sk-b",
+                    "model": "mb",
+                    "enabled": false
+                },
+                "c": {
+                    "kind": "openai",
+                    "base_url": "http://127.0.0.1:1/v1",
+                    "api_key": "sk-c",
+                    "model": "mc"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let providers = super::registry::load_providers(rig.root.path()).unwrap();
+    assert_eq!(providers.len(), 3);
+    assert_eq!(providers["a"].capabilities.context, 4096);
+    assert!(!providers["b"].enabled);
+    assert_eq!(providers["c"].capabilities.context, 131_072);
+
+    let mut settings = crate::settings::Settings::defaults();
+    settings
+        .set(
+            "models.default",
+            json!({ "provider": "a", "model": "ma" }),
+        )
+        .unwrap();
+    settings
+        .set(
+            "models.steps",
+            json!({
+                "digest.repair": {
+                    "model": { "provider": "b", "model": "mb" },
+                    "fallback": null
+                }
+            }),
+        )
+        .unwrap();
+    let bytes = super::referenced_llm_json(rig.root.path(), &settings)
+        .unwrap()
+        .unwrap();
+    let packed: Value = serde_json::from_slice(&bytes).unwrap();
+    let ids: Vec<&str> = packed["providers"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(ids, ["a", "b"]);
 }

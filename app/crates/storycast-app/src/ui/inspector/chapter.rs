@@ -5,6 +5,7 @@ use crate::dispatch::{AppAction, Dispatch};
 use crate::entity::Tone;
 use crate::state::{TaskStage, WorkspaceSnapshot};
 use crate::theme;
+use crate::ui::dialogue::{auditioning_line, render_dialogue_row};
 use crate::ui::widgets::{action_btn, badge, section_title, status_dot};
 use bm_protocol::LogLevel;
 use gpui::{div, prelude::*, px, AnyElement};
@@ -83,6 +84,10 @@ pub fn render(
             ("Failed".to_owned(), theme::status_err())
         } else if stage_kind == TaskStage::Mix && ch.failed_takes > 0 && ch.mixed {
             ("Incomplete".to_owned(), theme::status_warn())
+        } else if (stage_kind == TaskStage::Speak && ch.stale_takes > 0)
+            || (stage_kind == TaskStage::Mix && ch.stale_audio)
+        {
+            ("Stale".to_owned(), theme::status_warn())
         } else if done {
             ("Done".to_owned(), theme::status_ok())
         } else {
@@ -91,6 +96,9 @@ pub fn render(
         let mut right = div().flex().items_center().gap(px(5.0));
         if stage_kind == TaskStage::Speak && ch.total_takes > 0 {
             let mut progress = format!("{}/{} takes", ch.spoken_takes, ch.total_takes);
+            if ch.stale_takes > 0 {
+                progress.push_str(&format!(" · {} stale", ch.stale_takes));
+            }
             if ch.failed_takes > 0 {
                 progress.push_str(&format!(" · {} failed", ch.failed_takes));
             }
@@ -240,6 +248,60 @@ pub fn render(
     }
 
     col = col.child(section_title("STAGES")).child(stage_col);
+
+    if let Some(composition) = snap
+        .chapter_composition
+        .as_ref()
+        .filter(|composition| composition.chapter.id == ch.id)
+    {
+        let summary = if composition.chapter.stale_audio || composition.stale_takes > 0 {
+            format!(
+                "{} takes · {} stale{}",
+                composition.total_takes,
+                composition.stale_takes,
+                if composition.chapter.stale_audio {
+                    " · mix stale"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            format!("{} takes", composition.total_takes)
+        };
+        let summary_color = if composition.chapter.stale_audio || composition.stale_takes > 0 {
+            theme::status_warn()
+        } else {
+            theme::text_muted()
+        };
+        let mut list = div().flex().flex_col().gap(px(6.0));
+        for item in &composition.items {
+            let auditioning = auditioning_line(snap, item);
+            list = list.child(render_dialogue_row(
+                item,
+                true,
+                None,
+                auditioning,
+                "chapter",
+                dispatch,
+            ));
+        }
+        col = col
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(section_title("COMPOSITION"))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(summary_color)
+                            .child(summary),
+                    ),
+            )
+            .child(list);
+    }
 
     let ch_logs: Vec<_> = snap
         .logs

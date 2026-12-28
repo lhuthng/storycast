@@ -328,6 +328,7 @@ impl Fleet {
                     track.in_flight = false;
                 }
                 if job::publish(ws, &lease.packet, &done, &carried)? {
+                    self.update_health(&done.events);
                     ws.ledger_mut().append(LogKind::Job {
                         unit: lease.packet.unit,
                         step: lease.packet.step,
@@ -522,7 +523,18 @@ impl Fleet {
         at: usize,
         id: usize,
     ) -> Result<()> {
-        let packet = job::packet(ws, chain, &plan.jobs[at].unit, plan.jobs[at].step)?;
+        let snapshot = self
+            .health
+            .read()
+            .map(|health| health.snapshot(chain.providers()))
+            .unwrap_or_default();
+        let packet = job::packet_with(
+            ws,
+            chain,
+            &plan.jobs[at].unit,
+            plan.jobs[at].step,
+            Some(&snapshot),
+        )?;
         self.job += 1;
         let number = self.job;
         let unit = packet.unit;
@@ -550,6 +562,7 @@ impl Fleet {
                 step,
                 key,
                 events: packet.events.clone(),
+                route_health: packet.route_health.clone(),
             };
             let mut buf = Vec::new();
             let sent = protocol::send(&mut buf, &offer)

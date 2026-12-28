@@ -597,6 +597,7 @@ fn publishing_the_tree_lays_it_over_the_one_the_book_has() {
         key,
         events: Vec::new(),
         entries: Vec::new(),
+        route_health: serde_json::Value::Null,
     };
     let two = ChapterId::from_url("https://e.com/2");
     let chapter = |id, ordinal, title: &str| Node {

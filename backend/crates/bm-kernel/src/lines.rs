@@ -233,3 +233,42 @@ pub fn known_takes(ws: &Workspace, chapter: ChapterId) -> Vec<TakeId> {
     });
     seen
 }
+
+/// Whether a take's accepted `Take` was written for the current `TakeSpec` and engine.
+pub(crate) fn saved_take_current(ws: &Workspace, unit: &Unit) -> bool {
+    let Some(record) = ws
+        .ledger()
+        .latest("Take", unit, Some(StepId::RenderSpeak))
+    else {
+        return false;
+    };
+    let Some(spec) = ws.ledger().current("TakeSpec", unit) else {
+        return false;
+    };
+    let engine_name = ws
+        .settings()
+        .get("models.engine")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if engine_name.is_empty() {
+        return false;
+    }
+    let engine_key = crate::keys::KeyBuilder::new()
+        .text("Engine")
+        .text(engine_name)
+        .finish();
+    let mut keys = vec![Key::from(spec.hash), engine_key];
+    if let Some(feedback) = ws.ledger().jump_feedback(unit, StepId::RenderSpeak) {
+        keys.push(Key::from(sha256(feedback.as_bytes())));
+    }
+    let implementation = crate::keys::impl_hash(
+        StepId::RenderSpeak,
+        crate::decl(StepId::RenderSpeak).version,
+        &[],
+    );
+    let Ok(version) = crate::contracts::version("Take") else {
+        return false;
+    };
+    let key = artifact_key("Take", version[0], &keys, implementation, None);
+    record.key == key
+}

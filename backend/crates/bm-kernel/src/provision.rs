@@ -80,18 +80,26 @@ pub fn provision_with_token_progress(
     let dir = options.dir.clone();
     let tag = crate::build_info::release_tag();
     let mut how = None;
+    let mut candidates: Vec<String> = Vec::new();
     if let Some(tag) = &tag {
+        candidates.push(tag.clone());
+    }
+    if !local.tag.is_empty() && !candidates.contains(&local.tag) {
+        candidates.push(local.tag.clone());
+    }
+    for candidate in &candidates {
         let base = format!(
-            "https://github.com/{}/releases/download/{tag}",
+            "https://github.com/{}/releases/download/{candidate}",
             options.repo
         );
         let asset = format!("bm-{target}.tar.gz");
-        on_step(&format!("Checking release {tag} ({asset})…"));
+        on_step(&format!("Checking release {candidate} ({asset})…"));
         if asset_exists(&format!("{base}/{asset}")) {
             on_step(&format!("Downloading {asset} on {}…", options.host));
             let script = release_script(&base, target, &dir);
             ssh(&options.host, key, &script, None)?;
-            how = Some(format!("release {tag}"));
+            how = Some(format!("release {candidate}"));
+            break;
         }
     }
     if how.is_none() {
