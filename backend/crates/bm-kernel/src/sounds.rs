@@ -101,8 +101,17 @@ impl SoundPools {
         tags.into_iter().collect()
     }
 
-    /// `ctx.vocab.cue`: the tags each kind answers, as JSON, plus `all`: the
-    /// whole cue vocabulary (positive and negative tags), the gate's list.
+    /// The sounds a cue of `kind` answers: id and tags, sorted by id.
+    pub fn kind_entries(&self, kind: CueKind) -> Vec<Value> {
+        self.entries
+            .values()
+            .filter(|entry| entry.mode == kind && !entry.files.is_empty())
+            .map(|entry| json!({ "id": entry.id, "tags": entry.tags }))
+            .collect()
+    }
+
+    /// `ctx.vocab.cue`: the tags and entries each kind answers, as JSON, plus
+    /// `all`: the whole cue vocabulary (positive and negative tags), the gate's list.
     pub fn cue_vocab(&self) -> Value {
         let mut out = Map::new();
         for (name, kind) in [
@@ -110,7 +119,13 @@ impl SoundPools {
             ("hit", CueKind::Hit),
             ("music", CueKind::Music),
         ] {
-            out.insert(name.to_owned(), json!({ "tags": self.kind_tags(kind) }));
+            out.insert(
+                name.to_owned(),
+                json!({
+                    "tags": self.kind_tags(kind),
+                    "entries": self.kind_entries(kind),
+                }),
+            );
         }
         out.insert(
             "all".to_owned(),

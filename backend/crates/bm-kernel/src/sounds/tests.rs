@@ -182,6 +182,10 @@ fn a_pool_entry_is_checked_and_read() {
         with_root.cue_vocab()["bed"]["tags"],
         serde_json::json!(["day", "forest"])
     );
+    assert_eq!(
+        with_root.cue_vocab()["bed"]["entries"],
+        serde_json::json!([{ "id": "forest", "tags": ["forest", "day"] }])
+    );
     assert_eq!(with_root.cue_vocab()["hit"]["tags"], serde_json::json!([]));
     assert_eq!(
         with_root.cue_vocab()["all"]["tags"],

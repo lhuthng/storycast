@@ -55,9 +55,9 @@ fn digest_sound_asks_once_with_every_staged_line_and_fills_cues_from_the_pack_vo
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         let (system, user) = &seen[0];
-        assert!(system.contains("bed: day, forest"), "{system}");
-        assert!(system.contains("hit: battle, sword"), "{system}");
-        assert!(system.contains("music: calm, night"), "{system}");
+        assert!(system.contains("- bed:\n  - forest: forest, day"), "{system}");
+        assert!(system.contains("- hit:\n  - sword: sword, battle"), "{system}");
+        assert!(system.contains("- music:\n  - calm: calm, night"), "{system}");
         assert!(
             system.contains("A sound used in the last 3 cues is avoided when another fits."),
             "{system}"

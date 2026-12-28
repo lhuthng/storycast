@@ -181,11 +181,38 @@ local function analyze(text)
   return stripped, markers
 end
 
+local function kind_entries(cue, kind)
+  local entries = (cue[kind] or {}).entries or {}
+  local lines = {}
+  for _, entry in ipairs(entries) do
+    if type(entry) == "table" and type(entry.id) == "string" then
+      local tags = {}
+      for _, tag in ipairs(entry.tags or {}) do
+        if type(tag) == "string" then
+          tags[#tags + 1] = tag
+        end
+      end
+      if #tags > 0 then
+        lines[#lines + 1] = "  - " .. entry.id .. ": " .. table.concat(tags, ", ")
+      end
+    end
+  end
+  return lines
+end
+
 local function prompt(ctx)
   local cue = ((ctx.vocab or {}).cue) or {}
   local lines = {}
   for _, kind in ipairs({ "bed", "hit", "music" }) do
-    lines[#lines + 1] = "- " .. kind .. ": " .. table.concat(kind_tags(cue, kind), ", ")
+    local entries = kind_entries(cue, kind)
+    if #entries > 0 then
+      lines[#lines + 1] = "- " .. kind .. ":"
+      for _, line in ipairs(entries) do
+        lines[#lines + 1] = line
+      end
+    else
+      lines[#lines + 1] = "- " .. kind .. ": " .. table.concat(kind_tags(cue, kind), ", ")
+    end
   end
   local sound = (ctx.settings or {}).sound or {}
   local avoid = sound.negative_tags or {}
@@ -214,14 +241,15 @@ A line in lines must keep the staged line's words verbatim apart from the <cN> m
 Use only tags from the lists below.
 Narration action hits go mid-line at a clause or action boundary where the sound happens: a knock, a door or lid opening or shutting, footsteps, a fall, a crash, a blade, an impact, an object moving, magic, or a pop-up appearing.
 Short or continuous dialogue puts <cN> at the start or end of the line; place it mid-dialogue only at an interruption or pause.
-Use one or two tags that name the sound itself. Do not add unrelated scene tags to a hit.
+Use one or two tags that name the sound itself; two is best, and never more than four. Take all tags from one sound's tag list so they describe the same sound. Do not add unrelated scene tags to a hit.
 Do not skip a staged sound. A quiet conversation needs no hits, but a line that stages a sound needs a hit.
 ]],
     },
     {
       name = "tags",
       order = 20,
-      text = "Cue tags by kind:\n" .. table.concat(lines, "\n") .. "\n" .. avoid_text
+      text = "Cue sounds by kind, each as id: tags. Pick tags from one sound:\n"
+        .. table.concat(lines, "\n") .. "\n" .. avoid_text
         .. "\n" .. window_text,
     },
   }
@@ -453,6 +481,14 @@ local function gate(ctx, output)
         code = "empty_tags",
         feedback = where .. "give at least one tag from the tag lists.",
         why = "a cue has no tags",
+      }
+    end
+    if #(cue.tags or {}) > 4 then
+      return {
+        action = "retry",
+        code = "too_many_tags",
+        feedback = where .. "give one to four tags; two is best.",
+        why = "a cue has too many tags",
       }
     end
     for _, tag in ipairs(cue.tags or {}) do
