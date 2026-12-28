@@ -5,7 +5,8 @@ local DEFAULTS = {
   levels = { speech = 1.0, bed = 0.5, hit = 1.6, music = 0.06 },
   line_gap_s = 0.3,
   before = { bed = 1.5, hit = 0.0, music = 0.0 },
-  max_beats = 1,
+  max_before = { bed = 5.0, hit = 3.0, music = 0.0 },
+  max_beats = 8,
   speed = 1.0,
   loudness = -16.0,
   peak_db = -1.5,
@@ -30,7 +31,7 @@ local DEFAULTS = {
     release_ms = 400,
     head_key = 0.0,
   },
-  music = { pause_gain = 1.42, ramp_s = 0.6 },
+  music = { pause_gain = 1.15, ramp_s = 0.6 },
   tail_gain = 0.1,
 }
 
@@ -104,6 +105,7 @@ local function resolve_mix(settings)
   local levels = table_or_empty(raw.levels)
   local pauses = table_or_empty(raw.pauses)
   local before = table_or_empty(pauses.before)
+  local max_before = table_or_empty(pauses.max_before_s)
   local fades = table_or_empty(raw.fades)
   local duck = table_or_empty(raw.duck)
   local music = table_or_empty(raw.music)
@@ -124,6 +126,11 @@ local function resolve_mix(settings)
       bed = nonneg(before.bed, d.before.bed),
       hit = nonneg(before.hit, d.before.hit),
       music = nonneg(before.music, d.before.music),
+    },
+    max_before = {
+      bed = nonneg(max_before.bed, d.max_before.bed),
+      hit = nonneg(max_before.hit, d.max_before.hit),
+      music = nonneg(max_before.music, d.max_before.music),
     },
     max_beats = whole(pauses.max_beats_per_chapter, d.max_beats),
     speed = speed,
@@ -156,6 +163,44 @@ local function resolve_mix(settings)
     },
     tail_gain = nonneg(raw.tail_gain, d.tail_gain),
   }
+end
+
+local function playable_length(take)
+  if type(take) ~= "table" then
+    return 0.0
+  end
+  local clip = type(take.take) == "table" and take.take.duration or nil
+  if not (finite(clip) and clip > 0) then
+    clip = nil
+  end
+  local hold = take.hold
+  if not (finite(hold) and hold > 0) then
+    hold = nil
+  end
+  if clip ~= nil and hold ~= nil then
+    return math.min(clip, hold)
+  end
+  if clip ~= nil then
+    return clip
+  end
+  if hold ~= nil then
+    return hold
+  end
+  return 0.0
+end
+
+local function cue_pause(mix, cue, take)
+  local kind = cue.kind
+  local floor = mix.before[kind] or 0.0
+  local cap = mix.max_before[kind] or 0.0
+  if cap <= 0 then
+    return floor
+  end
+  local pause = math.min(playable_length(take), cap)
+  if pause < floor then
+    pause = floor
+  end
+  return pause
 end
 
 local function clamp(value, lo, hi)
@@ -420,14 +465,14 @@ return {
       end
     end
     local beat_for = {}
-    for _, cue in ipairs(script_cues) do
+    for i, cue in ipairs(script_cues) do
       local anchor = cue.anchor or {}
       local at_end = (anchor.at == "line" or anchor.at == "after")
         and (anchor.pos == "end" or anchor.pos == nil)
       if at_end then
         local idx = line_pos[anchor.line]
         if idx ~= nil and idx + 1 < #takes then
-          local pause = mix.before[cue.kind] or 0.0
+          local pause = cue_pause(mix, cue, sound_takes[i])
           if pause > 0 and pause > (beat_for[idx + 1] or 0.0) then
             beat_for[idx + 1] = pause
           end

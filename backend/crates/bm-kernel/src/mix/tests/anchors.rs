@@ -54,11 +54,11 @@ fn cue_times_resolve_line_edges_and_take_marks_on_the_delivered_clock() {
     let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
     assert!(close(plan.speech[0].start, 0.0));
     assert!(close(end_of(&plan.speech[0]), 1.0));
-    assert!(close(plan.speech[1].start, 1.15));
+    assert!(close(plan.speech[1].start, 1.2));
     assert!(close(plan.cues[0].start, 0.0));
     assert!(close(plan.cues[1].start, 0.25));
     assert!(close(plan.cues[2].start, 1.0));
-    assert!(close(plan.cues[3].start, 1.35));
+    assert!(close(plan.cues[3].start, 1.4));
 }
 
 #[test]

@@ -370,18 +370,28 @@ local function raw_ranges(text)
     local close, kind = opener(cs, p)
     if close then
       local end_i = nil
+      local stop_i = n + 1
       for q = p + 1, n do
+        if cs[q].cp == 10 or cs[q].cp == 13 then
+          stop_i = q
+          break
+        end
         if cs[q].cp == close and closes(cs, q, close) then
           end_i = q
           break
         end
       end
-      local to = len
+      local to
       if end_i then
         to = cs[end_i].pos + byte_len(cs[end_i].cp)
         at_i = end_i + 1
       else
-        at_i = n + 1
+        local last = stop_i - 1
+        while last >= p and is_space(cs[last].cp) do
+          last = last - 1
+        end
+        to = cs[last].pos + byte_len(cs[last].cp)
+        at_i = stop_i
       end
       ranges[#ranges + 1] = {
         from = pos_byte,

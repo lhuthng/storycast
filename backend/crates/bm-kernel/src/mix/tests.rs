@@ -326,6 +326,68 @@ fn the_timeline_places_title_lines_gaps_and_one_beat_on_the_delivered_clock() {
 }
 
 #[test]
+fn line_end_cues_pause_for_their_playable_length_up_to_the_cap_and_allow_many_beats() {
+    let chapter = ChapterId::from_url("https://e.com/4");
+    let lines: Vec<u32> = (1..=4).collect();
+    let ids: Vec<EventId> = lines
+        .iter()
+        .map(|n| EventId { chapter, n: *n })
+        .collect();
+    let script = make_script(
+        chapter,
+        4,
+        vec![
+            cue(after(ids[0]), CueKind::Hit, None),
+            cue(after(ids[1]), CueKind::Hit, None),
+            cue(after(ids[2]), CueKind::Hit, None),
+        ],
+    );
+    let takes: Vec<Take> = ids
+        .iter()
+        .map(|id| speech_take(TakeId::Line { chapter, line: *id }, 1.0))
+        .collect();
+    let mut sounds: Vec<SoundTake> = vec![
+        sound_take(chapter, 1, 5.0),
+        sound_take(chapter, 2, 1.2),
+        sound_take(chapter, 3, 0.4),
+    ];
+    sounds[2].hold = Some(0.2);
+    let mix = json!({
+        "pauses": {
+            "before": { "hit": 0.1 },
+            "max_before_s": { "hit": 3.0 },
+            "max_beats_per_chapter": 8
+        }
+    });
+    let plan = plan_with(Some(mix), &script, &takes, &sounds);
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    // Line 1 ends at 1.0; pauses are capped (3.0), full length (1.2), and held (0.2).
+    let l2 = 1.0 + 0.3 + 3.0;
+    let l3 = l2 + 1.0 + 0.3 + 1.2;
+    let l4 = l3 + 1.0 + 0.3 + 0.2;
+    assert!(close(plan.speech[1].start, l2), "{} != {l2}", plan.speech[1].start);
+    assert!(close(plan.speech[2].start, l3), "{} != {l3}", plan.speech[2].start);
+    assert!(close(plan.speech[3].start, l4), "{} != {l4}", plan.speech[3].start);
+
+    // With one beat allowed, only the longest pause (before line 2) remains.
+    let one = plan_with(
+        Some(json!({
+            "pauses": {
+                "before": { "hit": 0.1 },
+                "max_before_s": { "hit": 3.0 },
+                "max_beats_per_chapter": 1
+            }
+        })),
+        &script,
+        &takes,
+        &sounds,
+    );
+    assert!(close(one.speech[1].start, 4.3));
+    assert!(close(one.speech[2].start, 4.3 + 1.0 + 0.3));
+    assert!(close(one.speech[3].start, 4.3 + 1.0 + 0.3 + 1.0 + 0.3));
+}
+
+#[test]
 fn cue_times_follow_their_anchors_and_kinds_and_the_cue_sheet_is_fresh() {
     let chapter = ChapterId::from_url("https://e.com/1");
     let l1 = EventId { chapter, n: 1 };
@@ -623,7 +685,7 @@ fn the_mix_graph_ducks_under_the_voice_lifts_music_and_limits_the_peak() {
     assert!(music.graph.contains("':eval=frame"), "{}", music.graph);
     assert!(
         music.graph.contains(
-            "0.060000 + 0.025200*clip((t-1.000)/0.600,0,1) - 0.025200*clip((t-2.800)/0.600,0,1)"
+            "0.060000 + 0.009000*clip((t-1.000)/0.600,0,1) - 0.009000*clip((t-2.800)/0.600,0,1)"
         ),
         "{}",
         music.graph
