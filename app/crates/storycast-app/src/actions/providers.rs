@@ -127,12 +127,14 @@ impl StorycastApp {
         let id = form.id.trim().to_owned();
         if id.is_empty() {
             self.set_status(StatusTone::Error, "Provider id is required.");
+            cx.notify();
             return;
         }
         let context = match form.context.trim().parse::<u64>() {
             Ok(n) if n > 0 => n,
             _ => {
                 self.set_status(StatusTone::Error, "Context must be a positive whole number.");
+                cx.notify();
                 return;
             }
         };
@@ -215,6 +217,10 @@ impl StorycastApp {
             }
         });
         if !started {
+            if let Some(panel) = self.provider_models.as_mut() {
+                panel.loading = false;
+                panel.error = Some("Conductor is offline.".to_owned());
+            }
             self.set_status(StatusTone::Error, "Conductor is offline.");
         }
         cx.notify();
@@ -245,6 +251,10 @@ impl StorycastApp {
             }
         }});
         if !started {
+            if let Some(panel) = self.provider_models.as_mut() {
+                panel.loading = false;
+                panel.error = Some("Conductor is offline.".to_owned());
+            }
             self.set_status(StatusTone::Error, "Conductor is offline.");
         }
         cx.notify();
@@ -283,6 +293,10 @@ impl StorycastApp {
             }
         });
         if !started {
+            if let Some(panel) = self.provider_models.as_mut() {
+                panel.loading = false;
+                panel.error = Some("Conductor is offline.".to_owned());
+            }
             self.set_status(StatusTone::Error, "Conductor is offline.");
         }
         cx.notify();
@@ -309,6 +323,10 @@ impl StorycastApp {
             }
         });
         if !started {
+            if let Some(panel) = self.provider_models.as_mut() {
+                panel.loading = false;
+                panel.error = Some("Conductor is offline.".to_owned());
+            }
             self.set_status(StatusTone::Error, "Conductor is offline.");
         }
         cx.notify();

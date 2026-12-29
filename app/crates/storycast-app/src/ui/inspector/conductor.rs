@@ -4,6 +4,7 @@ use crate::dispatch::{AppAction, Dispatch};
 use crate::entity::Tone;
 use crate::state::WorkspaceSnapshot;
 use crate::theme;
+use crate::ui::modal::ConfirmModalSpec;
 use crate::ui::widgets::{
     action_btn, badge, bm_missing_card, chip, panel_card, section_title,
 };
@@ -58,9 +59,16 @@ pub fn render(snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement {
                     "Stop Conductor",
                     Tone::Warn,
                     dispatch,
-                    AppAction::ShutdownConductor {
-                        shutdown_workers: false,
-                    },
+                    AppAction::RequestConfirm(Box::new(ConfirmModalSpec {
+                        title: "Stop Conductor?".to_owned(),
+                        message: "Stop the conductor process (workers remain running).".to_owned(),
+                        detail: None,
+                        confirm_label: "Stop Conductor".to_owned(),
+                        tone: Tone::Warn,
+                        action: Box::new(AppAction::ShutdownConductor {
+                            shutdown_workers: false,
+                        }),
+                    })),
                 ))
                 .child(action_btn(
                     "insp-cond-stop-all",
@@ -68,9 +76,17 @@ pub fn render(snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> AnyElement {
                     "Stop All",
                     Tone::Err,
                     dispatch,
-                    AppAction::ShutdownConductor {
-                        shutdown_workers: true,
-                    },
+                    AppAction::RequestConfirm(Box::new(ConfirmModalSpec {
+                        title: "Stop Conductor & all workers?".to_owned(),
+                        message: "Shut down the conductor and terminate every connected worker."
+                            .to_owned(),
+                        detail: None,
+                        confirm_label: "Stop All".to_owned(),
+                        tone: Tone::Err,
+                        action: Box::new(AppAction::ShutdownConductor {
+                            shutdown_workers: true,
+                        }),
+                    })),
                 )),
         );
     } else if !snap.conductor_connecting {

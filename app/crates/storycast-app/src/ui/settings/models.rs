@@ -334,7 +334,7 @@ pub(super) fn render(props: &SettingsProps<'_>) -> AnyElement {
                         if form.dirty {
                             AppAction::SaveModelsSettings
                         } else {
-                            AppAction::SetSettingsTab(SettingsTab::Models)
+                            AppAction::RefreshProviders
                         },
                         &dispatch,
                     )),

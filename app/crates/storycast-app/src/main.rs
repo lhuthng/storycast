@@ -14,7 +14,7 @@ mod state;
 mod theme;
 mod ui;
 
-use actions::{PendingCastOp, UiUpdate};
+use actions::UiUpdate;
 use app_config::{AppConfig, ExternalEditor, RecentWorkspace, RemoteConductor};
 use audio::PlayerController;
 use client::{ConductorClient, WorkerClient};
@@ -22,12 +22,12 @@ use dispatch::{AppAction, Dispatch};
 use entity::{EntityRef, Overlay};
 use gpui::{
     actions, div, prelude::*, px, AnyElement, App, Application, Bounds, Context, KeyBinding, Menu,
-    MenuItem, Render, Window, WindowBounds, WindowOptions,
+    MenuItem, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use icons::StorycastAssets;
 use launcher::{KeepAwakeGuard, LockStatus};
 use remote_tunnel::SshTunnel;
-use state::{CenterView, PackSource, WorkspaceSnapshot};
+use state::{CenterView, ConnectingState, PackSource, WorkspaceSnapshot};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -40,6 +40,9 @@ struct StorycastApp {
     active_remote: Option<RemoteConductor>,
     remote_client: Option<ConductorClient>,
     remote_tunnel: Option<SshTunnel>,
+    remote_known_offline: bool,
+    local_browse_offline: bool,
+    connecting: Option<ConnectingState>,
     device_worker_pid: Option<u32>,
     device_worker_gen: u64,
     snapshot: WorkspaceSnapshot,
@@ -50,18 +53,24 @@ struct StorycastApp {
     last_start_poll: Option<std::time::Instant>,
     refresh_epoch: u64,
     snapshot_in_flight: bool,
-    workspace_loading: bool,
-    loading_step: Option<String>,
     workspace_cache: std::collections::HashMap<PathBuf, actions::CachedWorkspace>,
     workers_sse_seq: u64,
     local_log_seq: u64,
-    pending_cast_op: Option<PendingCastOp>,
     view: CenterView,
     inspector_open: bool,
     keep_awake_guard: KeepAwakeGuard,
     selected_entity: Option<EntityRef>,
     selected_character_id: Option<String>,
-    cast_picker: Option<state::CastPicker>,
+    cast_loaded: bool,
+    cast_loading: bool,
+    segments_loading: bool,
+    packs_loaded: bool,
+    packs_loading: bool,
+    scripts_loaded: bool,
+    scripts_loading: bool,
+    cached_bm_path: Option<PathBuf>,
+    cached_preview_bytes: u64,
+    pipeline_cache: ui::pipeline::PipelineRowCache,
     collapsed_groups: std::collections::BTreeSet<String>,
     fleet_feed_open: bool,
     fleet_feed_tall: bool,
@@ -110,13 +119,16 @@ impl StorycastApp {
         let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut keep_awake_guard = KeepAwakeGuard::new();
         keep_awake_guard.set_enabled(config.keep_awake);
-        Self {
+        let mut app = Self {
             rt,
             config,
             active_workspace: None,
             active_remote: None,
             remote_client: None,
             remote_tunnel: None,
+            remote_known_offline: false,
+            local_browse_offline: false,
+            connecting: None,
             device_worker_pid: None,
             device_worker_gen: 0,
             snapshot: WorkspaceSnapshot::default(),
@@ -127,18 +139,24 @@ impl StorycastApp {
             last_start_poll: None,
             refresh_epoch: 0,
             snapshot_in_flight: false,
-            workspace_loading: false,
-            loading_step: None,
             workspace_cache: std::collections::HashMap::new(),
             workers_sse_seq: 0,
             local_log_seq: 0,
-            pending_cast_op: None,
             view: CenterView::Fleet,
             inspector_open: false,
             keep_awake_guard,
             selected_entity: None,
             selected_character_id: None,
-            cast_picker: None,
+            cast_loaded: false,
+            cast_loading: false,
+            segments_loading: false,
+            packs_loaded: false,
+            packs_loading: false,
+            scripts_loaded: false,
+            scripts_loading: false,
+            cached_bm_path: None,
+            cached_preview_bytes: 0,
+            pipeline_cache: ui::pipeline::PipelineRowCache::default(),
             collapsed_groups: std::collections::BTreeSet::new(),
             fleet_feed_open: true,
             fleet_feed_tall: false,
@@ -176,7 +194,9 @@ impl StorycastApp {
             pan_last: None,
             player_expanded: false,
             player: PlayerController::new(),
-        }
+        };
+        app.refresh_local_store_stats();
+        app
     }
 
     pub(crate) fn is_fleet_log_at_bottom(&self) -> bool {
@@ -225,18 +245,50 @@ impl StorycastApp {
                     .find(|w| w.descriptor_path == path)
                     .cloned()
                 {
-                    self.activate_workspace(ws);
+                    self.select_local_workspace(ws);
                     cx.notify();
                 }
             }
+            AppAction::StartLocalWorkspace(path) => {
+                self.start_local_workspace(path, cx);
+            }
+            AppAction::BrowseLocalOffline => {
+                self.local_browse_offline = true;
+                cx.notify();
+            }
+            AppAction::RemoveRecentWorkspace(path) => {
+                self.remove_recent_workspace(path, cx);
+            }
+            AppAction::RevealWorkspaceDir(path) => {
+                let target = self
+                    .config
+                    .recent_workspaces
+                    .iter()
+                    .find(|w| w.descriptor_path == path)
+                    .map(|w| w.dir.clone())
+                    .unwrap_or_else(|| {
+                        path.parent().unwrap_or(path.as_path()).to_path_buf()
+                    });
+                let _ = launcher::reveal_in_finder(&target);
+                cx.notify();
+            }
+            AppAction::CancelConnect => self.cancel_connect(cx),
             AppAction::RefreshFromLock => {
                 self.refresh_from_lock();
+                self.refresh_local_store_stats();
                 cx.notify();
             }
             AppAction::SetView(v) => {
                 self.view = v;
                 if matches!(self.overlay, Some(Overlay::CommandPalette)) {
                     self.overlay = None;
+                }
+                match v {
+                    CenterView::Cast => self.ensure_cast_loaded(),
+                    CenterView::Packs => self.ensure_packs_loaded(),
+                    CenterView::Scripts => self.ensure_scripts_loaded(),
+                    CenterView::Settings => self.refresh_local_store_stats(),
+                    _ => {}
                 }
                 cx.notify();
             }
@@ -259,25 +311,16 @@ impl StorycastApp {
             }
             AppAction::Inspect(target) => {
                 self.overlay = None;
-                let chapter_id = match &target {
-                    EntityRef::Chapter(ordinal) => self
-                        .snapshot
-                        .chapters
-                        .iter()
-                        .find(|chapter| chapter.ordinal == *ordinal)
-                        .map(|chapter| chapter.id.clone()),
-                    _ => None,
-                };
                 self.selected_entity = Some(target);
                 self.inspector_open = true;
-                self.snapshot.chapter_composition = None;
-                if let Some(chapter_id) = chapter_id {
-                    self.load_chapter_composition(chapter_id, cx);
-                }
                 cx.notify();
             }
             AppAction::OpenContextMenu { target, pos } => {
                 self.overlay = Some(Overlay::ContextMenu { target, pos });
+                cx.notify();
+            }
+            AppAction::RequestConfirm(spec) => {
+                self.overlay = Some(Overlay::Confirm(spec));
                 cx.notify();
             }
             AppAction::CloseOverlay => {
@@ -287,7 +330,9 @@ impl StorycastApp {
                 cx.notify();
             }
             AppAction::OpenConnectRemote => self.open_connect_remote(cx),
-            AppAction::ActivateRemote(name) => self.activate_remote(name, cx),
+            AppAction::SelectRemoteWorkspace(name) => self.select_remote_workspace(name, cx),
+            AppAction::ConnectRemoteNow(name) => self.connect_remote_now(name, cx),
+            AppAction::StartRemoteNow(name) => self.start_remote_now(name, cx),
             AppAction::DisconnectRemote(name) => self.disconnect_remote(name, cx),
             AppAction::RemoveRemote(name) => self.remove_remote(name, cx),
             AppAction::OpenCommandPalette => {
@@ -352,34 +397,72 @@ impl StorycastApp {
                 ordinal,
             } => self.retry_chapter_action(chapter_id, ordinal, cx),
             AppAction::RetryAllFailed => self.retry_all_failed_action(cx),
-            AppAction::SelectCharacter(id) => {
-                self.cast_picker = None;
-                self.load_character_segments(id, cx);
+            AppAction::OpenChapterStagesModal {
+                chapter_id,
+                ordinal,
+            } => self.open_chapter_stages_modal(chapter_id, ordinal, cx),
+            AppAction::HoverStageWorker(alias) => {
+                if let Some(Overlay::ChapterStages(m)) = self.overlay.as_mut() {
+                    if m.hovered_worker != alias {
+                        m.hovered_worker = alias;
+                        cx.notify();
+                    }
+                }
             }
-            AppAction::PlaySegment(seg) => self.play_segment(seg, cx),
-            AppAction::AuditionSegment {
-                voice,
+            AppAction::OpenChapterCompositionModal {
+                chapter_id,
+                ordinal,
+            } => self.open_chapter_composition_modal(chapter_id, ordinal, cx),
+            AppAction::RetakeSegment {
                 chapter_id,
                 line_id,
-                text,
-            } => self.audition_segment(voice, chapter_id, line_id, text, cx),
-            AppAction::LoadMoreSegments => self.load_more_segments(cx),
-            AppAction::SetCastPicker(picker) => {
-                self.cast_picker = picker;
-                cx.notify();
+            } => self.retake_segment_action(chapter_id, line_id, cx),
+            AppAction::SelectCharacter(id) => {
+                self.load_character_segments(id, cx);
             }
-            AppAction::PreviewVoiceReplace {
+            AppAction::PlaySegmentInScope { scope, segment } => {
+                self.play_segment_in_scope(scope, segment, cx);
+            }
+            AppAction::LoadMoreSegments => self.load_more_segments(cx),
+            AppAction::OpenVoiceStudioForCharacter(cid) => {
+                self.open_voice_studio_for_character(cid, cx);
+            }
+            AppAction::OpenVoiceStudioForSegment(seg) => {
+                self.open_voice_studio_for_segment(*seg, cx);
+            }
+            AppAction::VoiceStudioSelectPack(pack) => {
+                if let Some(Overlay::VoiceStudio(m)) = self.overlay.as_mut() {
+                    m.selected_pack = Some(pack);
+                    cx.notify();
+                }
+            }
+            AppAction::VoiceStudioSelectVoice(voice) => {
+                if let Some(Overlay::VoiceStudio(m)) = self.overlay.as_mut() {
+                    m.selected_voice = Some(voice);
+                    m.impact = None;
+                    m.loading_impact = false;
+                    cx.notify();
+                }
+            }
+            AppAction::VoiceStudioPlayOriginal => self.voice_studio_play_original(cx),
+            AppAction::VoiceStudioTrySelected => self.voice_studio_try_selected(cx),
+            AppAction::VoiceStudioPreviewImpact => self.voice_studio_preview_impact(cx),
+            AppAction::ApplyVoiceReplace {
                 character_id,
                 voice,
-            } => self.preview_voice_replace(character_id, voice, cx),
-            AppAction::PreviewCharacterMerge { from, into } => {
-                self.preview_character_merge(from, into, cx);
+            } => self.apply_voice_replace(character_id, voice, cx),
+            AppAction::OpenCastMergeModal(from_id) => self.open_cast_merge_modal(from_id, cx),
+            AppAction::CastMergeSelectTarget(into) => {
+                if let Some(Overlay::CastMerge(m)) = self.overlay.as_mut() {
+                    m.selected_into = Some(into);
+                    m.impact = None;
+                    m.loading_impact = false;
+                    cx.notify();
+                }
             }
-            AppAction::ConfirmCastImpact => self.confirm_cast_impact(cx),
-            AppAction::DismissCastImpact => {
-                self.pending_cast_op = None;
-                self.snapshot.pending_impact = None;
-                cx.notify();
+            AppAction::CastMergePreviewImpact => self.cast_merge_preview_impact(cx),
+            AppAction::ApplyCharacterMerge { from, into } => {
+                self.apply_character_merge(from, into, cx);
             }
             AppAction::ToggleFleetLog => {
                 self.fleet_feed_open = !self.fleet_feed_open;
@@ -399,6 +482,7 @@ impl StorycastApp {
                 cx.notify();
             }
             AppAction::OpenScriptsInEditor => self.open_scripts_in_editor(cx),
+            AppAction::OpenFileInEditor(path) => self.open_file_in_editor(&path, cx),
             AppAction::SetPackSource(src) => {
                 self.pack_source = src;
                 cx.notify();
@@ -429,16 +513,18 @@ impl StorycastApp {
                 self.player.toggle_play();
                 cx.notify();
             }
-            AppAction::PlayerSeekDelta(secs) => {
-                self.player.seek_by_secs(secs);
-                cx.notify();
-            }
+            AppAction::PlayerPrev => self.step_player_queue(-1, cx),
+            AppAction::PlayerNext => self.step_player_queue(1, cx),
             AppAction::PlayerSeekRatio(ratio) => {
                 self.player.seek_to_ratio(ratio);
                 cx.notify();
             }
             AppAction::PlayerCycleSpeed => {
                 self.player.cycle_speed();
+                cx.notify();
+            }
+            AppAction::PlayerToggleAutoPlay => {
+                self.player.toggle_auto_play();
                 cx.notify();
             }
             AppAction::PlayerToggleExpand => {
@@ -461,8 +547,12 @@ impl StorycastApp {
                 if let Some(ws) = &self.active_workspace {
                     if let LockStatus::Running(lock) = launcher::inspect_lock(&ws.dir) {
                         if let Ok(client) = ConductorClient::from_lock(&lock) {
-                            self.rt.block_on(async move {
-                                let _ = client.shutdown_conductor(true).await;
+                            let _ = self.rt.block_on(async move {
+                                tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    client.shutdown_conductor(true),
+                                )
+                                .await
                             });
                         }
                     }
@@ -494,6 +584,10 @@ fn main() {
             let bounds = Bounds::centered(None, gpui::size(px(1280.0), px(800.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Storycast".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             };
             let app_weak_slot: Arc<std::sync::Mutex<Option<gpui::WeakEntity<StorycastApp>>>> =
@@ -527,7 +621,8 @@ fn main() {
                 cx.spawn(async move |cx| {
                     let mut fast_mode = false;
                     loop {
-                        let delay_ms = if fast_mode { 16 } else { 150 };
+                        // High-rate tick ONLY during brief transient Fleet animations on the Fleet tab.
+                        let delay_ms = if fast_mode { 20 } else { 150 };
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(delay_ms))
                             .await;
@@ -535,15 +630,23 @@ fn main() {
                             let a = this.poll_starting_conductor();
                             let b = this.drain_sse_events();
                             let c = this.drain_ui_updates();
-                            let playing_tick = this.player.tick();
+                            let pt = this.player.tick();
+                            if pt.ended
+                                && this.player.snapshot().auto_play
+                                && this.player.snapshot().has_next
+                            {
+                                this.step_player_queue(1, cx);
+                            }
                             let searching = this.poll_settings_search(cx);
-                            let animating = this
-                                .fleet_anim
-                                .tick(&this.snapshot, this.starting_conductor.is_some());
-                            if a || b || c || playing_tick || animating || searching {
+                            let on_fleet = this.view == CenterView::Fleet;
+                            let animating = on_fleet
+                                && this
+                                    .fleet_anim
+                                    .tick(&this.snapshot, this.starting_conductor.is_some());
+                            if a || b || c || pt.changed || animating || searching {
                                 cx.notify();
                             }
-                            animating || this.player.snapshot().playing
+                            animating
                         });
                         match res {
                             Ok(active) => fast_mode = active,

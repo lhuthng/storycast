@@ -1,16 +1,19 @@
-//! UI views for the Antigravity-inspired 3-pane obsidian desktop shell.
+//! Modular UI views rendered from `StorycastApp` state.
 
-pub(crate) mod add_worker;
-pub(crate) mod cast;
-pub(crate) mod chrome;
-pub(crate) mod connect_remote;
-pub(crate) mod dialogue;
-pub(crate) mod fleet;
-pub(crate) mod inspector;
-pub(crate) mod overlays;
-pub(crate) mod packs;
-pub(crate) mod pipeline;
-pub(crate) mod player;
-pub(crate) mod scripts;
-pub(crate) mod settings;
-pub(crate) mod widgets;
+pub mod add_worker;
+pub mod cast;
+pub mod chrome;
+pub mod connect_remote;
+pub mod dialogue;
+pub mod fleet;
+pub mod inspector;
+pub mod modal;
+pub mod modals;
+pub mod overlays;
+pub mod packs;
+pub mod pipeline;
+pub mod player;
+pub mod scripts;
+pub mod settings;
+pub mod widgets;
+pub mod workspace_gate;

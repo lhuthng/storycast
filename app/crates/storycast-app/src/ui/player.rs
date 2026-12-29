@@ -1,11 +1,9 @@
-//! Floating 2-row audio player card:
-//! Top row: title, transport controls + scrubber, speed, expand, close.
-//! Bottom row: dialogue preview (clamped by default, expandable with chevron).
+//! Floating 2-row audio player card with queue prev/next, scrubbing, speed, and dialogue preview.
 
 use crate::audio::PlayerSnapshot;
 use crate::icons::icon_colored;
 use crate::theme;
-use crate::ui::widgets::status_dot;
+use crate::ui::widgets::{chip, status_dot};
 use gpui::{div, prelude::*, px, AnyElement};
 
 #[allow(clippy::too_many_arguments)]
@@ -13,10 +11,11 @@ pub fn render_player_bar(
     snap: &PlayerSnapshot,
     expanded: bool,
     on_toggle: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-    on_back: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-    on_fwd: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_prev: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_next: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_seek_ratio: impl Fn(f64, &mut gpui::App) + 'static,
     on_speed: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_toggle_auto_play: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_toggle_expand: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_close: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
@@ -33,7 +32,9 @@ pub fn render_player_bar(
         .unwrap_or_else(|| "--:--".to_owned());
     let speed_label = format!("{}x", snap.speed);
     let play_icon = if snap.playing { "pause" } else { "play" };
-    let dot_color = if snap.playing {
+    let dot_color = if snap.loading {
+        theme::status_warn()
+    } else if snap.playing {
         theme::status_ok()
     } else if snap.error.is_some() {
         theme::status_err()
@@ -56,61 +57,105 @@ pub fn render_player_bar(
         }
     };
 
+    let mut left_info = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .overflow_hidden()
+        .child(status_dot(dot_color))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(11.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::text_primary())
+                .child(if snap.loading {
+                    format!("{} · Loading…", snap.title)
+                } else {
+                    snap.title.clone()
+                }),
+        );
+    if let Some(q_label) = &snap.queue_label {
+        left_info = left_info.child(chip(q_label.clone()));
+    }
+
+    let prev_btn = {
+        let mut el = div()
+            .id("player-prev")
+            .w(px(24.0))
+            .h(px(24.0))
+            .rounded(px(5.0))
+            .flex()
+            .items_center()
+            .justify_center();
+        if snap.has_prev {
+            el = el
+                .hover(|s| s.bg(theme::bg_hover()))
+                .cursor_pointer()
+                .on_click(on_prev)
+                .child(icon_colored("skip-back", 12.0, theme::text_secondary()));
+        } else {
+            el = el
+                .opacity(0.35)
+                .child(icon_colored("skip-back", 12.0, theme::text_muted()));
+        }
+        el
+    };
+
+    let next_btn = {
+        let mut el = div()
+            .id("player-next")
+            .w(px(24.0))
+            .h(px(24.0))
+            .rounded(px(5.0))
+            .flex()
+            .items_center()
+            .justify_center();
+        if snap.has_next {
+            el = el
+                .hover(|s| s.bg(theme::bg_hover()))
+                .cursor_pointer()
+                .on_click(on_next)
+                .child(icon_colored("skip-forward", 12.0, theme::text_secondary()));
+        } else {
+            el = el
+                .opacity(0.35)
+                .child(icon_colored("skip-forward", 12.0, theme::text_muted()));
+        }
+        el
+    };
+
     let top_row = div()
         .w_full()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(12.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .overflow_hidden()
-                .child(status_dot(dot_color))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(11.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::text_primary())
-                        .child(snap.title.clone()),
-                ),
-        )
+        .child(left_info)
         .child(
             div()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    div()
-                        .id("player-back")
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme::bg_hover()))
-                        .cursor_pointer()
-                        .on_click(on_back)
-                        .child(icon_colored("skip-back", 12.0, theme::text_secondary())),
-                )
+                .child(prev_btn)
                 .child(
                     div()
                         .id("player-toggle")
                         .w(px(28.0))
                         .h(px(28.0))
                         .rounded_full()
-                        .bg(theme::accent())
+                        .bg(if snap.loading {
+                            theme::status_warn()
+                        } else {
+                            theme::accent()
+                        })
                         .hover(|s| s.opacity(0.9))
                         .flex()
                         .items_center()
@@ -119,20 +164,7 @@ pub fn render_player_bar(
                         .on_click(on_toggle)
                         .child(icon_colored(play_icon, 12.0, theme::bg_base())),
                 )
-                .child(
-                    div()
-                        .id("player-fwd")
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme::bg_hover()))
-                        .cursor_pointer()
-                        .on_click(on_fwd)
-                        .child(icon_colored("skip-forward", 12.0, theme::text_secondary())),
-                )
+                .child(next_btn)
                 .child(
                     div()
                         .flex()
@@ -169,7 +201,6 @@ pub fn render_player_bar(
                                                 .bg(theme::accent()),
                                         ),
                                 );
-                            // 20 invisible hit slices across the track for accurate click-to-seek.
                             let mut hit_row = div()
                                 .absolute()
                                 .inset_0()
@@ -205,6 +236,40 @@ pub fn render_player_bar(
                 .gap(px(4.0))
                 .child(
                     div()
+                        .id("player-autoplay")
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(if snap.auto_play {
+                            theme::accent()
+                        } else {
+                            theme::bg_surface()
+                        })
+                        .border_1()
+                        .border_color(if snap.auto_play {
+                            theme::accent()
+                        } else {
+                            theme::border()
+                        })
+                        .text_size(px(10.0))
+                        .text_color(if snap.auto_play {
+                            theme::bg_base()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .hover(|s| {
+                            if snap.auto_play {
+                                s.opacity(0.9)
+                            } else {
+                                s.bg(theme::bg_hover()).text_color(theme::text_primary())
+                            }
+                        })
+                        .cursor_pointer()
+                        .on_click(on_toggle_auto_play)
+                        .child("Auto"),
+                )
+                .child(
+                    div()
                         .id("player-speed")
                         .px(px(6.0))
                         .py(px(3.0))
@@ -236,7 +301,7 @@ pub fn render_player_bar(
         );
 
     let mut card = div()
-        .w(px(640.0))
+        .w(px(660.0))
         .max_w_full()
         .px(px(14.0))
         .py(px(10.0))

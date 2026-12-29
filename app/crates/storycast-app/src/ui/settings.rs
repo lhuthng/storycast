@@ -85,6 +85,8 @@ pub struct SettingsProps<'a> {
     pub stats_filters: &'a StatsFilters,
     pub has_workspace: bool,
     pub ws_online: bool,
+    pub cached_bm_path: Option<&'a std::path::Path>,
+    pub cached_preview_bytes: u64,
     pub focus: &'a FocusHandle,
     pub dispatch: Dispatch,
 }

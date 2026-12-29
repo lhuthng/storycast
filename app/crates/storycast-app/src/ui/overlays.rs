@@ -1,23 +1,29 @@
-//! Exclusive floating overlays: generic `Actionable` context menu, command palette,
-//! and smart quit modal.
+//! Exclusive floating overlays: clamped `Actionable` context menu, command palette, and quit modal.
 
+use crate::app_config::AppConfig;
 use crate::dispatch::{AppAction, Dispatch};
 use crate::entity::{Actionable, EntityRef};
 use crate::icons::icon_colored;
-use crate::state::{CenterView, WorkerVisualState, WorkspaceSnapshot};
+use crate::state::{WorkerVisualState, WorkspaceSnapshot};
 use crate::theme;
 use crate::ui::chrome::sidebar_btn;
 use crate::ui::widgets::{menu_row, section_title};
-use gpui::{div, prelude::*, px, AnyElement, MouseButton, Pixels, Point};
+use gpui::{div, prelude::*, px, AnyElement, MouseButton, Pixels, Point, Size};
 
 pub fn render_command_palette(dispatch: &Dispatch) -> AnyElement {
+    let d_bg = dispatch.clone();
     div()
+        .id("palette-backdrop")
         .absolute()
-        .top(px(64.0))
-        .left_0()
-        .right_0()
+        .inset_0()
+        .bg(gpui::rgba(0x00000055))
         .flex()
+        .items_start()
         .justify_center()
+        .pt(px(64.0))
+        .on_mouse_down(MouseButton::Left, move |_, _, app| {
+            d_bg.emit(AppAction::CloseOverlay, app);
+        })
         .child(
             div()
                 .w(px(460.0))
@@ -26,9 +32,11 @@ pub fn render_command_palette(dispatch: &Dispatch) -> AnyElement {
                 .border_1()
                 .border_color(theme::border_strong())
                 .rounded(px(10.0))
+                .shadow_lg()
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(section_title("QUICK ACTIONS (CMD+K)"))
                 .child(sidebar_btn(
                     "pal-open",
@@ -44,7 +52,7 @@ pub fn render_command_palette(dispatch: &Dispatch) -> AnyElement {
                     "Fleet",
                     false,
                     dispatch,
-                    AppAction::SetView(CenterView::Fleet),
+                    AppAction::SetView(crate::state::CenterView::Fleet),
                 ))
                 .child(sidebar_btn(
                     "pal-pipeline",
@@ -52,7 +60,7 @@ pub fn render_command_palette(dispatch: &Dispatch) -> AnyElement {
                     "Chapters",
                     false,
                     dispatch,
-                    AppAction::SetView(CenterView::Pipeline),
+                    AppAction::SetView(crate::state::CenterView::Pipeline),
                 ))
                 .child(sidebar_btn(
                     "pal-cast",
@@ -60,7 +68,7 @@ pub fn render_command_palette(dispatch: &Dispatch) -> AnyElement {
                     "Cast Studio",
                     false,
                     dispatch,
-                    AppAction::SetView(CenterView::Cast),
+                    AppAction::SetView(crate::state::CenterView::Cast),
                 ))
                 .child(sidebar_btn(
                     "pal-close",
@@ -74,16 +82,28 @@ pub fn render_command_palette(dispatch: &Dispatch) -> AnyElement {
         .into_any_element()
 }
 
-/// Generic right-click context menu for any `Actionable` `EntityRef`.
+/// Generic right-click / `...` context menu for any `Actionable` `EntityRef`, clamped inside viewport.
+#[allow(clippy::too_many_arguments)]
 pub fn render_context_menu(
     target: &EntityRef,
     pos: Point<Pixels>,
+    viewport: Size<Pixels>,
     snap: &WorkspaceSnapshot,
+    config: &AppConfig,
+    active_local: Option<&std::path::Path>,
+    active_remote: Option<&str>,
     dispatch: &Dispatch,
 ) -> AnyElement {
-    let entries = target.context_menu(snap);
+    let entries = target.context_menu(snap, config, active_local, active_remote);
+    let menu_w = 196.0_f32;
+    let menu_h = 34.0 + (entries.len() as f32) * 30.0;
+    let max_x = (f32::from(viewport.width) - menu_w - 8.0).max(8.0);
+    let max_y = (f32::from(viewport.height) - menu_h - 8.0).max(8.0);
+    let clamped_x = f32::from(pos.x).clamp(8.0, max_x);
+    let clamped_y = f32::from(pos.y).clamp(8.0, max_y);
+
     let mut items = div()
-        .w(px(184.0))
+        .w(px(menu_w))
         .p(px(5.0))
         .rounded(px(8.0))
         .bg(theme::bg_elevated())
@@ -105,7 +125,7 @@ pub fn render_context_menu(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .child(target.menu_title(snap)),
+                .child(target.menu_title(snap, config)),
         );
 
     for item in entries {
@@ -134,8 +154,8 @@ pub fn render_context_menu(
         .child(
             div()
                 .absolute()
-                .left(pos.x)
-                .top(pos.y)
+                .left(px(clamped_x))
+                .top(px(clamped_y))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(items),
         )

@@ -5,6 +5,8 @@
 mod log_panel;
 mod nodes;
 
+pub(crate) use nodes::instrument_icon_for;
+
 use crate::dispatch::{AppAction, Dispatch};
 use crate::entity::{EntityRef, Tone};
 use crate::icons::icon_colored;
@@ -20,7 +22,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, Point, Rgba,
 };
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 pub(super) const TILE_SIZE: f32 = 76.0;
 const TILE_GAP: f32 = 24.0;
@@ -125,10 +127,6 @@ pub fn render_fleet(
     }
 
     let now = Instant::now();
-    let clock_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
     let cond_active = snap.conductor_online;
     let cond_connecting = snap.conductor_connecting || starting_conductor;
     let cond_busy_fill = cond_active || cond_connecting || snap.conductor_planning;
@@ -503,11 +501,16 @@ pub fn render_fleet(
                     );
                     let target_fill = snap.live_worker_target_color(worker);
                     let blended_fill = anim.blended_color(&worker.alias, target_fill);
-                    let ring = if worker.online {
-                        anim.ring_for(&worker.alias)
+                    let active_stage = if worker.online {
+                        snap.worker_active_stage.get(&worker.alias).copied()
                     } else {
                         None
                     };
+                    let active_count = snap
+                        .worker_active_counts
+                        .get(&worker.alias)
+                        .copied()
+                        .unwrap_or(worker.active_jobs);
                     let squash = squash_deltas(
                         anim.worker_squash.get(&worker.alias).copied(),
                         now,
@@ -518,18 +521,22 @@ pub fn render_fleet(
                         worker,
                         selected,
                         blended_fill,
-                        ring,
+                        active_stage,
+                        active_count,
                         squash,
-                        clock_secs,
                         dispatch,
                     ));
                 }
                 OrderedWorker::Offline(saved) => {
+                    let selected = selected_entity.is_some_and(
+                        |e| matches!(e, EntityRef::SavedWorker(a) if a == &saved.alias),
+                    );
                     let vstate = snap.worker_states.get(&saved.alias).copied();
                     let target_fill = snap.offline_worker_target_color(&saved.alias);
                     let blended_fill = anim.blended_color(&saved.alias, target_fill);
                     row = row.child(nodes::render_offline_worker_node(
                         saved,
+                        selected,
                         vstate,
                         blended_fill,
                         dispatch,
@@ -700,10 +707,17 @@ fn render_preflight_banner(snap: &WorkspaceSnapshot, dispatch: &Dispatch) -> Opt
                 } => (
                     "trash",
                     label.clone(),
-                    AppAction::PreflightRemoveSetting {
-                        setting: setting.clone(),
-                        value: value.clone(),
-                    },
+                    AppAction::RequestConfirm(Box::new(crate::ui::modal::ConfirmModalSpec {
+                        title: "Remove workspace setting?".to_owned(),
+                        message: format!("Remove {value:?} from workspace setting {setting:?}?"),
+                        detail: None,
+                        confirm_label: "Remove".to_owned(),
+                        tone: Tone::Warn,
+                        action: Box::new(AppAction::PreflightRemoveSetting {
+                            setting: setting.clone(),
+                            value: value.clone(),
+                        }),
+                    })),
                 ),
             };
             row = row.child(action_btn(

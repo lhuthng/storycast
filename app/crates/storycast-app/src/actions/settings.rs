@@ -310,7 +310,9 @@ impl StorycastApp {
             AppAction::ClearPreviewCache => self.clear_preview_cache(cx),
             AppAction::SetSettingsTab(tab) => {
                 self.settings_tab = *tab;
+                self.ws_form.field = None;
                 self.settings_input = None;
+                self.settings_search_due = None;
                 match tab {
                     SettingsTab::Providers => {
                         if !self.providers_loaded {
@@ -328,7 +330,9 @@ impl StorycastApp {
                             self.refresh_stats(cx);
                         }
                     }
-                    SettingsTab::General => {}
+                    SettingsTab::General => {
+                        self.refresh_local_store_stats();
+                    }
                 }
                 cx.notify();
             }
@@ -343,6 +347,7 @@ impl StorycastApp {
                 cx.notify();
             }
             AppAction::ProviderFormField(field) => {
+                self.ws_form.field = None;
                 self.focus_provider_field(*field);
                 cx.notify();
             }
@@ -368,6 +373,7 @@ impl StorycastApp {
                     .as_ref()
                     .is_some_and(|form| form.model_search.is_some())
                 {
+                    self.ws_form.field = None;
                     self.settings_input = Some(SettingsInput::ProviderModelQuery);
                     self.needs_modal_focus = true;
                 }
@@ -421,11 +427,13 @@ impl StorycastApp {
             }
             AppAction::CloseProviderModels => {
                 self.provider_models = None;
+                self.settings_search_due = None;
                 self.settings_input = None;
                 cx.notify();
             }
             AppAction::ProviderModelsQueryField => {
                 if self.provider_models.is_some() {
+                    self.ws_form.field = None;
                     self.settings_input = Some(SettingsInput::ProviderModelsQuery);
                     self.needs_modal_focus = true;
                 }
@@ -451,6 +459,7 @@ impl StorycastApp {
             }
             AppAction::CloseModelPicker => {
                 self.model_picker = None;
+                self.settings_search_due = None;
                 self.settings_input = None;
                 cx.notify();
             }
@@ -459,6 +468,7 @@ impl StorycastApp {
             }
             AppAction::ModelPickerQueryField => {
                 if self.model_picker.is_some() {
+                    self.ws_form.field = None;
                     self.settings_input = Some(SettingsInput::PickerQuery);
                     self.needs_modal_focus = true;
                 }
@@ -466,6 +476,7 @@ impl StorycastApp {
             }
             AppAction::PickerManualField => {
                 if self.model_picker.is_some() {
+                    self.ws_form.field = None;
                     self.settings_input = Some(SettingsInput::PickerManual);
                     self.needs_modal_focus = true;
                 }
@@ -495,6 +506,7 @@ impl StorycastApp {
             AppAction::SaveModelsSettings => self.save_models_settings(cx),
             AppAction::RefreshStats => self.refresh_stats(cx),
             AppAction::StatsFilterField(field) => {
+                self.ws_form.field = None;
                 self.settings_input = Some(SettingsInput::Stats(*field));
                 self.needs_modal_focus = true;
                 cx.notify();

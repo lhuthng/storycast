@@ -60,6 +60,8 @@ pub struct ChapterSummary {
     #[serde(default)]
     pub active_step: Option<String>,
     #[serde(default)]
+    pub active_worker: Option<String>,
+    #[serde(default)]
     pub audio_hash: Option<String>,
     #[serde(default)]
     pub duration: Option<f64>,
@@ -301,6 +303,100 @@ pub struct ChapterComposition {
     pub total_takes: usize,
     #[serde(default)]
     pub stale_takes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepFunctionInfo {
+    pub id: String,
+    #[serde(default)]
+    pub package: String,
+    #[serde(default)]
+    pub hook: String,
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterStageEdge {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub times: Option<u32>,
+    #[serde(default)]
+    pub declared_by: Vec<StepFunctionInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterStageSubstep {
+    pub step: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub kind: String,
+    pub status: String,
+    #[serde(default)]
+    pub completed: usize,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub failed: usize,
+    #[serde(default)]
+    pub stale: usize,
+    #[serde(default)]
+    pub active_workers: Vec<String>,
+    #[serde(default)]
+    pub worker: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub next: Option<String>,
+    #[serde(default)]
+    pub hooks: Vec<String>,
+    #[serde(default)]
+    pub functions: Vec<StepFunctionInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterStageDetail {
+    pub stage: String,
+    pub status: String,
+    #[serde(default)]
+    pub active_workers: Vec<String>,
+    #[serde(default)]
+    pub last_worker: Option<String>,
+    #[serde(default)]
+    pub completed: usize,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub failed: usize,
+    #[serde(default)]
+    pub stale: usize,
+    #[serde(default)]
+    pub substeps: Vec<ChapterStageSubstep>,
+}
+
+/// Detailed pipeline stage progress, full 18-step graph, jumps, and worker attribution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterStages {
+    pub chapter_id: String,
+    pub ordinal: usize,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub stages: Vec<ChapterStageDetail>,
+    #[serde(default)]
+    pub steps: Vec<ChapterStageSubstep>,
+    #[serde(default)]
+    pub edges: Vec<ChapterStageEdge>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -4,7 +4,6 @@ use super::*;
 
 impl Render for StorycastApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.drain_sse_events();
         if self.needs_modal_focus {
             self.needs_modal_focus = false;
             self.modal_focus.focus(window);
@@ -24,7 +23,7 @@ impl Render for StorycastApp {
                         && (self.snapshot.conductor_online || self.remote_client.is_some())
                         && self
                             .stats_last_refresh
-                            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2)) =>
+                            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(5)) =>
                 {
                     self.refresh_stats(cx);
                 }
@@ -42,129 +41,136 @@ impl Render for StorycastApp {
                     .map(|r| format!("Remote · {}", r.name))
             });
         let registry_url = self.config.resolved_config().registry_url;
-
         let selected_chapter_ordinal = match &self.selected_entity {
             Some(EntityRef::Chapter(ord)) => Some(*ord),
             _ => None,
         };
 
-        let center: AnyElement = match self.view {
-            CenterView::Fleet => ui::fleet::render_fleet(
-                ws_name.as_deref(),
-                if self.workspace_loading {
-                    self.loading_step.as_deref().or(Some("Loading workspace…"))
-                } else {
-                    None
-                },
-                self.starting_conductor.is_some(),
-                &self.snapshot,
-                &self.fleet_anim,
-                self.selected_entity.as_ref(),
-                self.canvas_offset,
-                self.fleet_feed_open,
-                self.fleet_feed_tall,
-                self.fleet_log_filter,
-                &self.fleet_log_scroll,
-                self.fleet_log_unread,
-                self.is_fleet_log_at_bottom(),
-                &dispatch,
-                cx.listener(|this, ev: &gpui::MouseDownEvent, _, _| {
-                    if this.overlay.is_none() {
-                        this.pan_last = Some(ev.position);
-                    }
-                }),
-                cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
-                    if this.overlay.is_some() {
+        let is_workspace_view = matches!(
+            self.view,
+            CenterView::Fleet | CenterView::Pipeline | CenterView::Cast | CenterView::Scripts
+        );
+
+        let center: AnyElement = if let Some(conn) = &self.connecting {
+            ui::workspace_gate::render_connecting_screen(conn, &dispatch)
+        } else if let (true, Some(rc), false, true) = (
+            is_workspace_view,
+            self.active_remote.as_ref(),
+            self.snapshot.conductor_online,
+            self.remote_client.is_none(),
+        ) {
+            ui::workspace_gate::render_remote_gate(rc, self.remote_known_offline, &dispatch)
+        } else if let (true, Some(ws), false, false) = (
+            is_workspace_view,
+            self.active_workspace.as_ref(),
+            self.snapshot.conductor_online,
+            self.local_browse_offline,
+        ) {
+            let stale_lock = matches!(launcher::inspect_lock(&ws.dir), LockStatus::Stale(_));
+            ui::workspace_gate::render_local_gate(ws, stale_lock, &dispatch)
+        } else {
+            match self.view {
+                CenterView::Fleet => ui::fleet::render_fleet(
+                    ws_name.as_deref(),
+                    None,
+                    self.starting_conductor.is_some(),
+                    &self.snapshot,
+                    &self.fleet_anim,
+                    self.selected_entity.as_ref(),
+                    self.canvas_offset,
+                    self.fleet_feed_open,
+                    self.fleet_feed_tall,
+                    self.fleet_log_filter,
+                    &self.fleet_log_scroll,
+                    self.fleet_log_unread,
+                    self.is_fleet_log_at_bottom(),
+                    &dispatch,
+                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, _| {
+                        if this.overlay.is_none() {
+                            this.pan_last = Some(ev.position);
+                        }
+                    }),
+                    cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                        if this.overlay.is_some() {
+                            this.pan_last = None;
+                            return;
+                        }
+                        if let Some(prev) = this.pan_last {
+                            this.canvas_offset.x += ev.position.x - prev.x;
+                            this.canvas_offset.y += ev.position.y - prev.y;
+                            this.pan_last = Some(ev.position);
+                            cx.notify();
+                        }
+                    }),
+                    cx.listener(|this, _, _, _| {
                         this.pan_last = None;
-                        return;
-                    }
-                    if let Some(prev) = this.pan_last {
-                        this.canvas_offset.x += ev.position.x - prev.x;
-                        this.canvas_offset.y += ev.position.y - prev.y;
-                        this.pan_last = Some(ev.position);
-                        cx.notify();
-                    }
-                }),
-                cx.listener(|this, _, _, _| {
-                    this.pan_last = None;
-                }),
-            ),
-            CenterView::Pipeline => ui::pipeline::render_pipeline(
-                &self.snapshot,
-                selected_chapter_ordinal,
-                &self.collapsed_groups,
-                self.failed_only,
-                &dispatch,
-            ),
-            CenterView::Cast => {
-                let d_sel = dispatch.clone();
-                let d_pick = dispatch.clone();
-                let d_voice = dispatch.clone();
-                let d_merge = dispatch.clone();
-                ui::cast::render_cast(
+                    }),
+                ),
+                CenterView::Pipeline => ui::pipeline::render_pipeline(
+                    &self.snapshot,
+                    &mut self.pipeline_cache,
+                    selected_chapter_ordinal,
+                    &self.collapsed_groups,
+                    self.failed_only,
+                    &dispatch,
+                ),
+                CenterView::Cast => ui::cast::render_cast(
                     &self.snapshot,
                     self.selected_character_id.as_deref(),
-                    self.cast_picker.as_ref(),
+                    self.cast_loading,
+                    self.segments_loading,
+                    self.player.snapshot(),
                     &dispatch,
-                    move |id, app| d_sel.emit(AppAction::SelectCharacter(id), app),
-                    dispatch.on_click(AppAction::LoadMoreSegments),
-                    move |p, app| d_pick.emit(AppAction::SetCastPicker(p), app),
-                    move |cid, voice, app| {
-                        d_voice.emit(AppAction::PreviewVoiceReplace { character_id: cid, voice }, app);
-                    },
-                    move |from, into, app| {
-                        d_merge.emit(AppAction::PreviewCharacterMerge { from, into }, app);
-                    },
-                    dispatch.on_click(AppAction::ConfirmCastImpact),
-                    dispatch.on_click(AppAction::DismissCastImpact),
-                )
-            }
-            CenterView::Scripts => ui::scripts::render_scripts(
-                &self.snapshot.scripts,
-                &self.config.editor,
-                dispatch.on_click(AppAction::OpenScriptsInEditor),
-            ),
-            CenterView::Packs => {
-                let d_src = dispatch.clone();
-                ui::packs::render_packs(
-                    &registry_url,
-                    self.pack_source,
-                    &self.snapshot.packs,
-                    &self.snapshot.live_packs,
-                    move |src, app| d_src.emit(AppAction::SetPackSource(src), app),
-                    dispatch.on_click(AppAction::FetchLivePacks),
-                )
-            }
-            CenterView::Settings => {
-                let props = ui::settings::SettingsProps {
-                    cfg: &self.config,
-                    ws_form: &self.ws_form,
-                    tab: self.settings_tab,
-                    providers: &self.providers,
-                    providers_loaded: self.providers_loaded,
-                    providers_loading: self.providers_loading,
-                    provider_form: self.provider_form.as_ref(),
-                    provider_models: self.provider_models.as_ref(),
-                    provider_test: self.provider_test.as_ref(),
-                    provider_delete_error: self.provider_delete_error.as_ref(),
-                    settings_input: self.settings_input,
-                    models_form: &self.models_form,
-                    model_picker: self.model_picker.as_ref(),
-                    stats: self.stats.as_ref(),
-                    stats_loading: self.stats_loading,
-                    stats_filters: &self.stats_filters,
-                    has_workspace: self.active_workspace.is_some()
-                        || self.remote_client.is_some(),
-                    ws_online: self.snapshot.conductor_online,
-                    focus: &self.modal_focus,
-                    dispatch: dispatch.clone(),
-                };
-                ui::settings::render_settings(
-                    props,
-                    cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                        this.handle_settings_key(ev, cx);
-                    }),
-                )
+                ),
+                CenterView::Scripts => ui::scripts::render_scripts(
+                    &self.snapshot.scripts,
+                    &self.config.editor,
+                    dispatch.on_click(AppAction::OpenScriptsInEditor),
+                ),
+                CenterView::Packs => {
+                    let d_src = dispatch.clone();
+                    ui::packs::render_packs(
+                        &registry_url,
+                        self.pack_source,
+                        &self.snapshot.packs,
+                        &self.snapshot.live_packs,
+                        move |src, app| d_src.emit(AppAction::SetPackSource(src), app),
+                        dispatch.on_click(AppAction::FetchLivePacks),
+                    )
+                }
+                CenterView::Settings => {
+                    let props = ui::settings::SettingsProps {
+                        cfg: &self.config,
+                        ws_form: &self.ws_form,
+                        tab: self.settings_tab,
+                        providers: &self.providers,
+                        providers_loaded: self.providers_loaded,
+                        providers_loading: self.providers_loading,
+                        provider_form: self.provider_form.as_ref(),
+                        provider_models: self.provider_models.as_ref(),
+                        provider_test: self.provider_test.as_ref(),
+                        provider_delete_error: self.provider_delete_error.as_ref(),
+                        settings_input: self.settings_input,
+                        models_form: &self.models_form,
+                        model_picker: self.model_picker.as_ref(),
+                        stats: self.stats.as_ref(),
+                        stats_loading: self.stats_loading,
+                        stats_filters: &self.stats_filters,
+                        has_workspace: self.active_workspace.is_some()
+                            || self.remote_client.is_some(),
+                        ws_online: self.snapshot.conductor_online,
+                        cached_bm_path: self.cached_bm_path.as_deref(),
+                        cached_preview_bytes: self.cached_preview_bytes,
+                        focus: &self.modal_focus,
+                        dispatch: dispatch.clone(),
+                    };
+                    ui::settings::render_settings(
+                        props,
+                        cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                            this.handle_settings_key(ev, cx);
+                        }),
+                    )
+                }
             }
         };
 
@@ -182,7 +188,7 @@ impl Render for StorycastApp {
         }
         center_slot = center_slot.child(center);
 
-        if self.player.snapshot().title != "Nothing playing" {
+        if self.player.is_visible() {
             let d_seek = dispatch.clone();
             center_slot = center_slot.child(
                 div()
@@ -196,10 +202,11 @@ impl Render for StorycastApp {
                         self.player.snapshot(),
                         self.player_expanded,
                         dispatch.on_click(AppAction::PlayerToggle),
-                        dispatch.on_click(AppAction::PlayerSeekDelta(-5)),
-                        dispatch.on_click(AppAction::PlayerSeekDelta(5)),
+                        dispatch.on_click(AppAction::PlayerPrev),
+                        dispatch.on_click(AppAction::PlayerNext),
                         move |ratio, app| d_seek.emit(AppAction::PlayerSeekRatio(ratio), app),
                         dispatch.on_click(AppAction::PlayerCycleSpeed),
+                        dispatch.on_click(AppAction::PlayerToggleAutoPlay),
                         dispatch.on_click(AppAction::PlayerToggleExpand),
                         dispatch.on_click(AppAction::PlayerClose),
                     )),
@@ -213,6 +220,7 @@ impl Render for StorycastApp {
                 self.active_workspace.as_ref(),
                 self.active_remote.as_ref().map(|r| r.name.as_str()),
                 &self.snapshot,
+                self.connecting.as_ref(),
                 self.view,
                 &dispatch,
             ));
@@ -223,6 +231,7 @@ impl Render for StorycastApp {
                 &self.snapshot,
                 self.selected_entity.as_ref(),
                 self.starting_conductor.is_some(),
+                self.player.snapshot(),
                 &dispatch,
             ));
         }
@@ -238,6 +247,7 @@ impl Render for StorycastApp {
                 self.active_workspace.as_ref(),
                 self.active_remote.as_ref().map(|r| r.name.as_str()),
                 &self.snapshot,
+                self.connecting.as_ref(),
                 self.view,
                 self.config.sidebar_open,
                 self.inspector_open,
@@ -250,10 +260,76 @@ impl Render for StorycastApp {
                 root = root.child(ui::overlays::render_command_palette(&dispatch));
             }
             Some(Overlay::ContextMenu { target, pos }) => {
+                let active_local = self
+                    .active_workspace
+                    .as_ref()
+                    .map(|w| w.descriptor_path.as_path());
+                let active_remote = self.active_remote.as_ref().map(|r| r.name.as_str());
                 root = root.child(ui::overlays::render_context_menu(
                     target,
                     *pos,
+                    window.viewport_size(),
                     &self.snapshot,
+                    &self.config,
+                    active_local,
+                    active_remote,
+                    &dispatch,
+                ));
+            }
+            Some(Overlay::Confirm(spec)) => {
+                root = root.child(ui::modal::render_confirm_modal(spec, &dispatch));
+            }
+            Some(Overlay::ChapterStages(m)) => {
+                if let Some(ch) = self
+                    .snapshot
+                    .chapters
+                    .iter()
+                    .find(|c| c.id == m.chapter_id || c.ordinal == m.ordinal)
+                {
+                    let cached = self.snapshot.stages_cache.get(&m.chapter_id);
+                    root = root.child(ui::modals::chapter_stages::render_chapter_stages_modal(
+                        ch,
+                        cached,
+                        m.loading,
+                        m.hovered_worker.as_deref(),
+                        &self.snapshot,
+                        &dispatch,
+                    ));
+                }
+            }
+            Some(Overlay::ChapterComposition(m)) => {
+                if let Some(ch) = self
+                    .snapshot
+                    .chapters
+                    .iter()
+                    .find(|c| c.id == m.chapter_id || c.ordinal == m.ordinal)
+                {
+                    let cached = self.snapshot.composition_cache.get(&m.chapter_id);
+                    root = root.child(
+                        ui::modals::chapter_composition::render_chapter_composition_modal(
+                            ch,
+                            cached,
+                            m.loading,
+                            self.player.snapshot(),
+                            &dispatch,
+                        ),
+                    );
+                }
+            }
+            Some(Overlay::VoiceStudio(m)) => {
+                let auditioning = self.snapshot.audition_line.is_some();
+                root = root.child(ui::modals::voice_studio::render_voice_studio_modal(
+                    m,
+                    &self.snapshot.voices,
+                    auditioning,
+                    self.player.snapshot(),
+                    &dispatch,
+                ));
+            }
+            Some(Overlay::CastMerge(m)) => {
+                root = root.child(ui::modals::cast_merge::render_cast_merge_modal(
+                    m,
+                    &self.snapshot.characters,
                     &dispatch,
                 ));
             }
@@ -331,8 +407,9 @@ impl Render for StorycastApp {
                     }),
                     cx.listener(|this, _, _, cx| this.find_remote_workspaces(cx)),
                     move |dir, app| {
-                        let _ = entity_ws
-                            .update(app, |this, cx| this.select_remote_workspace(dir, cx));
+                        let _ = entity_ws.update(app, |this, cx| {
+                            this.select_remote_workspace_in_modal(dir, cx)
+                        });
                     },
                     cx.listener(|this, _, _, cx| this.submit_connect_remote(cx)),
                     cx.listener(|this, _, _, cx| this.close_connect_remote(cx)),

@@ -1,15 +1,113 @@
-//! Worker inspector detail pane: lifecycle actions, priority chain, capabilities, tuning.
+//! Worker inspector detail pane: live active tasks, recent activity, lifecycle actions, chain, tuning.
 
 use super::ChainAction;
 use crate::dispatch::{AppAction, Dispatch};
-use crate::entity::Tone;
+use crate::entity::{EntityRef, Tone};
+use crate::state::{TaskStage, WorkerVisualState, WorkspaceSnapshot};
 use crate::theme;
-use crate::ui::widgets::{badge, chip, icon_btn, panel_card, section_title};
-use bm_protocol::{AutoOffMode, AutoOffPolicy, TaskState, WorkerSummary};
+use crate::ui::modal::ConfirmModalSpec;
+use crate::ui::widgets::{action_btn, badge, chip, icon_btn, panel_card, section_title, status_dot};
+use bm_protocol::{AutoOffMode, AutoOffPolicy, ConfiguredWorker, LogLevel, TaskState, WorkerKind, WorkerSummary};
 use gpui::{div, prelude::*, px, AnyElement};
+
+pub fn render_saved(
+    saved: Option<&ConfiguredWorker>,
+    visual: Option<WorkerVisualState>,
+    dispatch: &Dispatch,
+) -> AnyElement {
+    let Some(cw) = saved else {
+        return div()
+            .text_size(px(12.0))
+            .text_color(theme::text_muted())
+            .child("Select a worker in Fleet.")
+            .into_any_element();
+    };
+    let (status_label, status_col) = match visual {
+        Some(WorkerVisualState::Provisioning) => ("Provisioning…", theme::status_warn()),
+        Some(WorkerVisualState::Failed) => ("Failed", theme::status_err()),
+        None => ("Offline", theme::status_idle()),
+    };
+    let (kind_label, detail) = match &cw.kind {
+        WorkerKind::Local => ("Local worker".to_owned(), "Runs on this device".to_owned()),
+        WorkerKind::Ssh { host, dir, .. } => (
+            format!("SSH · {host}"),
+            dir.clone().unwrap_or_else(|| "Default remote dir".to_owned()),
+        ),
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(format!("@{}", cw.alias)),
+                )
+                .child(badge(status_label, status_col)),
+        )
+        .child(
+            panel_card()
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(section_title("CONFIGURATION"))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme::text_primary())
+                        .child(kind_label),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(theme::text_muted())
+                        .child(detail),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(action_btn(
+                    "saved-worker-wake",
+                    "play",
+                    "Wake / Connect",
+                    Tone::Ok,
+                    dispatch,
+                    AppAction::WakeSavedWorker(cw.alias.clone()),
+                ))
+                .child(action_btn(
+                    "saved-worker-remove",
+                    "trash",
+                    "Remove",
+                    Tone::Err,
+                    dispatch,
+                    AppAction::RequestConfirm(Box::new(ConfirmModalSpec {
+                        title: format!("Remove saved worker @{}?", cw.alias),
+                        message: "This removes the saved worker configuration from workspace settings.".to_owned(),
+                        detail: None,
+                        confirm_label: "Remove".to_owned(),
+                        tone: Tone::Err,
+                        action: Box::new(AppAction::RemoveSavedWorker(cw.alias.clone())),
+                    })),
+                )),
+        )
+        .into_any_element()
+}
 
 pub fn render(
     worker: Option<&WorkerSummary>,
+    snap: &WorkspaceSnapshot,
     engine: Option<&str>,
     dispatch: &Dispatch,
 ) -> AnyElement {
@@ -110,11 +208,7 @@ pub fn render(
     } else if w.draining {
         ("Draining".to_owned(), theme::status_warn())
     } else if w.active_jobs > 0 {
-        let label = match w
-            .active_step
-            .as_deref()
-            .and_then(crate::state::TaskStage::from_step)
-        {
+        let label = match w.active_step.as_deref().and_then(TaskStage::from_step) {
             Some(st) => st.active_label().to_owned(),
             None => format!("Working ({})", w.active_jobs),
         };
@@ -123,7 +217,7 @@ pub fn render(
         ("Waiting".to_owned(), theme::accent())
     };
 
-    let mut actions = div().flex().items_center().gap(px(6.0));
+    let mut actions = div().flex().items_center().flex_wrap().gap(px(6.0));
     if w.online {
         let missing_engine: Option<Option<String>> = match engine {
             Some(e) if !w.capabilities.iter().any(|c| c == &format!("tts:{e}")) => {
@@ -200,10 +294,18 @@ pub fn render(
                 28.0,
                 Tone::Warn,
                 dispatch,
-                AppAction::DisconnectWorker {
-                    worker_id: w.worker_id.clone(),
-                    shutdown: false,
-                },
+                AppAction::RequestConfirm(Box::new(ConfirmModalSpec {
+                    title: format!("Disconnect @{}?", w.alias),
+                    message: "Disconnect this worker from the conductor (it will stay on standby)."
+                        .to_owned(),
+                    detail: None,
+                    confirm_label: "Disconnect".to_owned(),
+                    tone: Tone::Warn,
+                    action: Box::new(AppAction::DisconnectWorker {
+                        worker_id: w.worker_id.clone(),
+                        shutdown: false,
+                    }),
+                })),
             ));
     } else {
         actions = actions.child(icon_btn(
@@ -222,10 +324,17 @@ pub fn render(
             28.0,
             Tone::Err,
             dispatch,
-            AppAction::DisconnectWorker {
-                worker_id: w.worker_id.clone(),
-                shutdown: true,
-            },
+            AppAction::RequestConfirm(Box::new(ConfirmModalSpec {
+                title: format!("Shutdown @{}?", w.alias),
+                message: "Terminate the worker process on its host.".to_owned(),
+                detail: None,
+                confirm_label: "Shutdown".to_owned(),
+                tone: Tone::Err,
+                action: Box::new(AppAction::DisconnectWorker {
+                    worker_id: w.worker_id.clone(),
+                    shutdown: true,
+                }),
+            })),
         ))
         .child(icon_btn(
             "worker-remove",
@@ -233,8 +342,101 @@ pub fn render(
             28.0,
             Tone::Muted,
             dispatch,
-            AppAction::RemoveSavedWorker(w.alias.clone()),
+            AppAction::RequestConfirm(Box::new(ConfirmModalSpec {
+                title: format!("Remove saved worker @{}?", w.alias),
+                message: "Remove this worker from the workspace's saved workers list.".to_owned(),
+                detail: None,
+                confirm_label: "Remove".to_owned(),
+                tone: Tone::Err,
+                action: Box::new(AppAction::RemoveSavedWorker(w.alias.clone())),
+            })),
         ));
+
+    // Active tasks section (all live job details moved from Fleet cards into the Inspector).
+    let mut tasks_section = div().flex().flex_col().gap(px(5.0));
+    if !w.active_tasks.is_empty() {
+        for (i, task) in w.active_tasks.iter().enumerate() {
+            let stage_col = TaskStage::from_step(&task.step)
+                .map(TaskStage::color)
+                .unwrap_or_else(theme::accent);
+            let mut row = div()
+                .id(gpui::SharedString::from(format!("worker-task-{i}")))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(stage_col)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(status_dot(stage_col))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11.0))
+                                .text_color(theme::text_primary())
+                                .child(task.step.clone()),
+                        ),
+                )
+                .child(chip(task.label.clone()));
+            if let Some(ord) = task.chapter_ordinal {
+                row = row
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .on_click(dispatch.on_click(AppAction::Inspect(EntityRef::Chapter(ord))));
+            }
+            tasks_section = tasks_section.child(row);
+        }
+    } else if w.active_jobs > 0 {
+        let step_text = w
+            .active_step
+            .clone()
+            .unwrap_or_else(|| "Working".to_owned());
+        tasks_section = tasks_section.child(
+            panel_card()
+                .px(px(8.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme::text_primary())
+                        .child(step_text),
+                )
+                .child(chip(format!("{} job(s)", w.active_jobs))),
+        );
+    } else {
+        tasks_section = tasks_section.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme::text_muted())
+                .child("Idle — no active tasks."),
+        );
+    }
+
+    // Recent worker-filtered logs (up to 5).
+    let worker_logs: Vec<_> = snap
+        .logs
+        .iter()
+        .rev()
+        .filter(|l| l.worker_alias.as_deref() == Some(w.alias.as_str()) && !l.message.is_empty())
+        .take(5)
+        .collect();
 
     let cur_jobs = w.max_jobs.unwrap_or(2);
     let next_mode = match w.auto_off.mode {
@@ -248,7 +450,7 @@ pub fn render(
         _ => 300,
     };
 
-    div()
+    let mut root = div()
         .flex()
         .flex_col()
         .gap(px(10.0))
@@ -259,13 +461,27 @@ pub fn render(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(14.0))
-                        .text_color(theme::text_primary())
-                        .child(format!("@{}", w.alias)),
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(format!("@{}", w.alias)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(theme::text_muted())
+                                .child(format!("v{}", w.version)),
+                        ),
                 )
                 .child(badge(status_label, status_color)),
         )
         .child(actions)
+        .child(section_title("ACTIVE TASKS"))
+        .child(tasks_section)
         .child(section_title("PRIORITY CHAIN"))
         .child(chain_col)
         .child(section_title("CAPABILITIES"))
@@ -415,6 +631,41 @@ pub fn render(
                                 .child(format!("grace {}s", w.auto_off.grace_secs)),
                         ),
                 ),
-        )
-        .into_any_element()
+        );
+
+    if !worker_logs.is_empty() {
+        let mut logs_col = div().flex().flex_col().gap(px(3.0));
+        for rec in worker_logs {
+            let dot = match rec.level {
+                LogLevel::Error => theme::status_err(),
+                LogLevel::Warn => theme::status_warn(),
+                _ => theme::status_ok(),
+            };
+            logs_col = logs_col.child(
+                div()
+                    .px(px(7.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(theme::bg_elevated())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(status_dot(dot))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(10.0))
+                            .text_color(theme::text_secondary())
+                            .child(rec.message.clone()),
+                    ),
+            );
+        }
+        root = root.child(section_title("RECENT ACTIVITY")).child(logs_col);
+    }
+
+    root.into_any_element()
 }

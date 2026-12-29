@@ -11,7 +11,7 @@ pub(crate) enum StatusTone {
     Error,
 }
 
-/// Full snapshot fetched off the UI thread.
+/// Core snapshot fetched in parallel off the UI thread (heavy tabs load lazily on demand).
 pub(crate) struct FetchedSnapshot {
     pub epoch: u64,
     pub workers_seq: u64,
@@ -22,12 +22,7 @@ pub(crate) struct FetchedSnapshot {
     pub settings: serde_json::Value,
     pub chapters: Vec<crate::client::ChapterSummary>,
     pub logs: Vec<bm_protocol::LogRecord>,
-    pub packs: Vec<bm_protocol::CatalogEntry>,
     pub preflight: Option<bm_protocol::PreflightReport>,
-    pub characters: Vec<crate::client::CharacterSummary>,
-    pub voices: Vec<crate::client::VoiceInfo>,
-    pub scripts: Vec<crate::client::ScriptEntry>,
-    pub segments: Option<crate::client::SegmentPage>,
     pub url: String,
     pub sse_client: ConductorClient,
 }
@@ -66,6 +61,27 @@ pub(crate) enum UiUpdate {
     RefreshConfigured,
     SnapshotLoaded(Box<FetchedSnapshot>),
     PreflightLoaded(bm_protocol::PreflightReport),
+    LocalStoreStats {
+        bm_path: Option<PathBuf>,
+        preview_bytes: u64,
+    },
+    CastIndexLoaded {
+        epoch: u64,
+        characters: Vec<crate::client::CharacterSummary>,
+        voices: Vec<crate::client::VoiceInfo>,
+    },
+    VoicesLoaded {
+        epoch: u64,
+        voices: Vec<crate::client::VoiceInfo>,
+    },
+    PacksLoaded {
+        epoch: u64,
+        packs: Vec<bm_protocol::CatalogEntry>,
+    },
+    ScriptsLoaded {
+        epoch: u64,
+        scripts: Vec<crate::client::ScriptEntry>,
+    },
     PackInstalled {
         kind: bm_protocol::PackKind,
         id: String,
@@ -98,48 +114,80 @@ pub(crate) enum UiUpdate {
     StatsLoadFailed(String),
     RunState(String),
     WorkerUpdated(bm_protocol::WorkerSummary),
-    SegmentsLoaded(crate::client::SegmentPage),
-    SegmentsAppended(crate::client::SegmentPage),
-    CompositionLoaded(crate::client::ChapterComposition),
+    SegmentsLoaded {
+        epoch: u64,
+        page: crate::client::SegmentPage,
+    },
+    SegmentsAppended {
+        epoch: u64,
+        page: crate::client::SegmentPage,
+    },
+    CompositionLoaded {
+        epoch: u64,
+        composition: crate::client::ChapterComposition,
+    },
     CompositionFailed {
+        chapter_id: String,
+        msg: String,
+    },
+    StagesLoaded {
+        epoch: u64,
+        stages: crate::client::ChapterStages,
+    },
+    StagesFailed {
+        chapter_id: String,
+        msg: String,
+    },
+    RetakeDone {
         chapter_id: String,
         msg: String,
     },
     AuditionReady {
         line_key: String,
-        title: String,
-        subtitle: String,
+        gen: u64,
         path: PathBuf,
         duration: Option<std::time::Duration>,
     },
     AuditionFailed {
         line_key: String,
+        gen: u64,
         msg: String,
     },
-    ImpactReady {
-        label: String,
-        op: PendingCastOp,
+    VoiceStudioImpactReady {
+        character_id: String,
+        voice: String,
+        impact: crate::client::ImpactPreview,
+    },
+    CastMergeImpactReady {
+        from_id: String,
+        into_id: String,
         impact: crate::client::ImpactPreview,
     },
     CastApplied(String),
     LivePacksLoaded(Vec<bm_protocol::CatalogEntry>),
     AudioReady {
-        title: String,
-        subtitle: String,
+        gen: u64,
         path: PathBuf,
         duration: Option<std::time::Duration>,
     },
+    AudioFailed {
+        gen: u64,
+        msg: String,
+    },
     RemoteConnected {
+        epoch: u64,
         from_modal: bool,
         entry: crate::app_config::RemoteConductor,
         client: ConductorClient,
         tunnel: Option<crate::remote_tunnel::SshTunnel>,
     },
     RemoteOffline {
+        epoch: u64,
         from_modal: bool,
         entry: crate::app_config::RemoteConductor,
     },
     RemoteConnectFailed {
+        epoch: u64,
         from_modal: bool,
         msg: String,
     },
@@ -152,6 +200,7 @@ pub(crate) enum UiUpdate {
         msg: String,
     },
     RemoteBmMissing {
+        epoch: u64,
         from_modal: bool,
         entry: crate::app_config::RemoteConductor,
     },
@@ -168,11 +217,4 @@ pub(crate) struct CachedWorkspace {
     pub(crate) snapshot: WorkspaceSnapshot,
     pub(crate) selected_entity: Option<EntityRef>,
     pub(crate) selected_character_id: Option<String>,
-}
-
-/// Pending cast mutation confirmed by the user after viewing dry-run impact.
-#[derive(Debug, Clone)]
-pub(crate) enum PendingCastOp {
-    ReplaceVoice { character_id: String, voice: String },
-    Merge { from: String, into: String },
 }

@@ -1,5 +1,4 @@
-//! Virtualized hierarchical Chapters view: collapsible Volumes/Sections with
-//! rolled-up progress bars and 1-state chapter pills (scales to 1500+ chapters).
+//! Virtualized hierarchical Chapters view with cached flattened rows (scales to 1500+ chapters).
 
 use crate::client::ChapterSummary;
 use crate::dispatch::{AppAction, Dispatch};
@@ -7,12 +6,14 @@ use crate::entity::{EntityRef, Tone};
 use crate::icons::icon_colored;
 use crate::state::WorkspaceSnapshot;
 use crate::theme;
+use crate::ui::modal::ConfirmModalSpec;
 use crate::ui::widgets::{action_btn, empty_state, status_dot};
 use gpui::{div, prelude::*, px, uniform_list, AnyElement, MouseButton, Rgba};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Clone)]
-enum FlatRow {
+pub enum FlatRow {
     Group {
         name: String,
         collapsed: bool,
@@ -27,24 +28,137 @@ enum FlatRow {
     },
 }
 
+/// Cached flattened row projection so 1500+ chapters are not cloned on every render pass.
+#[derive(Default)]
+pub struct PipelineRowCache {
+    version: u64,
+    failed_only: bool,
+    collapsed_groups: BTreeSet<String>,
+    has_groups: bool,
+    done_count: usize,
+    failed_count: usize,
+    rows: Arc<Vec<FlatRow>>,
+}
+
+impl PipelineRowCache {
+    pub fn get_or_rebuild(
+        &mut self,
+        snap: &WorkspaceSnapshot,
+        collapsed_groups: &BTreeSet<String>,
+        failed_only: bool,
+    ) -> (Arc<Vec<FlatRow>>, bool, usize, usize) {
+        if self.version == snap.chapters_version
+            && self.failed_only == failed_only
+            && self.collapsed_groups == *collapsed_groups
+            && !(snap.chapters.is_empty() && !self.rows.is_empty())
+        {
+            return (
+                Arc::clone(&self.rows),
+                self.has_groups,
+                self.done_count,
+                self.failed_count,
+            );
+        }
+
+        let failed_count = snap
+            .chapters
+            .iter()
+            .filter(|c| snap.chapter_is_failed(c))
+            .count();
+        let done_count = snap
+            .chapters
+            .iter()
+            .filter(|c| c.mixed && !snap.chapter_is_failed(c))
+            .count();
+
+        let filtered: Vec<&ChapterSummary> = if failed_only {
+            snap.chapters
+                .iter()
+                .filter(|ch| snap.chapter_is_failed(ch))
+                .collect()
+        } else {
+            snap.chapters.iter().collect()
+        };
+
+        let has_groups = filtered.iter().any(|c| c.group.is_some());
+        let mut flat_rows: Vec<FlatRow> = Vec::with_capacity(filtered.len() + 16);
+        if has_groups {
+            let mut order: Vec<String> = Vec::new();
+            let mut buckets: BTreeMap<String, Vec<&ChapterSummary>> = BTreeMap::new();
+            for ch in filtered {
+                let key = ch
+                    .group
+                    .clone()
+                    .unwrap_or_else(|| "Chapters".to_owned());
+                if !buckets.contains_key(&key) {
+                    order.push(key.clone());
+                }
+                buckets.entry(key).or_default().push(ch);
+            }
+            for name in order {
+                let Some(list) = buckets.remove(&name) else {
+                    continue;
+                };
+                let g_total = list.len();
+                let g_done = list
+                    .iter()
+                    .filter(|c| c.mixed && !snap.chapter_is_failed(c))
+                    .count();
+                let g_active = list
+                    .iter()
+                    .any(|c| snap.chapter_active_stage.contains_key(&c.ordinal));
+                let g_failed = list.iter().any(|c| snap.chapter_is_failed(c));
+                let collapsed = !failed_only && collapsed_groups.contains(&name);
+                flat_rows.push(FlatRow::Group {
+                    name: name.clone(),
+                    collapsed,
+                    done: g_done,
+                    total: g_total,
+                    active: g_active,
+                    failed: g_failed,
+                });
+                if !collapsed {
+                    for ch in list {
+                        let status = snap.chapter_status(ch);
+                        flat_rows.push(FlatRow::Chapter {
+                            chapter: Box::new(ch.clone()),
+                            status,
+                        });
+                    }
+                }
+            }
+        } else {
+            for ch in filtered {
+                let status = snap.chapter_status(ch);
+                flat_rows.push(FlatRow::Chapter {
+                    chapter: Box::new(ch.clone()),
+                    status,
+                });
+            }
+        }
+
+        self.version = snap.chapters_version;
+        self.failed_only = failed_only;
+        self.collapsed_groups = collapsed_groups.clone();
+        self.has_groups = has_groups;
+        self.done_count = done_count;
+        self.failed_count = failed_count;
+        self.rows = Arc::new(flat_rows);
+        (Arc::clone(&self.rows), has_groups, done_count, failed_count)
+    }
+}
+
 pub fn render_pipeline(
     snap: &WorkspaceSnapshot,
+    cache: &mut PipelineRowCache,
     selected_chapter_ordinal: Option<usize>,
     collapsed_groups: &BTreeSet<String>,
     failed_only: bool,
     dispatch: &Dispatch,
 ) -> AnyElement {
-    let failed_count = snap
-        .chapters
-        .iter()
-        .filter(|c| snap.chapter_is_failed(c))
-        .count();
-    let done_count = snap
-        .chapters
-        .iter()
-        .filter(|c| c.mixed && !snap.chapter_is_failed(c))
-        .count();
     let total = snap.chapters.len();
+    let (flat_rows, has_groups, done_count, failed_count) =
+        cache.get_or_rebuild(snap, collapsed_groups, failed_only);
 
     let mut filter_row = div()
         .flex()
@@ -84,7 +198,16 @@ pub fn render_pipeline(
             "Retry All",
             Tone::Warn,
             dispatch,
-            AppAction::RetryAllFailed,
+            AppAction::RequestConfirm(Box::new(ConfirmModalSpec {
+                title: "Retry all failed chapters?".to_owned(),
+                message: format!(
+                    "Clear unresolved failure records on {failed_count} chapter(s) and queue them to re-run."
+                ),
+                detail: None,
+                confirm_label: "Retry All".to_owned(),
+                tone: Tone::Warn,
+                action: Box::new(AppAction::RetryAllFailed),
+            })),
         ));
     }
 
@@ -117,75 +240,7 @@ pub fn render_pipeline(
         )
         .child(filter_row);
 
-    let filtered: Vec<&ChapterSummary> = if failed_only {
-        snap.chapters
-            .iter()
-            .filter(|ch| snap.chapter_is_failed(ch))
-            .collect()
-    } else {
-        snap.chapters.iter().collect()
-    };
-
-    // Group chapters in reading order by enclosing Volume/Section.
-    let has_groups = filtered.iter().any(|c| c.group.is_some());
-    let mut flat_rows: Vec<FlatRow> = Vec::new();
-    if has_groups {
-        let mut order: Vec<String> = Vec::new();
-        let mut buckets: BTreeMap<String, Vec<ChapterSummary>> = BTreeMap::new();
-        for ch in filtered {
-            let key = ch
-                .group
-                .clone()
-                .unwrap_or_else(|| "Chapters".to_owned());
-            if !buckets.contains_key(&key) {
-                order.push(key.clone());
-            }
-            buckets.entry(key).or_default().push(ch.clone());
-        }
-        for name in order {
-            let Some(list) = buckets.remove(&name) else {
-                continue;
-            };
-            let g_total = list.len();
-            let g_done = list
-                .iter()
-                .filter(|c| c.mixed && !snap.chapter_is_failed(c))
-                .count();
-            let g_active = list
-                .iter()
-                .any(|c| snap.chapter_active_stage.contains_key(&c.ordinal));
-            let g_failed = list.iter().any(|c| snap.chapter_is_failed(c));
-            let collapsed = !failed_only && collapsed_groups.contains(&name);
-            flat_rows.push(FlatRow::Group {
-                name: name.clone(),
-                collapsed,
-                done: g_done,
-                total: g_total,
-                active: g_active,
-                failed: g_failed,
-            });
-            if !collapsed {
-                for ch in list {
-                    let status = snap.chapter_status(&ch);
-                    flat_rows.push(FlatRow::Chapter {
-                        chapter: Box::new(ch),
-                        status,
-                    });
-                }
-            }
-        }
-    } else {
-        for ch in filtered {
-            let status = snap.chapter_status(ch);
-            flat_rows.push(FlatRow::Chapter {
-                chapter: Box::new(ch.clone()),
-                status,
-            });
-        }
-    }
-
     let d_list = dispatch.clone();
-
     let body: AnyElement = if flat_rows.is_empty() {
         div()
             .flex_1()

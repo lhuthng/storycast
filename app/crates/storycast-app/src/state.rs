@@ -1,11 +1,11 @@
 //! Shared UI state types for the Storycast 3-pane obsidian studio.
 
 use crate::client::{
-    ChapterComposition, ChapterSummary, CharacterSummary, ImpactPreview, JoinInfo, ScriptEntry,
-    SegmentPage, VoiceInfo,
+    ChapterComposition, ChapterStages, ChapterSummary, CharacterSummary, ImpactPreview, JoinInfo,
+    ScriptEntry, SegmentItem, SegmentPage, VoiceInfo,
 };
 use bm_protocol::{CatalogEntry, ConfiguredWorker, LogRecord, PreflightReport, WorkerSummary};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 /// Source selector for the Packs browser.
@@ -41,6 +41,15 @@ impl CenterView {
     }
 }
 
+/// Immediate connecting / preloading indicator shown when opening or starting a workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectingState {
+    pub label: String,
+    pub step: String,
+    pub is_remote: bool,
+    pub target_key: String,
+}
+
 /// Category filter for the bottom-right Fleet event log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FleetLogFilter {
@@ -60,7 +69,7 @@ impl FleetLogFilter {
     }
 }
 
-/// High-level pipeline stage used for task-colored glows, musical notes, and chapter state.
+/// High-level pipeline stage used for task-colored accents, musical notes, and chapter state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStage {
     Crawl,
@@ -95,10 +104,10 @@ impl TaskStage {
 
     pub fn color(self) -> gpui::Rgba {
         match self {
-            Self::Crawl => gpui::rgb(0x38bdf8),  // sky cyan
-            Self::Digest => gpui::rgb(0xc084fc), // electric orchid violet
-            Self::Speak => gpui::rgb(0xf472b6),  // vivid rose magenta (pops against green node)
-            Self::Mix => gpui::rgb(0xfbbf24),    // warm amber gold
+            Self::Crawl => gpui::rgb(0x38bdf8),
+            Self::Digest => gpui::rgb(0xc084fc),
+            Self::Speak => gpui::rgb(0xf472b6),
+            Self::Mix => gpui::rgb(0xfbbf24),
         }
     }
 
@@ -130,14 +139,7 @@ pub struct FlyingNote {
     pub arrived: bool,
 }
 
-/// Smooth orbiting gradient ring state per worker (clamped 0..=1, removed at 0).
-#[derive(Debug, Clone, Copy)]
-pub struct RingAnim {
-    pub intensity: f32,
-    pub color: gpui::Rgba,
-}
-
-/// Client-side Fleet visual animation state (60fps only while active).
+/// Client-side transient Fleet animations (only ticks briefly on events; zero idle/steady-state load).
 #[derive(Debug, Default)]
 pub struct FleetAnimState {
     pub wire_flashes: Vec<WireFlash>,
@@ -145,7 +147,6 @@ pub struct FleetAnimState {
     pub worker_squash: BTreeMap<String, Instant>,
     pub conductor_squash: Option<Instant>,
     pub node_colors: BTreeMap<String, gpui::Rgba>,
-    pub ring_states: BTreeMap<String, RingAnim>,
     last_tick: Option<Instant>,
     color_blending: bool,
 }
@@ -188,20 +189,10 @@ impl FleetAnimState {
         }
     }
 
-    /// Returns the blended node fill color, falling back to `target` on first paint.
     pub fn blended_color(&self, key: &str, target: gpui::Rgba) -> gpui::Rgba {
         self.node_colors.get(key).copied().unwrap_or(target)
     }
 
-    /// Returns the active gradient ring `(color, intensity)` only when `intensity > 0`.
-    pub fn ring_for(&self, alias: &str) -> Option<(gpui::Rgba, f32)> {
-        self.ring_states
-            .get(alias)
-            .filter(|r| r.intensity > 0.001)
-            .map(|r| (r.color, r.intensity.clamp(0.0, 1.0)))
-    }
-
-    /// Advances active animations and smooth color/ring transitions; returns `true` if another frame should paint.
     pub fn tick(&mut self, snap: &WorkspaceSnapshot, starting_conductor: bool) -> bool {
         let now = Instant::now();
         let dt = self
@@ -229,11 +220,15 @@ impl FleetAnimState {
             }
         }
 
-        // Smoothly blend node fill colors toward their current state targets.
         let blend_alpha = 1.0 - (-dt * 11.0).exp();
         let mut any_color_moving = false;
         let conductor_target = snap.conductor_target_color(starting_conductor);
-        if step_color(&mut self.node_colors, Self::CONDUCTOR_KEY, conductor_target, blend_alpha) {
+        if step_color(
+            &mut self.node_colors,
+            Self::CONDUCTOR_KEY,
+            conductor_target,
+            blend_alpha,
+        ) {
             any_color_moving = true;
         }
         let mut seen_aliases: Vec<String> = Vec::new();
@@ -254,24 +249,6 @@ impl FleetAnimState {
             }
         }
         self.color_blending = any_color_moving;
-
-        // Ramp orbiting ring intensity smoothly between 0 and 1; drop at 0 to save memory.
-        for (alias, stage) in &snap.worker_active_stage {
-            let target_col = stage.color();
-            let entry = self.ring_states.entry(alias.clone()).or_insert(RingAnim {
-                intensity: 0.0,
-                color: target_col,
-            });
-            entry.intensity = (entry.intensity + dt / 0.24).clamp(0.0, 1.0);
-            entry.color = lerp_rgba(entry.color, target_col, blend_alpha);
-        }
-        for (alias, ring) in &mut self.ring_states {
-            if !snap.worker_active_stage.contains_key(alias) {
-                ring.intensity = (ring.intensity - dt / 0.32).clamp(0.0, 1.0);
-            }
-        }
-        self.ring_states.retain(|_, r| r.intensity > 0.001);
-
         self.is_active()
     }
 
@@ -281,7 +258,6 @@ impl FleetAnimState {
             || !self.worker_squash.is_empty()
             || self.conductor_squash.is_some()
             || self.color_blending
-            || !self.ring_states.is_empty()
     }
 }
 
@@ -326,17 +302,47 @@ pub enum WorkerVisualState {
     Failed,
 }
 
-/// Active inline picker in Cast Studio.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CastPicker {
-    Voice {
-        character_id: String,
-        selected: Option<String>,
-    },
-    Merge { from_id: String },
+/// Modal state for Chapter Pipeline Stages & Worker Graph.
+#[derive(Debug, Clone)]
+pub struct ChapterStagesModal {
+    pub chapter_id: String,
+    pub ordinal: usize,
+    pub hovered_worker: Option<String>,
+    pub loading: bool,
 }
 
-/// Live workspace snapshot synced from its Conductor (or empty when detached).
+/// Modal state for Chapter Composition & Script viewer.
+#[derive(Debug, Clone)]
+pub struct ChapterCompositionModal {
+    pub chapter_id: String,
+    pub ordinal: usize,
+    pub loading: bool,
+}
+
+/// Modal state for grouped Voice Studio (Replace Voice / Try Other Voice).
+#[derive(Debug, Clone)]
+pub struct VoiceStudioModal {
+    pub character_id: Option<String>,
+    pub character_name: String,
+    pub current_voice: Option<String>,
+    pub sample_segment: Option<SegmentItem>,
+    pub selected_pack: Option<String>,
+    pub selected_voice: Option<String>,
+    pub impact: Option<ImpactPreview>,
+    pub loading_impact: bool,
+}
+
+/// Modal state for Character Merge.
+#[derive(Debug, Clone)]
+pub struct CastMergeModal {
+    pub from_id: String,
+    pub from_name: String,
+    pub selected_into: Option<String>,
+    pub impact: Option<ImpactPreview>,
+    pub loading_impact: bool,
+}
+
+/// Live workspace snapshot synced from its Conductor (with lazy caches for heavy views).
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceSnapshot {
     pub settings: serde_json::Value,
@@ -349,23 +355,25 @@ pub struct WorkspaceSnapshot {
     pub join_info: Option<JoinInfo>,
     pub workers: Vec<WorkerSummary>,
     pub configured_workers: Vec<ConfiguredWorker>,
-    pub worker_states: std::collections::BTreeMap<String, WorkerVisualState>,
-    pub worker_active_stage: std::collections::BTreeMap<String, TaskStage>,
-    pub worker_active_counts: std::collections::BTreeMap<String, usize>,
-    pub chapter_active_stage: std::collections::BTreeMap<usize, TaskStage>,
-    pub chapter_active_counts: std::collections::BTreeMap<usize, usize>,
-    pub chapter_failures: std::collections::BTreeMap<usize, String>,
+    pub worker_states: BTreeMap<String, WorkerVisualState>,
+    pub worker_active_stage: BTreeMap<String, TaskStage>,
+    pub worker_active_counts: BTreeMap<String, usize>,
+    pub chapter_active_stage: BTreeMap<usize, TaskStage>,
+    pub chapter_active_counts: BTreeMap<usize, usize>,
+    pub chapter_failures: BTreeMap<usize, String>,
     pub retrying_chapters: std::collections::BTreeSet<usize>,
     pub chapter_retry_errors: BTreeMap<usize, String>,
     pub last_error: Option<String>,
     pub chapters: Vec<ChapterSummary>,
+    pub chapters_version: u64,
     pub characters: Vec<CharacterSummary>,
     pub voices: Vec<VoiceInfo>,
     pub scripts: Vec<ScriptEntry>,
     pub segments: Option<SegmentPage>,
-    pub chapter_composition: Option<ChapterComposition>,
+    pub segments_cache: HashMap<String, SegmentPage>,
+    pub composition_cache: HashMap<String, ChapterComposition>,
+    pub stages_cache: HashMap<String, ChapterStages>,
     pub audition_line: Option<String>,
-    pub pending_impact: Option<(String, ImpactPreview)>,
     pub logs: Vec<LogRecord>,
     pub packs: Vec<CatalogEntry>,
     pub live_packs: Vec<CatalogEntry>,
@@ -378,6 +386,10 @@ pub struct WorkspaceSnapshot {
 }
 
 impl WorkspaceSnapshot {
+    pub fn bump_chapters_version(&mut self) {
+        self.chapters_version = self.chapters_version.wrapping_add(1);
+    }
+
     pub fn is_running(&self) -> bool {
         self.conductor_online && self.run_state == "running"
     }
@@ -386,8 +398,6 @@ impl WorkspaceSnapshot {
         self.workers.iter().filter(|w| w.online).count()
     }
 
-    /// Target fill color for the Conductor node (yellow while loading/planning,
-    /// blue while idle/waiting, green while actively orchestrating tasks).
     pub fn conductor_target_color(&self, starting_conductor: bool) -> gpui::Rgba {
         if starting_conductor
             || self.conductor_connecting
@@ -407,8 +417,6 @@ impl WorkspaceSnapshot {
         }
     }
 
-    /// Target fill color for a live/standby worker node (blue when waiting for work,
-    /// green when actively running a job, yellow when draining, navy when standby).
     pub fn live_worker_target_color(&self, w: &WorkerSummary) -> gpui::Rgba {
         if !w.online {
             gpui::rgb(0x1b2636)
@@ -421,7 +429,6 @@ impl WorkspaceSnapshot {
         }
     }
 
-    /// Target fill color for an offline saved worker node.
     pub fn offline_worker_target_color(&self, alias: &str) -> gpui::Rgba {
         match self.worker_states.get(alias).copied() {
             Some(WorkerVisualState::Provisioning) => crate::theme::status_warn(),
@@ -434,7 +441,6 @@ impl WorkspaceSnapshot {
         self.chapter_failures.contains_key(&ch.ordinal) || ch.failed_takes > 0
     }
 
-    /// Single source of truth for a chapter's 1-state pill label & color.
     pub fn chapter_status(&self, ch: &ChapterSummary) -> (String, gpui::Rgba) {
         if self.retrying_chapters.contains(&ch.ordinal) {
             return ("Retrying".to_owned(), crate::theme::status_warn());
@@ -537,6 +543,7 @@ mod tests {
             failed_takes: 0,
             active_jobs: 0,
             active_step: None,
+            active_worker: None,
             audio_hash: None,
             duration: None,
             status: String::new(),

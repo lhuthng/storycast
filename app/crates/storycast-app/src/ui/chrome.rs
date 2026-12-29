@@ -1,18 +1,21 @@
-//! Top navigation bar and left workspace sidebar, driven by `Dispatch`.
+//! Top navigation bar and left workspace sidebar with right-click context menus.
 
 use crate::app_config::{AppConfig, RecentWorkspace, RemoteConductor};
 use crate::dispatch::{AppAction, Dispatch};
-use crate::entity::Tone;
+use crate::entity::{EntityRef, Tone};
 use crate::icons::icon_colored;
-use crate::state::{CenterView, WorkspaceSnapshot};
+use crate::state::{CenterView, ConnectingState, WorkspaceSnapshot};
 use crate::theme;
+use crate::ui::modal::ConfirmModalSpec;
 use crate::ui::widgets::{badge, icon_btn, section_title, status_dot};
-use gpui::{div, prelude::*, px, AnyElement, SharedString};
+use gpui::{div, prelude::*, px, AnyElement, MouseButton, SharedString};
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_top_bar(
     active_workspace: Option<&RecentWorkspace>,
     active_remote: Option<&str>,
     snap: &WorkspaceSnapshot,
+    connecting: Option<&ConnectingState>,
     view: CenterView,
     sidebar_open: bool,
     inspector_open: bool,
@@ -22,12 +25,14 @@ pub fn render_top_bar(
         .map(|n| format!("Remote · {n}"))
         .or_else(|| active_workspace.map(|w| w.title.clone()))
         .unwrap_or_else(|| "No Workspace".to_owned());
-    let status_color = if snap.is_running() {
-        theme::status_ok()
+    let (status_label, status_color) = if connecting.is_some() {
+        ("Connecting…", theme::status_warn())
+    } else if snap.is_running() {
+        (snap.status_label(), theme::status_ok())
     } else if snap.conductor_online {
-        theme::status_warn()
+        (snap.status_label(), theme::status_warn())
     } else {
-        theme::status_idle()
+        (snap.status_label(), theme::status_idle())
     };
 
     let switcher_views = [
@@ -85,6 +90,15 @@ pub fn render_top_bar(
 
     let is_running = snap.is_running();
     let is_paused = snap.conductor_online && snap.run_state == "paused";
+    let stop_confirm = AppAction::RequestConfirm(Box::new(ConfirmModalSpec {
+        title: "Stop active pipeline run?".to_owned(),
+        message: "In-flight jobs will be cancelled and the pipeline will stop.".to_owned(),
+        detail: None,
+        confirm_label: "Stop Run".to_owned(),
+        tone: Tone::Err,
+        action: Box::new(AppAction::StopRun),
+    }));
+
     let mut right_bar = div()
         .flex_1()
         .min_w_0()
@@ -109,7 +123,7 @@ pub fn render_top_bar(
                     26.0,
                     Tone::Err,
                     dispatch,
-                    AppAction::StopRun,
+                    stop_confirm,
                 ));
         } else {
             right_bar = right_bar.child(icon_btn(
@@ -127,7 +141,7 @@ pub fn render_top_bar(
                     26.0,
                     Tone::Err,
                     dispatch,
-                    AppAction::StopRun,
+                    stop_confirm,
                 ));
             }
         }
@@ -153,7 +167,7 @@ pub fn render_top_bar(
                 .child(icon_colored("search", 12.0, theme::text_muted()))
                 .child("⌘K"),
         )
-        .child(badge(snap.status_label(), status_color))
+        .child(badge(status_label, status_color))
         .child(
             div()
                 .id("toggle-inspector")
@@ -259,6 +273,7 @@ pub fn render_sidebar(
     active_workspace: Option<&RecentWorkspace>,
     active_remote: Option<&str>,
     snap: &WorkspaceSnapshot,
+    connecting: Option<&ConnectingState>,
     view: CenterView,
     dispatch: &Dispatch,
 ) -> AnyElement {
@@ -273,53 +288,81 @@ pub fn render_sidebar(
                 .child("No recent workspaces"),
         );
     } else {
-        for ws in &config.recent_workspaces {
+        for (idx, ws) in config.recent_workspaces.iter().enumerate() {
             let selected = active_workspace
                 .is_some_and(|a| a.descriptor_path == ws.descriptor_path);
-            ws_list = ws_list.child(
-                div()
-                    .id(gpui::SharedString::from(format!("ws-{}", ws.name)))
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(6.0))
-                    .bg(if selected {
-                        theme::bg_elevated()
-                    } else {
-                        theme::bg_base()
-                    })
-                    .border_1()
-                    .border_color(if selected {
-                        theme::border_strong()
-                    } else {
-                        theme::bg_base()
-                    })
-                    .cursor_pointer()
-                    .on_click(
-                        dispatch.on_click(AppAction::SelectRecentWorkspace(
-                            ws.descriptor_path.clone(),
-                        )),
-                    )
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .overflow_hidden()
-                    .child(status_dot(if selected && snap.is_running() {
-                        theme::status_ok()
-                    } else {
-                        theme::status_idle()
-                    }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(12.0))
-                            .text_color(theme::text_primary())
-                            .child(ws.title.clone()),
-                    ),
-            );
+            let is_connecting = connecting.is_some_and(|c| {
+                !c.is_remote && c.target_key == ws.descriptor_path.display().to_string()
+            });
+            let dot_col = if is_connecting {
+                theme::status_warn()
+            } else if selected && snap.is_running() {
+                theme::status_ok()
+            } else if selected && snap.conductor_online {
+                theme::accent()
+            } else {
+                theme::status_idle()
+            };
+            let d_ctx = dispatch.clone();
+            let ctx_path = ws.descriptor_path.clone();
+            let mut row = div()
+                .id(SharedString::from(format!("ws-{idx}-{}", ws.name)))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(6.0))
+                .bg(if selected {
+                    theme::bg_elevated()
+                } else {
+                    theme::bg_base()
+                })
+                .border_1()
+                .border_color(if selected {
+                    theme::border_strong()
+                } else {
+                    theme::bg_base()
+                })
+                .hover(|s| s.bg(theme::bg_elevated()))
+                .cursor_pointer()
+                .on_click(
+                    dispatch.on_click(AppAction::SelectRecentWorkspace(
+                        ws.descriptor_path.clone(),
+                    )),
+                )
+                .on_mouse_down(MouseButton::Right, move |ev, _, app| {
+                    d_ctx.emit(
+                        AppAction::OpenContextMenu {
+                            target: EntityRef::LocalWorkspace(ctx_path.clone()),
+                            pos: ev.position,
+                        },
+                        app,
+                    );
+                })
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .overflow_hidden()
+                .child(status_dot(dot_col))
+                .child(icon_colored("laptop", 12.0, theme::text_muted()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.0))
+                        .text_color(theme::text_primary())
+                        .child(ws.title.clone()),
+                );
+            if is_connecting {
+                row = row.child(
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(theme::status_warn())
+                        .child("…"),
+                );
+            }
+            ws_list = ws_list.child(row);
         }
     }
 
@@ -336,7 +379,10 @@ pub fn render_sidebar(
     } else {
         for rc in &config.remote_conductors {
             let selected = active_remote == Some(rc.name.as_str());
-            remote_list = remote_list.child(remote_row(rc, selected, snap, dispatch));
+            let is_connecting =
+                connecting.is_some_and(|c| c.is_remote && c.target_key == rc.name);
+            remote_list =
+                remote_list.child(remote_row(rc, selected, is_connecting, snap, dispatch));
         }
     }
 
@@ -422,27 +468,33 @@ pub fn render_sidebar(
 fn remote_row(
     rc: &RemoteConductor,
     selected: bool,
+    is_connecting: bool,
     snap: &WorkspaceSnapshot,
     dispatch: &Dispatch,
 ) -> impl IntoElement {
-    let dot_color = if selected && snap.conductor_online {
+    let dot_color = if is_connecting {
+        theme::status_warn()
+    } else if selected && snap.conductor_online {
         theme::status_ok()
     } else if selected {
-        theme::status_warn()
+        theme::accent()
     } else {
         theme::status_idle()
     };
-    let subtitle = rc
-        .ssh_host
-        .as_ref()
-        .map(|host| format!("ssh · {host}"))
-        .unwrap_or_else(|| rc.url.clone());
-    let d_activate = dispatch.clone();
-    let activate_name = rc.name.clone();
-    let d_remove = dispatch.clone();
-    let remove_name = rc.name.clone();
+    let subtitle = if is_connecting {
+        "Connecting…".to_owned()
+    } else {
+        rc.ssh_host
+            .as_ref()
+            .map(|host| format!("ssh · {host}"))
+            .unwrap_or_else(|| rc.url.clone())
+    };
+    let d_select = dispatch.clone();
+    let select_name = rc.name.clone();
+    let d_ctx = dispatch.clone();
+    let ctx_name = rc.name.clone();
 
-    let mut row = div()
+    div()
         .id(SharedString::from(format!("remote-{}", rc.name)))
         .px(px(10.0))
         .py(px(7.0))
@@ -458,16 +510,26 @@ fn remote_row(
         } else {
             theme::bg_base()
         })
+        .hover(|s| s.bg(theme::bg_elevated()))
         .cursor_pointer()
         .on_click(move |_, _, app| {
-            d_activate.emit(AppAction::ActivateRemote(activate_name.clone()), app);
+            d_select.emit(AppAction::SelectRemoteWorkspace(select_name.clone()), app);
+        })
+        .on_mouse_down(MouseButton::Right, move |ev, _, app| {
+            d_ctx.emit(
+                AppAction::OpenContextMenu {
+                    target: EntityRef::RemoteWorkspace(ctx_name.clone()),
+                    pos: ev.position,
+                },
+                app,
+            );
         })
         .flex()
         .items_center()
         .gap(px(7.0))
         .overflow_hidden()
         .child(status_dot(dot_color))
-        .child(icon_colored("external-link", 11.0, theme::text_muted()))
+        .child(icon_colored("server", 12.0, theme::text_muted()))
         .child(
             div()
                 .min_w_0()
@@ -489,56 +551,14 @@ fn remote_row(
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .text_size(px(10.0))
-                        .text_color(theme::text_muted())
+                        .text_color(if is_connecting {
+                            theme::status_warn()
+                        } else {
+                            theme::text_muted()
+                        })
                         .child(subtitle),
                 ),
-        );
-
-    if selected {
-        let d_disconnect = dispatch.clone();
-        let name = rc.name.clone();
-        row = row.child(
-            div()
-                .id(SharedString::from(format!("remote-disc-{}", rc.name)))
-                .w(px(20.0))
-                .h(px(20.0))
-                .rounded(px(4.0))
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(theme::bg_hover()))
-                .cursor_pointer()
-                .on_click(move |_, _, app| {
-                    app.stop_propagation();
-                    d_disconnect.emit(AppAction::DisconnectRemote(name.clone()), app);
-                })
-                .child(icon_colored(
-                    "unplug",
-                    12.0,
-                    theme::text_secondary(),
-                )),
-        );
-    }
-
-    row.child(
-        div()
-            .id(SharedString::from(format!("remote-rm-{}", rc.name)))
-            .w(px(20.0))
-            .h(px(20.0))
-            .rounded(px(4.0))
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(theme::bg_hover()))
-            .cursor_pointer()
-            .on_click(move |_, _, app| {
-                app.stop_propagation();
-                d_remove.emit(AppAction::RemoveRemote(remove_name.clone()), app);
-            })
-            .child(icon_colored("trash", 12.0, theme::text_muted())),
-    )
+        )
 }
 
 pub fn sidebar_primary_btn(

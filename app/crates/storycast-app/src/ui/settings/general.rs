@@ -11,8 +11,8 @@ pub fn render(props: &SettingsProps<'_>) -> AnyElement {
     let cfg = props.cfg;
     let dispatch = props.dispatch.clone();
     let resolved = cfg.resolved_config();
-    let bm_path = launcher::find_bm_binary(&cfg.store_dir);
-    let cache_bytes = launcher::dir_size_bytes(&cfg.store_dir.join("cache"));
+    let bm_path = props.cached_bm_path;
+    let cache_bytes = props.cached_preview_bytes;
 
     let mut root = div().flex().flex_col().gap(px(14.0));
 
@@ -178,7 +178,16 @@ pub fn render(props: &SettingsProps<'_>) -> AnyElement {
                 .text_size(px(11.0))
                 .text_color(theme::text_primary())
                 .cursor_pointer()
-                .on_click(dispatch.on_click(AppAction::ClearPreviewCache))
+                .on_click(dispatch.on_click(AppAction::RequestConfirm(Box::new(
+                    crate::ui::modal::ConfirmModalSpec {
+                        title: "Clear preview audio cache?".to_owned(),
+                        message: "Deletes cached chapter and audition audio files (they can be re-fetched).".to_owned(),
+                        detail: Some(format!("Current size: {}", launcher::format_bytes(cache_bytes))),
+                        confirm_label: "Clear Cache".to_owned(),
+                        tone: crate::entity::Tone::Warn,
+                        action: Box::new(AppAction::ClearPreviewCache),
+                    },
+                ))))
                 .child("Clear Cache"),
         ))
         .child(section_title("DESKTOP PREFERENCES"))

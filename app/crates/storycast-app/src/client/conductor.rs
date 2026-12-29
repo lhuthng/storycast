@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// Percent-encodes one URL path segment so IDs with `:`, `#`, `/`, or spaces stay safe.
+fn encode_seg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 impl ConductorClient {
     pub fn from_lock(lock: &ConductorLock) -> Result<Self> {
         Self::new(format!("http://127.0.0.1:{}", lock.port), lock.auth_token.clone())
@@ -61,13 +74,14 @@ impl ConductorClient {
 
     pub async fn providers(&self) -> Result<Vec<ProviderInfo>> {
         let value: Value = self.get_json("/providers").await?;
-        Ok(value
-            .get("providers")
-            .and_then(|list| serde_json::from_value(list.clone()).ok())
-            .unwrap_or_default())
+        let Some(list) = value.get("providers") else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_value(list.clone()).context("decoding /providers list")
     }
 
     pub async fn put_provider(&self, id: &str, body: &Value) -> Result<ProviderInfo> {
+        let id = encode_seg(id);
         let resp = self
             .http
             .put(format!("{}/providers/{id}", self.base_url))
@@ -81,6 +95,7 @@ impl ConductorClient {
     }
 
     pub async fn delete_provider(&self, id: &str, force: bool) -> Result<()> {
+        let id = encode_seg(id);
         let mut req = self
             .http
             .delete(format!("{}/providers/{id}", self.base_url))
@@ -99,6 +114,7 @@ impl ConductorClient {
         mode: &str,
         model: Option<&str>,
     ) -> Result<ProviderTestResult> {
+        let id = encode_seg(id);
         let mut body = json!({ "mode": mode });
         if let Some(model) = model {
             body["model"] = json!(model);
@@ -122,6 +138,7 @@ impl ConductorClient {
         q: Option<&str>,
         refresh: bool,
     ) -> Result<ProviderModelsResponse> {
+        let id = encode_seg(id);
         let mut req = self
             .http
             .get(format!("{}/providers/{id}/models", self.base_url))
@@ -161,6 +178,7 @@ impl ConductorClient {
         scope: &str,
         model: Option<&str>,
     ) -> Result<()> {
+        let id = encode_seg(id);
         let mut body = json!({ "scope": scope });
         if let Some(model) = model {
             body["model"] = json!(model);
@@ -207,6 +225,7 @@ impl ConductorClient {
     }
 
     pub async fn retry_chapter(&self, id: &str) -> Result<()> {
+        let id = encode_seg(id);
         let _: Value = self
             .post_json(&format!("/chapters/{id}/retry"), &json!({}))
             .await?;
@@ -222,14 +241,36 @@ impl ConductorClient {
 
     pub async fn voices(&self) -> Result<Vec<VoiceInfo>> {
         let v: Value = self.get_json("/voices").await?;
-        Ok(v.get("voices")
-            .and_then(|a| serde_json::from_value(a.clone()).ok())
-            .unwrap_or_default())
+        let Some(arr) = v.get("voices") else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_value(arr.clone()).context("decoding /voices list")
     }
 
     pub async fn chapter_composition(&self, chapter_id: &str) -> Result<ChapterComposition> {
-        self.get_json(&format!("/chapters/{chapter_id}/composition"))
+        let cid = encode_seg(chapter_id);
+        self.get_json(&format!("/chapters/{cid}/composition"))
             .await
+    }
+
+    pub async fn chapter_stages(&self, chapter_id: &str) -> Result<ChapterStages> {
+        let cid = encode_seg(chapter_id);
+        self.get_json(&format!("/chapters/{cid}/stages")).await
+    }
+
+    pub async fn retake_segment(
+        &self,
+        chapter_id: &str,
+        line_id: &str,
+        start: bool,
+    ) -> Result<Value> {
+        let cid = encode_seg(chapter_id);
+        let lid = encode_seg(line_id);
+        self.post_json(
+            &format!("/chapters/{cid}/takes/{lid}/retake"),
+            &json!({ "start": start }),
+        )
+        .await
     }
 
     pub async fn audition(&self, request: &AuditionRequest) -> Result<AuditionAudio> {
@@ -264,16 +305,20 @@ impl ConductorClient {
 
     pub async fn scripts(&self) -> Result<Vec<ScriptEntry>> {
         let v: Value = self.get_json("/scripts").await?;
-        Ok(v.get("scripts")
-            .and_then(|a| serde_json::from_value(a.clone()).ok())
-            .unwrap_or_default())
+        let Some(arr) = v.get("scripts") else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_value(arr.clone()).context("decoding /scripts list")
     }
 
     pub async fn fetch_media_blob(&self, kind: &str, hash: &str) -> Result<Vec<u8>> {
+        let kind = encode_seg(kind);
+        let hash = encode_seg(hash);
         let resp = self
             .http
             .get(format!("{}/media/blob/{kind}/{hash}", self.base_url))
             .bearer_auth(&self.auth_token)
+            .timeout(Duration::from_secs(60))
             .send()
             .await
             .context("fetching media blob")?
@@ -382,6 +427,7 @@ impl ConductorClient {
     }
 
     pub async fn delete_configured_worker(&self, alias: &str) -> Result<Vec<ConfiguredWorker>> {
+        let alias = encode_seg(alias);
         let resp = self
             .http
             .delete(format!("{}/workers/configured/{alias}", self.base_url))

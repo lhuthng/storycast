@@ -9,6 +9,7 @@ impl StorycastApp {
         };
         if let Ok(Some(status)) = child.try_wait() {
             self.last_start_poll = None;
+            self.connecting = None;
             self.snapshot.conductor_connecting = false;
             self.set_status(StatusTone::Error, format!("Conductor exited ({status})."));
             return true;
@@ -81,11 +82,18 @@ impl StorycastApp {
         match launcher::spawn_local_conductor(&bm_bin, &self.config.store_dir, &ws.dir) {
             Ok(child) => {
                 self.snapshot.conductor_connecting = true;
+                self.connecting = Some(state::ConnectingState {
+                    label: ws.title,
+                    step: "Starting local conductor…".to_owned(),
+                    is_remote: false,
+                    target_key: ws.descriptor_path.display().to_string(),
+                });
                 self.set_status(StatusTone::Working, "Starting the conductor…");
                 self.last_start_poll = None;
                 self.starting_conductor = Some((child, std::time::Instant::now()));
             }
             Err(e) => {
+                self.connecting = None;
                 self.set_status(StatusTone::Error, format!("Start failed: {e:#}"));
             }
         }

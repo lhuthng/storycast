@@ -1,14 +1,17 @@
 //! Central UI command bus (`AppAction`) and cloneable `Dispatch` handle.
 
+use crate::audio::PlaybackScope;
 use crate::client::{ChapterSummary, SegmentItem};
-use crate::entity::EntityRef;
-use crate::state::{CastPicker, CenterView, FleetLogFilter, PackSource};
+use crate::entity::{EntityRef, SegmentRef};
+use crate::state::{CenterView, FleetLogFilter, PackSource};
 use crate::ui::inspector::ChainAction;
+use crate::ui::modal::ConfirmModalSpec;
 use crate::ui::settings::{
     ModelPickerTarget, ProviderField, SettingsTab, StatsFilterField, WorkspaceField,
 };
 use bm_protocol::AutoOffPolicy;
-use gpui::{ClickEvent, Point, Pixels, Window};
+use gpui::{ClickEvent, Pixels, Point, Window};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 /// Every user-initiated action emitted by views, menus, toolbars, and shortcuts.
@@ -16,27 +19,35 @@ use std::rc::Rc;
 pub enum AppAction {
     // Workspace & navigation
     OpenWorkspaceDialog,
-    SelectRecentWorkspace(std::path::PathBuf),
+    SelectRecentWorkspace(PathBuf),
+    StartLocalWorkspace(PathBuf),
+    BrowseLocalOffline,
+    RemoveRecentWorkspace(PathBuf),
+    RevealWorkspaceDir(PathBuf),
     RefreshFromLock,
+    CancelConnect,
     SetView(CenterView),
     ToggleSidebar,
     ToggleInspector,
     CloseInspector,
     DismissError,
 
-    // Entity selection & context menu
+    // Entity selection, modals & confirmation
     Inspect(EntityRef),
     OpenContextMenu {
         target: EntityRef,
         pos: Point<Pixels>,
     },
+    RequestConfirm(Box<ConfirmModalSpec>),
     CloseOverlay,
     OpenCommandPalette,
     OpenAddWorker,
 
     // Remote conductors
     OpenConnectRemote,
-    ActivateRemote(String),
+    SelectRemoteWorkspace(String),
+    ConnectRemoteNow(String),
+    StartRemoteNow(String),
     DisconnectRemote(String),
     RemoveRemote(String),
 
@@ -67,37 +78,46 @@ pub enum AppAction {
     },
     Chain(ChainAction),
 
-    // Chapters
+    // Chapters & stage/composition modals
     ToggleChapterGroup(String),
     ToggleFailedOnly,
     PlayChapter(ChapterSummary),
     RetryChapter { chapter_id: String, ordinal: usize },
     RetryAllFailed,
+    OpenChapterStagesModal { chapter_id: String, ordinal: usize },
+    HoverStageWorker(Option<String>),
+    OpenChapterCompositionModal { chapter_id: String, ordinal: usize },
+    RetakeSegment { chapter_id: String, line_id: String },
 
-    // Cast Studio
+    // Cast Studio & Voice/Merge modals
     SelectCharacter(String),
-    PlaySegment(SegmentItem),
-    AuditionSegment {
-        voice: String,
-        chapter_id: String,
-        line_id: String,
-        text: String,
+    PlaySegmentInScope {
+        scope: PlaybackScope,
+        segment: SegmentItem,
     },
     LoadMoreSegments,
-    SetCastPicker(Option<CastPicker>),
-    PreviewVoiceReplace { character_id: String, voice: String },
-    PreviewCharacterMerge { from: String, into: String },
-    ConfirmCastImpact,
-    DismissCastImpact,
+    OpenVoiceStudioForCharacter(String),
+    OpenVoiceStudioForSegment(Box<SegmentRef>),
+    VoiceStudioSelectPack(String),
+    VoiceStudioSelectVoice(String),
+    VoiceStudioPlayOriginal,
+    VoiceStudioTrySelected,
+    VoiceStudioPreviewImpact,
+    ApplyVoiceReplace { character_id: String, voice: String },
+    OpenCastMergeModal(String),
+    CastMergeSelectTarget(String),
+    CastMergePreviewImpact,
+    ApplyCharacterMerge { from: String, into: String },
 
-    // Fleet log & inspector log
+    // Fleet log
     ToggleFleetLog,
     ToggleFleetLogTall,
     SetFleetLogFilter(FleetLogFilter),
     ScrollFleetLogBottom,
 
-    // Scripts, packs, settings, player, quit
+    // Scripts, packs, settings
     OpenScriptsInEditor,
+    OpenFileInEditor(String),
     SetPackSource(PackSource),
     FetchLivePacks,
     PreflightInstallPack {
@@ -154,12 +174,16 @@ pub enum AppAction {
     ClearStatsFilters,
     DismissModelsError,
 
+    // Shared singleton player
     PlayerToggle,
-    PlayerSeekDelta(i64),
+    PlayerPrev,
+    PlayerNext,
     PlayerSeekRatio(f64),
     PlayerCycleSpeed,
+    PlayerToggleAutoPlay,
     PlayerToggleExpand,
     PlayerClose,
+
     QuitKeepRunning,
     QuitStopAll,
 }

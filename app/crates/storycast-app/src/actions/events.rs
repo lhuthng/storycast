@@ -1,4 +1,4 @@
-//! Live Conductor SSE event drain and state updates.
+//! Live Conductor SSE event drain, targeted cache invalidation, and state updates.
 
 use super::*;
 use bm_protocol::ControlEvent;
@@ -11,6 +11,7 @@ impl StorycastApp {
         let mut changed = false;
         let mut disconnected = false;
         let mut should_refresh = false;
+        let mut chapters_dirty = false;
         loop {
             match rx.try_recv() {
                 Ok(ev) => {
@@ -23,13 +24,20 @@ impl StorycastApp {
                                 self.snapshot.worker_active_counts.clear();
                                 self.snapshot.chapter_active_stage.clear();
                                 self.snapshot.chapter_active_counts.clear();
+                                chapters_dirty = true;
                             }
                             self.snapshot.run_state = state;
                         }
                         ControlEvent::Log(rec) => {
-                            self.stats_loaded = false;
+                            if matches!(
+                                rec.kind.as_str(),
+                                "job.ok" | "job.fail" | "job.stop" | "run.done"
+                            ) {
+                                self.stats_loaded = false;
+                            }
                             let stage =
                                 rec.step.as_deref().and_then(state::TaskStage::from_step);
+                            let ch_id = rec.chapter.as_ref().map(|c| c.id.clone());
                             let ch_ord = rec
                                 .chapter
                                 .as_ref()
@@ -62,6 +70,18 @@ impl StorycastApp {
                                         .or_insert(0) += 1;
                                     self.snapshot.chapter_active_stage.insert(ord, st);
                                     self.snapshot.retrying_chapters.remove(&ord);
+                                    if let Some(ch) = self
+                                        .snapshot
+                                        .chapters
+                                        .iter_mut()
+                                        .find(|c| c.ordinal == ord)
+                                    {
+                                        ch.active_worker = rec.worker_alias.clone();
+                                    }
+                                    chapters_dirty = true;
+                                }
+                                if let Some(cid) = &ch_id {
+                                    self.snapshot.stages_cache.remove(cid);
                                 }
                                 continue;
                             } else if rec.kind == "job.ok" || rec.kind == "job.jump" {
@@ -81,6 +101,17 @@ impl StorycastApp {
                                     }
                                     self.fleet_anim.trigger_finish(alias.clone(), stage, false);
                                 }
+                                if let Some(cid) = &ch_id {
+                                    self.snapshot.stages_cache.remove(cid);
+                                    self.snapshot.composition_cache.remove(cid);
+                                }
+                                if matches!(
+                                    rec.step.as_deref(),
+                                    Some("digest.assemble" | "render.cast" | "merge.mix")
+                                ) {
+                                    self.cast_loaded = false;
+                                    self.snapshot.segments_cache.clear();
+                                }
                                 if let Some(ord) = ch_ord {
                                     let left = self
                                         .snapshot
@@ -96,10 +127,14 @@ impl StorycastApp {
                                         self.snapshot.chapter_active_stage.remove(&ord);
                                     }
                                     self.snapshot.retrying_chapters.remove(&ord);
+                                    chapters_dirty = true;
                                     let mut needs_refresh = false;
                                     if let Some(ch) =
                                         self.snapshot.chapters.iter_mut().find(|c| c.ordinal == ord)
                                     {
+                                        if left == 0 {
+                                            ch.active_worker = None;
+                                        }
                                         match stage {
                                             Some(state::TaskStage::Crawl) => ch.crawled = true,
                                             Some(state::TaskStage::Digest) => ch.digested = true,
@@ -165,6 +200,9 @@ impl StorycastApp {
                                     }
                                     self.fleet_anim.trigger_finish(alias.clone(), stage, true);
                                 }
+                                if let Some(cid) = &ch_id {
+                                    self.snapshot.stages_cache.remove(cid);
+                                }
                                 if let Some(ord) = ch_ord {
                                     let left = self
                                         .snapshot
@@ -183,6 +221,7 @@ impl StorycastApp {
                                     self.snapshot
                                         .chapter_failures
                                         .insert(ord, rec.message.clone());
+                                    chapters_dirty = true;
                                 }
                             } else if rec.kind == "run.plan" || rec.kind == "run.retry" {
                                 self.snapshot.conductor_planning = true;
@@ -261,8 +300,11 @@ impl StorycastApp {
                             {
                                 *slot = summary;
                             } else {
-                                self.selected_entity =
-                                    Some(entity::EntityRef::Worker(summary.worker_id.clone()));
+                                // Do not hijack selection if user is inspecting another entity.
+                                if self.selected_entity.is_none() {
+                                    self.selected_entity =
+                                        Some(entity::EntityRef::Worker(summary.worker_id.clone()));
+                                }
                                 self.snapshot.workers.push(summary);
                             }
                         }
@@ -291,6 +333,9 @@ impl StorycastApp {
                     break;
                 }
             }
+        }
+        if chapters_dirty {
+            self.snapshot.bump_chapters_version();
         }
         if disconnected {
             self.sse_rx = None;

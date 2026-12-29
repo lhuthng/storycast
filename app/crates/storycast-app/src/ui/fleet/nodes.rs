@@ -1,16 +1,16 @@
-//! Fleet worker node tiles (online, standby, offline/provisioning) with rotating conic-gradient glow.
+//! Fleet worker node tiles with cute bold-stroke instrument icons and crisp stage indicators.
 
-use super::{lerp_rgba, TILE_SIZE};
+use super::TILE_SIZE;
 use crate::dispatch::{AppAction, Dispatch};
 use crate::entity::EntityRef;
 use crate::icons::icon_colored;
-use crate::state::WorkerVisualState;
+use crate::state::{TaskStage, WorkerVisualState};
 use crate::theme;
 use bm_protocol::{ConfiguredWorker, WorkerSummary};
-use gpui::{canvas, div, point, prelude::*, px, BoxShadow, Hsla, MouseButton, PathBuilder, Rgba};
+use gpui::{div, prelude::*, px, MouseButton, Rgba};
 
-/// Deterministically assigns an orchestra instrument icon to each musician alias.
-fn instrument_icon_for(alias: &str) -> &'static str {
+/// Deterministically assigns a cute rounded-stroke instrument icon to each worker alias.
+pub(crate) fn instrument_icon_for(alias: &str) -> &'static str {
     const INSTRUMENTS: [&str; 5] = [
         "inst-violin",
         "inst-trumpet",
@@ -26,6 +26,7 @@ fn instrument_icon_for(alias: &str) -> &'static str {
 
 pub(super) fn render_offline_worker_node(
     worker: &ConfiguredWorker,
+    selected: bool,
     visual: Option<WorkerVisualState>,
     fill: Rgba,
     dispatch: &Dispatch,
@@ -42,7 +43,11 @@ pub(super) fn render_offline_worker_node(
             theme::bg_base(),
         ),
         None => (
-            theme::border_strong(),
+            if selected {
+                theme::text_primary()
+            } else {
+                theme::border_strong()
+            },
             theme::text_muted(),
             theme::text_muted(),
         ),
@@ -76,7 +81,7 @@ pub(super) fn render_offline_worker_node(
             .w(px(TILE_SIZE))
             .h(px(TILE_SIZE))
             .px(px(6.0))
-            .rounded(px(14.0))
+            .rounded(px(18.0))
             .bg(fill)
             .border_2()
             .border_color(border_col)
@@ -94,7 +99,7 @@ pub(super) fn render_offline_worker_node(
             .items_center()
             .justify_center()
             .gap(px(5.0))
-            .child(icon_colored(inst_icon, 22.0, icon_col))
+            .child(icon_colored(inst_icon, 24.0, icon_col))
             .child(
                 div()
                     .w_full()
@@ -114,42 +119,30 @@ pub(super) fn render_worker_node(
     worker: &WorkerSummary,
     selected: bool,
     fill: Rgba,
-    ring: Option<(Rgba, f32)>,
+    active_stage: Option<TaskStage>,
+    active_count: usize,
     squash: (f32, f32),
-    clock_secs: f64,
     dispatch: &Dispatch,
 ) -> impl IntoElement {
     let online = worker.online;
     let standby_border = gpui::rgb(0x60a5fa);
     let inst_icon = instrument_icon_for(&worker.alias);
-    let border_col = if let Some((gc, ring_alpha)) = ring {
-        lerp_rgba(
-            if selected {
-                theme::text_primary()
-            } else {
-                fill
-            },
-            Rgba {
-                r: gc.r,
-                g: gc.g,
-                b: gc.b,
-                a: 0.35,
-            },
-            ring_alpha,
-        )
-    } else if selected {
+    let stage_col = active_stage.map(TaskStage::color);
+    let border_col = if selected {
         theme::text_primary()
+    } else if let Some(sc) = stage_col {
+        sc
     } else if online {
-        fill
+        theme::border_strong()
     } else {
         standby_border
     };
     let (dw, dh) = squash;
-    let mut tile = div()
+    let tile = div()
         .w(px(TILE_SIZE + dw))
         .h(px(TILE_SIZE - dh))
         .px(px(6.0))
-        .rounded(px(14.0))
+        .rounded(px(18.0))
         .bg(fill)
         .border_2()
         .border_color(border_col)
@@ -167,7 +160,7 @@ pub(super) fn render_worker_node(
         .gap(px(5.0))
         .child(icon_colored(
             inst_icon,
-            22.0,
+            24.0,
             if online {
                 theme::bg_base()
             } else {
@@ -190,22 +183,6 @@ pub(super) fn render_worker_node(
                 })
                 .child(format!("@{}", worker.alias)),
         );
-
-    if let Some((gc, ring_alpha)) = ring {
-        let glow_hsla: Hsla = Rgba {
-            r: gc.r,
-            g: gc.g,
-            b: gc.b,
-            a: 0.35 * ring_alpha,
-        }
-        .into();
-        tile = tile.shadow(vec![BoxShadow {
-            color: glow_hsla,
-            offset: point(px(0.0), px(0.0)),
-            blur_radius: px(14.0),
-            spread_radius: px(1.0),
-        }]);
-    }
 
     let outer = TILE_SIZE + 12.0;
     let target = EntityRef::Worker(worker.worker_id.clone());
@@ -232,117 +209,36 @@ pub(super) fn render_worker_node(
         })
         .child(tile);
 
-    if let Some((gc, ring_alpha)) = ring {
-        let head_angle = (clock_secs * 3.4).rem_euclid(std::f64::consts::TAU) as f32;
-        let ring_w = TILE_SIZE + dw;
-        let ring_h = TILE_SIZE - dh;
-        let ring_canvas = canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| {
-                let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
-                let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
-                let pts = rounded_rect_ring_points(cx, cy, ring_w, ring_h, 14.0, 64);
-                let n = pts.len();
-                let white = gpui::rgb(0xffffff);
-                let sweep = std::f32::consts::PI * 1.15;
-                for i in 0..n {
-                    let (x0, y0) = pts[i];
-                    let (x1, y1) = pts[(i + 1) % n];
-                    let mx = (x0 + x1) * 0.5 - cx;
-                    let my = (y0 + y1) * 0.5 - cy;
-                    let ang = my.atan2(mx);
-                    let diff = (head_angle - ang).rem_euclid(std::f32::consts::TAU);
-                    if diff > sweep {
-                        continue;
-                    }
-                    let u = 1.0 - (diff / sweep);
-                    let intensity = u * u * ring_alpha;
-                    let col = if u > 0.82 {
-                        lerp_rgba(gc, white, (u - 0.82) / 0.18)
-                    } else {
-                        gc
-                    };
-                    let mut glow_b = PathBuilder::stroke(px(7.0));
-                    glow_b.move_to(point(px(x0), px(y0)));
-                    glow_b.line_to(point(px(x1), px(y1)));
-                    if let Ok(path) = glow_b.build() {
-                        let c: Hsla = Rgba {
-                            r: col.r,
-                            g: col.g,
-                            b: col.b,
-                            a: intensity * 0.32,
-                        }
-                        .into();
-                        window.paint_path(path, c);
-                    }
-                    let mut core_b = PathBuilder::stroke(px(2.6));
-                    core_b.move_to(point(px(x0), px(y0)));
-                    core_b.line_to(point(px(x1), px(y1)));
-                    if let Ok(path) = core_b.build() {
-                        let c: Hsla = Rgba {
-                            r: col.r,
-                            g: col.g,
-                            b: col.b,
-                            a: intensity.min(1.0),
-                        }
-                        .into();
-                        window.paint_path(path, c);
-                    }
-                }
-            },
-        )
-        .size_full();
-
-        wrapper = wrapper.child(div().absolute().inset_0().child(ring_canvas));
+    // Compact, consistent corner badge when the worker is actively executing jobs;
+    // full task details live in the Worker Inspector.
+    if online && (active_stage.is_some() || active_count > 0) {
+        let badge_col = stage_col.unwrap_or_else(theme::status_ok);
+        let jobs = active_count.max(worker.active_jobs).max(1);
+        wrapper = wrapper.child(
+            div()
+                .absolute()
+                .top(px(2.0))
+                .right(px(2.0))
+                .min_w(px(20.0))
+                .h(px(20.0))
+                .px(px(5.0))
+                .rounded_full()
+                .bg(badge_col)
+                .border_2()
+                .border_color(theme::bg_base())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.0))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme::bg_base())
+                .child(if jobs > 1 {
+                    jobs.to_string()
+                } else {
+                    "●".to_owned()
+                }),
+        );
     }
 
     wrapper
-}
-
-fn rounded_rect_ring_points(cx: f32, cy: f32, w: f32, h: f32, r: f32, n: usize) -> Vec<(f32, f32)> {
-    let hw = w * 0.5;
-    let hh = h * 0.5;
-    let r = r.min(hw).min(hh);
-    let straight_x = (w - 2.0 * r).max(0.0);
-    let straight_y = (h - 2.0 * r).max(0.0);
-    let corner_arc = std::f32::consts::FRAC_PI_2 * r;
-    let perim = 2.0 * (straight_x + straight_y) + 4.0 * corner_arc;
-
-    let sample = |mut d: f32| -> (f32, f32) {
-        if d < straight_x {
-            return (cx - hw + r + d, cy - hh);
-        }
-        d -= straight_x;
-        if d < corner_arc {
-            let a = -std::f32::consts::FRAC_PI_2 + (d / r);
-            return (cx + hw - r + a.cos() * r, cy - hh + r + a.sin() * r);
-        }
-        d -= corner_arc;
-        if d < straight_y {
-            return (cx + hw, cy - hh + r + d);
-        }
-        d -= straight_y;
-        if d < corner_arc {
-            let a = d / r;
-            return (cx + hw - r + a.cos() * r, cy + hh - r + a.sin() * r);
-        }
-        d -= corner_arc;
-        if d < straight_x {
-            return (cx + hw - r - d, cy + hh);
-        }
-        d -= straight_x;
-        if d < corner_arc {
-            let a = std::f32::consts::FRAC_PI_2 + (d / r);
-            return (cx - hw + r + a.cos() * r, cy + hh - r + a.sin() * r);
-        }
-        d -= corner_arc;
-        if d < straight_y {
-            return (cx - hw, cy + hh - r - d);
-        }
-        d -= straight_y;
-        let a = std::f32::consts::PI + (d / r);
-        (cx - hw + r + a.cos() * r, cy - hh + r + a.sin() * r)
-    };
-
-    (0..n).map(|i| sample((i as f32 / n as f32) * perim)).collect()
 }
