@@ -477,6 +477,12 @@ impl StorycastApp {
                         format!("Loaded {count} pack(s) from live R2 registry."),
                     );
                 }
+                UiUpdate::PackDetailLoaded { key, detail } => {
+                    if self.pack_detail_loading.as_deref() == Some(key.as_str()) {
+                        self.pack_detail_loading = None;
+                    }
+                    self.pack_details.insert(key, detail);
+                }
                 UiUpdate::AudioReady {
                     gen,
                     path,

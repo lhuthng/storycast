@@ -82,6 +82,10 @@ struct StorycastApp {
     force_quit: bool,
     fleet_anim: state::FleetAnimState,
     pack_source: PackSource,
+    pack_kind_filter: Option<bm_protocol::PackKind>,
+    selected_pack: Option<(bm_protocol::PackKind, String)>,
+    pack_details: std::collections::HashMap<String, crate::client::PackDetail>,
+    pack_detail_loading: Option<String>,
     failed_only: bool,
     add_worker: ui::add_worker::AddWorkerForm,
     remote_form: ui::connect_remote::ConnectRemoteForm,
@@ -171,6 +175,10 @@ impl StorycastApp {
             force_quit: false,
             fleet_anim: state::FleetAnimState::default(),
             pack_source: PackSource::Local,
+            pack_kind_filter: None,
+            selected_pack: None,
+            pack_details: std::collections::HashMap::new(),
+            pack_detail_loading: None,
             failed_only: false,
             add_worker: ui::add_worker::AddWorkerForm::default(),
             remote_form: ui::connect_remote::ConnectRemoteForm::default(),
@@ -546,9 +554,31 @@ impl StorycastApp {
             AppAction::OpenFileInEditor(path) => self.open_file_in_editor(&path, cx),
             AppAction::SetPackSource(src) => {
                 self.pack_source = src;
+                self.selected_pack = None;
+                self.pack_detail_loading = None;
+                if src == PackSource::LiveR2 && self.snapshot.live_packs.is_empty() {
+                    self.fetch_live_packs(cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            AppAction::SetPackKindFilter(kind) => {
+                self.pack_kind_filter = kind;
                 cx.notify();
             }
-            AppAction::FetchLivePacks => self.fetch_live_packs(cx),
+            AppAction::SelectPack { kind, id, version } => {
+                self.select_pack_action(kind, id, version, cx);
+            }
+            AppAction::PlayPackAudio {
+                pack_key,
+                file_path,
+            } => {
+                self.play_pack_audio(pack_key, file_path, cx);
+            }
+            AppAction::FetchLivePacks => {
+                self.pack_details.clear();
+                self.fetch_live_packs(cx);
+            }
             AppAction::PreflightInstallPack { kind, id } => {
                 self.install_pack_action(kind, id, cx);
             }

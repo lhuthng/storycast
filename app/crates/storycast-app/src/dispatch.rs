@@ -127,6 +127,16 @@ pub enum AppAction {
     OpenScriptsInEditor,
     OpenFileInEditor(String),
     SetPackSource(PackSource),
+    SetPackKindFilter(Option<bm_protocol::PackKind>),
+    SelectPack {
+        kind: bm_protocol::PackKind,
+        id: String,
+        version: String,
+    },
+    PlayPackAudio {
+        pack_key: String,
+        file_path: String,
+    },
     FetchLivePacks,
     PreflightInstallPack {
         kind: bm_protocol::PackKind,

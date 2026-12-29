@@ -18,6 +18,11 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 mod conductor;
+mod packs;
+
+pub use packs::{
+    fetch_live_pack_detail, fetch_live_registry, scan_local_pack_detail, PackDetail, PackFileItem,
+};
 
 /// Fleet join info returned by `GET /join`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -614,21 +619,6 @@ fn log_filter_params(filter: &LogFilter) -> Vec<(&'static str, String)> {
         out.push(("limit", limit.to_string()));
     }
     out
-}
-
-/// Fetches the public read-only `index.json` catalog from an R2 registry URL.
-pub async fn fetch_live_registry(registry_url: &str) -> Result<Vec<CatalogEntry>> {
-    let url = format!("{}/index.json", registry_url.trim_end_matches('/'));
-    let http = Client::builder().timeout(Duration::from_secs(8)).build()?;
-    let index: RegistryIndex = http
-        .get(&url)
-        .send()
-        .await
-        .with_context(|| format!("fetching {url}"))?
-        .error_for_status()?
-        .json()
-        .await?;
-    Ok(index.packs)
 }
 
 /// Parses a single SSE `data:` line into a `ControlEvent`.

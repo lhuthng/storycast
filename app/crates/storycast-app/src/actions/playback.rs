@@ -66,15 +66,64 @@ impl StorycastApp {
         if track.local_path.is_some() {
             return;
         }
-        let Some(hash) = track.audio_hash else {
+        let Some(hash_or_url) = track.audio_hash else {
             self.player.fail_load(gen, "No rendered audio available.");
             return;
         };
         let cache_dir = self.preview_cache_dir();
-        let cached_path = cache_dir.join(format!("{hash}.audio"));
         let duration = track.duration;
+        if hash_or_url.starts_with("http://") || hash_or_url.starts_with("https://") {
+            let safe_name: String = hash_or_url
+                .rsplit('/')
+                .next()
+                .unwrap_or("clip")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            let cached_path = cache_dir.join(format!("r2-{safe_name}.audio"));
+            if cached_path.is_file() {
+                self.player.finish_load(gen, cached_path, duration);
+                return;
+            }
+            let tx = self.ui_tx.clone();
+            self.rt.spawn(async move {
+                let res = async {
+                    let http = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(30))
+                        .build()?;
+                    let bytes = http
+                        .get(&hash_or_url)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .bytes()
+                        .await?;
+                    std::fs::create_dir_all(&cache_dir)?;
+                    std::fs::write(&cached_path, &bytes)?;
+                    Ok::<PathBuf, anyhow::Error>(cached_path)
+                }
+                .await;
+                match res {
+                    Ok(path) => {
+                        let _ = tx.send(UiUpdate::AudioReady {
+                            gen,
+                            path,
+                            duration,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiUpdate::AudioFailed {
+                            gen,
+                            msg: format!("Pack audio fetch failed: {e:#}"),
+                        });
+                    }
+                }
+            });
+            return;
+        }
+        let cached_path = cache_dir.join(format!("{hash_or_url}.audio"));
         let started = self.spawn_conductor_task(move |client, tx| async move {
-            match client.fetch_media_blob("audio", &hash).await {
+            match client.fetch_media_blob("audio", &hash_or_url).await {
                 Ok(bytes) => {
                     if let Err(e) = std::fs::create_dir_all(&cache_dir)
                         .and_then(|_| std::fs::write(&cached_path, &bytes))
@@ -185,6 +234,74 @@ impl StorycastApp {
         }
         let start_idx = tracks.iter().position(|t| t.key == key).unwrap_or(0);
         if let Some((gen, track)) = self.player.start_queue(scope, tracks, start_idx) {
+            self.fetch_track_if_needed(gen, track);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn play_pack_audio(
+        &mut self,
+        pack_key: String,
+        file_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let track_key = format!("pack:{pack_key}:{file_path}");
+        if self.player.is_active_key(&track_key) && !self.player.is_loading_key(&track_key) {
+            self.player.toggle_play();
+            cx.notify();
+            return;
+        }
+        let Some(detail) = self.pack_details.get(&pack_key) else {
+            return;
+        };
+        let cache_dir = self.preview_cache_dir();
+        let tracks: Vec<PlaybackTrack> = detail
+            .files
+            .iter()
+            .filter(|f| crate::ui::packs::is_pack_audio_file(&f.path))
+            .map(|f| {
+                let title = f
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| f.path.clone());
+                let subtitle = match (&f.mode, f.tags.is_empty()) {
+                    (Some(m), false) => format!("{m} · {}", f.tags.join(", ")),
+                    (Some(m), true) => format!("{} · {m}", detail.id),
+                    (None, false) => f.tags.join(", "),
+                    (None, true) => format!("{}/{}", detail.kind, detail.id),
+                };
+                let local_path = f
+                    .local_path
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        let url = f.remote_url.as_deref()?;
+                        let safe: String = url
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("clip")
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                            .collect();
+                        let p = cache_dir.join(format!("r2-{safe}.audio"));
+                        p.is_file().then_some(p)
+                    });
+                PlaybackTrack {
+                    key: format!("pack:{pack_key}:{}", f.path),
+                    title,
+                    subtitle,
+                    audio_hash: f.remote_url.clone(),
+                    local_path,
+                    duration: f.duration.map(Duration::from_secs_f64),
+                }
+            })
+            .collect();
+        let start_idx = tracks.iter().position(|t| t.key == track_key).unwrap_or(0);
+        if let Some((gen, track)) =
+            self.player
+                .start_queue(PlaybackScope::Audition, tracks, start_idx)
+        {
             self.fetch_track_if_needed(gen, track);
         }
         cx.notify();

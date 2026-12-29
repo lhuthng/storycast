@@ -165,6 +165,10 @@ pub(crate) enum UiUpdate {
     },
     CastApplied(String),
     LivePacksLoaded(Vec<bm_protocol::CatalogEntry>),
+    PackDetailLoaded {
+        key: String,
+        detail: crate::client::PackDetail,
+    },
     AudioReady {
         gen: u64,
         path: PathBuf,

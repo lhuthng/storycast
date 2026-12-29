@@ -131,14 +131,31 @@ impl Render for StorycastApp {
                     dispatch.on_click(AppAction::OpenScriptsInEditor),
                 ),
                 CenterView::Packs => {
-                    let d_src = dispatch.clone();
+                    let selected_key = self.selected_pack.as_ref().map(|(k, id)| {
+                        let tag = match self.pack_source {
+                            PackSource::Local => "local",
+                            PackSource::LiveR2 => "live",
+                        };
+                        format!("{tag}:{}:{id}", k.as_str())
+                    });
+                    let detail = selected_key
+                        .as_deref()
+                        .and_then(|k| self.pack_details.get(k));
+                    let detail_loading = selected_key.is_some()
+                        && self.pack_detail_loading.as_deref() == selected_key.as_deref();
                     ui::packs::render_packs(
                         &registry_url,
                         self.pack_source,
+                        self.pack_kind_filter,
                         &self.snapshot.packs,
                         &self.snapshot.live_packs,
-                        move |src, app| d_src.emit(AppAction::SetPackSource(src), app),
-                        dispatch.on_click(AppAction::FetchLivePacks),
+                        self.selected_pack.as_ref(),
+                        selected_key.as_deref(),
+                        detail,
+                        detail_loading,
+                        self.snapshot.conductor_online,
+                        self.player.snapshot(),
+                        &dispatch,
                     )
                 }
                 CenterView::Settings => {

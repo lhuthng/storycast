@@ -293,6 +293,61 @@ impl StorycastApp {
         cx.notify();
     }
 
+    pub(crate) fn select_pack_action(
+        &mut self,
+        kind: bm_protocol::PackKind,
+        id: String,
+        version: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_pack = Some((kind, id.clone()));
+        let src_tag = match self.pack_source {
+            PackSource::Local => "local",
+            PackSource::LiveR2 => "live",
+        };
+        let cache_key = format!("{src_tag}:{}:{id}", kind.as_str());
+        if self.pack_details.contains_key(&cache_key) {
+            self.pack_detail_loading = None;
+            cx.notify();
+            return;
+        }
+        self.pack_detail_loading = Some(cache_key.clone());
+        let tx = self.ui_tx.clone();
+        match self.pack_source {
+            PackSource::LiveR2 => {
+                let url = self.config.resolved_config().registry_url;
+                self.rt.spawn(async move {
+                    match client::fetch_live_pack_detail(&url, kind, &id).await {
+                        Ok(detail) => {
+                            let _ = tx.send(UiUpdate::PackDetailLoaded {
+                                key: cache_key,
+                                detail,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiUpdate::Status(
+                                StatusTone::Error,
+                                format!("Pack manifest fetch failed: {e:#}"),
+                            ));
+                        }
+                    }
+                });
+            }
+            PackSource::Local => {
+                let store_dir = self.config.store_dir.clone();
+                std::thread::spawn(move || {
+                    let detail =
+                        client::scan_local_pack_detail(&store_dir, kind, &id, &version);
+                    let _ = tx.send(UiUpdate::PackDetailLoaded {
+                        key: cache_key,
+                        detail,
+                    });
+                });
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn fetch_live_packs(&mut self, cx: &mut Context<Self>) {
         let url = self.config.resolved_config().registry_url;
         let tx = self.ui_tx.clone();
