@@ -150,7 +150,9 @@ check local TTS assets with `bm worker setup`, or use `scripts/install-worker.{s
 | `config.default.json` | Public defaults (`release_repo`, `registry_url`, default ports) |
 | `workspaces/` | Per-book workspaces (settings, ledger, store, logs, output) |
 | `docs/` | `ARCHITECTURE.md` and `APP_ARCHITECTURE.md` |
+| `examples/` | Minimal annotated examples for engine hooks, adapters, and packs |
 
 See [docs/APP_ARCHITECTURE.md](docs/APP_ARCHITECTURE.md) for the control plane
-and desktop app notes, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the
-backend architecture.
+and desktop app notes, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the
+backend architecture, and [examples/README.md](examples/README.md) for writing
+extension hooks.
