@@ -1,7 +1,8 @@
 # Storycast — code style
 
 Rules for new code and for refactors. `make test` (`cargo test --workspace` +
-`cargo clippy --all-targets -- -D warnings`) must pass on every commit.
+`cargo clippy --all-targets -- -D warnings` on `backend/Cargo.toml`) must pass
+on every commit. The desktop app (`app/`) is a separate Cargo workspace.
 
 ## File size
 

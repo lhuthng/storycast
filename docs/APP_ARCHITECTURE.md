@@ -1,8 +1,12 @@
-# GPUI App & Distributed Control Architecture
+# Control Plane & Temporary GPUI App Architecture
 
-Locked-in system shape for the standalone Storycast GPUI app, per-workspace
-conductors, direct worker inspection, and the R2 pack registry. This document
-records the agreed architectural boundaries before UI or API implementation.
+Architectural reference for the per-workspace Conductor control plane, direct
+worker inspection, R2 pack registry, and the standalone GPUI desktop client.
+
+> **Status:** Active development. The backend control plane boundaries below
+> are implemented and evolving; the GPUI app (`app/crates/storycast-app`) is a
+> **temporary client** whose UI layout, views, and interactions are expected to
+> change. Performance and memory tuning are ongoing.
 
 ## 1. Topology & Ownership
 
@@ -67,7 +71,7 @@ workspaces on the same machine never duplicate models, voices, SFX, or scripts.
      `registry_url` override, configured workers
    - `scripts/` — optional workspace-local script overrides
    - `ledger.jsonl`, `store/`, `secrets` — pipeline state and workspace secrets
-   - `.conductor.lock.json` (ephemeral, ignored) — `{ pid, port, auth_token, interface }`
+   - `.conductor.lock` (ephemeral, ignored) — `{ pid, port, auth_token, interface }`
 
 ### Secret Boundaries
 
@@ -83,7 +87,7 @@ workspaces on the same machine never duplicate models, voices, SFX, or scripts.
 - **Conductor ↔ Worker:** Existing `wire.rs` binary TLS for job leasing and
   `NEED`/`WANT`/`BLOB` delta transfer.
 - **App ↔ Conductor (`axum` HTTP/JSON + SSE):**
-  - Authenticated with the local `auth_token` from `.conductor.lock.json` (blocks
+  - Authenticated with the local `auth_token` from `.conductor.lock` (blocks
     unauthorized local callers).
   - JSON endpoints for workspace CRUD, settings, plan/start/stop/retry/recrawl,
     cast/takes, worker roster, and token minting.
@@ -220,8 +224,8 @@ hairline borders, compact top chrome, tabbed right drawer):
     binary updates, default external editor such as Zed/VS Code, disk usage &
     cache cleanup).
 - **Center Canvas (Main Stage):**
-  - **When a Workspace is selected** (header switcher: **Graph** | **Pipeline** | **Characters** | **Scripts**):
-    - **Graph:** Interactive Conductor ↔ Workers node canvas. Empty state offers
+  - **When a Workspace is selected** (header switcher: **Fleet** | **Pipeline** | **Cast** | **Scripts**):
+    - **Fleet:** Interactive Conductor ↔ Workers node canvas. Empty state offers
       1-click **"Start Local"** (spawns local Conductor + attaches `@local`).
       Shows live job flow on edges, capability match badges (`model.lua`
       requirements vs. worker capabilities), active unit, load (`2/2`),
@@ -230,7 +234,7 @@ hairline borders, compact top chrome, tabbed right drawer):
     - **Pipeline:** Overall progress + ETA bar, Run / **Graceful Pause** / Stop /
       Recrawl controls, top **`Failed (N)`** filter pill + **"Retry All Failed"**,
       and Chapter × Stage status matrix.
-    - **Characters & Cast Studio:** Browse all characters from the Story Bible
+    - **Cast (Characters & Cast Studio):** Browse all characters from the Story Bible
       and cast roster; click a character to **list & play all of their dialogue
       segments** across chapters with synced text; **Live Voice Audition**
       (dispatch a single segment to a worker / dedicated audition worker with
@@ -307,10 +311,9 @@ performance and concurrency invariants:
 ## 7. Operational Expectations, Workspace Quality & Scope
 
 - **Workspace Audio Quality & Segment Settings:**
-  - Expose configurable `mix.output` (`format`, `bitrate`, `sample_rate`,
-    `channels` — currently hardcoded to `48kHz mono mp3` in `mix/render.rs`)
-    alongside `storage.take_tier`, `digest.part_chars`, and `mix.*` settings in
-    Workspace Settings.
+  - `mix.output` (`format`, `bitrate`, `sample_rate`, `channels`) is configurable
+    in workspace settings (decoded via `bm_protocol::MixOutputConfig`), alongside
+    `storage.take_tier`, `digest.part_chars`, and `mix.*` settings.
 - **Long-Run Ergonomics:**
   - **Keep Awake** toggle (OS sleep prevention while running).
   - **Close-window guard:** closing the window during an active run offers
@@ -392,34 +395,17 @@ with one structured event and log pipeline across Conductor and Workers:
 - **Priority Chain** (per-worker ordered task list: `Active` / `Disabled` / `Unavailable`), **Audition** (ephemeral single-segment preview), **Character Merge** (`CharacterMerged { from, into }`).
 - **UI Navigation:** Left Sidebar (`+ New Workspace`, `Open`, `Packs`, workspace list, `Settings`) · Center Views (**`Fleet`** | **`Pipeline`** | **`Cast`** | **`Scripts`**) · Right Tabbed **`Inspector`** · Bottom **`Player`**.
 
-## 10. Implementation Milestones
+## 10. Implementation Status
 
-Each milestone ships independently with `make test` (`cargo test --workspace` +
-`cargo clippy --all-targets -- -D warnings`) green before moving to the next:
+The control plane and temporary GPUI client are actively built and iterated on:
 
-- **M0 — Foundations (`bm-kernel`, `bm-protocol`):**
-  - `config.default.json` (embedded fallback + local `Store` override).
-  - Decouple `workspace_dir` from `store_dir` (`--home` / `STORYCAST_HOME`, keeping `--root` backward-compatible).
-  - `<name>.storycast` workspace descriptor read/write.
-  - Configurable `mix.output` (`format`, `bitrate`, `sample_rate`, `channels`) in workspace settings (replacing hardcoded `48kHz mono mp3` in `mix/render.rs`).
-- **M1 — Structured Logging & Worker Engine (`bm-kernel`):**
-  - Unified structured log record, in-memory ring buffer, rotating NDJSON (`logs/conductor.jsonl`, `logs/worker.jsonl`), pinned failure diagnostic tails.
-  - Active `CANCEL <lease_id>` over `wire.rs` to abort obsolete in-flight jobs immediately.
-  - Per-worker ordered **Priority Chain** + live **Re-check Capabilities**.
-  - Multi-conductor worker support (`conductor_id`-scoped state/logs, stable `worker_id` + editable alias) and configurable Auto-Off (`exit` / `standby` / `never`).
-- **M2 — Control Plane (`bm-kernel`, `bm-protocol`):**
-  - Persistent `bm conductor` daemon (`.conductor.lock` + local auth token + graceful pause/resume + signed wake/attach + LAN mDNS discovery).
-  - `axum` HTTP/JSON + SSE on Conductor (workspaces, runs, chapters/units, failures/retry, logs stream, Range media streaming, worker roster, Worker Grant minting).
-  - `axum` HTTP/JSON + SSE on Worker (verified by Worker Grant, scoped to `conductor_id`, NAT fallback via Conductor, full Control Parity).
-- **M3 — Cast Studio Backend & R2 Registry Client (`bm-kernel`):**
-  - Incremental `character → segments` index + cursor-paginated API.
-  - Ephemeral warm **Audition** endpoint + atomic **Voice Replace** and **Character Merge** (with dry-run impact preview + `CANCEL` of obsolete leases).
-  - Read-only R2 **Registry** client (`index.json` + ETag cache, per-pack manifest cache, single-clip preview fetch, install/update/remove, offline fallback, and initial `index.json` generator helper) + binary downloader wiring.
-- **M4 — GPUI App Shell, Fleet & Pipeline MVP (`app/`):**
-  - Standalone GPUI app (Antigravity 3-pane obsidian UI, `Cmd+K`, persistent bottom `Player` via `rodio`/`cpal`, Keep Awake, tray/close guard, OS notifications).
-  - Form-driven workspace create/open, **`Fleet`** node canvas (1-click Start Local, live flow, LAN ghost nodes), **`Pipeline`** matrix + failure triage/retry, **`Inspector`** tabs (Conductor, Worker priority chain + capability re-check + direct logs), **`Scripts`** hook chain + Open in Zed/VS Code.
-- **M5 — GPUI Cast Studio, Packs & Polish (`app/`):**
-  - **`Cast`** studio UI (virtualized character segment browser, playback, live Audition, Replace Voice with impact preview, Character Merge).
-  - **`Packs`** browser (Live R2 vs Workspace/Local, metadata-driven cards for Voices/SFX/Engines/Adapters, instant preview).
-  - Export (MP3/M4B) / Reveal in Finder, Storage breakdown & cache cleanup.
-- **v2 (Post-v1):** Maintainer R2 Pack Authoring (drag-and-drop import, staged edits, push with `If-Match`) and Remote Conductor connection.
+- **Implemented (backend + control plane):** `config.default.json` + `--home` /
+  `STORYCAST_HOME` split, configurable `mix.output`, structured logs, active job
+  cancellation, persistent `bm conductor` (`.conductor.lock`) with HTTP/JSON +
+  SSE and `bm ctl`, TLS `wire.rs` workers with pooled `bm-tts` sidecars, R2 pack
+  client (`bm pack`), and stage/step inspection and redo/retake.
+- **Implemented (temporary GPUI client):** Standalone `storycast-app` workspace
+  with Fleet, Pipeline, Cast, Scripts, Packs, Inspector, and audio playback. UI
+  structure and polish are explicitly temporary.
+- **Deferred / ongoing:** Performance & memory tuning across workers and
+  Conductor, remote Conductor UX, and maintainer R2 pack authoring (write mode).

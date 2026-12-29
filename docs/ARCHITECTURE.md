@@ -2,25 +2,46 @@
 
 How Storycast turns chapters into audio, and where each piece lives.
 
-`bm` (crate `bm-kernel`) is the single entry point of the pipeline. It owns no
-TTS backends: engines, voice packs, sound packs and adapters live
-in a local origins folder, outside git, and are published to R2. Core script
-packages (`core`, `storya`) are tracked; extra packages such as `relibrary`
-stay local and are published to R2. `tools/setup-origins.py` builds the local
-origins tree and `tools/publish-origins.sh` uploads it. The old
-`bm-core` / `bm-proto` / `bm-inductor` / `bm-agent` crates and the `bm-tts`
-sidecar are removed.
+> **Note:** Storycast is in active development. Interfaces, CLI flags, and
+> performance characteristics may change. The GPUI desktop client (`app/`) is
+> temporary.
 
-## Kernel pipeline
+## Crates & Binaries
 
-A workspace holds one book under `<root>/workspaces/<name>/`: `settings.json`,
-`ledger.jsonl`, a content-addressed `store/`, and its own `functions/`.
-`bm create <name> --config <file>` makes one: it merges the file's JSON object
-over the default settings and writes the first ledger event, `create`.
+The repository has two Cargo workspaces so desktop GPU dependencies never affect
+headless backend builds:
 
-One chapter moves through steps in four stages (`crawl`, `digest`, `render`,
-`merge`). The kernel plans jobs from the ledger and store, and runs them in
-place or leases them to workers:
+- **`backend/`**
+  - `bm-kernel` (`bm`) — CLI, pipeline scheduler, Lua/JS script host, ledger,
+    content-addressed store, TLS fleet wire protocol, HTTP/SSE `conductor`
+    daemon, and `ctl` client.
+  - `bm-protocol` — shared pure-Rust DTOs for the control plane,
+    `.conductor.lock`, settings schemas (including `mix.output`), and embedded
+    defaults from `config.default.json`.
+  - `bm-tts` (`bm-tts`) — local ONNX TTS sidecar (VieNeu, Pocket, Chatterbox,
+    and optional declared-sound judge) with no Python dependency.
+  - `vendor/` — vendored engine crates (`chatterbox-rs`, `pocket-tts`,
+    `sea-g2p`).
+- **`app/`**
+  - `storycast-app` — temporary standalone GPUI desktop client talking to a
+    Conductor over HTTP/JSON + SSE.
+
+## Storage Layout
+
+Shared heavy resources are separated from per-book workspaces:
+
+- **Store (`--home` / `STORYCAST_HOME`, default `~/.storycast/`):**
+  `config.json`, `llm.json`, `bin/`, `origins/`, `library/`, and `cache/`.
+- **Workspace (`<dir>`):** `settings.json`, `ledger.jsonl`, content-addressed
+  `store/`, optional workspace `functions/`, logs, and ephemeral
+  `.conductor.lock` while a conductor daemon is running.
+- `--root` remains a shorthand when store and workspaces live under one folder.
+
+## Kernel Pipeline
+
+One chapter moves through four stages (`crawl`, `digest`, `render`, `merge`).
+`bm` plans jobs from the ledger and store, and runs them locally or leases them
+to workers:
 
 ```mermaid
 flowchart LR
@@ -32,92 +53,61 @@ flowchart LR
     origins["origins: engines, voices, packs, adapters"] -.-> render
     render --> takes["Takes and sound takes"]
     takes --> merge["merge.mix"]
-    merge --> audio["ChapterAudio (MP3) and CueSheet"]
+    merge --> audio["ChapterAudio and CueSheet"]
 ```
 
 - **Crawl**: `crawl.discover`, `crawl.fetch`, `crawl.extract`, `crawl.clean`.
-  Crawler script packages live in `library/scripts/`.
-- **Digest**: model steps (`digest.translate`, `digest.repair`,
-  `digest.judge`, `digest.bible`, `digest.attribution`, `digest.staging`,
-  `digest.sound`) and op steps (`digest.prepare`, `digest.assemble`).
-- **Render**: `render.cast`, `render.lines`, `render.speak` (driver call to the
-  TTS engine), `render.sound`.
-- **Merge**: `merge.mix` mixes speech takes, beds, hits and music into the
-  chapter MP3 and cue sheet. A shared or workspace script at
-  `merge.mix.effect` can return an FFmpeg filter for each line.
+- **Digest**: model steps (`digest.translate`, `digest.repair`, `digest.judge`,
+  `digest.bible`, `digest.attribution`, `digest.staging`, `digest.sound`) and
+  op steps (`digest.prepare`, `digest.assemble`). Supports per-step redo and a
+  manual prompt/paste flow for debugging or external LLMs.
+- **Render**: `render.cast`, `render.lines`, `render.speak`, `render.sound`.
+- **Merge**: `merge.mix` combines speech takes, beds, hits, and music into the
+  chapter audio (configured via `mix.output`) and cue sheet. A `merge.mix.effect`
+  hook can return per-line FFmpeg filters.
 
-## Scripts and origins
+## Scripts and Origins
 
-- **Scripts**: `bm` loads core, crawler, recipe packages, engine and adapter
-  functions, and workspace functions into a chain per point. Script packages
-  live under `<library>/scripts/<package>/<version>/`. Engine and adapter
-  `functions/*.lua` attach before workspace scripts.
-- **Origins**: the default folder is `<root>/origins`; pass `--origins <dir>`
-  to change it. Settings hold names and choices only:
-  - `settings.models.engine` names an engine package at
-    `<origins>/engines/<name>/model.lua`.
-  - `settings.models.llm` names an LLM provider in `<root>/.bm/llm.json`.
-    Each entry holds `kind`, `base_url`, `api_key` and `model`; the setting
-    selects the entry by name. The file is the only LLM provider setting.
-  - `settings.language.adapter` (or `language.target`) names one adapter or
-    a list of adapters at `<origins>/adapters/<name>/manifest.lua`. The
-    `vi-VN` and `en-US` adapters hold language vocabulary and normalization.
-    The optional `system-vi-VN` and `system-en-US` adapters hold the reusable
-    `Hệ thống` and `System` special-character prompts; a workspace adds one
-    only when its story needs it. A genre adapter such as
-    `fantasy-isekai-en-US` can be listed after `en-US`.
-  - `settings.casting.voice_packs` names voice packs at
-    `<origins>/voices/<name>/manifest.lua`.
-  - `settings.sound.packs` names sound packs at
-    `<origins>/packs/<name>/manifest.lua`.
-- **Workers**: `bm worker` joins a conductor. Every worker runs op and script
-  steps; model and driver steps are offered only to workers whose `--runtime`
-  matches (`model` / `llm` / `openai-chat`, or `driver` / `driver:<name>`).
-  Job packets carry library packages, workspace files, settings and origin
-  files.
+- **Scripts**: `bm` chains core scripts, recipe packages, engine and adapter
+  `functions/*.lua`, and workspace overrides at each hook point. `core` and
+  `storya` are tracked under `library/scripts/`; extra packages stay local and
+  can be distributed via the R2 registry.
+- **Origins** (`<home|root>/origins`, overridable with `--origins`):
+  - `engines/<name>/model.lua` — TTS engine manifest + driver or weights.
+  - `voices/<name>/manifest.lua` — model-neutral voice packs.
+  - `packs/<name>/manifest.lua` — sound packs (`sounds.lua` + hashed clips).
+  - `adapters/<name>/manifest.lua` — language vocabulary, normalization, and
+    optional genre/character prompt adapters.
+- **LLM providers**: `<home|root>/.bm/llm.json` holds provider entries (`kind`,
+  `base_url`, `api_key`, `model`). Workspaces select them by name via
+  `settings.models.llm` (and optional per-stage overrides).
 
-## Speech
+## Speech (`bm-tts` & Engine Protocol)
 
-An engine is a tiny `model.lua` naming its driver
-(`runtime = { command = {...}, secrets = {...} }`) plus the driver and optional
-weights in the same folder. An engine may also carry `functions/*.lua` hooks.
-Chatterbox maps a line's mood to `controls.expression`; VieNeu rewrites
-written laughs, sighs and throat-clears as tags in the request text. The
-driver speaks one JSON-lines protocol on stdin/stdout: `describe`, `voices`,
-`prepare`, `status` and `speak`. The kernel knows no model names and has no
-per-model switches; `controls` and `seed` pass through from the take.
+Engines speak a JSON-lines protocol on stdin/stdout (`describe`, `voices`,
+`prepare`, `status`, `speak`). Local ONNX engines are served by `bm-tts`, which
+runs an HTTP server on localhost and supports VieNeu, Pocket, and Chatterbox.
 
-A voice pack is model-neutral: a language, tags, and clips or a prompt for
-voices the driver does not own. The cast registry merges the driver's own
-voices with the pack voices the driver's `describe` accepts. Packed voices are
-prepared once before their first `speak`.
+- `bm-kernel` pools `bm-tts` sidecar processes per `(engine, models_dir, voices_file)`
+  with idle TTL eviction and `BM_TTS_EXIT_ON_STDIN_EOF=1` so sidecars exit if
+  their parent worker dies.
+- ONNX sessions bound intra-op threads (`(cores / 2).clamp(1, 8)` by default),
+  disable spinning, and enable memory arena shrinkage to control RAM usage.
+- Chatterbox lazy-loads and drops its `speech_encoder` after extracting voice
+  prompts; voices reload automatically when `voices.json` changes.
+- Cast tags (`female`, `male`, `narrator`, `system`, age/mood) map Bible
+  entities to voices without hardcoding special-character speakers in core.
 
-Tags are `female`, `male`, `narrator` and `system`, plus age and mood tags.
-Core reserves only the Narrator role. A special character (a system voice, an
-oracle, an in-story announcer) is a normal Bible entity. The optional
-`system-vi-VN` and `system-en-US` prompt adapters define `Hệ thống` and
-`System` as such entities with `voice = "system"`; a workspace or adapter
-prompt can define other special characters the same way. The Bible creates the entity,
-attribution names its entity id, and cast picks a voice from the hint tags.
-The kernel and core scripts have no reserved special-character speaker.
-`voices_per_profile` is a ceiling; with no fitting voice, anonymous speakers
-fall back to the Narrator voice.
+## Control Plane & Fleet
 
-
-## Sound
-
-Sound packs live under `<origins>/packs/<name>/`, named by
-`settings.sound.packs`. A pack's manifest names its `assets/` folder, which
-holds `sounds.lua` and the clips under `files/` by hash. Entries match by tags;
-a cue picks a clip by tags and variety, and the take records level, hold and
-loop behaviour for the mix.
-
-## Retired and pending
-
-- `bm-core`, `bm-proto`, `bm-inductor`, `bm-agent` and `bm-tts` are removed,
-  along with the vendored engine runtimes and their parity tools.
-- Pending: anonymous profiles move from adapters into workspace settings;
-  text normalization moves into core by language; engine and provider secrets
-  live in the secrets store.
-- Legacy `crawlers/` site scripts, `docs/cloud.md` and older pack/adapter notes
-  describe removed paths and stay only as reference.
+- **`bm conductor --workspace <dir>`** runs a persistent `axum` HTTP/JSON + SSE
+  daemon for one workspace, writing `{ pid, port, auth_token, interface }` to
+  `.conductor.lock`.
+- **`bm ctl`** talks to a running Conductor over `.conductor.lock` for headless
+  control (status, run/pause/stop, retry, workers, join tokens).
+- **`bm worker join <token>`** connects over TLS (`wire.rs`) for job leasing
+  and delta blob transfer (`NEED`/`WANT`/`BLOB`). Workers can be installed over
+  SSH via `bm worker provision` or `scripts/install-worker.{sh,ps1}`.
+- **Releases & self-updates:** `.github/workflows/release.yml` publishes `bm`
+  and `bm-tts` binaries for `darwin-arm64`, `linux-x86_64`, `linux-arm64`, and
+  `windows-x86_64`. Defaults live in `config.default.json`.
