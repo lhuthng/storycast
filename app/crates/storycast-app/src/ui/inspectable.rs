@@ -9,6 +9,8 @@ use crate::ui::fleet::instrument_icon_for;
 use crate::ui::widgets::{badge, chip, panel_card, status_dot};
 use gpui::{div, prelude::*, px, AnyElement, MouseButton, Pixels, Point, SharedString, Size};
 
+mod step_config;
+
 /// Any UI item that can be hovered for a floating detail popover and pinned via `T`.
 pub trait Inspectable {
     fn inspect_id(&self) -> String;
@@ -133,7 +135,7 @@ impl Inspectable for InspectTarget {
         match self {
             InspectTarget::Worker { alias } => render_worker_body(alias, snap),
             InspectTarget::Step { step, jumps } => {
-                render_step_body(step, jumps, depth, dispatch)
+                render_step_body(step, jumps, depth, snap, dispatch)
             }
             InspectTarget::Jump { edge } => render_jump_body(edge, dispatch),
         }
@@ -155,32 +157,81 @@ pub fn render_tooltip_layer(
 
     let top_pinned_idx = stack.pinned.len().saturating_sub(1);
     let mut layer = div().absolute().inset_0();
+    let mut prev_rect: Option<(f32, f32, f32)> = None;
+
     for (idx, entry) in stack.pinned.iter().enumerate() {
         let is_top_pinned = idx == top_pinned_idx;
+        let (x, y, w) = compute_tooltip_rect(entry, prev_rect, vw, vh);
+        prev_rect = Some((x, y, w));
         layer = layer.child(render_tooltip_card(
             entry,
             true,
             is_top_pinned,
             idx,
-            vw,
-            vh,
+            x,
+            y,
+            w,
             snap,
             dispatch,
         ));
     }
     if let Some(entry) = &stack.hovered {
+        let (x, y, w) = compute_tooltip_rect(entry, prev_rect, vw, vh);
         layer = layer.child(render_tooltip_card(
             entry,
             false,
             false,
             stack.pinned.len(),
-            vw,
-            vh,
+            x,
+            y,
+            w,
             snap,
             dispatch,
         ));
     }
     Some(layer.into_any_element())
+}
+
+fn card_size_for(target: &InspectTarget) -> (f32, f32) {
+    match target {
+        InspectTarget::Worker { .. } => (268.0, 170.0),
+        InspectTarget::Jump { .. } => (310.0, 160.0),
+        InspectTarget::Step { .. } => (340.0, 290.0),
+    }
+}
+
+/// Deterministic placement: depth-0 anchors cleanly below its target; nested cards cascade side-by-side.
+fn compute_tooltip_rect(
+    entry: &TooltipEntry,
+    parent: Option<(f32, f32, f32)>,
+    vw: f32,
+    vh: f32,
+) -> (f32, f32, f32) {
+    let (card_w, est_h) = card_size_for(&entry.target);
+    let margin = 14.0;
+    let (raw_x, raw_y) = if let Some((px_parent, py_parent, pw_parent)) = parent {
+        // Nested card: dock cleanly to the right of the parent card (or left if near right edge).
+        let right_x = px_parent + pw_parent + 10.0;
+        let x = if right_x + card_w + margin <= vw {
+            right_x
+        } else {
+            (px_parent - card_w - 10.0).max(margin)
+        };
+        (x, py_parent)
+    } else {
+        // Root card: anchor cleanly below-left of the target's fixed anchor point.
+        let ax = f32::from(entry.pos.x);
+        let ay = f32::from(entry.pos.y) + 8.0;
+        let y = if ay + est_h + margin > vh {
+            (f32::from(entry.pos.y) - est_h - 52.0).max(margin)
+        } else {
+            ay
+        };
+        (ax, y)
+    };
+    let x = raw_x.min((vw - card_w - margin).max(margin)).max(margin);
+    let y = raw_y.min((vh - est_h - margin).max(margin)).max(margin);
+    (x, y, card_w)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -189,32 +240,12 @@ fn render_tooltip_card(
     pinned: bool,
     is_top_pinned: bool,
     layer_idx: usize,
-    vw: f32,
-    vh: f32,
+    x: f32,
+    y: f32,
+    card_w: f32,
     snap: &WorkspaceSnapshot,
     dispatch: &Dispatch,
 ) -> AnyElement {
-    let card_w = match &entry.target {
-        InspectTarget::Worker { .. } => 268.0,
-        InspectTarget::Jump { .. } => 310.0,
-        InspectTarget::Step { .. } => 332.0,
-    };
-    let est_h = match &entry.target {
-        InspectTarget::Worker { .. } => 170.0,
-        InspectTarget::Jump { .. } => 160.0,
-        InspectTarget::Step { .. } => 260.0,
-    };
-
-    // Position cleanly below-right of the anchor with comfortable breathing room, clamped to viewport.
-    let offset = (layer_idx as f32) * 8.0;
-    let raw_x = f32::from(entry.pos.x) + 12.0 + offset;
-    let raw_y = f32::from(entry.pos.y) + 18.0 + offset;
-    let x = raw_x.min((vw - card_w - 16.0).max(12.0)).max(12.0);
-    let y = if raw_y + est_h > vh - 16.0 {
-        (f32::from(entry.pos.y) - est_h - 14.0).max(12.0)
-    } else {
-        raw_y.max(12.0)
-    };
 
     let id = entry.target.inspect_id();
     let d_close = dispatch.clone();
@@ -393,6 +424,7 @@ fn render_step_body(
     step: &ChapterStageSubstep,
     jumps: &[ChapterStageEdge],
     next_depth: usize,
+    snap: &WorkspaceSnapshot,
     dispatch: &Dispatch,
 ) -> AnyElement {
     let (status_col, status_label) = step_status_style(&step.status);
@@ -455,6 +487,10 @@ fn render_step_body(
         );
     }
     col = col.child(meta);
+
+    if let Some(cfg_section) = step_config::render_step_config_section(&step.step, &snap.settings) {
+        col = col.child(cfg_section);
+    }
 
     // Nested inspectable worker badges.
     let mut workers: Vec<(String, bool)> = step

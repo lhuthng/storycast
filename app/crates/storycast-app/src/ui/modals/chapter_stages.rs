@@ -18,40 +18,100 @@ use gpui::{
     canvas, div, point, prelude::*, px, AnyElement, Hsla, PathBuilder, Rgba, SharedString,
 };
 
-const GRAPH_W: f32 = 860.0;
-const GRAPH_H: f32 = 492.0;
-const NODE_W: f32 = 128.0;
-const NODE_H: f32 = 44.0;
+const GRAPH_W: f32 = 872.0;
+const GRAPH_H: f32 = 522.0;
+const NODE_W: f32 = 122.0;
+const NODE_H: f32 = 42.0;
+const MODAL_W: f32 = 912.0;
+const MODAL_H: f32 = 670.0;
 
-/// Fixed 4-row DAG layout covering all 18 steps in exact reading/execution order.
+/// Converts a graph-local point `(gx, gy)` into a deterministic viewport anchor.
+fn graph_anchor(window: &gpui::Window, gx: f32, gy: f32) -> gpui::Point<gpui::Pixels> {
+    let vp = window.viewport_size();
+    let vw = f32::from(vp.width);
+    let vh = f32::from(vp.height);
+    let modal_left = ((vw - MODAL_W) * 0.5).max(24.0);
+    let modal_top = ((vh - MODAL_H) * 0.5).max(24.0);
+    point(px(modal_left + 16.0 + gx), px(modal_top + 96.0 + gy))
+}
+
+struct StageGroupBox {
+    label: &'static str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    stage: TaskStage,
+}
+
+const STAGE_GROUPS: [StageGroupBox; 4] = [
+    StageGroupBox {
+        label: "CRAWL",
+        x: 16.0,
+        y: 16.0,
+        w: 840.0,
+        h: 84.0,
+        stage: TaskStage::Crawl,
+    },
+    StageGroupBox {
+        label: "DIGEST",
+        x: 16.0,
+        y: 124.0,
+        w: 840.0,
+        h: 264.0,
+        stage: TaskStage::Digest,
+    },
+    StageGroupBox {
+        label: "RENDER",
+        x: 16.0,
+        y: 414.0,
+        w: 664.0,
+        h: 92.0,
+        stage: TaskStage::Speak,
+    },
+    StageGroupBox {
+        label: "MIX",
+        x: 700.0,
+        y: 414.0,
+        w: 156.0,
+        h: 92.0,
+        stage: TaskStage::Mix,
+    },
+];
+
+/// Fixed 4-stage DAG layout covering all 18 steps inside 4 distinct stage boxes.
 fn node_layout(step: &str) -> Option<(f32, f32)> {
-    const COL: [f32; 5] = [24.0, 194.0, 364.0, 534.0, 704.0];
-    const ROW: [f32; 4] = [44.0, 166.0, 294.0, 418.0];
-    let (c, r) = match step {
-        "crawl.discover" => (0, 0),
-        "crawl.fetch" => (1, 0),
-        "crawl.extract" => (2, 0),
-        "crawl.clean" => (3, 0),
+    let (x, y) = match step {
+        // CRAWL box
+        "crawl.discover" => (34.0, 44.0),
+        "crawl.fetch" => (204.0, 44.0),
+        "crawl.extract" => (374.0, 44.0),
+        "crawl.clean" => (544.0, 44.0),
 
-        "digest.translate" => (0, 1),
-        "digest.repair" => (1, 1),
-        "digest.judge" => (2, 1),
-        "digest.prepare" => (3, 1),
-        "digest.bible" => (4, 1),
+        // DIGEST box (top internal row)
+        "digest.translate" => (34.0, 178.0),
+        "digest.repair" => (198.0, 178.0),
+        "digest.judge" => (362.0, 178.0),
+        "digest.prepare" => (526.0, 178.0),
+        "digest.bible" => (690.0, 178.0),
 
-        "digest.attribution" => (0, 2),
-        "digest.staging" => (1, 2),
-        "digest.sound" => (2, 2),
-        "digest.assemble" => (3, 2),
+        // DIGEST box (bottom internal row)
+        "digest.attribution" => (34.0, 316.0),
+        "digest.staging" => (198.0, 316.0),
+        "digest.sound" => (362.0, 316.0),
+        "digest.assemble" => (526.0, 316.0),
 
-        "render.cast" => (0, 3),
-        "render.lines" => (1, 3),
-        "render.speak" => (2, 3),
-        "render.sound" => (3, 3),
-        "merge.mix" => (4, 3),
+        // RENDER box
+        "render.cast" => (34.0, 448.0),
+        "render.lines" => (198.0, 448.0),
+        "render.speak" => (362.0, 448.0),
+        "render.sound" => (526.0, 448.0),
+
+        // MIX box
+        "merge.mix" => (717.0, 448.0),
         _ => return None,
     };
-    Some((COL[c], ROW[r]))
+    Some((x, y))
 }
 
 const ALL_STEP_NAMES: [&str; 18] = [
@@ -110,6 +170,26 @@ pub fn render_chapter_stages_modal(
         move |bounds, (), window, _| {
             let ox = f32::from(bounds.origin.x);
             let oy = f32::from(bounds.origin.y);
+            // Paint 4 rounded dashed stage containers first so edges sit cleanly on top.
+            for g in &STAGE_GROUPS {
+                let col = g.stage.color();
+                let dash_col = Rgba {
+                    r: col.r,
+                    g: col.g,
+                    b: col.b,
+                    a: 0.42,
+                };
+                paint_dashed_rounded_rect(
+                    window,
+                    ox + g.x,
+                    oy + g.y,
+                    g.w,
+                    g.h,
+                    12.0,
+                    dash_col,
+                    1.25,
+                );
+            }
             for edge in &edges_for_paint {
                 let (Some((fx, fy)), Some((tx, ty))) =
                     (node_layout(&edge.from), node_layout(&edge.to))
@@ -171,12 +251,18 @@ pub fn render_chapter_stages_modal(
                             );
                         }
                     } else {
-                        // Cross-row orthogonal elbow arrow routed cleanly through the row gutter.
+                        // Cross-row orthogonal elbow arrow routed cleanly through the stage/row gutter.
                         let x0 = ox + fx + NODE_W * 0.5;
                         let y0 = oy + fy + NODE_H + 2.0;
                         let x1 = ox + tx + NODE_W * 0.5;
                         let y1 = oy + ty - 3.0;
-                        let mid_y = oy + fy + NODE_H + (ty - (fy + NODE_H)) * 0.5;
+                        let mid_y = if fy < 100.0 && ty > 120.0 {
+                            oy + 112.0 // gutter between CRAWL and DIGEST boxes
+                        } else if fy < 380.0 && ty > 400.0 {
+                            oy + 401.0 // gutter between DIGEST and RENDER boxes
+                        } else {
+                            oy + fy + NODE_H + (ty - (fy + NODE_H)) * 0.5
+                        };
                         paint_polyline_arrow(
                             window,
                             &[(x0, y0), (x0, mid_y), (x1, mid_y), (x1, y1)],
@@ -202,28 +288,35 @@ pub fn render_chapter_stages_modal(
         .border_color(theme::border())
         .child(edge_canvas);
 
-    // Subtle stage lane labels along the top-left of each row.
-    for (label, y, col) in [
-        ("CRAWL", 16.0, TaskStage::Crawl.color()),
-        ("DIGEST", 136.0, TaskStage::Digest.color()),
-        ("DIGEST · SCENE", 264.0, TaskStage::Digest.color()),
-        ("RENDER & MERGE", 390.0, TaskStage::Speak.color()),
-    ] {
+    // Stage group title pills sitting cleanly on the top-left edge of each dashed rectangle.
+    for g in &STAGE_GROUPS {
+        let col = g.stage.color();
         graph = graph.child(
             div()
                 .absolute()
-                .left(px(24.0))
-                .top(px(y))
+                .left(px(g.x + 12.0))
+                .top(px(g.y - 8.0))
+                .px(px(7.0))
+                .py(px(1.5))
+                .rounded(px(999.0))
+                .bg(theme::bg_base())
+                .border_1()
+                .border_color(Rgba {
+                    r: col.r,
+                    g: col.g,
+                    b: col.b,
+                    a: 0.45,
+                })
                 .flex()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(4.0))
                 .child(status_dot(col))
                 .child(
                     div()
                         .text_size(px(9.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_muted())
-                        .child(label),
+                        .text_color(theme::text_secondary())
+                        .child(g.label),
                 ),
         );
     }
@@ -296,7 +389,7 @@ pub fn render_chapter_stages_modal(
                         d.emit(
                             AppAction::HoverInspect(Some(TooltipEntry {
                                 target: target.clone(),
-                                pos: window.mouse_position(),
+                                pos: graph_anchor(window, mx - 20.0, my + 10.0),
                                 depth: 0,
                             })),
                             app,
@@ -350,8 +443,8 @@ pub fn render_chapter_stages_modal(
 
     modal_shell(
         "chapter-stages-modal",
-        900.0,
-        640.0,
+        912.0,
+        670.0,
         "layers",
         Tone::Accent,
         title,
@@ -478,7 +571,7 @@ fn render_graph_node(
                         d_node.emit(
                             AppAction::HoverInspect(Some(TooltipEntry {
                                 target: target.clone(),
-                                pos: window.mouse_position(),
+                                pos: graph_anchor(window, x, y + NODE_H),
                                 depth: 0,
                             })),
                             app,
@@ -547,7 +640,7 @@ fn render_graph_node(
                             d_w.emit(
                                 AppAction::HoverInspect(Some(TooltipEntry {
                                     target: w_target.clone(),
-                                    pos: window.mouse_position(),
+                                    pos: graph_anchor(window, x + NODE_W - 24.0, y + 14.0),
                                     depth: 0,
                                 })),
                                 app,
@@ -607,6 +700,70 @@ fn jump_curve(fx: f32, fy: f32, tx: f32, ty: f32) -> (f32, f32, (f32, f32), (f32
         let ctrl_x = (start.0 + end.0) * 0.5 + 36.0;
         let ctrl_y = (start.1 + end.1) * 0.5 - 12.0;
         (ctrl_x, ctrl_y, start, end)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_dashed_rounded_rect(
+    window: &mut gpui::Window,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    col: Rgba,
+    width: f32,
+) {
+    let r = r.min(w * 0.5).min(h * 0.5);
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    let corners = [
+        (x + w - r, y + r, -std::f32::consts::FRAC_PI_2, 0.0),
+        (x + w - r, y + h - r, 0.0, std::f32::consts::FRAC_PI_2),
+        (x + r, y + h - r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+        (x + r, y + r, std::f32::consts::PI, std::f32::consts::PI * 1.5),
+    ];
+    for (cx, cy, a0, a1) in corners {
+        for i in 0..=6 {
+            let a = a0 + (a1 - a0) * (i as f32 / 6.0);
+            pts.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+    }
+    pts.push(pts[0]);
+
+    let dash = 6.0_f32;
+    let gap = 4.5_f32;
+    let period = dash + gap;
+    let mut dist = 0.0_f32;
+    let c: Hsla = col.into();
+
+    for seg in pts.windows(2) {
+        let (x0, y0) = seg[0];
+        let (x1, y1) = seg[1];
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let seg_len = (dx * dx + dy * dy).sqrt();
+        if seg_len < 0.01 {
+            continue;
+        }
+        let mut s = 0.0_f32;
+        while s < seg_len {
+            let phase = (dist + s) % period;
+            if phase < dash {
+                let draw = (dash - phase).min(seg_len - s);
+                let t0 = s / seg_len;
+                let t1 = (s + draw) / seg_len;
+                let mut b = PathBuilder::stroke(px(width));
+                b.move_to(point(px(x0 + dx * t0), px(y0 + dy * t0)));
+                b.line_to(point(px(x0 + dx * t1), px(y0 + dy * t1)));
+                if let Ok(path) = b.build() {
+                    window.paint_path(path, c);
+                }
+                s += draw;
+            } else {
+                s += (period - phase).min(seg_len - s);
+            }
+        }
+        dist += seg_len;
     }
 }
 
