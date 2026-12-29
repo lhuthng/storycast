@@ -225,7 +225,7 @@ pub(super) fn resume_run_inner(
                 health: Some(Arc::clone(&bg.model_health)),
                 on_event: Some(Box::new(move |ev: FleetEvent| match ev {
                     FleetEvent::Started { worker, unit, step } => {
-                        record_job_started(&obs_state, &worker, unit, step);
+                        record_job_started(&obs_state, &worker, unit, step, &ordinals_cb);
                         let chapter_ref = unit.chapter().map(|cid| bm_protocol::ChapterRef {
                             id: cid.to_string(),
                             ordinal: ordinals_cb.get(&cid).map(|n| *n as u32),
@@ -527,8 +527,11 @@ fn record_job_started(
     worker: &str,
     unit: crate::ids::Unit,
     step: StepId,
+    ordinals: &BTreeMap<crate::ids::ChapterId, usize>,
 ) {
-    let (count, active_step) = {
+    let label = format_unit_label(&unit, ordinals);
+    let chapter_ordinal = unit.chapter().and_then(|id| ordinals.get(&id).copied());
+    let (count, active_step, active_tasks) = {
         let Ok(mut list) = state.in_flight.write() else {
             return;
         };
@@ -536,10 +539,12 @@ fn record_job_started(
             worker: worker.to_owned(),
             unit,
             step,
+            label,
+            chapter_ordinal,
         });
         worker_in_flight_summary(&list, worker)
     };
-    sync_worker_activity(state, worker, count, active_step);
+    sync_worker_activity(state, worker, count, active_step, active_tasks);
 }
 
 fn record_job_finished(
@@ -548,7 +553,7 @@ fn record_job_finished(
     unit: crate::ids::Unit,
     step: StepId,
 ) {
-    let (count, active_step) = {
+    let (count, active_step, active_tasks) = {
         let Ok(mut list) = state.in_flight.write() else {
             return;
         };
@@ -561,7 +566,7 @@ fn record_job_finished(
         }
         worker_in_flight_summary(&list, worker)
     };
-    sync_worker_activity(state, worker, count, active_step);
+    sync_worker_activity(state, worker, count, active_step, active_tasks);
 }
 
 fn clear_all_in_flight(state: &ConductorState) {
@@ -574,9 +579,10 @@ fn clear_all_in_flight(state: &ConductorState) {
         };
         let mut changed = Vec::new();
         for w in map.values_mut() {
-            if w.active_jobs > 0 || w.active_step.is_some() {
+            if w.active_jobs > 0 || w.active_step.is_some() || !w.active_tasks.is_empty() {
                 w.active_jobs = 0;
                 w.active_step = None;
+                w.active_tasks.clear();
                 changed.push(w.clone());
             }
         }
@@ -587,16 +593,47 @@ fn clear_all_in_flight(state: &ConductorState) {
     }
 }
 
-fn worker_in_flight_summary(list: &[InFlightJob], worker: &str) -> (usize, Option<String>) {
-    let mut count = 0usize;
-    let mut last_step = None;
-    for job in list {
-        if job.worker == worker {
-            count += 1;
-            last_step = Some(job.step.to_string());
-        }
-    }
-    (count, last_step)
+fn worker_in_flight_summary(
+    list: &[InFlightJob],
+    worker: &str,
+) -> (usize, Option<String>, Vec<bm_protocol::ActiveTaskInfo>) {
+    let matching: Vec<&InFlightJob> = list.iter().filter(|job| job.worker == worker).collect();
+    let count = matching.len();
+    let last_step = matching.last().map(|job| job.step.to_string());
+    let tasks = matching
+        .iter()
+        .map(|job| bm_protocol::ActiveTaskInfo {
+            step: job.step.to_string(),
+            label: job.label.clone(),
+            chapter_ordinal: job.chapter_ordinal,
+        })
+        .collect();
+    (count, last_step, tasks)
+}
+
+pub(super) fn worker_active_tasks(
+    state: &ConductorState,
+    alias: &str,
+    worker_id: &str,
+) -> (usize, Option<String>, Vec<bm_protocol::ActiveTaskInfo>) {
+    let Ok(list) = state.in_flight.read() else {
+        return (0, None, Vec::new());
+    };
+    let matching: Vec<&InFlightJob> = list
+        .iter()
+        .filter(|job| job.worker == alias || job.worker == worker_id)
+        .collect();
+    let count = matching.len();
+    let last_step = matching.last().map(|job| job.step.to_string());
+    let tasks = matching
+        .iter()
+        .map(|job| bm_protocol::ActiveTaskInfo {
+            step: job.step.to_string(),
+            label: job.label.clone(),
+            chapter_ordinal: job.chapter_ordinal,
+        })
+        .collect();
+    (count, last_step, tasks)
 }
 
 fn sync_worker_activity(
@@ -604,6 +641,7 @@ fn sync_worker_activity(
     worker: &str,
     active_jobs: usize,
     active_step: Option<String>,
+    active_tasks: Vec<bm_protocol::ActiveTaskInfo>,
 ) {
     let updated = {
         let Ok(mut map) = state.workers.write() else {
@@ -617,6 +655,7 @@ fn sync_worker_activity(
         };
         w.active_jobs = active_jobs;
         w.active_step = active_step;
+        w.active_tasks = active_tasks;
         w.clone()
     };
     let _ = state.events.send(ControlEvent::WorkerUpdated(updated));
@@ -635,8 +674,8 @@ fn shorten_failure_reason(code: &str, why: &str) -> String {
         return "Missing bm-tts binary".to_owned();
     }
     let first_line = why.lines().next().unwrap_or(why).trim();
-    if first_line.len() > 80 {
-        let mut s = first_line[..80].to_owned();
+    if first_line.chars().count() > 80 {
+        let mut s: String = first_line.chars().take(80).collect();
         s.push('…');
         s
     } else if first_line.is_empty() {
@@ -645,3 +684,6 @@ fn shorten_failure_reason(code: &str, why: &str) -> String {
         first_line.to_owned()
     }
 }
+
+#[cfg(test)]
+mod tests;

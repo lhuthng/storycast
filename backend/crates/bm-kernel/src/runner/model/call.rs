@@ -182,11 +182,7 @@ pub(crate) fn routed_call(
         } else {
             route.model.clone()
         };
-        let mut route_spec = if index == 0 {
-            spec.clone()
-        } else {
-            provider.spec(frame.step)
-        };
+        let mut route_spec = spec.clone();
         route_spec.model = Some(route_model.clone());
         let secret = provider.api_key.clone().or_else(|| {
             provider

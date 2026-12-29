@@ -725,3 +725,75 @@ fn a_preblocked_route_is_skipped_without_a_call() {
         .collect();
     assert_eq!(calls, [("backup", "fallback")]);
 }
+
+#[test]
+fn request_hook_edits_are_preserved_across_route_failover() {
+    let rig = Rig::new();
+    let primary = Server::start(|_| {
+        vec![error(429, r#"{"error":{"message":"rate limited"}}"#)]
+    });
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen_bg = std::sync::Arc::clone(&seen);
+    let fallback = Server::responding(move |_, request| {
+        seen_bg.lock().unwrap().push(request.clone());
+        vec![replying(r#"{"text":"Bản dịch."}"#)]
+    });
+    with_provider(&rig, &primary);
+    let dir = rig.root.path().join(".bm");
+    std::fs::write(
+        dir.join("llm.json"),
+        json!({
+            "providers": {
+                "test": {
+                    "kind": "openai",
+                    "base_url": format!("{}/v1", primary.base),
+                    "api_key": "sk-test",
+                    "model": "x/a"
+                },
+                "backup": {
+                    "kind": "openai",
+                    "base_url": format!("{}/v1", fallback.base),
+                    "api_key": "sk-test",
+                    "model": "x/a"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    rig.function("translate", TRANSLATE);
+    rig.function(
+        "edit_request",
+        r#"return { point = "digest.translate.request", request = function(ctx, request)
+  request.temperature = 0.9
+  request.max_out = 2345
+  return request
+end }"#,
+    );
+    rig.setting("language.target", json!("en"));
+    rig.setting(
+        "models.default",
+        json!({ "provider": "test", "model": "x/a" }),
+    );
+    rig.setting(
+        "models.steps",
+        json!({
+            "digest.translate": {
+                "model": { "provider": "test", "model": "x/a" },
+                "fallback": { "provider": "backup", "model": "x/a" }
+            }
+        }),
+    );
+    let id = rig.seed_source("Câu thứ nhất.");
+    let (mut ws, pool) = rig.open();
+    let mut runner = Runner::new(&mut ws, &pool).unwrap();
+    assert_eq!(
+        runner.run(StepId::DigestTranslate, &unit(id)).unwrap(),
+        Outcome::Next
+    );
+    drop(runner);
+    let bodies = seen.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["temperature"], 0.9);
+    assert_eq!(bodies[0]["max_tokens"], 2345);
+}

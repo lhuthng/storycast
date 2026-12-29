@@ -44,6 +44,8 @@ pub(crate) struct Laid {
     pub part_count: Option<usize>,
     /// Pending jump feedback the next call must see.
     pub feedback: Vec<String>,
+    /// The input slot carrying the model plan key, when one was pushed.
+    pub model_slot: Option<usize>,
     pub key: Key,
     pub implementation: Hash32,
 }
@@ -67,16 +69,28 @@ pub(crate) fn record_current(
         step,
         StepId::RenderCast | StepId::RenderLines | StepId::RenderSpeak
     );
-    let len = if engine_step {
+    let limit = if engine_step {
         laid.inputs.len().saturating_sub(1)
     } else {
         laid.inputs.len()
     };
-    if len == 0 || record.inputs.len() < len {
+    // Records from before model plan keys lack that one input slot; compare the rest.
+    let skip_model = if laid.inputs.len() == record.inputs.len() + 1 {
+        laid.model_slot.filter(|&slot| slot < limit)
+    } else {
+        None
+    };
+    let expected_len = limit - usize::from(skip_model.is_some());
+    if expected_len == 0 || record.inputs.len() < expected_len {
         return false;
     }
-    for (i, expected) in laid.inputs.iter().take(len).enumerate() {
-        let old = record.inputs[i];
+    let mut ri = 0usize;
+    for (i, expected) in laid.inputs.iter().take(limit).enumerate() {
+        if Some(i) == skip_model {
+            continue;
+        }
+        let old = record.inputs[ri];
+        ri += 1;
         if old == *expected || old == laid.legacy[i] {
             continue;
         }
@@ -528,6 +542,7 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
     } else {
         None
     };
+    let mut model_slot = None;
     if crate::models::is_model_step(step) {
         if let Some(model_key) = crate::models::model_plan_key(
             ws.settings(),
@@ -535,6 +550,7 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
             step,
         ) {
             let key = Key::from(model_key);
+            model_slot = Some(keys.len());
             keys.push(key);
             legacy.push(key);
         }
@@ -566,6 +582,7 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
         artifacts: Value::Object(artifacts),
         part_count,
         feedback,
+        model_slot,
         key,
         implementation,
     }))

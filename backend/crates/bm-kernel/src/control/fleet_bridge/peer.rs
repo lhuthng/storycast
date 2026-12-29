@@ -141,6 +141,7 @@ pub(super) fn serve_peer(
         max_jobs,
         active_jobs: 0,
         active_step: None,
+        active_tasks: Vec::new(),
         auto_off: AutoOffPolicy::default(),
         inspect_url: None,
         version: if version.is_empty() {

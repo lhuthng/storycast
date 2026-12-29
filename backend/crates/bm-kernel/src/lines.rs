@@ -245,17 +245,23 @@ pub(crate) fn saved_take_current(ws: &Workspace, unit: &Unit) -> bool {
     let Some(spec) = ws.ledger().current("TakeSpec", unit) else {
         return false;
     };
-    let engine_name = ws
-        .settings()
-        .get("models.engine")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let engine_name = match ws.settings().get("models.engine") {
+        Some(Value::String(name)) => name.trim().to_owned(),
+        Some(Value::Array(names)) => names
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|name| !name.is_empty())
+            .unwrap_or("")
+            .to_owned(),
+        _ => String::new(),
+    };
     if engine_name.is_empty() {
         return false;
     }
     let engine_key = crate::keys::KeyBuilder::new()
         .text("Engine")
-        .text(engine_name)
+        .text(&engine_name)
         .finish();
     let mut keys = vec![Key::from(spec.hash), engine_key];
     if let Some(feedback) = ws.ledger().jump_feedback(unit, StepId::RenderSpeak) {

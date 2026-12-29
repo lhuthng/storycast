@@ -15,7 +15,7 @@ pub struct ModelHealth {
     entries: BTreeMap<String, ProviderHealthEntry>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderHealthEntry {
     #[serde(default)]
     pub key: KeyHealth,
@@ -25,7 +25,7 @@ pub struct ProviderHealthEntry {
     pub clear_streak: u32,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyHealth {
     #[serde(default)]
     pub state: String,
@@ -41,7 +41,7 @@ pub struct KeyHealth {
     pub last_at_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelHealthEntry {
     #[serde(default)]
     pub state: String,
@@ -51,6 +51,18 @@ pub struct ModelHealthEntry {
     pub last_error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_at_ms: Option<u64>,
+}
+
+impl KeyHealth {
+    fn expire(&mut self, now: u64) {
+        if matches!(self.state.as_str(), "cooling" | "breaker")
+            && self.until_ms.is_none_or(|until| until <= now)
+        {
+            self.state.clear();
+            self.until_ms = None;
+            self.fails = 0;
+        }
+    }
 }
 
 const BREAKER_FAILS: u32 = 5;
@@ -116,36 +128,43 @@ impl ModelHealth {
         let mut changed = false;
         let now = now_ms();
         for event in events {
+            let provider = match event {
+                LogKind::Call { provider, .. } if !provider.is_empty() => provider,
+                LogKind::RouteAttempt { provider, .. } if !provider.is_empty() => provider,
+                _ => continue,
+            };
+            let before = self.entries.get(provider).cloned();
             match event {
                 LogKind::Call {
-                    provider,
                     requested_model,
                     model,
                     ..
-                } if !provider.is_empty() => {
-                    let entry = self.entries.entry(provider.clone()).or_default();
-                    entry.key.state.clear();
-                    entry.key.until_ms = None;
-                    entry.key.fails = 0;
-                    entry.clear_streak = 0;
-                    let cleared_model = requested_model.as_deref().unwrap_or(model);
-                    entry.models.remove(model);
-                    entry.models.remove(cleared_model);
-                    changed = true;
+                } => {
+                    if let Some(entry) = self.entries.get_mut(provider) {
+                        entry.key.state.clear();
+                        entry.key.until_ms = None;
+                        entry.key.fails = 0;
+                        entry.clear_streak = 0;
+                        let cleared_model = requested_model.as_deref().unwrap_or(model);
+                        entry.models.remove(model);
+                        entry.models.remove(cleared_model);
+                    }
                 }
                 LogKind::RouteAttempt {
-                    provider,
                     model,
                     error_kind,
                     error_code,
                     retry_after,
                     ..
-                } if !provider.is_empty() => {
+                } => {
                     let entry = self.entries.entry(provider.clone()).or_default();
-                    entry.key.last_error_kind = Some(error_kind.clone());
-                    entry.key.last_error_code = Some(error_code.clone());
-                    entry.key.last_at_ms = Some(now);
+                    entry.key.expire(now);
                     let kind = error_kind.as_str();
+                    if error_code != "model_unavailable" {
+                        entry.key.last_error_kind = Some(error_kind.clone());
+                        entry.key.last_error_code = Some(error_code.clone());
+                        entry.key.last_at_ms = Some(now);
+                    }
                     match error_code.as_str() {
                         "auth" | "no_secret" => {
                             entry.key.state = "invalid".to_owned();
@@ -179,10 +198,17 @@ impl ModelHealth {
                             entry.key.state = "cooling".to_owned();
                             entry.key.until_ms = Some(now + wait * 1000);
                         }
-                        _ if matches!(
-                            kind,
-                            "transport" | "timeout" | "rate"
-                        ) => {
+                        _ if kind == FailureKind::Rate.to_string() => {
+                            entry.key.fails = entry.key.fails.saturating_add(1);
+                            let mult = 1u64 << entry.clear_streak.min(4);
+                            let wait = retry_after
+                                .unwrap_or(30)
+                                .saturating_mul(mult)
+                                .clamp(COOLDOWN_MIN_SECS, COOLDOWN_MAX_SECS);
+                            entry.key.state = "cooling".to_owned();
+                            entry.key.until_ms = Some(now + wait * 1000);
+                        }
+                        _ if matches!(kind, "transport" | "timeout") => {
                             entry.key.fails = entry.key.fails.saturating_add(1);
                             if entry.key.fails >= BREAKER_FAILS {
                                 let mult = 1u64 << entry.clear_streak.min(4);
@@ -193,19 +219,11 @@ impl ModelHealth {
                         }
                         _ => {}
                     }
-                    if kind == FailureKind::Rate.to_string() && error_code != "rate_limited" {
-                        entry.key.fails = entry.key.fails.saturating_add(1);
-                        let mult = 1u64 << entry.clear_streak.min(4);
-                        let wait = retry_after
-                            .unwrap_or(30)
-                            .saturating_mul(mult)
-                            .clamp(COOLDOWN_MIN_SECS, COOLDOWN_MAX_SECS);
-                        entry.key.state = "cooling".to_owned();
-                        entry.key.until_ms = Some(now + wait * 1000);
-                    }
-                    changed = true;
                 }
                 _ => {}
+            }
+            if self.entries.get(provider) != before.as_ref() {
+                changed = true;
             }
         }
         changed

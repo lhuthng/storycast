@@ -291,3 +291,191 @@ async fn stats_endpoint_aggregates_calls_route_errors_and_gate_verdicts() {
     assert_eq!(filtered["groups"].as_array().unwrap().len(), 0);
     handle.shutdown();
 }
+
+fn capture_auth_server() -> (String, std::sync::mpsc::Receiver<Option<String>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while matches!(stream.read(&mut byte), Ok(1)) {
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+            let auth = head.lines().find_map(|line| {
+                line.strip_prefix("authorization:")
+                    .map(|value| value.trim().to_owned())
+            });
+            let body = r#"{"data":[{"id":"m1"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = tx.send(auth.filter(|value| !value.is_empty()));
+        }
+    });
+    (format!("http://{addr}/v1"), rx)
+}
+
+#[tokio::test]
+async fn draft_search_inherits_stored_key_only_for_the_same_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_dir = dir.path().join("mybook");
+    let _ws = Workspace::create_at(&ws_dir, "mybook", &json!({})).unwrap();
+    let (same_base, same_auth) = capture_auth_server();
+    let bm_dir = dir.path().join(".bm");
+    std::fs::create_dir_all(&bm_dir).unwrap();
+    std::fs::write(
+        bm_dir.join("llm.json"),
+        json!({
+            "providers": {
+                "p": {
+                    "kind": "openai",
+                    "base_url": format!("{same_base}/"),
+                    "api_key": "sk-secret-1234",
+                    "model": "m1"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let server = ConductorServer::new(
+        ws_dir,
+        StorePaths::new(dir.path()),
+        "join-secret-draft".to_owned(),
+    )
+    .unwrap();
+    let handle = server.bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", handle.addr());
+    let client = reqwest::Client::new();
+
+    let same: Value = client
+        .post(format!("{base}/provider-models/search"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({ "id": "p", "base_url": same_base, "model": "m1", "q": "m1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(same["models"][0]["id"], "m1");
+    assert_eq!(
+        same_auth.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        Some("bearer sk-secret-1234".to_owned())
+    );
+
+    let (other_base, other_auth) = capture_auth_server();
+    let other: Value = client
+        .post(format!("{base}/provider-models/search"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({ "id": "p", "base_url": other_base, "model": "m1", "q": "m1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(other["models"][0]["id"], "m1");
+    assert_eq!(
+        other_auth.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        None
+    );
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn put_provider_validates_url_and_preserves_key_on_empty_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_dir = dir.path().join("mybook");
+    let _ws = Workspace::create_at(&ws_dir, "mybook", &json!({})).unwrap();
+    let bm_dir = dir.path().join(".bm");
+    std::fs::create_dir_all(&bm_dir).unwrap();
+    std::fs::write(
+        bm_dir.join("llm.json"),
+        json!({
+            "providers": {
+                "p": {
+                    "kind": "openai",
+                    "base_url": "http://127.0.0.1:1/v1",
+                    "api_key": "sk-密钥一二三四",
+                    "model": "m1"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let server = ConductorServer::new(
+        ws_dir,
+        StorePaths::new(dir.path()),
+        "join-secret-put".to_owned(),
+    )
+    .unwrap();
+    let handle = server.bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", handle.addr());
+    let client = reqwest::Client::new();
+
+    let listed: Value = client
+        .get(format!("{base}/providers"))
+        .bearer_auth(handle.auth_token())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["providers"][0]["key_hint"], "••••一二三四");
+
+    let bad_scheme = client
+        .put(format!("{base}/providers/p"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({ "base_url": "ftp://example.test/v1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_scheme.status(), reqwest::StatusCode::BAD_REQUEST);
+    let bad_host = client
+        .put(format!("{base}/providers/p"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({ "base_url": "http://" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let saved: Value = client
+        .put(format!("{base}/providers/p"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({ "api_key": "" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["has_key"], true);
+    assert_eq!(saved["key_hint"], "••••一二三四");
+
+    let cleared: Value = client
+        .put(format!("{base}/providers/p"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({ "clear_key": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared["has_key"], false);
+    handle.shutdown();
+}

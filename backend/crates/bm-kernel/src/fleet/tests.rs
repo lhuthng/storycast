@@ -370,6 +370,7 @@ fn a_live_retry_reopens_the_failed_chapter_without_stopping_the_run() {
     tx.send(RetryRequest {
         chapters: vec![first.to_string()],
         reply: reply_tx,
+        retake: None,
     })
     .unwrap();
     let applied = reply_rx

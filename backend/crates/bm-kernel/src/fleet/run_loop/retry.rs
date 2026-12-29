@@ -28,7 +28,15 @@ impl Fleet {
         };
         let mut stale = false;
         while let Ok(req) = rx.try_recv() {
-            match self.apply_retry(ws, chain, run, plan, owners, &req.chapters) {
+            match self.apply_retry(
+                ws,
+                chain,
+                run,
+                plan,
+                owners,
+                &req.chapters,
+                req.retake,
+            ) {
                 Ok(applied) => {
                     stale |= applied.waits_for_inputs;
                     let _ = req.reply.send(Ok(applied));
@@ -41,6 +49,7 @@ impl Fleet {
         Ok(stale)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_retry(
         &mut self,
         ws: &mut Workspace,
@@ -49,13 +58,35 @@ impl Fleet {
         plan: &mut Plan,
         owners: &mut Vec<usize>,
         chapters: &[String],
+        retake: Option<crate::ids::TakeId>,
     ) -> Result<RetryApplied> {
-        if chapters.is_empty() {
-            bail!("no chapter to retry");
-        }
         let mut applied = Vec::new();
-        for chapter in chapters {
-            applied.push(retry_chapter(ws, chapter)?);
+        if let Some(take_id) = retake {
+            let chapter = take_id.chapter();
+            let mut cleared = crate::ops::redo_now(
+                ws,
+                StepId::RenderSpeak,
+                &[Unit::Take { id: take_id }],
+            )?;
+            cleared += crate::ops::redo_now(
+                ws,
+                StepId::MergeMix,
+                &[Unit::Chapter { id: chapter }],
+            )?;
+            let _ = crate::bible::rebuild(ws);
+            applied.push(ChapterRetry {
+                chapter,
+                from: StepId::RenderSpeak,
+                waits_for_inputs: true,
+                cleared,
+            });
+        } else {
+            if chapters.is_empty() {
+                bail!("no chapter to retry");
+            }
+            for chapter in chapters {
+                applied.push(retry_chapter(ws, chapter)?);
+            }
         }
         let waits_for_inputs = applied.iter().any(|item| item.waits_for_inputs);
         let cleared = applied.iter().map(|item| item.cleared).sum();
@@ -114,12 +145,21 @@ impl Fleet {
             let reopen = matches!(job.state, State::Missing | State::Waiting | State::Failed)
                 || (waits && job.state == State::Stale);
             if reopen {
-                run.track[at].done = false;
-                run.track[at].failed_workers.clear();
-                run.track[at].not_before = None;
-                run.track[at].excluded = false;
+                reopen_track(&mut run.track[at]);
             }
         }
         Ok(())
     }
 }
+
+fn reopen_track(track: &mut Track) {
+    track.done = false;
+    track.failed_workers.clear();
+    track.not_before = None;
+    track.excluded = false;
+    track.tries = 0;
+    track.rate_waits = 0;
+}
+
+#[cfg(test)]
+mod tests;

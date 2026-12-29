@@ -352,3 +352,40 @@ fn all_providers_load_with_enabled_context_and_referenced_packing() {
         .collect();
     assert_eq!(ids, ["a", "b"]);
 }
+
+#[test]
+fn allow_private_accepts_exact_loopback_hosts_only() {
+    let rig = Rig::new();
+    let dir = rig.root.path().join(".bm");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("llm.json"),
+        json!({
+            "providers": {
+                "local": { "kind": "openai", "base_url": "http://localhost:11434/v1", "model": "m" },
+                "v4": { "kind": "openai", "base_url": "http://127.0.0.1:11434/v1", "model": "m" },
+                "v6": { "kind": "openai", "base_url": "http://[::1]:11434/v1", "model": "m" },
+                "evil": { "kind": "openai", "base_url": "http://localhost.evil.test/v1", "model": "m" },
+                "sub": { "kind": "openai", "base_url": "http://notlocalhost/v1", "model": "m" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let providers = registry::load_providers(rig.root.path()).unwrap();
+    assert!(providers["local"].allow_private);
+    assert!(providers["v4"].allow_private);
+    assert!(providers["v6"].allow_private);
+    assert!(!providers["evil"].allow_private);
+    assert!(!providers["sub"].allow_private);
+}
+
+#[test]
+fn entry_fingerprint_includes_provider_kind() {
+    let openai = json!({ "kind": "openai", "base_url": "http://x/v1", "api_key": "k" });
+    let gemini = json!({ "kind": "gemini", "base_url": "http://x/v1", "api_key": "k" });
+    assert_ne!(
+        registry::entry_fingerprint(&openai),
+        registry::entry_fingerprint(&gemini)
+    );
+}

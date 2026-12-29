@@ -10,6 +10,18 @@ use serde::Deserialize;
 
 const DEFAULT_GRANT_TTL_SECS: u64 = 15 * 60;
 
+/// Single-quotes a remote path for `sh`, keeping a leading `~/` expandable.
+fn shell_path(value: &str) -> String {
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    if let Some(rest) = value.strip_prefix("~/") {
+        format!("~/{}", quote(rest))
+    } else if value == "~" {
+        "~".to_owned()
+    } else {
+        quote(value)
+    }
+}
+
 fn read_configured_workers(workspace_dir: &std::path::Path) -> Vec<ConfiguredWorker> {
     let Ok(ws) = Workspace::open_dir(workspace_dir) else {
         return Vec::new();
@@ -364,11 +376,18 @@ pub(super) async fn get_workers(
     _auth: Authed,
     State(state): State<ConductorState>,
 ) -> Json<Vec<WorkerSummary>> {
-    let list: Vec<WorkerSummary> = state
+    let mut list: Vec<WorkerSummary> = state
         .workers
         .read()
         .map(|m| m.values().cloned().collect())
         .unwrap_or_default();
+    for worker in &mut list {
+        let (active_jobs, active_step, active_tasks) =
+            super::run::worker_active_tasks(&state, &worker.alias, &worker.worker_id);
+        worker.active_jobs = active_jobs;
+        worker.active_step = active_step;
+        worker.active_tasks = active_tasks;
+    }
     Json(list)
 }
 
@@ -657,6 +676,7 @@ pub(super) async fn shutdown_worker_relay(
                     if let Some(key) = identity_file {
                         cmd.args(["-i", &key]);
                     }
+                    let dest = shell_path(&dest);
                     let script = format!(
                         "if [ -f {dest}/worker.pid ]; then kill $(cat {dest}/worker.pid) 2>/dev/null || true; rm -f {dest}/worker.pid; fi"
                     );
@@ -752,3 +772,6 @@ pub(in crate::control) fn apply_policy_patch(worker: &mut WorkerSummary, patch: 
         worker.auto_off = auto_off.clone();
     }
 }
+
+#[cfg(test)]
+mod tests;

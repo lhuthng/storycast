@@ -205,3 +205,10 @@ fn referenced_providers_include_execution_refs_not_shortlist_only() {
     assert!(refs.contains("two"));
     assert!(!refs.contains("short"));
 }
+
+#[test]
+fn only_model_steps_seed_the_model_plan_key() {
+    assert!(is_model_step(StepId::DigestRepair));
+    assert!(!is_model_step(StepId::DigestPrepare));
+    assert!(!is_model_step(StepId::RenderSpeak));
+}

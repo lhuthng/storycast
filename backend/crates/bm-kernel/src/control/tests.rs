@@ -10,6 +10,7 @@ use crate::paths::StorePaths;
 use crate::store::BlobKind;
 use crate::workspace::Workspace;
 
+mod endpoints;
 mod providers;
 mod remaining;
 
@@ -149,6 +150,7 @@ async fn conductor_mints_grant_for_direct_worker_access_with_conductor_isolation
         max_jobs: Some(2),
         active_jobs: 0,
         active_step: None,
+        active_tasks: Vec::new(),
         auto_off: AutoOffPolicy::default(),
         inspect_url: None,
         version: crate::build_info::VERSION.to_owned(),
@@ -296,6 +298,7 @@ async fn install_engine_rejects_unknown_offline_and_missing_engine() {
         max_jobs: Some(2),
         active_jobs: 0,
         active_step: None,
+        active_tasks: Vec::new(),
         auto_off: AutoOffPolicy::default(),
         inspect_url: None,
         version: crate::build_info::VERSION.to_owned(),

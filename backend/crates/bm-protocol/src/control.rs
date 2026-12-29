@@ -110,6 +110,15 @@ pub struct WorkerGrantResponse {
     pub expires_at: u64,
 }
 
+/// One job a worker is currently running, for live activity views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTaskInfo {
+    pub step: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_ordinal: Option<usize>,
+}
+
 /// Snapshot of a worker as shown in the control UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerSummary {
@@ -124,6 +133,8 @@ pub struct WorkerSummary {
     pub active_jobs: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_tasks: Vec<ActiveTaskInfo>,
     pub auto_off: AutoOffPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inspect_url: Option<String>,

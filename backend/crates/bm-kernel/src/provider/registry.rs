@@ -93,7 +93,8 @@ pub(crate) fn provider_from_entry(id: &str, entry: &Value, at: &str) -> Result<P
 
 pub(crate) fn entry_fingerprint(entry: &Value) -> String {
     let text = format!(
-        "{}\0{}\0{}\0{}",
+        "{}\0{}\0{}\0{}\0{}",
+        entry.get("kind").and_then(Value::as_str).unwrap_or(""),
         entry.get("base_url").and_then(Value::as_str).unwrap_or(""),
         entry.get("api_key").and_then(Value::as_str).unwrap_or(""),
         entry.get("api_key_env").and_then(Value::as_str).unwrap_or(""),
@@ -126,7 +127,13 @@ fn build_provider(id: &str, entry: &LlmEntry, at: &str) -> Result<Provider> {
             secret: "llm.json".to_owned(),
         }),
     };
-    let allow_private = base.contains("localhost") || base.contains("127.0.0.1");
+    let allow_private = reqwest::Url::parse(&base).ok().is_some_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some_and(|host| {
+                let host = host.trim_end_matches('.').to_ascii_lowercase();
+                matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
+            })
+    });
     let mut calls = BTreeMap::new();
     for (step, max_out) in [
         ("digest.translate", 32768u32),

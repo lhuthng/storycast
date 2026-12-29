@@ -442,7 +442,7 @@ pub fn provider_with_min_context(
 
 /// Whether a step is a model step whose model configuration participates in its key.
 pub fn is_model_step(step: StepId) -> bool {
-    kind(step) == Kind::Model || step == StepId::DigestPrepare
+    kind(step) == Kind::Model
 }
 
 #[cfg(test)]

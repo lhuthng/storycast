@@ -133,3 +133,47 @@ fn a_chapter_lays_from_the_tree_it_holds_while_a_redo_waits() {
     };
     assert_eq!(fetch.input["chapter"]["title"], "One");
 }
+
+#[test]
+fn records_without_the_model_plan_key_slot_stay_current() {
+    let rig = Rig::new();
+    rig.provider_at("http://127.0.0.1:1/v1");
+    for language in ["en", "vi"] {
+        let adapter = rig
+            .root
+            .path()
+            .join("origins")
+            .join("adapters")
+            .join(language);
+        std::fs::create_dir_all(&adapter).unwrap();
+        std::fs::write(
+            adapter.join("manifest.lua"),
+            format!("return {{ name = \"{language}\", functions = {{}} }}\n"),
+        )
+        .unwrap();
+    }
+    rig.function("translate", crate::testkit::TRANSLATE);
+    rig.setting("language.target", json!("en"));
+    let id = rig.seed_source("Câu một.");
+    let (ws, pool) = rig.open();
+    let Laying::Ready(laid) = lay(&ws, &pool, &unit(id), StepId::DigestTranslate).unwrap() else {
+        panic!("translate did not lay");
+    };
+    let slot = laid.model_slot.expect("model steps carry the plan key");
+    let mut inputs = laid.inputs.clone();
+    inputs.remove(slot);
+    let record = crate::ledger::ArtifactRecord {
+        contract: laid.writes.to_owned(),
+        version: crate::contracts::version(laid.writes).unwrap(),
+        key: Key::from(sha256(b"old-key")),
+        hash: sha256(b"old"),
+        unit: unit(id),
+        step: Some(StepId::DigestTranslate),
+        inputs,
+        attempt: 1,
+        status: crate::ledger::Status::Accepted,
+        implementation: Some(laid.implementation),
+        warnings: Vec::new(),
+    };
+    assert!(record_current(&ws, StepId::DigestTranslate, &record, &laid));
+}

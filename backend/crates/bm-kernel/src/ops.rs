@@ -217,16 +217,7 @@ pub(crate) fn apply_in(
     }
 }
 
-/// Forgets what `from` wrote for `units`, and everything after it. A dry run
-/// says what would become stale and writes nothing; a redo with nothing to
-/// forget writes nothing either (spec §15).
-fn redo(
-    ws: &mut Workspace,
-    op: &Op,
-    from: StepId,
-    units: &[Unit],
-    dry_run: bool,
-) -> Result<OpResult> {
+fn stale_for(ws: &Workspace, from: StepId, units: &[Unit]) -> Vec<String> {
     let mut stale: Vec<String> = Vec::new();
     for (at, event) in ws.ledger().events().iter().enumerate() {
         let (unit, step) = match &event.kind {
@@ -248,6 +239,39 @@ fn redo(
             stale.push(line);
         }
     }
+    stale
+}
+
+/// Redoes `units` from `from` now, returning how many records became stale.
+pub(crate) fn redo_now(ws: &mut Workspace, from: StepId, units: &[Unit]) -> Result<usize> {
+    let stale = stale_for(ws, from, units);
+    let cleared = stale.len();
+    if cleared > 0 {
+        let op = Op::Redo {
+            workspace: ws.name().to_owned(),
+            from,
+            units: units.to_vec(),
+        };
+        ws.ledger_mut().append(LogKind::Op {
+            class: OpClass::Redo,
+            op,
+            result: json!({ "stale": stale }),
+        })?;
+    }
+    Ok(cleared)
+}
+
+/// Forgets what `from` wrote for `units`, and everything after it. A dry run
+/// says what would become stale and writes nothing; a redo with nothing to
+/// forget writes nothing either (spec §15).
+fn redo(
+    ws: &mut Workspace,
+    op: &Op,
+    from: StepId,
+    units: &[Unit],
+    dry_run: bool,
+) -> Result<OpResult> {
+    let stale = stale_for(ws, from, units);
     if stale.is_empty() {
         return Ok(OpResult {
             class: OpClass::Redo,

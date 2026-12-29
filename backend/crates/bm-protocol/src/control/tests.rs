@@ -37,6 +37,11 @@ fn sample_summary() -> WorkerSummary {
         max_jobs: Some(4),
         active_jobs: 1,
         active_step: Some("render.speak".to_owned()),
+        active_tasks: vec![ActiveTaskInfo {
+            step: "render.speak".to_owned(),
+            label: "#1 · line 1".to_owned(),
+            chapter_ordinal: Some(1),
+        }],
         auto_off: AutoOffPolicy::default(),
         inspect_url: Some("https://127.0.0.1:9000".to_owned()),
         version: "0.1.0".to_owned(),

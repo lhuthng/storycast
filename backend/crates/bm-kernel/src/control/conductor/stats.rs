@@ -4,11 +4,14 @@ use super::*;
 use crate::steps::StepId;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::path::Path;
+
+const STATS_CACHE_KEYS: usize = 32;
 
 #[derive(Debug, Clone)]
 pub(super) struct StatsCache {
-    pub ledger_len: usize,
-    pub key: String,
+    pub ledger_len: u64,
+    pub ledger_mtime: Option<std::time::SystemTime>,
     pub value: Value,
 }
 
@@ -22,6 +25,35 @@ pub(super) struct StatsQuery {
     provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
+}
+
+#[derive(Default)]
+struct Totals {
+    calls: u64,
+    successes: u64,
+    retries: u64,
+    route_errors: u64,
+    fallback_attempts: u64,
+    fallback_successes: u64,
+    tokens_in: u64,
+    tokens_out: u64,
+    cost: f64,
+}
+
+impl Totals {
+    fn view(&self) -> Value {
+        json!({
+            "calls": self.calls,
+            "successes": self.successes,
+            "retries": self.retries,
+            "route_errors": self.route_errors,
+            "fallback_attempts": self.fallback_attempts,
+            "fallback_successes": self.fallback_successes,
+            "tokens_in": self.tokens_in,
+            "tokens_out": self.tokens_out,
+            "cost": self.cost,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -68,8 +100,16 @@ impl Group {
             "tokens_in": self.tokens_in,
             "tokens_out": self.tokens_out,
             "cost": self.cost,
-            "avg_latency_ms": if self.latency_count > 0 { Some(self.latency_sum as f64 / self.latency_count as f64) } else { None },
-            "max_latency_ms": if self.latency_count > 0 { Some(self.latency_max) } else { None },
+            "avg_latency_ms": if self.latency_count > 0 {
+                Some(self.latency_sum as f64 / self.latency_count as f64)
+            } else {
+                None
+            },
+            "max_latency_ms": if self.latency_count > 0 {
+                Some(self.latency_max)
+            } else {
+                None
+            },
         })
     }
 }
@@ -81,40 +121,52 @@ fn stage_is_render(step: StepId) -> bool {
     )
 }
 
+fn ledger_signature(ws_dir: &Path) -> (u64, Option<std::time::SystemTime>) {
+    let path = ws_dir.join("ledger.jsonl");
+    match std::fs::metadata(&path) {
+        Ok(meta) => (meta.len(), meta.modified().ok()),
+        Err(_) => (0, None),
+    }
+}
+
 pub(super) async fn get_stats(
     _auth: Authed,
     State(state): State<ConductorState>,
     Query(query): Query<StatsQuery>,
 ) -> ApiResult<Json<Value>> {
-    let ws = Workspace::open_dir(&state.workspace_dir)?;
-    let ledger = ws.ledger();
+    let ws_dir = state.workspace_dir.clone();
+    let cache = Arc::clone(&state.stats_cache);
+    let value = tokio::task::spawn_blocking(move || stats_blocking(&ws_dir, &cache, &query))
+        .await
+        .map_err(|e| ApiError::internal(format!("stats task failed: {e}")))??;
+    Ok(Json(value))
+}
+
+fn stats_blocking(
+    ws_dir: &Path,
+    cache: &Arc<RwLock<BTreeMap<String, StatsCache>>>,
+    query: &StatsQuery,
+) -> anyhow::Result<Value> {
     let key = format!(
         "{:?}|{:?}|{:?}|{:?}",
         query.since_seq, query.step, query.provider, query.model
     );
-    if let Ok(cache) = state.stats_cache.read() {
-        if let Some(cached) = cache.as_ref() {
-            if cached.ledger_len == ledger.events().len() && cached.key == key {
-                return Ok(Json(cached.value.clone()));
+    let (ledger_len, ledger_mtime) = ledger_signature(ws_dir);
+    if let Ok(cached) = cache.read() {
+        if let Some(entry) = cached.get(&key) {
+            if entry.ledger_len == ledger_len && entry.ledger_mtime == ledger_mtime {
+                return Ok(entry.value.clone());
             }
         }
     }
+    let ws = Workspace::open_dir(ws_dir)?;
+    let ledger = ws.ledger();
     let since = query.since_seq.unwrap_or(0);
     let mut groups: BTreeMap<(String, String, String, String), Group> = BTreeMap::new();
     let mut script_errors: BTreeMap<(String, String, String), u64> = BTreeMap::new();
     let mut kernel_refusals: BTreeMap<(String, String), u64> = BTreeMap::new();
     let mut tts_failures: BTreeMap<(String, String), u64> = BTreeMap::new();
-    let mut totals = json!({
-        "calls": 0u64,
-        "successes": 0u64,
-        "retries": 0u64,
-        "route_errors": 0u64,
-        "fallback_attempts": 0u64,
-        "fallback_successes": 0u64,
-        "tokens_in": 0u64,
-        "tokens_out": 0u64,
-        "cost": 0.0f64,
-    });
+    let mut totals = Totals::default();
     let step_filter = query.step.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let provider_filter = query
         .provider
@@ -184,26 +236,21 @@ pub(super) async fn get_stats(
                 entry.tokens_out = entry.tokens_out.saturating_add(*tokens_out);
                 entry.cost += *cost;
                 entry.add_latency(*latency_ms);
-                totals["calls"] = json!(totals["calls"].as_u64().unwrap_or(0) + 1);
+                totals.calls += 1;
                 if *verdict == crate::failure::Action::Next {
-                    totals["successes"] =
-                        json!(totals["successes"].as_u64().unwrap_or(0) + 1);
+                    totals.successes += 1;
                     if tier == "fallback" {
-                        totals["fallback_successes"] =
-                            json!(totals["fallback_successes"].as_u64().unwrap_or(0) + 1);
+                        totals.fallback_successes += 1;
                     }
                 } else {
-                    totals["retries"] = json!(totals["retries"].as_u64().unwrap_or(0) + 1);
+                    totals.retries += 1;
                 }
                 if tier == "fallback" {
-                    totals["fallback_attempts"] =
-                        json!(totals["fallback_attempts"].as_u64().unwrap_or(0) + 1);
+                    totals.fallback_attempts += 1;
                 }
-                totals["tokens_in"] =
-                    json!(totals["tokens_in"].as_u64().unwrap_or(0) + *tokens_in);
-                totals["tokens_out"] =
-                    json!(totals["tokens_out"].as_u64().unwrap_or(0) + *tokens_out);
-                totals["cost"] = json!(totals["cost"].as_f64().unwrap_or(0.0) + *cost);
+                totals.tokens_in = totals.tokens_in.saturating_add(*tokens_in);
+                totals.tokens_out = totals.tokens_out.saturating_add(*tokens_out);
+                totals.cost += *cost;
             }
             crate::ledger::LogKind::RouteAttempt {
                 step,
@@ -244,11 +291,9 @@ pub(super) async fn get_stats(
                 entry.add_latency(Some(*latency_ms));
                 if tier == "fallback" {
                     entry.fallback_attempts += 1;
-                    totals["fallback_attempts"] =
-                        json!(totals["fallback_attempts"].as_u64().unwrap_or(0) + 1);
+                    totals.fallback_attempts += 1;
                 }
-                totals["route_errors"] =
-                    json!(totals["route_errors"].as_u64().unwrap_or(0) + 1);
+                totals.route_errors += 1;
             }
             crate::ledger::LogKind::Verdict {
                 step,
@@ -310,15 +355,23 @@ pub(super) async fn get_stats(
         "script_errors": script_json,
         "kernel_refusals": kernel_json,
         "tts_failures": tts_json,
-        "totals": totals,
+        "totals": totals.view(),
         "generated_from_seq": last_seq,
     });
-    if let Ok(mut cache) = state.stats_cache.write() {
-        *cache = Some(StatsCache {
-            ledger_len: ledger.events().len(),
+    if let Ok(mut caches) = cache.write() {
+        if !caches.contains_key(&key) && caches.len() >= STATS_CACHE_KEYS {
+            if let Some(oldest) = caches.keys().next().cloned() {
+                caches.remove(&oldest);
+            }
+        }
+        caches.insert(
             key,
-            value: value.clone(),
-        });
+            StatsCache {
+                ledger_len,
+                ledger_mtime,
+                value: value.clone(),
+            },
+        );
     }
-    Ok(Json(value))
+    Ok(value)
 }

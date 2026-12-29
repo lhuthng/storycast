@@ -30,7 +30,8 @@ pub(super) async fn audition(
     Json(req): Json<AuditionRequest>,
 ) -> ApiResult<Json<Value>> {
     let mut text = req.text.unwrap_or_default();
-    let mut controls = req.controls.unwrap_or_else(|| json!({}));
+    let caller_controls = req.controls.unwrap_or_else(|| json!({}));
+    let mut controls = caller_controls.clone();
     if let (Some(chapter_ref), Some(line_id)) = (req.chapter.as_deref(), req.line_id.as_deref()) {
         let ws = Workspace::open_dir(&state.workspace_dir)?;
         let chapter = ws
@@ -40,24 +41,45 @@ pub(super) async fn audition(
         let script = ws
             .get::<Script>(&unit, Some(StepId::DigestAssemble))?
             .or(ws.get::<Script>(&unit, None)?);
-        if let Some(line) = script
-            .as_ref()
-            .and_then(|script| script.lines.iter().find(|line| line.id.to_string() == line_id))
+        let line_id = line_id.trim();
+        let line = script.as_ref().and_then(|script| {
+            script.lines.iter().find(|line| {
+                line.id.to_string() == line_id || line.id.n.to_string() == line_id
+            })
+        });
+        let title_id = TakeId::Title { chapter };
+        let take_id = if line_id.eq_ignore_ascii_case("title")
+            || line_id == title_id.to_string()
         {
-            if text.trim().is_empty() {
-                text = line.text.clone();
-            }
-            let take_unit = Unit::Take {
-                id: TakeId::Line {
+            Some(title_id)
+        } else {
+            line.map(|line| {
+                if text.trim().is_empty() {
+                    text = line.text.clone();
+                }
+                TakeId::Line {
                     chapter,
                     line: line.id,
-                },
-            };
+                }
+            })
+        };
+        if let Some(take_id) = take_id {
+            if text.trim().is_empty() && matches!(take_id, TakeId::Title { .. }) {
+                let book = ws.tree().map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+                text = book
+                    .find(crate::book::NodeId::Chapter { id: chapter })
+                    .map(|node| node.title.clone())
+                    .unwrap_or_default();
+            }
+            let take_unit = Unit::Take { id: take_id };
             if let Some(spec) = ws
                 .get::<TakeSpec>(&take_unit, Some(StepId::RenderLines))?
                 .or(ws.get::<TakeSpec>(&take_unit, None)?)
             {
-                controls = spec.controls.clone();
+                if text.trim().is_empty() {
+                    text = spec.text.clone();
+                }
+                controls = merge_controls(&spec.controls, &caller_controls);
             }
         }
     }
@@ -82,6 +104,24 @@ pub(super) async fn audition(
         "duration": found.duration,
         "audio": base64::engine::general_purpose::STANDARD.encode(&found.bytes),
     })))
+}
+
+fn merge_controls(base: &Value, overlay: &Value) -> Value {
+    match (base, overlay) {
+        (Value::Object(base), Value::Object(overlay)) => {
+            let mut out = base.clone();
+            for (key, value) in overlay {
+                let merged = out
+                    .get(key)
+                    .map_or_else(|| value.clone(), |existing| merge_controls(existing, value));
+                out.insert(key.clone(), merged);
+            }
+            Value::Object(out)
+        }
+        (_, Value::Object(_)) => merge_controls(&json!({}), overlay),
+        (_, Value::Null) => base.clone(),
+        (_, overlay) => overlay.clone(),
+    }
 }
 
 struct AuditionFailure {

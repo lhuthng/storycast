@@ -133,7 +133,8 @@ pub(super) async fn get_chapters(
                 .collect()
         })
         .unwrap_or_default();
-    let mut chapter_in_flight: BTreeMap<crate::ids::ChapterId, (usize, String)> = BTreeMap::new();
+    let mut chapter_in_flight: BTreeMap<crate::ids::ChapterId, (usize, String, String)> =
+        BTreeMap::new();
     if let Ok(list) = state.in_flight.read() {
         for job in list.iter() {
             if !live_workers.contains(&job.worker) {
@@ -142,9 +143,10 @@ pub(super) async fn get_chapters(
             if let Some(cid) = job.unit.chapter() {
                 let entry = chapter_in_flight
                     .entry(cid)
-                    .or_insert_with(|| (0, job.step.to_string()));
+                    .or_insert_with(|| (0, job.step.to_string(), job.worker.clone()));
                 entry.0 += 1;
                 entry.1 = job.step.to_string();
+                entry.2 = job.worker.clone();
             }
         }
     }
@@ -221,8 +223,9 @@ pub(super) async fn get_chapters(
                 "stale_takes": stale_takes,
                 "stale_audio": stale_audio,
                 "failed_takes": failed_takes,
-                "active_jobs": active.map_or(0, |(n, _)| *n),
-                "active_step": active.map(|(_, s)| s.as_str()),
+                "active_jobs": active.map_or(0, |(n, _, _)| *n),
+                "active_step": active.map(|(_, s, _)| s.as_str()),
+                "active_worker": active.map(|(_, _, w)| w.as_str()),
                 "audio_hash": audio_hash,
                 "duration": duration,
                 "status": status,
@@ -288,7 +291,7 @@ async fn retry_chapters(
 
     if state.run_active.load(Ordering::SeqCst) {
         for _ in 0..40 {
-            if let Some(applied) = live_retry(&state, ids.clone()).await? {
+            if let Some(applied) = live_retry(&state, ids.clone(), None).await? {
                 log_retries(&state, &ids, &applied);
                 return Ok(Json(json!({
                     "ok": true,
@@ -345,9 +348,10 @@ async fn retry_chapters(
     })))
 }
 
-async fn live_retry(
+pub(super) async fn live_retry(
     state: &ConductorState,
     chapters: Vec<String>,
+    retake: Option<TakeId>,
 ) -> ApiResult<Option<crate::fleet::RetryApplied>> {
     let tx = state
         .run_retry
@@ -362,6 +366,7 @@ async fn live_retry(
         .send(crate::fleet::RetryRequest {
             chapters,
             reply: reply_tx,
+            retake,
         })
         .is_err()
     {
@@ -421,7 +426,7 @@ pub(super) async fn get_voices(
     Ok(Json(json!({ "voices": voices })))
 }
 
-fn chapter_index(book: &Book) -> BTreeMap<ChapterId, (usize, Option<String>)> {
+pub(super) fn chapter_index(book: &Book) -> BTreeMap<ChapterId, (usize, Option<String>)> {
     let mut map = BTreeMap::new();
     let mut next_ord = 1usize;
     fn walk(

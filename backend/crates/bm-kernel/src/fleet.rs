@@ -184,6 +184,8 @@ pub enum BridgeWorkerEvent {
 pub struct RetryRequest {
     pub chapters: Vec<String>,
     pub reply: mpsc::Sender<std::result::Result<RetryApplied, String>>,
+    /// When set, redo this take and its chapter mix instead of retrying a failure.
+    pub retake: Option<crate::ids::TakeId>,
 }
 
 /// What a live retry cleared.

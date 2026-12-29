@@ -96,7 +96,7 @@ pub use library::{Index, Library};
 pub use lua::{Context, Fault, Limits, Said, Vm};
 pub use ops::{apply, Mode, Op, OpClass, OpResult, Target};
 pub use bm_protocol::{
-    default_config, find_descriptor, resolve_config, AutoOffMode, AutoOffPolicy, CatalogEntry,
+    ActiveTaskInfo, default_config, find_descriptor, resolve_config, AutoOffMode, AutoOffPolicy, CatalogEntry,
     ChapterRef, ControlEvent, DefaultConfig, GrantScope, HealthResponse, HostProbe, ConductorLock,
     InstallPackRequest, LogFilter, LogLevel, LogRecord, LogSource, MergedPack, MixOutputConfig,
     MixOutputFormat, PackFile, PackKind, PackManifest, PackStatus, PreflightFix, PreflightIssue,

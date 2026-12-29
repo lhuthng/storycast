@@ -3,7 +3,9 @@
 mod audition;
 mod cast;
 mod providers;
+mod retake;
 mod run;
+mod stages;
 mod stats;
 mod workers;
 mod workspace;
@@ -44,6 +46,8 @@ struct InFlightJob {
     worker: String,
     unit: crate::ids::Unit,
     step: crate::steps::StepId,
+    label: String,
+    chapter_ordinal: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -68,7 +72,8 @@ struct ConductorState {
     audition: audition::AuditionCache,
     model_health: Arc<RwLock<crate::health::ModelHealth>>,
     provider_models: Arc<RwLock<BTreeMap<String, providers::CachedModels>>>,
-    stats_cache: Arc<RwLock<Option<stats::StatsCache>>>,
+    stats_cache: Arc<RwLock<BTreeMap<String, stats::StatsCache>>>,
+    llm_doc_lock: Arc<Mutex<()>>,
     events: broadcast::Sender<ControlEvent>,
     fleet: Arc<FleetBridge>,
     shutdown_notify: Arc<tokio::sync::Notify>,
@@ -289,7 +294,8 @@ impl ConductorServer {
             audition: Default::default(),
             model_health: Arc::new(RwLock::new(Default::default())),
             provider_models: Arc::new(RwLock::new(BTreeMap::new())),
-            stats_cache: Arc::new(RwLock::new(None)),
+            stats_cache: Arc::new(RwLock::new(BTreeMap::new())),
+            llm_doc_lock: Arc::new(Mutex::new(())),
             events,
             fleet,
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
@@ -322,6 +328,11 @@ impl ConductorServer {
             .route(
                 "/chapters/{id}/composition",
                 get(workspace::get_chapter_composition),
+            )
+            .route("/chapters/{id}/stages", get(stages::get_chapter_stages))
+            .route(
+                "/chapters/{id}/takes/{line_id}/retake",
+                post(retake::retake_take),
             )
             .route("/chapters/retry", post(workspace::retry_failed))
             .route("/chapters/{id}/retry", post(workspace::retry_chapter))
