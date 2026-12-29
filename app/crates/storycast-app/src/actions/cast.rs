@@ -23,7 +23,6 @@ impl StorycastApp {
         self.overlay = Some(Overlay::ChapterStages(ChapterStagesModal {
             chapter_id: chapter_id.clone(),
             ordinal,
-            hovered_worker: None,
             loading: !cached,
         }));
         if !cached {

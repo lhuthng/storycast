@@ -5,6 +5,7 @@ use crate::client::{ChapterSummary, SegmentItem};
 use crate::entity::{EntityRef, SegmentRef};
 use crate::state::{CenterView, FleetLogFilter, PackSource};
 use crate::ui::inspector::ChainAction;
+use crate::ui::inspectable::TooltipEntry;
 use crate::ui::modal::ConfirmModalSpec;
 use crate::ui::settings::{
     ModelPickerTarget, ProviderField, SettingsTab, StatsFilterField, WorkspaceField,
@@ -85,7 +86,9 @@ pub enum AppAction {
     RetryChapter { chapter_id: String, ordinal: usize },
     RetryAllFailed,
     OpenChapterStagesModal { chapter_id: String, ordinal: usize },
-    HoverStageWorker(Option<String>),
+    HoverInspect(Option<TooltipEntry>),
+    ClearHoverInspect(String),
+    UnpinInspect(String),
     OpenChapterCompositionModal { chapter_id: String, ordinal: usize },
     RetakeSegment { chapter_id: String, line_id: String },
 

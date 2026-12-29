@@ -1,8 +1,9 @@
-//! Full 18-step directed pipeline graph modal with jump edges, clickable script functions, and floating worker hover popovers.
+//! Visual directed 18-step pipeline graph modal with canvas arrows, jump arcs, instrument badges, and BG3-style `T`-pin tooltips.
+
+use std::collections::HashMap;
 
 use crate::client::{
-    ChapterStageDetail, ChapterStageEdge, ChapterStageSubstep, ChapterStages, ChapterSummary,
-    StepFunctionInfo,
+    ChapterStageEdge, ChapterStageSubstep, ChapterStages, ChapterSummary,
 };
 use crate::dispatch::{AppAction, Dispatch};
 use crate::entity::Tone;
@@ -10,15 +11,75 @@ use crate::icons::icon_colored;
 use crate::state::{TaskStage, WorkspaceSnapshot};
 use crate::theme;
 use crate::ui::fleet::instrument_icon_for;
+use crate::ui::inspectable::{step_status_style, InspectTarget, Inspectable, TooltipEntry, TooltipStack};
 use crate::ui::modal::modal_shell;
-use crate::ui::widgets::{badge, chip, panel_card, section_title, status_dot};
-use gpui::{deferred, div, prelude::*, px, AnyElement, SharedString};
+use crate::ui::widgets::{badge, status_dot};
+use gpui::{
+    canvas, div, point, prelude::*, px, AnyElement, Hsla, PathBuilder, Rgba, SharedString,
+};
+
+const GRAPH_W: f32 = 860.0;
+const GRAPH_H: f32 = 492.0;
+const NODE_W: f32 = 128.0;
+const NODE_H: f32 = 44.0;
+
+/// Fixed 4-row DAG layout covering all 18 steps in exact reading/execution order.
+fn node_layout(step: &str) -> Option<(f32, f32)> {
+    const COL: [f32; 5] = [24.0, 194.0, 364.0, 534.0, 704.0];
+    const ROW: [f32; 4] = [44.0, 166.0, 294.0, 418.0];
+    let (c, r) = match step {
+        "crawl.discover" => (0, 0),
+        "crawl.fetch" => (1, 0),
+        "crawl.extract" => (2, 0),
+        "crawl.clean" => (3, 0),
+
+        "digest.translate" => (0, 1),
+        "digest.repair" => (1, 1),
+        "digest.judge" => (2, 1),
+        "digest.prepare" => (3, 1),
+        "digest.bible" => (4, 1),
+
+        "digest.attribution" => (0, 2),
+        "digest.staging" => (1, 2),
+        "digest.sound" => (2, 2),
+        "digest.assemble" => (3, 2),
+
+        "render.cast" => (0, 3),
+        "render.lines" => (1, 3),
+        "render.speak" => (2, 3),
+        "render.sound" => (3, 3),
+        "merge.mix" => (4, 3),
+        _ => return None,
+    };
+    Some((COL[c], ROW[r]))
+}
+
+const ALL_STEP_NAMES: [&str; 18] = [
+    "crawl.discover",
+    "crawl.fetch",
+    "crawl.extract",
+    "crawl.clean",
+    "digest.translate",
+    "digest.repair",
+    "digest.judge",
+    "digest.prepare",
+    "digest.bible",
+    "digest.attribution",
+    "digest.staging",
+    "digest.sound",
+    "digest.assemble",
+    "render.cast",
+    "render.lines",
+    "render.speak",
+    "render.sound",
+    "merge.mix",
+];
 
 pub fn render_chapter_stages_modal(
     chapter: &ChapterSummary,
     stages: Option<&ChapterStages>,
     loading: bool,
-    hovered_worker: Option<&str>,
+    tooltips: &TooltipStack,
     snap: &WorkspaceSnapshot,
     dispatch: &Dispatch,
 ) -> AnyElement {
@@ -27,80 +88,270 @@ pub fn render_chapter_stages_modal(
     } else {
         format!("#{} {} · Pipeline Graph", chapter.ordinal, chapter.title)
     };
-    let subtitle = chapter
-        .group
-        .as_ref()
-        .map(|g| SharedString::from(format!("{g} · All 18 steps, jumps & attached functions")));
+    let subtitle = Some(SharedString::from(
+        "Hover any node, instrument badge, or jump arc · Press T to lock · Esc to unlock",
+    ));
 
-    let fallback_stages = build_fallback_stages(chapter, snap);
-    let list: &[ChapterStageDetail] = stages
-        .map(|s| s.stages.as_slice())
-        .unwrap_or(&fallback_stages);
-    let edges: &[ChapterStageEdge] = stages.map(|s| s.edges.as_slice()).unwrap_or(&[]);
-    let jumps: Vec<&ChapterStageEdge> = edges.iter().filter(|e| e.kind == "jump").collect();
+    let steps_list: Vec<ChapterStageSubstep> = build_step_list(chapter, stages, snap);
+    let edges_list: Vec<ChapterStageEdge> = build_edge_list(stages);
+    let step_map: HashMap<String, ChapterStageSubstep> = steps_list
+        .iter()
+        .map(|s| (s.step.clone(), s.clone()))
+        .collect();
 
-    let mut body = div().flex().flex_col().gap(px(14.0)).child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(section_title("ALL PIPELINE STEPS (DIRECTED GRAPH)"))
-            .child(if loading {
-                badge("Refreshing…", theme::status_warn()).into_any_element()
-            } else {
-                div()
-                    .text_size(px(10.0))
-                    .text_color(theme::text_muted())
-                    .child("Hover a worker badge for details · Click a function to open in editor")
-                    .into_any_element()
-            }),
-    );
+    // Paint all directed `next` arrows and curved `jump` arcs on a single static canvas.
+    let edges_for_paint = edges_list.clone();
+    let status_for_paint: HashMap<String, String> = steps_list
+        .iter()
+        .map(|s| (s.step.clone(), s.status.clone()))
+        .collect();
+    let edge_canvas = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            for edge in &edges_for_paint {
+                let (Some((fx, fy)), Some((tx, ty))) =
+                    (node_layout(&edge.from), node_layout(&edge.to))
+                else {
+                    continue;
+                };
+                if edge.kind == "jump" {
+                    let (ctrl_x, ctrl_y, start, end) = jump_curve(fx, fy, tx, ty);
+                    paint_quad_arrow(
+                        window,
+                        ox + start.0,
+                        oy + start.1,
+                        ox + ctrl_x,
+                        oy + ctrl_y,
+                        ox + end.0,
+                        oy + end.1,
+                        theme::status_warn(),
+                        1.75,
+                    );
+                } else {
+                    let done = status_for_paint
+                        .get(&edge.from)
+                        .is_some_and(|s| s == "done" || s == "active");
+                    let col = if done {
+                        stage_color_for_step(&edge.to)
+                    } else {
+                        theme::border_strong()
+                    };
+                    if (fy - ty).abs() < 1.0 {
+                        let gap = tx - (fx + NODE_W);
+                        if gap > 90.0 {
+                            // Same-row bypass over a skipped step (e.g. repair -> prepare over judge):
+                            // route cleanly above the skipped node so it never cuts through it.
+                            let sx = ox + fx + NODE_W * 0.65;
+                            let sy = oy + fy - 2.0;
+                            let ex = ox + tx + NODE_W * 0.35;
+                            let ey = oy + ty - 2.0;
+                            paint_quad_arrow(
+                                window,
+                                sx,
+                                sy,
+                                (sx + ex) * 0.5,
+                                oy + fy - 34.0,
+                                ex,
+                                ey,
+                                col,
+                                1.8,
+                            );
+                        } else {
+                            // Adjacent same-row straight horizontal arrow.
+                            paint_line_arrow(
+                                window,
+                                ox + fx + NODE_W + 2.0,
+                                oy + fy + NODE_H * 0.5,
+                                ox + tx - 3.0,
+                                oy + ty + NODE_H * 0.5,
+                                col,
+                                1.8,
+                            );
+                        }
+                    } else {
+                        // Cross-row orthogonal elbow arrow routed cleanly through the row gutter.
+                        let x0 = ox + fx + NODE_W * 0.5;
+                        let y0 = oy + fy + NODE_H + 2.0;
+                        let x1 = ox + tx + NODE_W * 0.5;
+                        let y1 = oy + ty - 3.0;
+                        let mid_y = oy + fy + NODE_H + (ty - (fy + NODE_H)) * 0.5;
+                        paint_polyline_arrow(
+                            window,
+                            &[(x0, y0), (x0, mid_y), (x1, mid_y), (x1, y1)],
+                            col,
+                            1.6,
+                        );
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
 
-    // Stage lanes showing every internal step in exact directed order.
-    let mut lanes = div().flex().flex_col().gap(px(10.0));
-    for (stage_idx, st) in list.iter().enumerate() {
-        if stage_idx > 0 {
-            lanes = lanes.child(
-                div()
-                    .pl(px(18.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(icon_colored("chevron-down", 12.0, stage_color(&st.stage)))
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(theme::text_muted())
-                            .child(format!("next → {}", stage_label(&st.stage))),
-                    ),
-            );
-        }
-        lanes = lanes.child(render_stage_lane(st, &jumps, hovered_worker, snap, dispatch));
+    // Build the graph surface with stage row labels, canvas arrows, minimal step nodes, and jump pills.
+    let mut graph = div()
+        .relative()
+        .w(px(GRAPH_W))
+        .h(px(GRAPH_H))
+        .rounded(px(10.0))
+        .bg(theme::bg_base())
+        .border_1()
+        .border_color(theme::border())
+        .child(edge_canvas);
+
+    // Subtle stage lane labels along the top-left of each row.
+    for (label, y, col) in [
+        ("CRAWL", 16.0, TaskStage::Crawl.color()),
+        ("DIGEST", 136.0, TaskStage::Digest.color()),
+        ("DIGEST · SCENE", 264.0, TaskStage::Digest.color()),
+        ("RENDER & MERGE", 390.0, TaskStage::Speak.color()),
+    ] {
+        graph = graph.child(
+            div()
+                .absolute()
+                .left(px(24.0))
+                .top(px(y))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(status_dot(col))
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_muted())
+                        .child(label),
+                ),
+        );
     }
-    body = body.child(lanes);
 
-    // Explicit directed jump table with scope, repeat limit, and declaring/gate functions.
-    if !jumps.is_empty() {
-        let mut jump_rows = div().flex().flex_col().gap(px(6.0));
-        for jump in &jumps {
-            jump_rows = jump_rows.child(render_jump_row(jump, dispatch));
-        }
-        body = body
-            .child(section_title("JUMP EDGES & GATE FUNCTIONS"))
-            .child(
-                panel_card()
-                    .p(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(jump_rows),
-            );
+    // Minimal step nodes with corner instrument badges.
+    for name in ALL_STEP_NAMES {
+        let Some((nx, ny)) = node_layout(name) else {
+            continue;
+        };
+        let Some(sub) = step_map.get(name) else {
+            continue;
+        };
+        let node_jumps: Vec<ChapterStageEdge> = edges_list
+            .iter()
+            .filter(|e| e.kind == "jump" && (e.from == sub.step || e.to == sub.step))
+            .cloned()
+            .collect();
+        let highlighted = is_target_highlighted(tooltips, &format!("step:{}", sub.step));
+        graph = graph.child(render_graph_node(
+            sub,
+            node_jumps,
+            nx,
+            ny,
+            highlighted,
+            tooltips,
+            dispatch,
+        ));
     }
+
+    // Compact hoverable jump pills at the apex of each jump arc.
+    for edge in edges_list.iter().filter(|e| e.kind == "jump") {
+        let (Some((fx, fy)), Some((tx, ty))) = (node_layout(&edge.from), node_layout(&edge.to))
+        else {
+            continue;
+        };
+        let (ctrl_x, ctrl_y, start, end) = jump_curve(fx, fy, tx, ty);
+        let mx = 0.25 * start.0 + 0.5 * ctrl_x + 0.25 * end.0;
+        let my = 0.25 * start.1 + 0.5 * ctrl_y + 0.25 * end.1;
+        let target = InspectTarget::Jump { edge: edge.clone() };
+        let tid = target.inspect_id();
+        let active = is_target_highlighted(tooltips, &tid);
+        let d = dispatch.clone();
+        let label = format!("↺ ×{}", edge.times.unwrap_or(1));
+        graph = graph.child(
+            div()
+                .id(SharedString::from(format!("jump-pill-{}-{}", edge.from, edge.to)))
+                .absolute()
+                .left(px(mx - 20.0))
+                .top(px(my - 9.0))
+                .px(px(5.0))
+                .py(px(1.5))
+                .rounded(px(999.0))
+                .bg(if active {
+                    theme::status_warn()
+                } else {
+                    theme::bg_elevated()
+                })
+                .border_1()
+                .border_color(theme::status_warn())
+                .text_size(px(9.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(if active {
+                    theme::bg_base()
+                } else {
+                    theme::status_warn()
+                })
+                .cursor_pointer()
+                .on_hover(move |hovered, window, app| {
+                    if *hovered {
+                        d.emit(
+                            AppAction::HoverInspect(Some(TooltipEntry {
+                                target: target.clone(),
+                                pos: window.mouse_position(),
+                                depth: 0,
+                            })),
+                            app,
+                        );
+                    } else {
+                        d.emit(AppAction::ClearHoverInspect(tid.clone()), app);
+                    }
+                })
+                .child(label),
+        );
+    }
+
+    // Compact legend bar above the graph.
+    let legend = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(legend_item(theme::status_ok(), "Done"))
+                .child(legend_item(theme::status_warn(), "Running / Jump"))
+                .child(legend_item(theme::status_err(), "Failed"))
+                .child(legend_item(theme::text_muted(), "Pending")),
+        )
+        .child(if loading {
+            badge("Syncing graph…", theme::status_warn()).into_any_element()
+        } else if !tooltips.pinned.is_empty() {
+            badge(
+                format!("{} pinned · Esc to pop", tooltips.pinned.len()),
+                theme::accent(),
+            )
+            .into_any_element()
+        } else {
+            div()
+                .text_size(px(10.0))
+                .text_color(theme::text_muted())
+                .child("18 steps · Press T while hovering to pin details")
+                .into_any_element()
+        });
+
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(legend)
+        .child(graph);
 
     modal_shell(
         "chapter-stages-modal",
         900.0,
-        720.0,
+        640.0,
         "layers",
         Tone::Accent,
         title,
@@ -111,124 +362,52 @@ pub fn render_chapter_stages_modal(
     )
 }
 
-fn render_stage_lane(
-    st: &ChapterStageDetail,
-    jumps: &[&ChapterStageEdge],
-    hovered_worker: Option<&str>,
-    snap: &WorkspaceSnapshot,
-    dispatch: &Dispatch,
-) -> AnyElement {
-    let (status_col, status_label) = status_style(&st.status);
-    let accent = stage_color(&st.stage);
-
-    let mut header_right = div().flex().items_center().gap(px(6.0));
-    if st.total > 0 {
-        let mut p = format!("{}/{}", st.completed, st.total);
-        if st.stale > 0 {
-            p.push_str(&format!(" · {} stale", st.stale));
-        }
-        if st.failed > 0 {
-            p.push_str(&format!(" · {} err", st.failed));
-        }
-        header_right = header_right.child(
-            div()
-                .text_size(px(10.0))
-                .text_color(theme::text_muted())
-                .child(p),
-        );
-    }
-    header_right = header_right.child(badge(status_label, status_col));
-
-    let header = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(status_dot(accent))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .child(stage_label(&st.stage)),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(theme::text_muted())
-                        .child(format!("{} steps", st.substeps.len())),
-                ),
-        )
-        .child(header_right);
-
-    let mut steps_flow = div().flex().items_start().flex_wrap().gap(px(6.0));
-    if st.substeps.is_empty() {
-        steps_flow = steps_flow.child(
-            div()
-                .text_size(px(10.5))
-                .text_color(theme::text_muted())
-                .child("Loading step graph…"),
-        );
-    } else {
-        for sub in &st.substeps {
-            steps_flow = steps_flow.child(render_step_card(
-                sub,
-                accent,
-                jumps,
-                hovered_worker,
-                snap,
-                dispatch,
-            ));
-        }
-    }
-
-    panel_card()
-        .p(px(10.0))
-        .border_color(if st.status == "active" {
-            accent
-        } else if st.status == "failed" {
-            theme::status_err()
-        } else {
-            theme::border()
-        })
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(header)
-        .child(steps_flow)
-        .into_any_element()
-}
-
-fn render_step_card(
+fn render_graph_node(
     sub: &ChapterStageSubstep,
-    accent: gpui::Rgba,
-    jumps: &[&ChapterStageEdge],
-    hovered_worker: Option<&str>,
-    snap: &WorkspaceSnapshot,
+    jumps: Vec<ChapterStageEdge>,
+    x: f32,
+    y: f32,
+    highlighted: bool,
+    tooltips: &TooltipStack,
     dispatch: &Dispatch,
 ) -> AnyElement {
-    let (status_col, status_label) = status_style(&sub.status);
+    let (status_col, _) = step_status_style(&sub.status);
+    let accent = stage_color_for_step(&sub.step);
     let short_name = sub
         .step
         .split_once('.')
         .map(|(_, s)| s)
         .unwrap_or(&sub.step);
+    let standalone = sub.step == "crawl.discover" || sub.step == "render.cast";
+    let skipped = sub.status == "skipped";
 
-    let outgoing_jumps: Vec<&ChapterStageEdge> =
-        jumps.iter().copied().filter(|j| j.from == sub.step).collect();
-    let incoming_jumps: Vec<&ChapterStageEdge> =
-        jumps.iter().copied().filter(|j| j.to == sub.step).collect();
+    let border_col = if highlighted {
+        theme::accent()
+    } else if sub.status == "active" {
+        accent
+    } else if sub.status == "failed" {
+        theme::status_err()
+    } else if sub.status == "done" {
+        theme::status_ok()
+    } else if sub.status == "stale" {
+        theme::status_warn()
+    } else if skipped {
+        theme::border()
+    } else {
+        theme::border_strong()
+    };
 
-    let mut top = div()
+    let target = InspectTarget::Step {
+        step: sub.clone(),
+        jumps,
+    };
+    let tid = target.inspect_id();
+    let d_node = dispatch.clone();
+
+    let mut inner = div()
         .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(6.0))
+        .flex_col()
+        .gap(px(2.0))
         .child(
             div()
                 .flex()
@@ -240,496 +419,414 @@ fn render_step_card(
                         .text_size(px(11.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .child(short_name.to_owned()),
                 ),
-        )
-        .child(badge(status_label, status_col));
-
-    if !sub.kind.is_empty() {
-        top = top.child(chip(sub.kind.clone()));
-    }
-
-    let mut meta = div().flex().items_center().flex_wrap().gap(px(4.0));
-    if sub.total > 0 {
-        let mut s = format!("{}/{}", sub.completed, sub.total);
-        if sub.stale > 0 {
-            s.push_str(&format!(" · {} stale", sub.stale));
-        }
-        if sub.failed > 0 {
-            s.push_str(&format!(" · {} err", sub.failed));
-        }
-        meta = meta.child(
-            div()
-                .text_size(px(9.5))
-                .text_color(theme::text_muted())
-                .child(s),
         );
-    }
-    if let Some(next) = &sub.next {
-        let next_short = next.split_once('.').map(|(_, s)| s).unwrap_or(next);
-        meta = meta.child(
-            div()
-                .text_size(px(9.5))
-                .text_color(accent)
-                .child(format!("→ {next_short}")),
-        );
+
+    let sub_line = if skipped {
+        "skipped".to_owned()
+    } else if sub.total > 0 {
+        format!("{}/{}", sub.completed, sub.total)
+    } else if standalone {
+        "book-level".to_owned()
+    } else if !sub.kind.is_empty() {
+        sub.kind.clone()
     } else {
-        meta = meta.child(
-            div()
-                .text_size(px(9.5))
-                .text_color(theme::text_muted())
-                .child(if sub.step == "merge.mix" {
-                    "end"
-                } else {
-                    "standalone"
-                }),
-        );
-    }
-
-    // Worker badges with floating hover popover (zero layout shift).
-    let mut workers_row = div().flex().items_center().flex_wrap().gap(px(4.0));
-    if !sub.active_workers.is_empty() {
-        for alias in &sub.active_workers {
-            let hover_key = format!("{}:{alias}", sub.step);
-            workers_row = workers_row.child(worker_logo_pill(
-                &hover_key,
-                alias,
-                true,
-                hovered_worker == Some(hover_key.as_str()),
-                accent,
-                snap,
-                dispatch,
-            ));
-        }
-    } else if let Some(w) = &sub.worker {
-        let hover_key = format!("{}:{w}", sub.step);
-        workers_row = workers_row.child(worker_logo_pill(
-            &hover_key,
-            w,
-            false,
-            hovered_worker == Some(hover_key.as_str()),
-            theme::text_secondary(),
-            snap,
-            dispatch,
-        ));
-    }
-
-    let mut card = div()
-        .w(px(206.0))
-        .p(px(8.0))
-        .rounded(px(8.0))
-        .bg(theme::bg_elevated())
-        .border_1()
-        .border_color(if sub.status == "active" {
-            accent
-        } else if sub.status == "failed" {
-            theme::status_err()
-        } else if sub.status == "done" {
-            theme::status_ok()
-        } else {
-            theme::border()
-        })
-        .flex()
-        .flex_col()
-        .gap(px(5.0))
-        .child(top)
-        .child(meta);
-
-    if !sub.active_workers.is_empty() || sub.worker.is_some() {
-        card = card.child(workers_row);
-    }
-
-    // Jump direction badges directly on the step card.
-    if !outgoing_jumps.is_empty() || !incoming_jumps.is_empty() {
-        let mut jump_row = div().flex().items_center().flex_wrap().gap(px(4.0));
-        for j in outgoing_jumps {
-            let to_short = j.to.split_once('.').map(|(_, s)| s).unwrap_or(&j.to);
-            let scope = j.scope.as_deref().unwrap_or("jump");
-            let times = j.times.map(|t| format!("×{t}")).unwrap_or_default();
-            jump_row = jump_row.child(badge(
-                format!("↺ {to_short} ({scope} {times})"),
-                theme::status_warn(),
-            ));
-        }
-        for j in incoming_jumps {
-            let from_short = j.from.split_once('.').map(|(_, s)| s).unwrap_or(&j.from);
-            jump_row = jump_row.child(badge(format!("← {from_short}"), theme::accent()));
-        }
-        card = card.child(jump_row);
-    }
-
-    // Attached Lua functions (clickable to open in configured editor).
-    if !sub.functions.is_empty() {
-        let mut fn_row = div().flex().items_center().flex_wrap().gap(px(3.0));
-        for func in &sub.functions {
-            fn_row = fn_row.child(render_function_chip(
-                &format!("step-{}-fn-{}", sub.step, func.id),
-                func,
-                dispatch,
-            ));
-        }
-        card = card.child(fn_row);
-    }
-
-    if let Some(detail) = &sub.detail {
-        if !detail.is_empty() {
-            card = card.child(
-                div()
-                    .text_size(px(9.5))
-                    .text_color(if sub.status == "failed" {
-                        theme::status_err()
-                    } else {
-                        theme::text_muted()
-                    })
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(detail.clone()),
-            );
-        }
-    }
-
-    card.into_any_element()
-}
-
-fn render_jump_row(jump: &ChapterStageEdge, dispatch: &Dispatch) -> AnyElement {
-    let scope = jump.scope.as_deref().unwrap_or("chapter");
-    let times = jump
-        .times
-        .map(|t| format!("max {t}×"))
-        .unwrap_or_default();
-    let mut right = div().flex().items_center().flex_wrap().gap(px(4.0));
-    if jump.declared_by.is_empty() {
-        right = right.child(
-            div()
-                .text_size(px(10.0))
-                .text_color(theme::text_muted())
-                .child("default kernel edge"),
-        );
-    } else {
-        for func in &jump.declared_by {
-            right = right.child(render_function_chip(
-                &format!("jump-{}-{}-{}", jump.from, jump.to, func.id),
-                func,
-                dispatch,
-            ));
-        }
-    }
-
-    div()
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(6.0))
-        .bg(theme::bg_elevated())
-        .border_1()
-        .border_color(theme::border())
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(badge("↺", theme::status_warn()))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::text_primary())
-                        .child(format!("{}  ──▶  {}", jump.from, jump.to)),
-                )
-                .child(chip(format!("{scope} · {times}"))),
-        )
-        .child(right)
-        .into_any_element()
-}
-
-fn render_function_chip(
-    id: &str,
-    func: &StepFunctionInfo,
-    dispatch: &Dispatch,
-) -> AnyElement {
-    let label = if func.hook.is_empty() {
-        func.id.clone()
-    } else {
-        format!("{}: {}", func.hook, func.id)
+        String::new()
     };
-    let mut el = div()
-        .id(SharedString::from(id.to_owned()))
-        .px(px(5.0))
-        .py(px(2.0))
-        .rounded(px(4.0))
-        .bg(theme::bg_surface())
-        .border_1()
-        .border_color(theme::border_strong())
-        .flex()
-        .items_center()
-        .gap(px(3.0))
-        .text_size(px(9.5))
-        .text_color(if func.path.is_some() {
-            theme::accent()
-        } else {
-            theme::text_muted()
-        });
-
-    if let Some(path) = &func.path {
-        let p = path.clone();
-        let d = dispatch.clone();
-        el = el
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::bg_hover()).border_color(theme::accent()))
-            .on_click(move |_, _, app| {
-                d.emit(AppAction::OpenFileInEditor(p.clone()), app);
-            })
-            .child(icon_colored("code", 9.0, theme::accent()));
-    } else {
-        el = el.child(icon_colored("code", 9.0, theme::text_muted()));
+    if !sub_line.is_empty() {
+        inner = inner.child(
+            div()
+                .pl(px(11.0))
+                .text_size(px(9.0))
+                .text_color(theme::text_muted())
+                .child(sub_line),
+        );
     }
-
-    el.child(label).into_any_element()
-}
-
-fn worker_logo_pill(
-    hover_key: &str,
-    alias: &str,
-    active: bool,
-    hovered: bool,
-    tint: gpui::Rgba,
-    snap: &WorkspaceSnapshot,
-    dispatch: &Dispatch,
-) -> AnyElement {
-    let icon_name = instrument_icon_for(alias);
-    let key_owned = hover_key.to_owned();
-    let d_hover = dispatch.clone();
 
     let mut wrapper = div()
-        .relative()
-        .id(SharedString::from(format!("stage-worker-{hover_key}")))
-        .px(px(6.0))
-        .py(px(3.0))
-        .rounded(px(6.0))
-        .bg(if hovered {
-            theme::bg_hover()
-        } else {
-            theme::bg_surface()
-        })
-        .border_1()
-        .border_color(if active || hovered {
-            tint
-        } else {
-            theme::border_strong()
-        })
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .cursor_pointer()
-        .on_hover(move |is_hovered, _, app| {
-            d_hover.emit(
-                AppAction::HoverStageWorker(if *is_hovered {
-                    Some(key_owned.clone())
-                } else {
-                    None
-                }),
-                app,
-            );
-        })
-        .child(icon_colored(icon_name, 12.0, tint))
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(NODE_W))
+        .h(px(NODE_H))
         .child(
             div()
-                .text_size(px(10.0))
-                .text_color(theme::text_primary())
-                .child(format!("@{alias}")),
+                .id(SharedString::from(format!("graph-node-{}", sub.step)))
+                .size_full()
+                .px(px(9.0))
+                .py(px(6.0))
+                .rounded(px(9.0))
+                .bg(if highlighted {
+                    theme::bg_hover()
+                } else if standalone || skipped {
+                    theme::bg_surface()
+                } else {
+                    theme::bg_elevated()
+                })
+                .opacity(if skipped && !highlighted { 0.48 } else { 1.0 })
+                .border_1()
+                .border_color(border_col)
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .on_hover(move |hovered, window, app| {
+                    if *hovered {
+                        d_node.emit(
+                            AppAction::HoverInspect(Some(TooltipEntry {
+                                target: target.clone(),
+                                pos: window.mouse_position(),
+                                depth: 0,
+                            })),
+                            app,
+                        );
+                    } else {
+                        d_node.emit(AppAction::ClearHoverInspect(tid.clone()), app);
+                    }
+                })
+                .child(inner),
         );
 
-    // Render floating popover below the badge without shifting layout.
-    if hovered {
-        let popover = div()
+    // Compact instrument icon badges tucked on the top-right corner of the node.
+    let mut workers: Vec<(String, bool)> = sub
+        .active_workers
+        .iter()
+        .map(|w| (w.clone(), true))
+        .collect();
+    if workers.is_empty() {
+        if let Some(w) = &sub.worker {
+            workers.push((w.clone(), false));
+        }
+    }
+    if !workers.is_empty() {
+        let mut badge_row = div()
             .absolute()
-            .top(px(24.0))
-            .left_0()
-            .w(px(250.0))
-            .child(render_worker_popover(alias, snap));
-        wrapper = wrapper.child(deferred(popover));
+            .top(px(-10.0))
+            .right(px(-6.0))
+            .flex()
+            .items_center()
+            .gap(px(3.0));
+        for (alias, active) in workers.into_iter().take(3) {
+            let tint = if active { accent } else { theme::text_secondary() };
+            let w_target = InspectTarget::Worker {
+                alias: alias.clone(),
+            };
+            let w_tid = w_target.inspect_id();
+            let w_active = is_target_highlighted(tooltips, &w_tid);
+            let d_w = dispatch.clone();
+            badge_row = badge_row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "graph-worker-{}-{alias}",
+                        sub.step
+                    )))
+                    .w(px(21.0))
+                    .h(px(21.0))
+                    .rounded_full()
+                    .bg(if w_active {
+                        theme::bg_hover()
+                    } else {
+                        theme::bg_surface()
+                    })
+                    .border_1()
+                    .border_color(if active || w_active {
+                        tint
+                    } else {
+                        theme::border_strong()
+                    })
+                    .shadow_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_hover(move |hovered, window, app| {
+                        if *hovered {
+                            d_w.emit(
+                                AppAction::HoverInspect(Some(TooltipEntry {
+                                    target: w_target.clone(),
+                                    pos: window.mouse_position(),
+                                    depth: 0,
+                                })),
+                                app,
+                            );
+                        } else {
+                            d_w.emit(AppAction::ClearHoverInspect(w_tid.clone()), app);
+                        }
+                    })
+                    .child(icon_colored(instrument_icon_for(&alias), 11.0, tint)),
+            );
+        }
+        wrapper = wrapper.child(badge_row);
     }
 
     wrapper.into_any_element()
 }
 
-fn render_worker_popover(alias: &str, snap: &WorkspaceSnapshot) -> AnyElement {
-    let icon_name = instrument_icon_for(alias);
-    let live = snap.workers.iter().find(|w| w.alias == alias);
-    let mut card = panel_card()
-        .p(px(10.0))
-        .bg(theme::bg_elevated())
-        .border_color(theme::accent())
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap(px(6.0));
-
-    let head = div()
+fn legend_item(col: Rgba, label: &'static str) -> AnyElement {
+    div()
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(5.0))
+        .child(status_dot(col))
         .child(
             div()
-                .w(px(26.0))
-                .h(px(26.0))
-                .rounded(px(7.0))
-                .bg(theme::bg_surface())
-                .border_1()
-                .border_color(theme::accent())
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon_colored(icon_name, 14.0, theme::accent())),
+                .text_size(px(10.0))
+                .text_color(theme::text_muted())
+                .child(label),
         )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(1.0))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .child(format!("@{alias}")),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(theme::text_muted())
-                        .child(match live {
-                            Some(w) if w.online => format!(
-                                "Online · {} job(s) · v{}",
-                                w.active_jobs, w.version
-                            ),
-                            Some(w) => format!("Standby · v{}", w.version),
-                            None => "Offline / historical worker".to_owned(),
-                        }),
-                ),
-        );
-
-    card = card.child(head);
-    if let Some(w) = live {
-        if !w.capabilities.is_empty() {
-            let mut caps = div().flex().items_center().flex_wrap().gap(px(4.0));
-            for c in w.capabilities.iter().take(4) {
-                caps = caps.child(chip(c.clone()));
-            }
-            card = card.child(caps);
-        }
-    }
-    card.into_any_element()
+        .into_any_element()
 }
 
-fn stage_label(stage: &str) -> String {
-    match stage {
-        "crawl" => "Crawl".to_owned(),
-        "digest" => "Digest".to_owned(),
-        "speak" | "render" => "Render".to_owned(),
-        "mix" | "merge" => "Merge".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-fn stage_color(stage: &str) -> gpui::Rgba {
-    match stage {
-        "crawl" => TaskStage::Crawl.color(),
-        "digest" => TaskStage::Digest.color(),
-        "speak" | "render" => TaskStage::Speak.color(),
-        "mix" | "merge" => TaskStage::Mix.color(),
-        _ => theme::accent(),
-    }
-}
-
-fn status_style(status: &str) -> (gpui::Rgba, &'static str) {
-    match status {
-        "done" => (theme::status_ok(), "Done"),
-        "active" => (theme::status_warn(), "Running"),
-        "in_progress" => (theme::accent(), "In Progress"),
-        "failed" => (theme::status_err(), "Failed"),
-        "stale" => (theme::status_warn(), "Stale"),
-        _ => (theme::text_muted(), "Pending"),
-    }
-}
-
-/// Immediate local fallback while `GET /chapters/{id}/stages` is loading.
-fn build_fallback_stages(ch: &ChapterSummary, snap: &WorkspaceSnapshot) -> Vec<ChapterStageDetail> {
-    let active = snap.chapter_active_stage.get(&ch.ordinal).copied();
-    let failed_stage = ch.failed_step.as_deref().and_then(TaskStage::from_step);
-    let make = |stage: TaskStage, name: &str, done: bool, completed: usize, total: usize| {
-        let status = if active == Some(stage) {
-            "active"
-        } else if failed_stage == Some(stage) && snap.chapter_is_failed(ch) {
-            "failed"
-        } else if (stage == TaskStage::Speak && ch.stale_takes > 0)
-            || (stage == TaskStage::Mix && ch.stale_audio)
-        {
-            "stale"
-        } else if done {
-            "done"
-        } else {
-            "pending"
-        };
-        let last_worker = snap
-            .logs
+fn is_target_highlighted(tooltips: &TooltipStack, id: &str) -> bool {
+    tooltips
+        .hovered
+        .as_ref()
+        .is_some_and(|e| e.target.inspect_id() == id)
+        || tooltips
+            .pinned
             .iter()
-            .rev()
-            .find(|l| {
-                l.chapter
-                    .as_ref()
-                    .and_then(|c| c.ordinal)
-                    .is_some_and(|o| o as usize == ch.ordinal)
-                    && l.step
-                        .as_deref()
-                        .and_then(TaskStage::from_step)
-                        == Some(stage)
-                    && l.worker_alias.is_some()
-            })
-            .and_then(|l| l.worker_alias.clone());
-        let active_workers = if active == Some(stage) {
-            ch.active_worker
-                .clone()
-                .or_else(|| last_worker.clone())
-                .into_iter()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        ChapterStageDetail {
-            stage: name.to_owned(),
-            status: status.to_owned(),
-            active_workers,
-            last_worker,
-            completed,
-            total,
-            failed: if stage == TaskStage::Speak {
-                ch.failed_takes
-            } else {
-                0
-            },
-            stale: if stage == TaskStage::Speak {
-                ch.stale_takes
-            } else {
-                0
-            },
-            substeps: Vec::new(),
+            .any(|e| e.target.inspect_id() == id)
+}
+
+/// Computes quadratic Bezier `(ctrl_x, ctrl_y, start, end)` for a jump arc.
+fn jump_curve(fx: f32, fy: f32, tx: f32, ty: f32) -> (f32, f32, (f32, f32), (f32, f32)) {
+    if (fy - ty).abs() < 1.0 {
+        // Same-row backward jump: clean arc above the row.
+        let start = (fx + NODE_W * 0.45, fy - 2.0);
+        let end = (tx + NODE_W * 0.55, ty - 2.0);
+        let ctrl_x = (start.0 + end.0) * 0.5;
+        let ctrl_y = fy - 42.0;
+        (ctrl_x, ctrl_y, start, end)
+    } else {
+        // Cross-row backward jump (e.g. digest.attribution -> digest.bible): smooth arc through gutter.
+        let start = (fx + NODE_W * 0.72, fy - 2.0);
+        let end = (tx + NODE_W * 0.25, ty + NODE_H + 2.0);
+        let ctrl_x = (start.0 + end.0) * 0.5 + 36.0;
+        let ctrl_y = (start.1 + end.1) * 0.5 - 12.0;
+        (ctrl_x, ctrl_y, start, end)
+    }
+}
+
+fn paint_line_arrow(
+    window: &mut gpui::Window,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    col: Rgba,
+    width: f32,
+) {
+    let mut b = PathBuilder::stroke(px(width));
+    b.move_to(point(px(x0), px(y0)));
+    b.line_to(point(px(x1), px(y1)));
+    let c: Hsla = col.into();
+    if let Ok(path) = b.build() {
+        window.paint_path(path, c);
+    }
+    paint_arrowhead(window, x0, y0, x1, y1, col, width);
+}
+
+fn paint_polyline_arrow(
+    window: &mut gpui::Window,
+    pts: &[(f32, f32)],
+    col: Rgba,
+    width: f32,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let mut b = PathBuilder::stroke(px(width));
+    b.move_to(point(px(pts[0].0), px(pts[0].1)));
+    for &(x, y) in &pts[1..] {
+        b.line_to(point(px(x), px(y)));
+    }
+    let c: Hsla = col.into();
+    if let Ok(path) = b.build() {
+        window.paint_path(path, c);
+    }
+    let a = pts[pts.len() - 2];
+    let z = pts[pts.len() - 1];
+    paint_arrowhead(window, a.0, a.1, z.0, z.1, col, width);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_quad_arrow(
+    window: &mut gpui::Window,
+    x0: f32,
+    y0: f32,
+    cx: f32,
+    cy: f32,
+    x1: f32,
+    y1: f32,
+    col: Rgba,
+    width: f32,
+) {
+    const STEPS: usize = 20;
+    let mut pts = Vec::with_capacity(STEPS + 1);
+    for i in 0..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let u = 1.0 - t;
+        let x = u * u * x0 + 2.0 * u * t * cx + t * t * x1;
+        let y = u * u * y0 + 2.0 * u * t * cy + t * t * y1;
+        pts.push((x, y));
+    }
+    paint_polyline_arrow(window, &pts, col, width);
+}
+
+fn paint_arrowhead(
+    window: &mut gpui::Window,
+    from_x: f32,
+    from_y: f32,
+    tip_x: f32,
+    tip_y: f32,
+    col: Rgba,
+    width: f32,
+) {
+    let ang = (tip_y - from_y).atan2(tip_x - from_x);
+    let len = 6.5_f32;
+    let spread = 0.52_f32;
+    let lx = tip_x - len * (ang - spread).cos();
+    let ly = tip_y - len * (ang - spread).sin();
+    let rx = tip_x - len * (ang + spread).cos();
+    let ry = tip_y - len * (ang + spread).sin();
+    let mut b = PathBuilder::stroke(px(width));
+    b.move_to(point(px(lx), px(ly)));
+    b.line_to(point(px(tip_x), px(tip_y)));
+    b.line_to(point(px(rx), px(ry)));
+    let c: Hsla = col.into();
+    if let Ok(path) = b.build() {
+        window.paint_path(path, c);
+    }
+}
+
+fn stage_color_for_step(step: &str) -> Rgba {
+    if step.starts_with("crawl.") {
+        TaskStage::Crawl.color()
+    } else if step.starts_with("digest.") {
+        TaskStage::Digest.color()
+    } else if step.starts_with("render.") {
+        TaskStage::Speak.color()
+    } else {
+        TaskStage::Mix.color()
+    }
+}
+
+fn build_step_list(
+    ch: &ChapterSummary,
+    stages: Option<&ChapterStages>,
+    snap: &WorkspaceSnapshot,
+) -> Vec<ChapterStageSubstep> {
+    if let Some(st) = stages {
+        if !st.steps.is_empty() {
+            return st.steps.clone();
         }
-    };
-    vec![
-        make(TaskStage::Crawl, "crawl", ch.crawled, 0, 0),
-        make(TaskStage::Digest, "digest", ch.digested, 0, 0),
-        make(
-            TaskStage::Speak,
-            "render",
-            ch.spoken,
-            ch.spoken_takes,
-            ch.total_takes,
-        ),
-        make(TaskStage::Mix, "merge", ch.mixed, 0, 0),
-    ]
+        let flat: Vec<ChapterStageSubstep> = st
+            .stages
+            .iter()
+            .flat_map(|s| s.substeps.iter().cloned())
+            .collect();
+        if !flat.is_empty() {
+            return flat;
+        }
+    }
+    let active = snap.chapter_active_stage.get(&ch.ordinal).copied();
+    ALL_STEP_NAMES
+        .iter()
+        .map(|&name| {
+            let stage = name.split('.').next().unwrap_or("crawl");
+            let task_stage = TaskStage::from_step(name);
+            let done = match stage {
+                "crawl" => ch.crawled,
+                "digest" => ch.digested,
+                "render" => ch.spoken,
+                "merge" => ch.mixed,
+                _ => false,
+            };
+            let status = if active.is_some() && active == task_stage {
+                "active"
+            } else if ch.failed_step.as_deref() == Some(name) && snap.chapter_is_failed(ch) {
+                "failed"
+            } else if done {
+                "done"
+            } else {
+                "pending"
+            };
+            ChapterStageSubstep {
+                step: name.to_owned(),
+                stage: stage.to_owned(),
+                kind: String::new(),
+                status: status.to_owned(),
+                completed: 0,
+                total: 0,
+                failed: 0,
+                stale: 0,
+                active_workers: Vec::new(),
+                worker: None,
+                detail: None,
+                next: default_next(name).map(str::to_owned),
+                hooks: Vec::new(),
+                functions: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+fn build_edge_list(stages: Option<&ChapterStages>) -> Vec<ChapterStageEdge> {
+    if let Some(st) = stages {
+        if !st.edges.is_empty() {
+            return st.edges.clone();
+        }
+    }
+    let mut edges = Vec::new();
+    for &step in &ALL_STEP_NAMES {
+        if let Some(next) = default_next(step) {
+            edges.push(ChapterStageEdge {
+                from: step.to_owned(),
+                to: next.to_owned(),
+                kind: "next".to_owned(),
+                scope: None,
+                times: None,
+                declared_by: Vec::new(),
+            });
+        }
+    }
+    for (from, to, scope) in [
+        ("digest.judge", "digest.repair", "chapter"),
+        ("digest.attribution", "digest.bible", "chapter"),
+        ("digest.staging", "digest.attribution", "part"),
+    ] {
+        edges.push(ChapterStageEdge {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            kind: "jump".to_owned(),
+            scope: Some(scope.to_owned()),
+            times: Some(1),
+            declared_by: Vec::new(),
+        });
+    }
+    edges
+}
+
+fn default_next(step: &str) -> Option<&'static str> {
+    match step {
+        "crawl.fetch" => Some("crawl.extract"),
+        "crawl.extract" => Some("crawl.clean"),
+        "crawl.clean" => Some("digest.translate"),
+        "digest.translate" => Some("digest.repair"),
+        "digest.repair" => Some("digest.judge"),
+        "digest.judge" => Some("digest.prepare"),
+        "digest.prepare" => Some("digest.bible"),
+        "digest.bible" => Some("digest.attribution"),
+        "digest.attribution" => Some("digest.staging"),
+        "digest.staging" => Some("digest.sound"),
+        "digest.sound" => Some("digest.assemble"),
+        "digest.assemble" => Some("render.lines"),
+        "render.lines" => Some("render.speak"),
+        "render.speak" => Some("render.sound"),
+        "render.sound" => Some("merge.mix"),
+        _ => None,
+    }
 }

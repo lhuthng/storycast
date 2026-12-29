@@ -7,6 +7,9 @@ impl Render for StorycastApp {
         if self.needs_modal_focus {
             self.needs_modal_focus = false;
             self.modal_focus.focus(window);
+        } else if self.needs_root_focus {
+            self.needs_root_focus = false;
+            self.root_focus.focus(window);
         }
         if matches!(self.view, CenterView::Settings) {
             match self.settings_tab {
@@ -243,6 +246,10 @@ impl Render for StorycastApp {
             .text_color(theme::text_primary())
             .flex()
             .flex_col()
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                this.handle_root_key(ev, cx);
+            }))
             .child(ui::chrome::render_top_bar(
                 self.active_workspace.as_ref(),
                 self.active_remote.as_ref().map(|r| r.name.as_str()),
@@ -291,7 +298,7 @@ impl Render for StorycastApp {
                         ch,
                         cached,
                         m.loading,
-                        m.hovered_worker.as_deref(),
+                        &self.tooltips,
                         &self.snapshot,
                         &dispatch,
                     ));
@@ -416,6 +423,15 @@ impl Render for StorycastApp {
                 ));
             }
             None => {}
+        }
+
+        if let Some(layer) = ui::inspectable::render_tooltip_layer(
+            &self.tooltips,
+            window.viewport_size(),
+            &self.snapshot,
+            &dispatch,
+        ) {
+            root = root.child(layer);
         }
 
         root

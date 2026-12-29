@@ -104,6 +104,9 @@ struct StorycastApp {
     stats_last_refresh: Option<std::time::Instant>,
     stats_filters: ui::settings::StatsFilters,
     modal_focus: gpui::FocusHandle,
+    root_focus: gpui::FocusHandle,
+    needs_root_focus: bool,
+    tooltips: ui::inspectable::TooltipStack,
     canvas_offset: gpui::Point<gpui::Pixels>,
     pan_last: Option<gpui::Point<gpui::Pixels>>,
     player_expanded: bool,
@@ -190,6 +193,9 @@ impl StorycastApp {
             stats_last_refresh: None,
             stats_filters: ui::settings::StatsFilters::default(),
             modal_focus: cx.focus_handle(),
+            root_focus: cx.focus_handle(),
+            needs_root_focus: true,
+            tooltips: ui::inspectable::TooltipStack::default(),
             canvas_offset: gpui::point(px(0.0), px(0.0)),
             pan_last: None,
             player_expanded: false,
@@ -197,6 +203,41 @@ impl StorycastApp {
         };
         app.refresh_local_store_stats();
         app
+    }
+
+    pub(crate) fn handle_root_key(&mut self, ev: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let mods = &ev.keystroke.modifiers;
+        let typing_in_input = matches!(
+            self.overlay,
+            Some(Overlay::AddWorker | Overlay::ConnectRemote)
+        ) || self.settings_input.is_some()
+            || self.ws_form.field.is_some();
+
+        if key == "t"
+            && !typing_in_input
+            && !mods.control
+            && !mods.platform
+            && !mods.alt
+            && self.tooltips.pin_hovered()
+        {
+            cx.notify();
+            return;
+        }
+        if key == "escape" {
+            if self.tooltips.pop_pinned() {
+                cx.notify();
+                return;
+            }
+            if !typing_in_input
+                && self.overlay.is_some()
+                && !matches!(self.overlay, Some(Overlay::QuitConfirm))
+            {
+                self.overlay = None;
+                self.tooltips.clear();
+                cx.notify();
+            }
+        }
     }
 
     pub(crate) fn is_fleet_log_at_bottom(&self) -> bool {
@@ -325,8 +366,10 @@ impl StorycastApp {
             }
             AppAction::CloseOverlay => {
                 self.overlay = None;
+                self.tooltips.clear();
                 self.add_worker.open = false;
                 self.remote_form.cancel();
+                self.needs_root_focus = true;
                 cx.notify();
             }
             AppAction::OpenConnectRemote => self.open_connect_remote(cx),
@@ -400,14 +443,27 @@ impl StorycastApp {
             AppAction::OpenChapterStagesModal {
                 chapter_id,
                 ordinal,
-            } => self.open_chapter_stages_modal(chapter_id, ordinal, cx),
-            AppAction::HoverStageWorker(alias) => {
-                if let Some(Overlay::ChapterStages(m)) = self.overlay.as_mut() {
-                    if m.hovered_worker != alias {
-                        m.hovered_worker = alias;
-                        cx.notify();
-                    }
+            } => {
+                self.tooltips.clear();
+                self.needs_root_focus = true;
+                self.open_chapter_stages_modal(chapter_id, ordinal, cx);
+            }
+            AppAction::HoverInspect(entry) => {
+                if self.tooltips.hovered != entry {
+                    self.tooltips.set_hovered(entry);
+                    cx.notify();
                 }
+            }
+            AppAction::ClearHoverInspect(id) => {
+                let had = self.tooltips.hovered.is_some();
+                self.tooltips.clear_hovered_if(&id);
+                if had && self.tooltips.hovered.is_none() {
+                    cx.notify();
+                }
+            }
+            AppAction::UnpinInspect(id) => {
+                self.tooltips.unpin_id(&id);
+                cx.notify();
             }
             AppAction::OpenChapterCompositionModal {
                 chapter_id,

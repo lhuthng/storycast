@@ -6,6 +6,7 @@ pub mod chrome;
 pub mod connect_remote;
 pub mod dialogue;
 pub mod fleet;
+pub mod inspectable;
 pub mod inspector;
 pub mod modal;
 pub mod modals;

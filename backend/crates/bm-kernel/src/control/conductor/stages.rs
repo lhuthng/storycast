@@ -76,14 +76,74 @@ fn functions_for_step(
     out
 }
 
+fn skipped_reason(ws: &Workspace, chapter: crate::ids::ChapterId, step: StepId) -> Option<&'static str> {
+    match step {
+        StepId::DigestJudge => {
+            let on = ws
+                .settings()
+                .get("features.judge")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !on {
+                return Some("the judge is off");
+            }
+            None
+        }
+        StepId::DigestTranslate => {
+            let target = ws
+                .settings()
+                .get("language.target")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if target.is_empty() {
+                return Some("the source and the target language are the same");
+            }
+            let src_from_artifact = ws
+                .get::<crate::contracts::SourceText>(
+                    &crate::ids::Unit::Chapter { id: chapter },
+                    Some(StepId::CrawlClean),
+                )
+                .ok()
+                .flatten()
+                .map(|s| s.language);
+            let source = src_from_artifact
+                .as_deref()
+                .or_else(|| ws.settings().get("language.source").and_then(Value::as_str))
+                .unwrap_or("");
+            if !source.is_empty()
+                && crate::engine::base_tag(target) == crate::engine::base_tag(source)
+            {
+                return Some("the source and the target language are the same");
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn effective_next(step: StepId, skipped: &BTreeSet<StepId>) -> Option<StepId> {
+    if skipped.contains(&step) {
+        return None;
+    }
+    let mut cur = steps::next(step);
+    while let Some(next_step) = cur {
+        if !skipped.contains(&next_step) {
+            return Some(next_step);
+        }
+        cur = steps::next(next_step);
+    }
+    None
+}
+
 fn build_edges(
     chain: Option<&Chain>,
+    skipped: &BTreeSet<StepId>,
     pkg_dirs: &BTreeMap<String, PathBuf>,
     ws_dir: &Path,
 ) -> Vec<Value> {
     let mut edges = Vec::new();
     for step in StepId::ALL {
-        if let Some(next_step) = steps::next(step) {
+        if let Some(next_step) = effective_next(step, skipped) {
             edges.push(json!({
                 "from": step.name(),
                 "to": next_step.name(),
@@ -93,11 +153,17 @@ fn build_edges(
                 "declared_by": [],
             }));
         }
+        if skipped.contains(&step) {
+            continue;
+        }
         let jump_list: Vec<steps::Jump> = match chain {
             Some(c) => c.jumps(step).to_vec(),
             None => steps::jumps(step).to_vec(),
         };
         for jump in jump_list {
+            if skipped.contains(&jump.to) {
+                continue;
+            }
             let mut declared_by = Vec::new();
             if let Some(c) = chain {
                 for script in c.scripts() {
@@ -172,7 +238,10 @@ pub(super) async fn get_chapter_stages(
             LogKind::Failed { failure, unit, .. } => (*unit, failure.blame),
             _ => continue,
         };
-        if unit.chapter() != Some(chapter) {
+        let unit_matches = unit.chapter() == Some(chapter)
+            || (unit == crate::ids::Unit::Book
+                && matches!(step, StepId::CrawlDiscover | StepId::RenderCast));
+        if !unit_matches {
             continue;
         }
         let info = infos.entry(step).or_default();
@@ -214,8 +283,10 @@ pub(super) async fn get_chapter_stages(
         .map(|list| {
             list.iter()
                 .filter(|job| {
-                    job.unit.chapter() == Some(chapter)
-                        && live_workers.contains(&job.worker)
+                    let unit_matches = job.unit.chapter() == Some(chapter)
+                        || (job.unit == crate::ids::Unit::Book
+                            && matches!(job.step, StepId::CrawlDiscover | StepId::RenderCast));
+                    unit_matches && live_workers.contains(&job.worker)
                 })
                 .cloned()
                 .collect()
@@ -246,6 +317,14 @@ pub(super) async fn get_chapter_stages(
         }
     }
 
+    let mut skipped_map: BTreeMap<StepId, &'static str> = BTreeMap::new();
+    for step in StepId::ALL {
+        if let Some(reason) = skipped_reason(&ws, chapter, step) {
+            skipped_map.insert(step, reason);
+        }
+    }
+    let skipped_steps: BTreeSet<StepId> = skipped_map.keys().copied().collect();
+
     let mut all_steps: Vec<Value> = Vec::with_capacity(StepId::ALL.len());
     let stages: Vec<Value> = [Stage::Crawl, Stage::Digest, Stage::Render, Stage::Merge]
         .into_iter()
@@ -275,6 +354,7 @@ pub(super) async fn get_chapter_stages(
                 let failed = info.map_or(0, |info| info.failed.len());
                 let stale = info.map_or(0, |info| info.stale.len());
                 let total = total_units.len();
+                let skipped_why = skipped_map.get(&step).copied();
                 let status = if failed > 0 {
                     "failed"
                 } else if !active.is_empty() {
@@ -285,6 +365,8 @@ pub(super) async fn get_chapter_stages(
                     "done"
                 } else if completed > 0 || total > 0 {
                     "in_progress"
+                } else if skipped_why.is_some() {
+                    "skipped"
                 } else {
                     "pending"
                 };
@@ -298,6 +380,8 @@ pub(super) async fn get_chapter_stages(
                 let detail = if failed > 0 {
                     info.and_then(|info| info.failed.values().next().cloned())
                         .unwrap_or_default()
+                } else if let Some(why) = skipped_why {
+                    why.to_owned()
                 } else {
                     log_detail.get(step.name()).cloned().unwrap_or_default()
                 };
@@ -319,7 +403,7 @@ pub(super) async fn get_chapter_stages(
                     "active_workers": step_active_list,
                     "worker": worker,
                     "detail": detail,
-                    "next": steps::next(step).map(StepId::name),
+                    "next": effective_next(step, &skipped_steps).map(StepId::name),
                     "hooks": hooks,
                     "functions": functions,
                 });
@@ -358,7 +442,12 @@ pub(super) async fn get_chapter_stages(
         })
         .collect();
 
-    let edges = build_edges(resolved_chain.as_ref(), &pkg_dirs, &state.workspace_dir);
+    let edges = build_edges(
+        resolved_chain.as_ref(),
+        &skipped_steps,
+        &pkg_dirs,
+        &state.workspace_dir,
+    );
 
     Ok(Json(json!({
         "chapter_id": chapter.to_string(),

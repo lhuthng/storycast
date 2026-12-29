@@ -307,7 +307,6 @@ pub enum WorkerVisualState {
 pub struct ChapterStagesModal {
     pub chapter_id: String,
     pub ordinal: usize,
-    pub hovered_worker: Option<String>,
     pub loading: bool,
 }
 
