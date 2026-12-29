@@ -562,8 +562,12 @@ impl Worker {
             }
         };
         drop(stop_hb_tx);
-        for handle in jobs {
-            let _ = handle.join();
+        let immediate_shutdown =
+            matches!(&ended, Ended::Bye(why) if why.starts_with("shutdown:"));
+        if !immediate_shutdown {
+            for handle in jobs {
+                let _ = handle.join();
+            }
         }
         flush_logs(&log_lines, log)?;
         Ok(ended)

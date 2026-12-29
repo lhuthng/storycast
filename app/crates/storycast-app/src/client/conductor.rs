@@ -225,9 +225,17 @@ impl ConductorClient {
     }
 
     pub async fn retry_chapter(&self, id: &str) -> Result<()> {
+        self.retry_chapter_from(id, None).await
+    }
+
+    pub async fn retry_chapter_from(&self, id: &str, from_step: Option<&str>) -> Result<()> {
         let id = encode_seg(id);
+        let body = match from_step {
+            Some(step) => json!({ "from": step }),
+            None => json!({}),
+        };
         let _: Value = self
-            .post_json(&format!("/chapters/{id}/retry"), &json!({}))
+            .post_json(&format!("/chapters/{id}/retry"), &body)
             .await?;
         Ok(())
     }

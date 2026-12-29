@@ -439,6 +439,11 @@ impl StorycastApp {
                 chapter_id,
                 ordinal,
             } => self.retry_chapter_action(chapter_id, ordinal, cx),
+            AppAction::RedoChapterFrom {
+                chapter_id,
+                ordinal,
+                from_step,
+            } => self.redo_chapter_from_action(chapter_id, ordinal, from_step, cx),
             AppAction::RetryAllFailed => self.retry_all_failed_action(cx),
             AppAction::OpenChapterStagesModal {
                 chapter_id,

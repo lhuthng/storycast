@@ -243,12 +243,27 @@ pub(super) struct RetryFailedRequest {
     ids: Vec<String>,
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub(super) struct RetryChapterRequest {
+    #[serde(default)]
+    from: Option<String>,
+}
+
 pub(super) async fn retry_chapter(
     _auth: Authed,
     State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
+    body: Option<Json<RetryChapterRequest>>,
 ) -> ApiResult<Json<Value>> {
-    retry_chapters(state, vec![id], true).await
+    let explicit_from = match body.and_then(|Json(r)| r.from) {
+        Some(name) if !name.trim().is_empty() => Some(
+            name.trim()
+                .parse::<StepId>()
+                .map_err(|e| ApiError::bad_request(format!("invalid step {name:?}: {e}")))?,
+        ),
+        _ => None,
+    };
+    retry_chapters(state, vec![id], true, explicit_from).await
 }
 
 pub(super) async fn retry_failed(
@@ -257,13 +272,14 @@ pub(super) async fn retry_failed(
     body: Option<Json<RetryFailedRequest>>,
 ) -> ApiResult<Json<Value>> {
     let ids = body.map(|Json(req)| req.ids).unwrap_or_default();
-    retry_chapters(state, ids, false).await
+    retry_chapters(state, ids, false, None).await
 }
 
 async fn retry_chapters(
     state: ConductorState,
     mut ids: Vec<String>,
     only_named: bool,
+    explicit_from: Option<StepId>,
 ) -> ApiResult<Json<Value>> {
     if ids.is_empty() {
         let ws = Workspace::open_dir(&state.workspace_dir)?;
@@ -318,8 +334,11 @@ async fn retry_chapters(
     let mut waits_for_inputs = false;
     let mut from = None;
     for id in &ids {
-        let retried = crate::retry::retry_chapter(&mut ws, id)
-            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+        let retried = match explicit_from {
+            Some(step) => crate::retry::redo_chapter_from(&mut ws, id, step),
+            None => crate::retry::retry_chapter(&mut ws, id),
+        }
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
         cleared += retried.cleared;
         waits_for_inputs |= retried.waits_for_inputs;
         if from.is_none() {

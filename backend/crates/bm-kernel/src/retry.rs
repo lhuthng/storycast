@@ -31,6 +31,54 @@ pub fn failed_chapters(ws: &Workspace) -> Result<Vec<ChapterId>> {
     Ok(failed)
 }
 
+/// Redoes `chapter` from an explicit `from` step, invalidating `from` and all downstream steps.
+pub fn redo_chapter_from(ws: &mut Workspace, chapter: &str, from: StepId) -> Result<ChapterRetry> {
+    if matches!(from, StepId::CrawlDiscover | StepId::RenderCast) {
+        bail!("{from} is a book-level step and cannot be redone per chapter");
+    }
+    let chapter_id = ws.chapter(chapter)?;
+    let unit = Unit::Chapter { id: chapter_id };
+    let units = [unit];
+    let mut stale: Vec<String> = Vec::new();
+    for (at, event) in ws.ledger().events().iter().enumerate() {
+        let (ev_unit, ev_step) = match &event.kind {
+            LogKind::Artifact { record } => (record.unit, record.step),
+            LogKind::Failed { failure, unit, .. } => (*unit, Some(failure.blame)),
+            _ => continue,
+        };
+        let Some(ev_step) = ev_step else {
+            continue;
+        };
+        if !covers(&units, &ev_unit)
+            || !crate::ledger::redo_affects(from, ev_step)
+            || ws.ledger().redone(at, &ev_unit, ev_step)
+        {
+            continue;
+        }
+        stale.push(format!("{ev_unit} at {ev_step}"));
+    }
+    let cleared = stale.len();
+    let ws_name = ws.name().to_owned();
+    ws.ledger_mut().append(LogKind::Op {
+        class: OpClass::Redo,
+        op: Op::Redo {
+            workspace: ws_name,
+            from,
+            units: vec![unit],
+        },
+        result: json!({ "stale": stale }),
+    })?;
+    if at_or_after(StepId::DigestBible, from) {
+        let _ = crate::bible::rebuild(ws);
+    }
+    Ok(ChapterRetry {
+        chapter: chapter_id,
+        from,
+        cleared,
+        waits_for_inputs: false,
+    })
+}
+
 /// Redoes every unresolved failed unit of `chapter`.
 pub fn retry_chapter(ws: &mut Workspace, chapter: &str) -> Result<ChapterRetry> {
     let chapter_id = ws.chapter(chapter)?;

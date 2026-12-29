@@ -377,6 +377,8 @@ pub fn render_chapter_stages_modal(
             .collect();
         let highlighted = is_target_highlighted(tooltips, &format!("step:{}", sub.step));
         graph = graph.child(render_graph_node(
+            &chapter.id,
+            chapter.ordinal,
             sub,
             node_jumps,
             nx,
@@ -497,7 +499,10 @@ pub fn render_chapter_stages_modal(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_graph_node(
+    chapter_id: &str,
+    ordinal: usize,
     sub: &ChapterStageSubstep,
     jumps: Vec<ChapterStageEdge>,
     x: f32,
@@ -533,6 +538,8 @@ fn render_graph_node(
     };
 
     let target = InspectTarget::Step {
+        chapter_id: chapter_id.to_owned(),
+        ordinal,
         step: sub.clone(),
         jumps,
     };

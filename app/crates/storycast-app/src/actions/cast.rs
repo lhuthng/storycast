@@ -456,6 +456,43 @@ impl StorycastApp {
 
     // --- Retry & Audition ---
 
+    pub(crate) fn redo_chapter_from_action(
+        &mut self,
+        ch_id: String,
+        ordinal: usize,
+        from_step: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.snapshot.retrying_chapters.insert(ordinal) {
+            return;
+        }
+        self.tooltips.clear();
+        self.snapshot.stages_cache.remove(&ch_id);
+        self.snapshot.composition_cache.remove(&ch_id);
+        self.set_status(
+            StatusTone::Working,
+            format!("Redoing chapter #{ordinal} from {from_step}…"),
+        );
+        let started = self.spawn_conductor_task(move |client, tx| async move {
+            match client.retry_chapter_from(&ch_id, Some(&from_step)).await {
+                Ok(()) => {
+                    let _ = tx.send(UiUpdate::RetryFinished(ordinal));
+                }
+                Err(e) => {
+                    let _ = tx.send(UiUpdate::RetryFailed {
+                        ordinal,
+                        msg: format!("Redo #{ordinal} from {from_step} failed: {e:#}"),
+                    });
+                }
+            }
+        });
+        if !started {
+            self.snapshot.retrying_chapters.remove(&ordinal);
+            self.set_status(StatusTone::Error, "Conductor is offline.");
+        }
+        cx.notify();
+    }
+
     pub(crate) fn retry_chapter_action(
         &mut self,
         ch_id: String,

@@ -10,7 +10,7 @@ use crate::book::Book;
 use crate::contracts::{Cast, CastEntry, Contract};
 use crate::decl::decl;
 use crate::ids::{EntityId, PartId, TakeId, Unit};
-use crate::ledger::{at_or_after, covers, LogKind};
+use crate::ledger::{covers, redo_affects, LogKind};
 use crate::steps::StepId;
 use crate::workspace::Workspace;
 
@@ -230,7 +230,7 @@ fn stale_for(ws: &Workspace, from: StepId, units: &[Unit]) -> Vec<String> {
         let Some(step) = step else {
             continue;
         };
-        if !covers(units, &unit) || !at_or_after(step, from) || ws.ledger().redone(at, &unit, step)
+        if !covers(units, &unit) || !redo_affects(from, step) || ws.ledger().redone(at, &unit, step)
         {
             continue;
         }

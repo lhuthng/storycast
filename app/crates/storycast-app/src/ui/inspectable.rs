@@ -2,10 +2,12 @@
 
 use crate::client::{ChapterStageEdge, ChapterStageSubstep, StepFunctionInfo};
 use crate::dispatch::{AppAction, Dispatch};
+use crate::entity::Tone;
 use crate::icons::icon_colored;
 use crate::state::WorkspaceSnapshot;
 use crate::theme;
 use crate::ui::fleet::instrument_icon_for;
+use crate::ui::modal::ConfirmModalSpec;
 use crate::ui::widgets::{badge, chip, panel_card, status_dot};
 use gpui::{div, prelude::*, px, AnyElement, MouseButton, Pixels, Point, SharedString, Size};
 
@@ -30,6 +32,8 @@ pub enum InspectTarget {
         alias: String,
     },
     Step {
+        chapter_id: String,
+        ordinal: usize,
         step: ChapterStageSubstep,
         jumps: Vec<ChapterStageEdge>,
     },
@@ -136,9 +140,12 @@ impl Inspectable for InspectTarget {
     ) -> AnyElement {
         match self {
             InspectTarget::Worker { alias } => render_worker_body(alias, snap),
-            InspectTarget::Step { step, jumps } => {
-                render_step_body(step, jumps, depth, snap, dispatch)
-            }
+            InspectTarget::Step {
+                chapter_id,
+                ordinal,
+                step,
+                jumps,
+            } => render_step_body(chapter_id, *ordinal, step, jumps, depth, snap, dispatch),
             InspectTarget::Jump { edge } => render_jump_body(edge, depth, dispatch),
             InspectTarget::Function(f) => render_function_body(f, dispatch),
         }
@@ -427,6 +434,8 @@ fn render_worker_body(alias: &str, snap: &WorkspaceSnapshot) -> AnyElement {
 }
 
 fn render_step_body(
+    chapter_id: &str,
+    ordinal: usize,
     step: &ChapterStageSubstep,
     jumps: &[ChapterStageEdge],
     next_depth: usize,
@@ -667,7 +676,120 @@ fn render_step_body(
         }
     }
 
+    // "Redo from here…" button for chapter-level steps with explicit downstream impact warning.
+    let can_redo = !matches!(step.step.as_str(), "crawl.discover" | "render.cast")
+        && step.status != "skipped"
+        && snap.conductor_online;
+    if can_redo {
+        let affected = downstream_chain(&step.step);
+        let affects_tts = affected.contains(&"render.speak");
+        let chain_preview = affected.join(" → ");
+        let detail = if affects_tts {
+            format!(
+                "Affected steps ({}): {chain_preview}\n\nNote: includes render.speak — TTS audio takes for this chapter will be re-rendered.",
+                affected.len()
+            )
+        } else {
+            format!("Affected steps ({}): {chain_preview}", affected.len())
+        };
+        let spec = ConfirmModalSpec {
+            title: format!("Redo Chapter #{ordinal} from {}?", step.step),
+            message: format!(
+                "Invalidate {} and all downstream steps for Chapter #{ordinal}, then re-run.",
+                step.step
+            ),
+            detail: Some(detail),
+            confirm_label: format!("Redo from {}", step.step),
+            tone: if affects_tts { Tone::Err } else { Tone::Warn },
+            action: Box::new(AppAction::RedoChapterFrom {
+                chapter_id: chapter_id.to_owned(),
+                ordinal,
+                from_step: step.step.clone(),
+            }),
+        };
+        let d_redo = dispatch.clone();
+        col = col.child(
+            div()
+                .id(SharedString::from(format!(
+                    "redo-from-{}-{next_depth}",
+                    step.step
+                )))
+                .px(px(8.0))
+                .py(px(4.5))
+                .rounded(px(5.0))
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(if affects_tts {
+                    theme::status_err()
+                } else {
+                    theme::status_warn()
+                })
+                .hover(|s| s.bg(theme::bg_hover()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .on_click(move |_, _, app| {
+                    d_redo.emit(AppAction::RequestConfirm(Box::new(spec.clone())), app);
+                })
+                .child(icon_colored(
+                    "rotate-ccw",
+                    10.5,
+                    if affects_tts {
+                        theme::status_err()
+                    } else {
+                        theme::status_warn()
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if affects_tts {
+                            theme::status_err()
+                        } else {
+                            theme::status_warn()
+                        })
+                        .child(format!(
+                            "Redo from here… ({} step{})",
+                            affected.len(),
+                            if affected.len() == 1 { "" } else { "s" }
+                        )),
+                ),
+        );
+    }
+
     col.into_any_element()
+}
+
+/// Returns `from` and every downstream chapter step invalidated by `Op::Redo` (`ledger::redo_affects`).
+fn downstream_chain(from: &str) -> Vec<&'static str> {
+    if from == "digest.sound" {
+        return vec!["digest.sound", "digest.assemble", "render.sound", "merge.mix"];
+    }
+    const CHAIN: [&str; 16] = [
+        "crawl.fetch",
+        "crawl.extract",
+        "crawl.clean",
+        "digest.translate",
+        "digest.repair",
+        "digest.judge",
+        "digest.prepare",
+        "digest.bible",
+        "digest.attribution",
+        "digest.staging",
+        "digest.sound",
+        "digest.assemble",
+        "render.lines",
+        "render.speak",
+        "render.sound",
+        "merge.mix",
+    ];
+    match CHAIN.iter().position(|&s| s == from) {
+        Some(idx) => CHAIN[idx..].to_vec(),
+        None => Vec::new(),
+    }
 }
 
 fn render_jump_body(edge: &ChapterStageEdge, next_depth: usize, dispatch: &Dispatch) -> AnyElement {

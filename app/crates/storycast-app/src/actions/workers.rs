@@ -168,6 +168,54 @@ impl StorycastApp {
         shutdown: bool,
         cx: &mut Context<Self>,
     ) {
+        // When shutting down a saved SSH worker, also kill its PID + child processes from this Mac
+        // (the cloud conductor cannot reach private LAN IPs or local SSH key paths).
+        let local_ssh_kill = if shutdown {
+            let alias = self
+                .snapshot
+                .workers
+                .iter()
+                .find(|w| w.worker_id == worker_id || w.alias == worker_id)
+                .map(|w| w.alias.clone())
+                .unwrap_or_else(|| worker_id.clone());
+            self.snapshot
+                .configured_workers
+                .iter()
+                .find(|c| c.alias == alias)
+                .and_then(|c| match &c.kind {
+                    bm_protocol::WorkerKind::Ssh {
+                        host,
+                        dir,
+                        identity_file,
+                    } => Some((
+                        host.clone(),
+                        dir.clone().unwrap_or_else(|| "~/bm-worker".to_owned()),
+                        identity_file.clone(),
+                    )),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        if let Some((host, dir, identity_file)) = local_ssh_kill {
+            std::thread::spawn(move || {
+                let mut cmd = std::process::Command::new("ssh");
+                cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]);
+                if let Some(key) = identity_file.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                    cmd.args(["-i", key]);
+                }
+                let escaped_dir = format!("'{}'", dir.replace('\'', "'\\''"));
+                let script = format!(
+                    "if [ -f {escaped_dir}/worker.pid ]; then \
+                       P=$(cat {escaped_dir}/worker.pid); \
+                       pkill -TERM -P \"$P\" 2>/dev/null || true; \
+                       kill -TERM \"$P\" 2>/dev/null || true; \
+                       rm -f {escaped_dir}/worker.pid; \
+                     fi"
+                );
+                let _ = cmd.arg(&host).arg(script).status();
+            });
+        }
         self.spawn_conductor_task(move |client, tx| async move {
             match client.disconnect_worker(&worker_id, shutdown).await {
                 Ok(()) => {

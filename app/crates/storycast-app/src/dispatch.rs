@@ -84,6 +84,11 @@ pub enum AppAction {
     ToggleFailedOnly,
     PlayChapter(ChapterSummary),
     RetryChapter { chapter_id: String, ordinal: usize },
+    RedoChapterFrom {
+        chapter_id: String,
+        ordinal: usize,
+        from_step: String,
+    },
     RetryAllFailed,
     OpenChapterStagesModal { chapter_id: String, ordinal: usize },
     HoverInspect(Option<TooltipEntry>),

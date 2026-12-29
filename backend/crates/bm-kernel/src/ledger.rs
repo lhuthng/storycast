@@ -255,7 +255,7 @@ impl Ledger {
                 class: OpClass::Redo,
                 op: Op::Redo { from, units, .. },
                 ..
-            } => covers(units, unit) && at_or_after(step, *from),
+            } => covers(units, unit) && redo_affects(*from, step),
             _ => false,
         })
     }
@@ -269,7 +269,7 @@ impl Ledger {
                     class: OpClass::Redo,
                     op: Op::Redo { from, units, .. },
                     ..
-                } => covers(units, unit) && at_or_after(step, *from),
+                } => covers(units, unit) && redo_affects(*from, step),
                 LogKind::Jump {
                     unit: jump_unit,
                     to,
@@ -481,6 +481,17 @@ pub(crate) fn covers(units: &[Unit], unit: &Unit) -> bool {
         || unit
             .chapter()
             .is_some_and(|chapter| units.contains(&Unit::Chapter { id: chapter }))
+}
+
+/// Whether an `Op::Redo` starting at `from` invalidates `step`.
+/// `digest.sound` only produces sound cues (no dialogue/voice changes), so it
+/// preserves `render.lines` and `render.speak` TTS takes and only re-runs
+/// `digest.sound -> digest.assemble -> render.sound -> merge.mix`.
+pub(crate) fn redo_affects(from: StepId, step: StepId) -> bool {
+    if from == StepId::DigestSound && matches!(step, StepId::RenderLines | StepId::RenderSpeak) {
+        return false;
+    }
+    at_or_after(step, from)
 }
 
 /// Whether `step` is `from` or comes after it on the path.

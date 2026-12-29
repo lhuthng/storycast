@@ -82,10 +82,11 @@ impl StorycastApp {
                                     chapters_dirty = true;
                                 }
                                 if let Some(cid) = &ch_id {
-                                    self.snapshot.stages_cache.remove(cid);
                                     if matches!(self.overlay, Some(Overlay::ChapterStages(ref m)) if m.chapter_id == *cid)
                                     {
                                         refresh_open_stages = Some(cid.clone());
+                                    } else {
+                                        self.snapshot.stages_cache.remove(cid);
                                     }
                                 }
                                 continue;
@@ -107,11 +108,12 @@ impl StorycastApp {
                                     self.fleet_anim.trigger_finish(alias.clone(), stage, false);
                                 }
                                 if let Some(cid) = &ch_id {
-                                    self.snapshot.stages_cache.remove(cid);
                                     self.snapshot.composition_cache.remove(cid);
                                     if matches!(self.overlay, Some(Overlay::ChapterStages(ref m)) if m.chapter_id == *cid)
                                     {
                                         refresh_open_stages = Some(cid.clone());
+                                    } else {
+                                        self.snapshot.stages_cache.remove(cid);
                                     }
                                 }
                                 if matches!(
@@ -210,10 +212,11 @@ impl StorycastApp {
                                     self.fleet_anim.trigger_finish(alias.clone(), stage, true);
                                 }
                                 if let Some(cid) = &ch_id {
-                                    self.snapshot.stages_cache.remove(cid);
                                     if matches!(self.overlay, Some(Overlay::ChapterStages(ref m)) if m.chapter_id == *cid)
                                     {
                                         refresh_open_stages = Some(cid.clone());
+                                    } else {
+                                        self.snapshot.stages_cache.remove(cid);
                                     }
                                 }
                                 if let Some(ord) = ch_ord {
