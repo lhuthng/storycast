@@ -222,6 +222,13 @@ impl StorycastApp {
         ) || self.settings_input.is_some()
             || self.ws_form.field.is_some();
 
+        if key == "v"
+            && (mods.platform || mods.control)
+            && matches!(self.overlay, Some(Overlay::ManualStep(_)))
+        {
+            self.manual_step_paste_answer(cx);
+            return;
+        }
         if key == "t"
             && !typing_in_input
             && !mods.control
@@ -461,6 +468,20 @@ impl StorycastApp {
                 self.needs_root_focus = true;
                 self.open_chapter_stages_modal(chapter_id, ordinal, cx);
             }
+            AppAction::OpenManualStepModal {
+                chapter_id,
+                ordinal,
+                step,
+            } => self.open_manual_step_modal(chapter_id, ordinal, step, cx),
+            AppAction::ManualStepSelectPart(part) => self.manual_step_select_part(part, cx),
+            AppAction::ManualStepToggleSingleChunk(single) => {
+                self.manual_step_toggle_single_chunk(single, cx)
+            }
+            AppAction::ManualStepSelectChunk(idx) => self.manual_step_select_chunk(idx, cx),
+            AppAction::ManualStepCopyPrompt => self.manual_step_copy_prompt(cx),
+            AppAction::ManualStepPasteAnswer => self.manual_step_paste_answer(cx),
+            AppAction::ManualStepClearAnswer => self.manual_step_clear_answer(cx),
+            AppAction::ManualStepSubmit => self.manual_step_submit(cx),
             AppAction::HoverInspect(entry) => {
                 if self.tooltips.hovered != entry {
                     self.tooltips.set_hovered(entry);

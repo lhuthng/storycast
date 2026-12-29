@@ -4,7 +4,7 @@ use crate::app_config::AppConfig;
 use crate::audio::PlayerSnapshot;
 use crate::dispatch::{AppAction, Dispatch};
 use crate::state::{
-    CastMergeModal, ChapterCompositionModal, ChapterStagesModal, VoiceStudioModal,
+    CastMergeModal, ChapterCompositionModal, ChapterStagesModal, ManualStepModal, VoiceStudioModal,
     WorkspaceSnapshot,
 };
 use crate::theme;
@@ -83,6 +83,7 @@ pub enum Overlay {
     },
     Confirm(Box<ConfirmModalSpec>),
     ChapterStages(ChapterStagesModal),
+    ManualStep(Box<ManualStepModal>),
     ChapterComposition(ChapterCompositionModal),
     VoiceStudio(Box<VoiceStudioModal>),
     CastMerge(CastMergeModal),

@@ -321,6 +321,11 @@ impl Render for StorycastApp {
                     ));
                 }
             }
+            Some(Overlay::ManualStep(m)) => {
+                root = root.child(ui::modals::manual_step::render_manual_step_modal(
+                    m, &dispatch,
+                ));
+            }
             Some(Overlay::ChapterComposition(m)) => {
                 if let Some(ch) = self
                     .snapshot

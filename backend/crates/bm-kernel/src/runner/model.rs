@@ -197,7 +197,7 @@ pub(super) fn finish(
     }
 }
 
-fn keep_parts(
+pub(super) fn keep_parts(
     r: &mut Runner<'_>,
     frame: &Frame<'_>,
     status: Status,
@@ -626,6 +626,15 @@ pub(super) fn system_message(
     frame: &Frame<'_>,
     said: &SaidBy,
 ) -> Result<String, Failure> {
+    system_message_with_json_hint(r, provider.capabilities.json != "none", frame, said)
+}
+
+pub(super) fn system_message_with_json_hint(
+    r: &mut Runner<'_>,
+    json_hint: bool,
+    frame: &Frame<'_>,
+    said: &SaidBy,
+) -> Result<String, Failure> {
     let mut blocks: Vec<Block> = Vec::new();
     let functions = r.chain.chain_at(frame.step, Hook::Prompt);
     for function in functions {
@@ -650,7 +659,7 @@ pub(super) fn system_message(
     }
     let blocks = ordered_blocks(blocks);
     let mut paragraphs = Vec::new();
-    if provider.capabilities.json != "none" {
+    if json_hint {
         paragraphs.push("Answer with one JSON value and nothing else.".to_owned());
     }
     paragraphs.extend(blocks.into_iter().map(|block| block.text));

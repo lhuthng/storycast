@@ -358,6 +358,64 @@ impl ConductorClient {
         Ok(())
     }
 
+    pub async fn manual_prompt(
+        &self,
+        chapter_id: &str,
+        step: &str,
+        part: Option<u16>,
+        single_chunk: bool,
+    ) -> Result<ManualPromptResponse> {
+        let cid = encode_seg(chapter_id);
+        let step_seg = encode_seg(step);
+        let mut params = vec![("single_chunk", single_chunk.to_string())];
+        if let Some(p) = part {
+            params.push(("part", p.to_string()));
+        }
+        let resp = self
+            .http
+            .get(format!(
+                "{}/chapters/{cid}/steps/{step_seg}/manual-prompt",
+                self.base_url
+            ))
+            .bearer_auth(&self.auth_token)
+            .query(&params)
+            .send()
+            .await
+            .context("GET /manual-prompt")?;
+        let resp = check_status(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn manual_submit(
+        &self,
+        chapter_id: &str,
+        step: &str,
+        part: Option<u16>,
+        single_chunk: bool,
+        answers: &[String],
+    ) -> Result<ManualSubmitResponse> {
+        let cid = encode_seg(chapter_id);
+        let step_seg = encode_seg(step);
+        let body = json!({
+            "part": part,
+            "single_chunk": single_chunk,
+            "answers": answers,
+        });
+        let resp = self
+            .http
+            .post(format!(
+                "{}/chapters/{cid}/steps/{step_seg}/manual-submit",
+                self.base_url
+            ))
+            .bearer_auth(&self.auth_token)
+            .json(&body)
+            .send()
+            .await
+            .context("POST /manual-submit")?;
+        let resp = check_status(resp).await?;
+        Ok(resp.json().await?)
+    }
+
     pub async fn provision_ssh_worker(
         &self,
         host: &str,

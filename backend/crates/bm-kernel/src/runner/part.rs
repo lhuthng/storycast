@@ -39,7 +39,7 @@ fn who(speaker: &Speaker, attribution: &Attribution) -> String {
     }
 }
 
-fn user_message(step: StepId, input: &Value, feedback: &[String]) -> Result<String> {
+pub(super) fn user_message(step: StepId, input: &Value, feedback: &[String]) -> Result<String> {
     let part: PreparedPart =
         serde_json::from_value(input.get("PreparedPart").cloned().unwrap_or(Value::Null))?;
     let attribution = if step == StepId::DigestStaging {

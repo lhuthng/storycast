@@ -11,6 +11,7 @@ mod clean_tests;
 mod jump;
 mod lay;
 mod lines;
+pub(crate) mod manual;
 mod merge;
 pub(crate) use lay::{lay, record_current, Act, Laid, Laying};
 mod model;

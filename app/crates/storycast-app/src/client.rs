@@ -404,6 +404,51 @@ pub struct ChapterStages {
     pub edges: Vec<ChapterStageEdge>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualPartStatus {
+    pub index: u16,
+    pub status: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualChunkPrompt {
+    pub index: usize,
+    pub of: usize,
+    pub char_count: usize,
+    pub system: String,
+    pub user: String,
+    pub combined: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualPromptResponse {
+    pub chapter_id: String,
+    pub step: String,
+    pub part_job: bool,
+    #[serde(default)]
+    pub parts: Vec<ManualPartStatus>,
+    #[serde(default)]
+    pub selected_part: Option<u16>,
+    pub chunked: bool,
+    pub default_chunks: usize,
+    pub can_combine_single: bool,
+    pub single_chunk: bool,
+    #[serde(default)]
+    pub chunks: Vec<ManualChunkPrompt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManualSubmitResponse {
+    pub ok: bool,
+    pub step: String,
+    pub unit: String,
+    pub contract: String,
+    #[serde(default)]
+    pub warnings: Vec<Value>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditionRequest {
     pub voice: String,

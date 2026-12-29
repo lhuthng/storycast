@@ -406,6 +406,58 @@ impl StorycastApp {
                     }
                     self.set_status(StatusTone::Error, msg);
                 }
+                UiUpdate::ManualPromptLoaded { prompt } => {
+                    if let Some(Overlay::ManualStep(m)) = self.overlay.as_mut() {
+                        m.loading = false;
+                        m.selected_part = prompt.selected_part;
+                        m.single_chunk = prompt.single_chunk;
+                        let n = prompt.chunks.len();
+                        if m.answers.len() != n {
+                            m.answers = vec![String::new(); n];
+                        }
+                        if m.active_chunk >= n {
+                            m.active_chunk = 0;
+                        }
+                        m.prompt = Some(prompt);
+                    }
+                }
+                UiUpdate::ManualPromptFailed { msg } => {
+                    if let Some(Overlay::ManualStep(m)) = self.overlay.as_mut() {
+                        m.loading = false;
+                        m.error = Some(msg);
+                    }
+                }
+                UiUpdate::ManualSubmitDone { chapter_id, resp } => {
+                    self.snapshot.stages_cache.remove(&chapter_id);
+                    self.snapshot.composition_cache.remove(&chapter_id);
+                    self.set_status(
+                        StatusTone::Ok,
+                        format!("Saved manual {} ({})", resp.step, resp.contract),
+                    );
+                    self.refresh_from_lock();
+                    let mut reload_parts = false;
+                    if let Some(Overlay::ManualStep(m)) = self.overlay.as_mut() {
+                        m.submitting = false;
+                        m.error = None;
+                        m.success = Some(format!(
+                            "Accepted & saved {} for {}. You can close this window or resume the run.",
+                            resp.contract, resp.unit
+                        ));
+                        if m.prompt.as_ref().is_some_and(|p| p.part_job) {
+                            m.answers.clear();
+                            reload_parts = true;
+                        }
+                    }
+                    if reload_parts {
+                        self.reload_manual_prompt_inner();
+                    }
+                }
+                UiUpdate::ManualSubmitFailed { msg } => {
+                    if let Some(Overlay::ManualStep(m)) = self.overlay.as_mut() {
+                        m.submitting = false;
+                        m.error = Some(msg);
+                    }
+                }
                 UiUpdate::RetakeDone { chapter_id, msg } => {
                     self.snapshot.composition_cache.remove(&chapter_id);
                     self.snapshot.stages_cache.remove(&chapter_id);

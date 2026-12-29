@@ -138,6 +138,19 @@ pub(crate) enum UiUpdate {
         chapter_id: String,
         msg: String,
     },
+    ManualPromptLoaded {
+        prompt: crate::client::ManualPromptResponse,
+    },
+    ManualPromptFailed {
+        msg: String,
+    },
+    ManualSubmitDone {
+        chapter_id: String,
+        resp: crate::client::ManualSubmitResponse,
+    },
+    ManualSubmitFailed {
+        msg: String,
+    },
     RetakeDone {
         chapter_id: String,
         msg: String,

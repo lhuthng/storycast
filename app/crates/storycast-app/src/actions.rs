@@ -3,6 +3,7 @@
 mod cast;
 mod conductor;
 mod events;
+mod manual;
 mod models;
 mod playback;
 mod preflight;

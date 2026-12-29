@@ -18,12 +18,12 @@ use crate::sounds;
 use crate::steps::{Hook, StepId};
 use crate::workspace::Workspace;
 
-fn cue_label(index: usize, cue: &Cue) -> String {
+pub(super) fn cue_label(index: usize, cue: &Cue) -> String {
     format!("Cue {index} ({})", sounds::cue_kind_name(cue.kind))
 }
 
 /// The chapter's staged lines as the sound model sees them.
-fn user_message(chapter: ChapterId, mapped: &Value) -> Result<String> {
+pub(super) fn user_message(chapter: ChapterId, mapped: &Value) -> Result<String> {
     let parts: Vec<StagedPart> = serde_json::from_value(
         mapped
             .get("StagedPart")
@@ -40,7 +40,7 @@ fn user_message(chapter: ChapterId, mapped: &Value) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
-fn line_ids(mapped: &Value) -> Result<BTreeSet<LineId>> {
+pub(super) fn line_ids(mapped: &Value) -> Result<BTreeSet<LineId>> {
     let parts: Vec<StagedPart> = serde_json::from_value(
         mapped
             .get("StagedPart")

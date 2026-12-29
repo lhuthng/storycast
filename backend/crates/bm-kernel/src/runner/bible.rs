@@ -18,7 +18,7 @@ fn kind_name(kind: EventType) -> &'static str {
 }
 
 /// The user message: the chapter's parts in order and its events in order.
-fn user_message(chapter: ChapterId, mapped: &Value) -> Result<String> {
+pub(super) fn user_message(chapter: ChapterId, mapped: &Value) -> Result<String> {
     let parts: Vec<PreparedPart> = serde_json::from_value(
         mapped
             .get("PreparedPart")

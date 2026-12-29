@@ -2,6 +2,7 @@
 
 mod audition;
 mod cast;
+mod manual;
 mod providers;
 mod retake;
 mod run;
@@ -330,6 +331,14 @@ impl ConductorServer {
                 get(workspace::get_chapter_composition),
             )
             .route("/chapters/{id}/stages", get(stages::get_chapter_stages))
+            .route(
+                "/chapters/{id}/steps/{step}/manual-prompt",
+                get(manual::get_manual_prompt),
+            )
+            .route(
+                "/chapters/{id}/steps/{step}/manual-submit",
+                post(manual::post_manual_submit),
+            )
             .route(
                 "/chapters/{id}/takes/{line_id}/retake",
                 post(retake::retake_take),

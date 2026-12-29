@@ -440,7 +440,9 @@ fn try_model(
             false,
         )
     })?;
-    let choice = value.get("choices").and_then(|choices| choices.get(0));
+    let choices = value.get("choices").and_then(Value::as_array);
+    let choices_len = choices.map_or(0, Vec::len);
+    let choice = choices.and_then(|list| list.first());
     let content = match choice.and_then(|choice| choice.pointer("/message/content")) {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Array(parts)) => parts
@@ -454,35 +456,17 @@ fn try_model(
         .and_then(|choice| choice.get("finish_reason"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if finish == "length" {
-        return Err((
-            Failure::new(
-                FailureKind::Content,
-                "truncated",
-                "the provider cut the answer off at its output limit",
-                blame,
-                0,
-            ),
-            false,
-        ));
-    }
-    let json = decode_content(&content, level).ok_or_else(|| {
-        let kind = if content.trim().is_empty() {
-            FailureKind::Transport
-        } else {
-            FailureKind::Content
-        };
-        (
-            Failure::new(
-                kind,
-                "no_answer",
-                format!("the answer was not JSON: {}", first_bytes(&content, 200)),
-                blame,
-                0,
-            ),
-            false,
-        )
-    })?;
+    let refusal = choice
+        .and_then(|choice| choice.pointer("/message/refusal"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let block_reason = value
+        .pointer("/prompt_feedback/blockReason")
+        .or_else(|| value.pointer("/promptFeedback/blockReason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let tokens_in = value
         .pointer("/usage/prompt_tokens")
         .and_then(Value::as_u64)
@@ -491,6 +475,72 @@ fn try_model(
         .pointer("/usage/completion_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    if finish == "length" {
+        return Err((
+            Failure::new(
+                FailureKind::Content,
+                "truncated",
+                format!(
+                    "the provider cut the answer off at its output limit (tokens_out={tokens_out})"
+                ),
+                blame,
+                0,
+            ),
+            false,
+        ));
+    }
+    let filtered = finish == "content_filter"
+        || finish.eq_ignore_ascii_case("safety")
+        || finish.eq_ignore_ascii_case("prohibited_content")
+        || refusal.is_some()
+        || block_reason.is_some();
+    if filtered && content.trim().is_empty() {
+        let mut details = Vec::new();
+        if !finish.is_empty() {
+            details.push(format!("finish_reason={finish}"));
+        }
+        if let Some(reason) = block_reason {
+            details.push(format!("block_reason={reason}"));
+        }
+        if let Some(msg) = refusal {
+            details.push(format!("refusal={}", first_bytes(msg, 200)));
+        } else {
+            details.push(format!("body={}", first_bytes(&text, 200)));
+        }
+        return Err((
+            Failure::new(
+                FailureKind::Content,
+                "content_filter",
+                format!("the provider filtered the answer ({})", details.join(", ")),
+                blame,
+                0,
+            ),
+            false,
+        ));
+    }
+    let json = decode_content(&content, level).ok_or_else(|| {
+        let finish_label = if finish.is_empty() { "none" } else { finish };
+        let (kind, why) = if content.trim().is_empty() {
+            let mut detail = format!(
+                "empty answer (finish_reason={finish_label}, choices={choices_len}, tokens_out={tokens_out})"
+            );
+            if let Some(msg) = value.pointer("/error/message").and_then(Value::as_str) {
+                detail.push_str(&format!(": {}", first_bytes(msg, 200)));
+            } else {
+                detail.push_str(&format!(": {}", first_bytes(&text, 200)));
+            }
+            (FailureKind::Transport, detail)
+        } else {
+            (
+                FailureKind::Content,
+                format!(
+                    "the answer was not JSON (finish_reason={finish_label}, tokens_out={tokens_out}): {}",
+                    first_bytes(&content, 200)
+                ),
+            )
+        };
+        (Failure::new(kind, "no_answer", why, blame, 0), false)
+    })?;
     let answered_model = value
         .get("model")
         .and_then(Value::as_str)
@@ -565,7 +615,7 @@ fn speaks_of_model_missing(body: &str) -> bool {
             || said.contains("model_not_found"))
 }
 
-fn decode_content(content: &str, level: &str) -> Option<Value> {
+pub(crate) fn decode_content(content: &str, level: &str) -> Option<Value> {
     if level != "none" {
         return serde_json::from_str::<Value>(content.trim()).ok();
     }

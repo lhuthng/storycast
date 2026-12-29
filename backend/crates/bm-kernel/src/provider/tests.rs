@@ -230,6 +230,30 @@ fn a_truncated_answer_and_a_broken_one_are_content() {
     let failure = ask(&provider, Some("sk-test")).unwrap_err();
     assert_eq!(failure.kind, FailureKind::Content);
     assert_eq!(failure.code, "no_answer");
+    assert!(failure.why.contains("finish_reason=stop"), "{}", failure.why);
+    assert!(failure.why.contains("not json"), "{}", failure.why);
+}
+
+#[test]
+fn content_filter_and_empty_answers_include_diagnostics() {
+    let server = Server::start(|_| vec![reply(200, "", "content_filter")]);
+    let provider = open(&server.base);
+    let failure = ask(&provider, Some("sk-test")).unwrap_err();
+    assert_eq!(failure.kind, FailureKind::Content);
+    assert_eq!(failure.code, "content_filter");
+    assert!(
+        failure.why.contains("finish_reason=content_filter"),
+        "{}",
+        failure.why
+    );
+
+    let server = Server::start(|_| vec![reply(200, "", "stop")]);
+    let provider = open(&server.base);
+    let failure = ask(&provider, Some("sk-test")).unwrap_err();
+    assert_eq!(failure.kind, FailureKind::Transport);
+    assert_eq!(failure.code, "no_answer");
+    assert!(failure.why.contains("empty answer"), "{}", failure.why);
+    assert!(failure.why.contains("choices=1"), "{}", failure.why);
 }
 
 #[test]

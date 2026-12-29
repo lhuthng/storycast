@@ -676,6 +676,51 @@ fn render_step_body(
         }
     }
 
+    // "Manual…" button for model steps (copy prompt -> paste JSON answer).
+    let can_manual = step.kind == "model" && step.status != "skipped" && snap.conductor_online;
+    if can_manual {
+        let d_manual = dispatch.clone();
+        let ch_id = chapter_id.to_owned();
+        let step_name = step.step.clone();
+        col = col.child(
+            div()
+                .id(SharedString::from(format!(
+                    "manual-step-{}-{next_depth}",
+                    step.step
+                )))
+                .px(px(8.0))
+                .py(px(4.5))
+                .rounded(px(5.0))
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::accent())
+                .hover(|s| s.bg(theme::bg_hover()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .on_click(move |_, _, app| {
+                    d_manual.emit(
+                        AppAction::OpenManualStepModal {
+                            chapter_id: ch_id.clone(),
+                            ordinal,
+                            step: step_name.clone(),
+                        },
+                        app,
+                    );
+                })
+                .child(icon_colored("clipboard", 10.5, theme::accent()))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::accent())
+                        .child("Manual prompt / paste…"),
+                ),
+        );
+    }
+
     // "Redo from here…" button for chapter-level steps with explicit downstream impact warning.
     let can_redo = !matches!(step.step.as_str(), "crawl.discover" | "render.cast")
         && step.status != "skipped"

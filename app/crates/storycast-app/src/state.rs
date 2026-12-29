@@ -310,6 +310,24 @@ pub struct ChapterStagesModal {
     pub loading: bool,
 }
 
+/// Modal state for Manual Prompt / Paste Answer on a model step.
+#[derive(Debug, Clone)]
+pub struct ManualStepModal {
+    pub chapter_id: String,
+    pub ordinal: usize,
+    pub step: String,
+    pub selected_part: Option<u16>,
+    pub single_chunk: bool,
+    pub active_chunk: usize,
+    pub loading: bool,
+    pub submitting: bool,
+    pub prompt: Option<crate::client::ManualPromptResponse>,
+    pub answers: Vec<String>,
+    pub copied_feedback: Option<String>,
+    pub error: Option<String>,
+    pub success: Option<String>,
+}
+
 /// Modal state for Chapter Composition & Script viewer.
 #[derive(Debug, Clone)]
 pub struct ChapterCompositionModal {

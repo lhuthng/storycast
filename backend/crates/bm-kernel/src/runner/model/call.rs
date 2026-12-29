@@ -394,7 +394,7 @@ fn failover_allowed(
     providers: &std::collections::BTreeMap<String, Provider>,
 ) -> bool {
     match failure.code.as_str() {
-        "auth" | "quota" | "model_unavailable" | "no_secret" => true,
+        "auth" | "quota" | "model_unavailable" | "no_secret" | "content_filter" => true,
         "too_long" => configured[index + 1..].iter().any(|route| {
             providers
                 .get(&route.provider)
