@@ -12,6 +12,7 @@ impl StorycastApp {
         let mut disconnected = false;
         let mut should_refresh = false;
         let mut chapters_dirty = false;
+        let mut refresh_open_stages: Option<String> = None;
         loop {
             match rx.try_recv() {
                 Ok(ev) => {
@@ -82,6 +83,10 @@ impl StorycastApp {
                                 }
                                 if let Some(cid) = &ch_id {
                                     self.snapshot.stages_cache.remove(cid);
+                                    if matches!(self.overlay, Some(Overlay::ChapterStages(ref m)) if m.chapter_id == *cid)
+                                    {
+                                        refresh_open_stages = Some(cid.clone());
+                                    }
                                 }
                                 continue;
                             } else if rec.kind == "job.ok" || rec.kind == "job.jump" {
@@ -104,6 +109,10 @@ impl StorycastApp {
                                 if let Some(cid) = &ch_id {
                                     self.snapshot.stages_cache.remove(cid);
                                     self.snapshot.composition_cache.remove(cid);
+                                    if matches!(self.overlay, Some(Overlay::ChapterStages(ref m)) if m.chapter_id == *cid)
+                                    {
+                                        refresh_open_stages = Some(cid.clone());
+                                    }
                                 }
                                 if matches!(
                                     rec.step.as_deref(),
@@ -202,6 +211,10 @@ impl StorycastApp {
                                 }
                                 if let Some(cid) = &ch_id {
                                     self.snapshot.stages_cache.remove(cid);
+                                    if matches!(self.overlay, Some(Overlay::ChapterStages(ref m)) if m.chapter_id == *cid)
+                                    {
+                                        refresh_open_stages = Some(cid.clone());
+                                    }
                                 }
                                 if let Some(ord) = ch_ord {
                                     let left = self
@@ -339,6 +352,14 @@ impl StorycastApp {
         }
         if disconnected {
             self.sse_rx = None;
+        }
+        if let Some(cid) = refresh_open_stages {
+            let epoch = self.refresh_epoch;
+            let _ = self.spawn_conductor_task(move |client, tx| async move {
+                if let Ok(stages) = client.chapter_stages(&cid).await {
+                    let _ = tx.send(UiUpdate::StagesLoaded { epoch, stages });
+                }
+            });
         }
         if should_refresh {
             self.refresh_from_lock();

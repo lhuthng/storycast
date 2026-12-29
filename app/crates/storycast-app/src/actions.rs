@@ -378,8 +378,56 @@ impl StorycastApp {
     }
 
     pub(crate) fn open_file_in_editor(&mut self, path: &str, cx: &mut Context<Self>) {
-        let target = PathBuf::from(path);
-        if let Err(e) = launcher::open_in_editor(&self.config.editor, &target) {
+        let local_target = PathBuf::from(path);
+        if !local_target.exists() {
+            if let Some(remote) = self.active_remote.as_ref() {
+                if let Some(ssh_host) = remote
+                    .ssh_host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .map(str::to_owned)
+                {
+                    let editor = self.config.editor.clone();
+                    let ssh_key = remote.ssh_key.clone();
+                    let remote_path = path.to_owned();
+                    let cache_dir = self.config.store_dir.join("cache");
+                    let uses_scp = matches!(editor, ExternalEditor::Custom(_))
+                        || ssh_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+                    if uses_scp {
+                        let tx = self.ui_tx.clone();
+                        std::thread::spawn(move || {
+                            if let Err(e) = launcher::open_remote_in_editor(
+                                &editor,
+                                &ssh_host,
+                                ssh_key.as_deref(),
+                                &remote_path,
+                                &cache_dir,
+                            ) {
+                                let _ = tx.send(UiUpdate::Status(
+                                    StatusTone::Error,
+                                    format!("Could not open remote file: {e:#}"),
+                                ));
+                            }
+                        });
+                        cx.notify();
+                        return;
+                    }
+                    if let Err(e) = launcher::open_remote_in_editor(
+                        &editor,
+                        &ssh_host,
+                        ssh_key.as_deref(),
+                        &remote_path,
+                        &cache_dir,
+                    ) {
+                        self.set_status(StatusTone::Error, format!("Could not open editor: {e:#}"));
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if let Err(e) = launcher::open_in_editor(&self.config.editor, &local_target) {
             self.set_status(StatusTone::Error, format!("Could not open editor: {e:#}"));
         }
         cx.notify();

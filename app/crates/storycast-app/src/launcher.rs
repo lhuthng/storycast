@@ -536,6 +536,84 @@ pub fn open_in_editor(editor: &ExternalEditor, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Opens a remote SSH file in the user's configured external editor:
+/// - Zed (`ssh://`) and VS Code (`--remote`) open natively over SSH.
+/// - Custom/local editors fetch a read-only copy via `scp` into `cache_dir` and open it locally.
+pub fn open_remote_in_editor(
+    editor: &ExternalEditor,
+    ssh_host: &str,
+    ssh_key: Option<&str>,
+    remote_path: &str,
+    cache_dir: &Path,
+) -> Result<()> {
+    let cmd = editor.command();
+    if cmd.trim().is_empty() {
+        bail!("no external editor configured");
+    }
+    let normalized = if remote_path.starts_with('/') {
+        remote_path.to_owned()
+    } else {
+        format!("/{remote_path}")
+    };
+    let has_custom_key = ssh_key.is_some_and(|k| !k.trim().is_empty());
+    match editor {
+        ExternalEditor::Zed if !has_custom_key => {
+            Command::new(cmd)
+                .arg(format!("ssh://{ssh_host}{normalized}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("launching {cmd} for remote {ssh_host}:{normalized}"))?;
+            Ok(())
+        }
+        ExternalEditor::VsCode if !has_custom_key => {
+            Command::new(cmd)
+                .arg("--remote")
+                .arg(format!("ssh-remote+{ssh_host}"))
+                .arg(&normalized)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("launching {cmd} for remote {ssh_host}:{normalized}"))?;
+            Ok(())
+        }
+        _ => {
+            let safe_host: String = ssh_host
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
+                .collect();
+            let file_name = Path::new(&normalized)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("script.lua");
+            let dest_dir = cache_dir.join("remote-scripts").join(safe_host);
+            std::fs::create_dir_all(&dest_dir)
+                .with_context(|| format!("creating {}", dest_dir.display()))?;
+            let dest = dest_dir.join(file_name);
+
+            let mut scp = Command::new("scp");
+            scp.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+            if let Some(key) = ssh_key.map(str::trim).filter(|k| !k.is_empty()) {
+                scp.args(["-i", key]);
+            }
+            let status = scp
+                .arg(format!("{ssh_host}:{normalized}"))
+                .arg(&dest)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .with_context(|| format!("running scp for {ssh_host}:{normalized}"))?;
+            if !status.success() {
+                bail!("scp failed with exit status {status}");
+            }
+            open_in_editor(editor, &dest)
+        }
+    }
+}
+
 /// Reveals a file or directory in the platform file manager (Finder on macOS).
 pub fn reveal_in_finder(path: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]

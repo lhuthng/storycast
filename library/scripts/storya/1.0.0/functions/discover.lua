@@ -2,6 +2,7 @@ local S = require "storya"
 
 return {
   point = "crawl.discover",
+  summary = "Crawl Storya table-of-contents pages to discover the book's chapter list.",
   http = true,
   program = function(ctx)
     local page = ctx.http.get(ctx.input.crawl.site)

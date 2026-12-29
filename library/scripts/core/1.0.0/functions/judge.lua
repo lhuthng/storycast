@@ -1,6 +1,7 @@
 -- The judge step: accept a part unless it rewrites the meaning of the source.
 return {
   point = "digest.judge",
+  summary = "Verify a repaired part preserves the source meaning and trigger a repair jump if not.",
   prompt = {
     {
       name = "how",

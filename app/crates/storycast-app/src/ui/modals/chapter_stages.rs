@@ -30,9 +30,15 @@ fn graph_anchor(window: &gpui::Window, gx: f32, gy: f32) -> gpui::Point<gpui::Pi
     let vp = window.viewport_size();
     let vw = f32::from(vp.width);
     let vh = f32::from(vp.height);
+    // modal_shell sizes to content height (~644px: 58px header + 32px body pad + 22px legend + 10px gap + 522px graph).
+    const MODAL_RENDER_H: f32 = 644.0;
+    const GRAPH_TOP_OFFSET: f32 = 108.0;
     let modal_left = ((vw - MODAL_W) * 0.5).max(24.0);
-    let modal_top = ((vh - MODAL_H) * 0.5).max(24.0);
-    point(px(modal_left + 16.0 + gx), px(modal_top + 96.0 + gy))
+    let modal_top = ((vh - MODAL_RENDER_H) * 0.5).max(24.0);
+    point(
+        px(modal_left + 16.0 + gx),
+        px(modal_top + GRAPH_TOP_OFFSET + gy),
+    )
 }
 
 struct StageGroupBox {
@@ -151,6 +157,41 @@ pub fn render_chapter_stages_modal(
     let subtitle = Some(SharedString::from(
         "Hover any node, instrument badge, or jump arc · Press T to lock · Esc to unlock",
     ));
+
+    // Avoid flashing an approximate fallback graph while the real `/stages` payload is in flight.
+    if stages.is_none() && loading {
+        let placeholder = div()
+            .w(px(GRAPH_W))
+            .h(px(GRAPH_H))
+            .rounded(px(10.0))
+            .bg(theme::bg_base())
+            .border_1()
+            .border_color(theme::border())
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .child(icon_colored("layers", 22.0, theme::accent()))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme::text_muted())
+                    .child("Loading pipeline graph…"),
+            );
+        return modal_shell(
+            "chapter-stages-modal",
+            MODAL_W,
+            MODAL_H,
+            "layers",
+            Tone::Accent,
+            title,
+            subtitle,
+            placeholder.into_any_element(),
+            None,
+            dispatch,
+        );
+    }
 
     let steps_list: Vec<ChapterStageSubstep> = build_step_list(chapter, stages, snap);
     let edges_list: Vec<ChapterStageEdge> = build_edge_list(stages);
@@ -389,7 +430,7 @@ pub fn render_chapter_stages_modal(
                         d.emit(
                             AppAction::HoverInspect(Some(TooltipEntry {
                                 target: target.clone(),
-                                pos: graph_anchor(window, mx - 20.0, my + 10.0),
+                                pos: graph_anchor(window, mx, my + 9.0),
                                 depth: 0,
                             })),
                             app,
@@ -402,8 +443,9 @@ pub fn render_chapter_stages_modal(
         );
     }
 
-    // Compact legend bar above the graph.
+    // Compact legend bar above the graph (fixed height so swapping text/badge never shifts the graph).
     let legend = div()
+        .h(px(22.0))
         .flex()
         .items_center()
         .justify_between()
@@ -571,7 +613,7 @@ fn render_graph_node(
                         d_node.emit(
                             AppAction::HoverInspect(Some(TooltipEntry {
                                 target: target.clone(),
-                                pos: graph_anchor(window, x, y + NODE_H),
+                                pos: graph_anchor(window, x + NODE_W * 0.5, y + NODE_H),
                                 depth: 0,
                             })),
                             app,
@@ -640,7 +682,7 @@ fn render_graph_node(
                             d_w.emit(
                                 AppAction::HoverInspect(Some(TooltipEntry {
                                     target: w_target.clone(),
-                                    pos: graph_anchor(window, x + NODE_W - 24.0, y + 14.0),
+                                    pos: graph_anchor(window, x + NODE_W - 4.0, y + 11.0),
                                     depth: 0,
                                 })),
                                 app,

@@ -1,6 +1,7 @@
 -- The repair step: proofread a part and report every edit it made.
 return {
   point = "digest.repair",
+  summary = "Clean up punctuation, OCR artifacts, and formatting glitches before staging.",
   prompt = {
     {
       name = "how",

@@ -661,6 +661,7 @@ end
 
 return {
   point = "digest.sound",
+  summary = "Plan ambient bed, hit, and music cues for a chapter from bound sound pack tags.",
   prompt = prompt,
   post = post,
   gate = gate,

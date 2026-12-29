@@ -343,6 +343,7 @@ end
 
 return {
   point = "digest.staging",
+  summary = "Group consecutive events into spoken lines by speaker and attach delivery moods.",
   prompt = prompt,
   post = post,
   gate = gate,

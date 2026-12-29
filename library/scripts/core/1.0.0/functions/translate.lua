@@ -17,6 +17,7 @@ end
 
 return {
   point = "digest.translate",
+  summary = "Translate a chapter part from the source language into the workspace target language.",
   prompt = rules,
   post = function(ctx, raw)
     return { text = raw.text }

@@ -531,10 +531,24 @@ fn record_job_started(
 ) {
     let label = format_unit_label(&unit, ordinals);
     let chapter_ordinal = unit.chapter().and_then(|id| ordinals.get(&id).copied());
-    let (count, active_step, active_tasks) = {
+    let mut updates: Vec<(String, usize, Option<String>, Vec<bm_protocol::ActiveTaskInfo>)> =
+        Vec::new();
+    {
         let Ok(mut list) = state.in_flight.write() else {
             return;
         };
+        // A (unit, step) can only be actively running on one worker; evict any stale/retried copy.
+        let mut evicted_workers: BTreeSet<String> = BTreeSet::new();
+        list.retain(|j| {
+            if j.unit == unit && j.step == step {
+                if j.worker != worker {
+                    evicted_workers.insert(j.worker.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
         list.push(InFlightJob {
             worker: worker.to_owned(),
             unit,
@@ -542,9 +556,16 @@ fn record_job_started(
             label,
             chapter_ordinal,
         });
-        worker_in_flight_summary(&list, worker)
-    };
-    sync_worker_activity(state, worker, count, active_step, active_tasks);
+        for prev in evicted_workers {
+            let (c, s, t) = worker_in_flight_summary(&list, &prev);
+            updates.push((prev, c, s, t));
+        }
+        let (c, s, t) = worker_in_flight_summary(&list, worker);
+        updates.push((worker.to_owned(), c, s, t));
+    }
+    for (w, count, active_step, active_tasks) in updates {
+        sync_worker_activity(state, &w, count, active_step, active_tasks);
+    }
 }
 
 fn record_job_finished(
@@ -553,20 +574,36 @@ fn record_job_finished(
     unit: crate::ids::Unit,
     step: StepId,
 ) {
-    let (count, active_step, active_tasks) = {
+    let mut updates: Vec<(String, usize, Option<String>, Vec<bm_protocol::ActiveTaskInfo>)> =
+        Vec::new();
+    {
         let Ok(mut list) = state.in_flight.write() else {
             return;
         };
-        if let Some(pos) = list
-            .iter()
-            .position(|j| j.worker == worker && j.unit == unit && j.step == step)
-            .or_else(|| list.iter().position(|j| j.worker == worker))
-        {
-            list.remove(pos);
+        let mut affected: BTreeSet<String> = BTreeSet::new();
+        affected.insert(worker.to_owned());
+        let before = list.len();
+        list.retain(|j| {
+            if j.unit == unit && j.step == step {
+                affected.insert(j.worker.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if list.len() == before {
+            if let Some(pos) = list.iter().position(|j| j.worker == worker) {
+                list.remove(pos);
+            }
         }
-        worker_in_flight_summary(&list, worker)
-    };
-    sync_worker_activity(state, worker, count, active_step, active_tasks);
+        for w in affected {
+            let (c, s, t) = worker_in_flight_summary(&list, &w);
+            updates.push((w, c, s, t));
+        }
+    }
+    for (w, count, active_step, active_tasks) in updates {
+        sync_worker_activity(state, &w, count, active_step, active_tasks);
+    }
 }
 
 fn clear_all_in_flight(state: &ConductorState) {

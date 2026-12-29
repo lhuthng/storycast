@@ -404,6 +404,7 @@ end
 
 return {
   point = "digest.attribution",
+  summary = "Assign a speaker (entity, narrator, or anonymous) to every event in a part.",
   prompt = prompt,
   post = post,
   gate = gate,

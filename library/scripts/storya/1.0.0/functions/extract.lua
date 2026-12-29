@@ -2,6 +2,7 @@ local S = require "storya"
 
 return {
   point = "crawl.extract",
+  summary = "Extract chapter title and prose paragraphs from a fetched Storya HTML page.",
   store = true,
   program = function(ctx)
     local page = ctx.input.pages[1]

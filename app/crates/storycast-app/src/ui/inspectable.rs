@@ -36,6 +36,7 @@ pub enum InspectTarget {
     Jump {
         edge: ChapterStageEdge,
     },
+    Function(StepFunctionInfo),
 }
 
 /// One active floating tooltip (either currently hovered or pinned via `T`).
@@ -122,6 +123,7 @@ impl Inspectable for InspectTarget {
             InspectTarget::Worker { alias } => format!("worker:{alias}"),
             InspectTarget::Step { step, .. } => format!("step:{}", step.step),
             InspectTarget::Jump { edge } => format!("jump:{}->{}", edge.from, edge.to),
+            InspectTarget::Function(f) => format!("fn:{}:{}", f.hook, f.id),
         }
     }
 
@@ -137,7 +139,8 @@ impl Inspectable for InspectTarget {
             InspectTarget::Step { step, jumps } => {
                 render_step_body(step, jumps, depth, snap, dispatch)
             }
-            InspectTarget::Jump { edge } => render_jump_body(edge, dispatch),
+            InspectTarget::Jump { edge } => render_jump_body(edge, depth, dispatch),
+            InspectTarget::Function(f) => render_function_body(f, dispatch),
         }
     }
 }
@@ -197,6 +200,7 @@ fn card_size_for(target: &InspectTarget) -> (f32, f32) {
         InspectTarget::Worker { .. } => (268.0, 170.0),
         InspectTarget::Jump { .. } => (310.0, 160.0),
         InspectTarget::Step { .. } => (340.0, 290.0),
+        InspectTarget::Function(_) => (300.0, 170.0),
     }
 }
 
@@ -219,15 +223,16 @@ fn compute_tooltip_rect(
         };
         (x, py_parent)
     } else {
-        // Root card: anchor cleanly below-left of the target's fixed anchor point.
+        // Root card: center horizontally on the target's anchor and place below it with a clean 10px gap.
         let ax = f32::from(entry.pos.x);
-        let ay = f32::from(entry.pos.y) + 8.0;
-        let y = if ay + est_h + margin > vh {
-            (f32::from(entry.pos.y) - est_h - 52.0).max(margin)
+        let ay = f32::from(entry.pos.y);
+        let raw_x = ax - card_w * 0.5;
+        let y = if ay + 10.0 + est_h + margin > vh {
+            (ay - 42.0 - est_h - 10.0).max(margin)
         } else {
-            ay
+            ay + 10.0
         };
-        (ax, y)
+        (raw_x, y)
     };
     let x = raw_x.min((vw - card_w - margin).max(margin)).max(margin);
     let y = raw_y.min((vh - est_h - margin).max(margin)).max(margin);
@@ -315,6 +320,7 @@ fn render_tooltip_card(
         .w(px(card_w))
         .p(px(11.0))
         .rounded(px(10.0))
+        .overflow_hidden()
         .bg(theme::bg_elevated())
         .border_color(if is_top_pinned {
             theme::accent()
@@ -635,6 +641,7 @@ fn render_step_body(
             chips = chips.child(render_fn_chip(
                 &format!("insp-fn-{}-{}-{next_depth}", step.step, func.id),
                 func,
+                next_depth,
                 dispatch,
             ));
         }
@@ -663,7 +670,7 @@ fn render_step_body(
     col.into_any_element()
 }
 
-fn render_jump_body(edge: &ChapterStageEdge, dispatch: &Dispatch) -> AnyElement {
+fn render_jump_body(edge: &ChapterStageEdge, next_depth: usize, dispatch: &Dispatch) -> AnyElement {
     let scope = edge.scope.as_deref().unwrap_or("chapter");
     let times = edge.times.unwrap_or(1);
     let mut col = div()
@@ -706,6 +713,7 @@ fn render_jump_body(edge: &ChapterStageEdge, dispatch: &Dispatch) -> AnyElement 
             fn_chips = fn_chips.child(render_fn_chip(
                 &format!("jump-fn-{}-{}-{}", edge.from, edge.to, func.id),
                 func,
+                next_depth,
                 dispatch,
             ));
         }
@@ -722,12 +730,127 @@ fn render_jump_body(edge: &ChapterStageEdge, dispatch: &Dispatch) -> AnyElement 
     col.into_any_element()
 }
 
-fn render_fn_chip(id: &str, func: &StepFunctionInfo, dispatch: &Dispatch) -> AnyElement {
+fn render_function_body(func: &StepFunctionInfo, dispatch: &Dispatch) -> AnyElement {
+    let title_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .child(icon_colored("code", 12.0, theme::accent()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(11.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary())
+                .child(func.id.clone()),
+        );
+    let mut tags = div().flex().items_center().flex_wrap().gap(px(4.0));
+    if !func.hook.is_empty() {
+        tags = tags.child(badge(func.hook.clone(), theme::accent()));
+    }
+    if !func.package.is_empty() {
+        tags = tags.child(chip(func.package.clone()));
+    }
+    let header = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(title_row)
+        .child(tags);
+
+    let summary_text = if func.summary.trim().is_empty() {
+        "No summary declared for this Lua function.".to_owned()
+    } else {
+        func.summary.clone()
+    };
+
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(px(7.0))
+        .child(header)
+        .child(
+            div()
+                .p(px(7.0))
+                .rounded(px(6.0))
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border())
+                .text_size(px(10.5))
+                .text_color(if func.summary.trim().is_empty() {
+                    theme::text_muted()
+                } else {
+                    theme::text_secondary()
+                })
+                .child(summary_text),
+        );
+
+    if !func.file.is_empty() {
+        let mut file_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(9.5))
+                    .text_color(theme::text_muted())
+                    .child(func.file.clone()),
+            );
+        if let Some(path) = &func.path {
+            let p = path.clone();
+            let d = dispatch.clone();
+            file_row = file_row.child(
+                div()
+                    .id(SharedString::from(format!("open-fn-editor-{}", func.id)))
+                    .px(px(6.0))
+                    .py(px(2.5))
+                    .rounded(px(4.0))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::accent())
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .text_size(px(9.5))
+                    .text_color(theme::accent())
+                    .cursor_pointer()
+                    .on_click(move |_, _, app| {
+                        d.emit(AppAction::OpenFileInEditor(p.clone()), app);
+                    })
+                    .child("Open in editor"),
+            );
+        }
+        col = col.child(file_row);
+    }
+
+    col.into_any_element()
+}
+
+fn render_fn_chip(
+    id: &str,
+    func: &StepFunctionInfo,
+    next_depth: usize,
+    dispatch: &Dispatch,
+) -> AnyElement {
     let label = if func.hook.is_empty() {
         func.id.clone()
     } else {
         format!("{}: {}", func.hook, func.id)
     };
+    let target = InspectTarget::Function(func.clone());
+    let tid = target.inspect_id();
+    let d_hover = dispatch.clone();
+
     let mut el = div()
         .id(SharedString::from(id.to_owned()))
         .px(px(6.0))
@@ -736,6 +859,7 @@ fn render_fn_chip(id: &str, func: &StepFunctionInfo, dispatch: &Dispatch) -> Any
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_strong())
+        .hover(|s| s.bg(theme::bg_hover()).border_color(theme::accent()))
         .flex()
         .items_center()
         .gap(px(4.0))
@@ -744,14 +868,27 @@ fn render_fn_chip(id: &str, func: &StepFunctionInfo, dispatch: &Dispatch) -> Any
             theme::accent()
         } else {
             theme::text_muted()
+        })
+        .cursor_pointer()
+        .on_hover(move |hovered, window, app| {
+            if *hovered {
+                d_hover.emit(
+                    AppAction::HoverInspect(Some(TooltipEntry {
+                        target: target.clone(),
+                        pos: window.mouse_position(),
+                        depth: next_depth,
+                    })),
+                    app,
+                );
+            } else {
+                d_hover.emit(AppAction::ClearHoverInspect(tid.clone()), app);
+            }
         });
 
     if let Some(path) = &func.path {
         let p = path.clone();
         let d = dispatch.clone();
         el = el
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::bg_hover()).border_color(theme::accent()))
             .on_click(move |_, _, app| {
                 d.emit(AppAction::OpenFileInEditor(p.clone()), app);
             })
