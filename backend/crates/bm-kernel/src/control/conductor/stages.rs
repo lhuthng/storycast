@@ -199,9 +199,16 @@ pub(super) async fn get_chapter_stages(
     State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    let ws = Workspace::open_dir(&state.workspace_dir)?;
+    let value = tokio::task::spawn_blocking(move || chapter_stages_blocking(&state, &id))
+        .await
+        .map_err(|e| ApiError::internal(format!("chapter stages task failed: {e}")))??;
+    Ok(Json(value))
+}
+
+fn chapter_stages_blocking(state: &ConductorState, id: &str) -> ApiResult<Value> {
+    let ws = state.workspace_snapshot()?;
     let chapter = ws
-        .chapter(&id)
+        .chapter(id)
         .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
     let book = ws.tree()?;
     let ordinals = super::workspace::chapter_index(&book);
@@ -215,10 +222,7 @@ pub(super) async fn get_chapter_stages(
         .unwrap_or_default();
 
     let store = StorePaths::new(&state.store_dir);
-    let resolved_chain =
-        schedule::open_dir(&state.workspace_dir, &store.library, &store.origins)
-            .ok()
-            .map(|(_, chain)| chain);
+    let resolved_chain = schedule::open_chain_meta(&ws, &store.library, &store.origins).ok();
     let mut pkg_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
     if let Some(chain) = &resolved_chain {
         for pkg in chain.packages() {
@@ -449,12 +453,12 @@ pub(super) async fn get_chapter_stages(
         &state.workspace_dir,
     );
 
-    Ok(Json(json!({
+    Ok(json!({
         "chapter_id": chapter.to_string(),
         "ordinal": ordinal,
         "title": title,
         "stages": stages,
         "steps": all_steps,
         "edges": edges,
-    })))
+    }))
 }

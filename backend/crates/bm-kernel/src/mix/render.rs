@@ -85,6 +85,143 @@ fn blob_path(ws: &Workspace, hash: &Hash32) -> Result<PathBuf, MixError> {
     Ok(path)
 }
 
+const PLACE_BATCH: usize = 24;
+
+fn place_single(inputs: &[PathBuf], filter: &str, out: &Path) -> Result<(), MixError> {
+    let mut args: Vec<String> = vec!["-y".into(), "-v".into(), "error".into()];
+    for path in inputs {
+        args.push("-i".into());
+        args.push(s(path.display()));
+    }
+    args.push("-filter_complex".into());
+    args.push(filter.to_owned());
+    args.push("-map".into());
+    args.push("[out]".into());
+    args.push("-ar".into());
+    args.push("48000".into());
+    args.push("-ac".into());
+    args.push("1".into());
+    args.push(s(out.display()));
+    run("ffmpeg", &args, "mix_failed").map(|_| ())
+}
+
+/// Parses the standard per-input chain + `amix=inputs=N:normalize=0<tail>`
+/// shape emitted by `mix.lua`, returning `(per_input_chains, tail)`.
+fn parse_standard_amix(filter: &str, count: usize) -> Option<(Vec<&str>, &str)> {
+    if count < 2 {
+        return None;
+    }
+    let parts: Vec<&str> = filter.split(';').collect();
+    if parts.len() != count + 1 {
+        return None;
+    }
+    let first = parts[0].strip_prefix("[0:a]")?;
+    let label_open = first.rfind('[')?;
+    let label_body = first[label_open + 1..].strip_suffix(']')?;
+    let prefix = label_body.strip_suffix('0')?;
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let mut chains = Vec::with_capacity(count);
+    for (i, part) in parts.iter().take(count).enumerate() {
+        let head = format!("[{i}:a]");
+        let foot = format!("[{prefix}{i}]");
+        let body = part.strip_prefix(&head)?.strip_suffix(&foot)?;
+        chains.push(body);
+    }
+    let mut expected = String::new();
+    for i in 0..count {
+        expected.push_str(&format!("[{prefix}{i}]"));
+    }
+    expected.push_str(&format!("amix=inputs={count}:normalize=0"));
+    let tail = parts[count].strip_prefix(&expected)?;
+    if !tail.ends_with("[out]") {
+        return None;
+    }
+    Some((chains, tail))
+}
+
+fn place_chunked(
+    inputs: &[PathBuf],
+    chains: &[&str],
+    tail: &str,
+    out: &Path,
+) -> Result<(), MixError> {
+    let dir = out.parent().unwrap_or_else(|| Path::new("."));
+    let stem = out
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("track");
+    let mut round_files = Vec::new();
+    for (b, (in_chunk, ch_chunk)) in inputs
+        .chunks(PLACE_BATCH)
+        .zip(chains.chunks(PLACE_BATCH))
+        .enumerate()
+    {
+        let batch_out = dir.join(format!("{stem}_r0_b{b}.wav"));
+        let filter = if in_chunk.len() == 1 {
+            format!("[0:a]{}[out]", ch_chunk[0])
+        } else {
+            let mut parts = Vec::with_capacity(in_chunk.len() + 1);
+            let mut labels = String::new();
+            for (j, body) in ch_chunk.iter().enumerate() {
+                parts.push(format!("[{j}:a]{body}[s{j}]"));
+                labels.push_str(&format!("[s{j}]"));
+            }
+            parts.push(format!(
+                "{labels}amix=inputs={}:normalize=0[out]",
+                in_chunk.len()
+            ));
+            parts.join(";")
+        };
+        place_single(in_chunk, &filter, &batch_out)?;
+        round_files.push(batch_out);
+    }
+    let mut round = 1usize;
+    while round_files.len() > PLACE_BATCH {
+        let mut next_round = Vec::new();
+        for (b, chunk) in round_files.chunks(PLACE_BATCH).enumerate() {
+            if chunk.len() == 1 {
+                next_round.push(chunk[0].clone());
+                continue;
+            }
+            let batch_out = dir.join(format!("{stem}_r{round}_b{b}.wav"));
+            let mut labels = String::new();
+            for j in 0..chunk.len() {
+                labels.push_str(&format!("[{j}:a]"));
+            }
+            let filter = format!("{labels}amix=inputs={}:normalize=0[out]", chunk.len());
+            place_single(chunk, &filter, &batch_out)?;
+            for f in chunk {
+                let _ = fs::remove_file(f);
+            }
+            next_round.push(batch_out);
+        }
+        round_files = next_round;
+        round += 1;
+    }
+    let final_filter = if round_files.len() == 1 {
+        match tail.strip_prefix(',') {
+            Some(rest) => format!("[0:a]{rest}"),
+            None => "[0:a]anull[out]".to_owned(),
+        }
+    } else {
+        let mut labels = String::new();
+        for j in 0..round_files.len() {
+            labels.push_str(&format!("[{j}:a]"));
+        }
+        format!(
+            "{labels}amix=inputs={}:normalize=0{tail}",
+            round_files.len()
+        )
+    };
+    let res = place_single(&round_files, &final_filter, out);
+    for f in &round_files {
+        let _ = fs::remove_file(f);
+    }
+    res
+}
+
 fn place(inputs: &[PathBuf], filter: &str, out: &Path, total: f64) -> Result<(), MixError> {
     if inputs.is_empty() {
         let args = vec![
@@ -103,21 +240,12 @@ fn place(inputs: &[PathBuf], filter: &str, out: &Path, total: f64) -> Result<(),
         ];
         return run("ffmpeg", &args, "mix_failed").map(|_| ());
     }
-    let mut args: Vec<String> = vec!["-y".into(), "-v".into(), "error".into()];
-    for path in inputs {
-        args.push("-i".into());
-        args.push(s(path.display()));
+    if inputs.len() > PLACE_BATCH {
+        if let Some((chains, tail)) = parse_standard_amix(filter, inputs.len()) {
+            return place_chunked(inputs, &chains, tail, out);
+        }
     }
-    args.push("-filter_complex".into());
-    args.push(filter.to_owned());
-    args.push("-map".into());
-    args.push("[out]".into());
-    args.push("-ar".into());
-    args.push("48000".into());
-    args.push("-ac".into());
-    args.push("1".into());
-    args.push(s(out.display()));
-    run("ffmpeg", &args, "mix_failed").map(|_| ())
+    place_single(inputs, filter, out)
 }
 
 fn probe_decode(path: &Path) -> Result<f64, MixError> {
@@ -158,7 +286,11 @@ fn probe_decode(path: &Path) -> Result<f64, MixError> {
 /// plan the core program returned.
 pub(crate) fn render(ws: &Workspace, plan: &MixPlan) -> Result<MixOutput, MixError> {
     let chapter = plan.chapter;
-    let dir = tempfile::tempdir()
+    // Keep scratch WAVs on disk under the workspace instead of `/tmp` (tmpfs on Linux).
+    let tmp_base = ws.dir().join(".mix-tmp");
+    fs::create_dir_all(&tmp_base)
+        .map_err(|e| MixError::failed("mix_failed", format!("making a scratch folder: {e}")))?;
+    let dir = tempfile::tempdir_in(&tmp_base)
         .map_err(|e| MixError::failed("mix_failed", format!("making a scratch folder: {e}")))?;
     let work = dir.path();
     // The voice track.
@@ -197,11 +329,15 @@ pub(crate) fn render(ws: &Workspace, plan: &MixPlan) -> Result<MixOutput, MixErr
             let mut sox_args = vec![s(ffmpeg_out.display()), s(out.display())];
             sox_args.extend(sox_effects);
             run("sox", &sox_args, "mix_failed")?;
+            let _ = fs::remove_file(&ffmpeg_out);
         }
         voice_files.push(out);
     }
     let voice = work.join("voice.wav");
     place(&voice_files, &plan.voice, &voice, plan.total)?;
+    for f in &voice_files {
+        let _ = fs::remove_file(f);
+    }
     // The cue layers.
     let mut bed_files = Vec::new();
     let mut music_files = Vec::new();
@@ -234,10 +370,19 @@ pub(crate) fn render(ws: &Workspace, plan: &MixPlan) -> Result<MixOutput, MixErr
     }
     let bed = work.join("bed.wav");
     place(&bed_files, &plan.bed, &bed, plan.total)?;
+    for f in &bed_files {
+        let _ = fs::remove_file(f);
+    }
     let music = work.join("music.wav");
     place(&music_files, &plan.music, &music, plan.total)?;
+    for f in &music_files {
+        let _ = fs::remove_file(f);
+    }
     let hit = work.join("hit.wav");
     place(&hit_files, &plan.hit, &hit, plan.total)?;
+    for f in &hit_files {
+        let _ = fs::remove_file(f);
+    }
     // The mix and final output encode.
     let output_cfg = bm_protocol::MixOutputConfig::from_settings_value(
         ws.settings().get("mix.output"),

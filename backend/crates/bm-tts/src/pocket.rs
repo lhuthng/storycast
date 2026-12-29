@@ -1,11 +1,13 @@
 //! Kyutai's Pocket TTS — the second engine, and no longer a port.
 
+use crate::voice::stamp_of;
 use anyhow::{bail, Context, Result};
 use candle_core::Device;
 use pocket_tts::{ModelState, TTSModel};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// The variant name handed to the crate. Deliberately *not* `b6369a24`: that
 const VARIANT: &str = "pocket";
@@ -33,6 +35,9 @@ const TARGET_RMS_DBFS: f32 = -23.0;
 
 /// The most gain normalization will ever apply.
 const MAX_GAIN_DB: f32 = 30.0;
+
+/// Cap resident `ModelState` entries so voice caches stay bounded.
+const MAX_CACHED_VOICES: usize = 8;
 
 /// One enrolled voice: a prepared state the crate can condition on.
 pub struct PocketVoice {
@@ -66,6 +71,10 @@ struct RawPocketStore {
 pub struct Pocket {
     /// Held for the crate's `&self` generate call and never mutated after load.
     model: TTSModel,
+    models_dir: PathBuf,
+    voices_path: PathBuf,
+    voices_stamp: Option<(SystemTime, u64)>,
+    cache_order: VecDeque<String>,
     pub voices: BTreeMap<String, PocketVoice>,
     pub default_voice: Option<String>,
     sample_rate: usize,
@@ -75,45 +84,49 @@ impl Pocket {
     /// Load the checkpoint, then enrol every voice in the store.
     pub fn load(models_dir: &Path, voices_path: &Path, threads: usize) -> Result<Pocket> {
         let _ = threads;
-        let raw: RawPocketStore = serde_json::from_str(
-            &std::fs::read_to_string(voices_path)
-                .with_context(|| format!("reading {}", voices_path.display()))?,
-        )
-        .with_context(|| format!("parsing {}", voices_path.display()))?;
-        if raw.presets.is_empty() {
-            bail!("{} has no presets", voices_path.display());
-        }
+        let (voices, default_voice) = load_voices(models_dir, voices_path)?;
+        let voices_stamp = stamp_of(voices_path);
 
         let model = load_model(models_dir)?;
         let sample_rate = model.sample_rate;
 
-        let mut voices = BTreeMap::new();
-        for (name, v) in raw.presets {
-            let path = models_dir.join(&v.file);
-            if !path.is_file() {
-                bail!(
-                    "voice {name:?} points at {}, which is missing",
-                    path.display()
-                );
-            }
-            voices.insert(
-                name.clone(),
-                PocketVoice {
-                    name,
-                    description: v.description,
-                    source: path.display().to_string(),
-                    path,
-                    state: None,
-                },
-            );
-        }
-
         Ok(Pocket {
             model,
+            models_dir: models_dir.to_path_buf(),
+            voices_path: voices_path.to_path_buf(),
+            voices_stamp,
+            cache_order: VecDeque::new(),
             voices,
-            default_voice: raw.default_voice,
+            default_voice,
             sample_rate,
         })
+    }
+
+    /// Reload `voices.json` when its mtime or length changed, preserving cached
+    /// state for voices whose file path did not change. Returns `true` when a
+    /// reload succeeded.
+    pub fn refresh_voices(&mut self) -> bool {
+        let stamp = stamp_of(&self.voices_path);
+        if stamp.is_none() || stamp == self.voices_stamp {
+            return false;
+        }
+        let Ok((mut next_voices, next_default)) = load_voices(&self.models_dir, &self.voices_path)
+        else {
+            return false;
+        };
+        for (name, next_v) in &mut next_voices {
+            if let Some(old_v) = self.voices.get_mut(name) {
+                if old_v.path == next_v.path && old_v.state.is_some() {
+                    next_v.state = old_v.state.take();
+                }
+            }
+        }
+        self.cache_order
+            .retain(|k| next_voices.get(k).is_some_and(|v| v.state.is_some()));
+        self.voices = next_voices;
+        self.default_voice = next_default;
+        self.voices_stamp = stamp;
+        true
     }
 
     /// Resolve a requested voice — the same rule as [`crate::voice::Roster`]:
@@ -158,14 +171,25 @@ impl Pocket {
         seed: u64,
     ) -> Result<(Vec<f32>, usize)> {
         let _ = (temperature, seed);
+        self.refresh_voices();
         let key = self.resolve(Some(voice))?.name.clone();
-        if self.voices.get(&key).is_some_and(|v| v.state.is_none()) {
+        if self.voices.get(&key).is_some_and(|v| v.state.is_some()) {
+            touch_lru(&mut self.cache_order, &key);
+        } else {
             let path = self.voices[&key].path.clone();
             let state = voice_state(&self.model, &path)
                 .with_context(|| format!("enrolling voice {key:?} from {}", path.display()))?;
+            while self.cache_order.len() >= MAX_CACHED_VOICES {
+                if let Some(oldest) = self.cache_order.pop_front() {
+                    if let Some(v) = self.voices.get_mut(&oldest) {
+                        v.state = None;
+                    }
+                }
+            }
             if let Some(v) = self.voices.get_mut(&key) {
                 v.state = Some(state);
             }
+            touch_lru(&mut self.cache_order, &key);
         }
         let state = self.voices[&key]
             .state
@@ -183,6 +207,48 @@ impl Pocket {
         normalize(&mut pcm);
         Ok((pcm, self.sample_rate))
     }
+}
+
+fn load_voices(
+    models_dir: &Path,
+    voices_path: &Path,
+) -> Result<(BTreeMap<String, PocketVoice>, Option<String>)> {
+    let raw: RawPocketStore = serde_json::from_str(
+        &std::fs::read_to_string(voices_path)
+            .with_context(|| format!("reading {}", voices_path.display()))?,
+    )
+    .with_context(|| format!("parsing {}", voices_path.display()))?;
+    if raw.presets.is_empty() {
+        bail!("{} has no presets", voices_path.display());
+    }
+    let mut voices = BTreeMap::new();
+    for (name, v) in raw.presets {
+        let path = models_dir.join(&v.file);
+        if !path.is_file() {
+            bail!(
+                "voice {name:?} points at {}, which is missing",
+                path.display()
+            );
+        }
+        voices.insert(
+            name.clone(),
+            PocketVoice {
+                name,
+                description: v.description,
+                source: path.display().to_string(),
+                path,
+                state: None,
+            },
+        );
+    }
+    Ok((voices, raw.default_voice))
+}
+
+fn touch_lru(order: &mut VecDeque<String>, key: &str) {
+    if let Some(pos) = order.iter().position(|k| k == key) {
+        order.remove(pos);
+    }
+    order.push_back(key.to_string());
 }
 
 /// Scale a rendered segment to [`TARGET_RMS_DBFS`], staying short of clipping.

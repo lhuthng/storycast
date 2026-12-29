@@ -70,19 +70,19 @@ pub fn catalog(origins: &Path, settings: &Settings) -> Result<Vec<VoiceListing>>
     Ok(out)
 }
 
-/// Reads one voice pack's `manifest.lua` and its clip files.
+/// Reads one voice pack's `manifest.lua`; clip files are read lazily when prepared.
 pub(crate) fn load(dir: &Path, manifest: &Path, vm: &Vm) -> Result<Vec<(Voice, Material)>> {
     let mut out = Vec::new();
     for (voice, raw) in parse(manifest, vm)? {
         let material = match raw {
             RawVoice::Clips(clips) => {
-                let mut items = Vec::with_capacity(clips.len());
-                for clip in clips {
-                    let path = dir.join("clips").join(clip.hash.to_string());
-                    let bytes = std::fs::read(&path)
-                        .with_context(|| format!("reading {}", path.display()))?;
-                    items.push((clip, bytes));
-                }
+                let items = clips
+                    .into_iter()
+                    .map(|clip| {
+                        let path = dir.join("clips").join(clip.hash.to_string());
+                        (clip, path)
+                    })
+                    .collect();
                 Material::Clips(items)
             }
             RawVoice::Prompt(text) => Material::Prompt(text),

@@ -146,11 +146,7 @@ impl Read for ClientLink {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             if !self.plain.is_empty() {
-                let n = buf.len().min(self.plain.len());
-                for slot in &mut buf[..n] {
-                    *slot = self.plain.pop_front().expect("checked non-empty");
-                }
-                return Ok(n);
+                return Read::read(&mut self.plain, buf);
             }
             if self.pump_out()? {
                 return Ok(0);
@@ -248,11 +244,7 @@ impl Read for ServerLink {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             if !self.plain.is_empty() {
-                let n = buf.len().min(self.plain.len());
-                for slot in &mut buf[..n] {
-                    *slot = self.plain.pop_front().expect("checked non-empty");
-                }
-                return Ok(n);
+                return Read::read(&mut self.plain, buf);
             }
             if self.pump_out()? {
                 return Ok(0);

@@ -90,6 +90,12 @@ impl LoadModels {
         engine: true,
         voices: true,
     };
+
+    pub(crate) const NONE: LoadModels = LoadModels {
+        llm: false,
+        engine: false,
+        voices: false,
+    };
 }
 
 impl Chain {

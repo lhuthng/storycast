@@ -91,6 +91,8 @@ pub(super) fn resume_run_inner(
                 }
             }
             let _guard = RunGuard(bg.clone());
+            // Drop any cached audition TTS sidecar so a run never holds two sidecars in RAM.
+            audition::clear_cache(&bg.audition);
 
             let store = StorePaths::new(&bg.store_dir);
             let open_res = schedule::open_dir(&bg.workspace_dir, &store.library, &store.origins);

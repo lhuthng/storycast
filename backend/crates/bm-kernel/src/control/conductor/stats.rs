@@ -134,32 +134,26 @@ pub(super) async fn get_stats(
     State(state): State<ConductorState>,
     Query(query): Query<StatsQuery>,
 ) -> ApiResult<Json<Value>> {
-    let ws_dir = state.workspace_dir.clone();
-    let cache = Arc::clone(&state.stats_cache);
-    let value = tokio::task::spawn_blocking(move || stats_blocking(&ws_dir, &cache, &query))
+    let value = tokio::task::spawn_blocking(move || stats_blocking(&state, &query))
         .await
         .map_err(|e| ApiError::internal(format!("stats task failed: {e}")))??;
     Ok(Json(value))
 }
 
-fn stats_blocking(
-    ws_dir: &Path,
-    cache: &Arc<RwLock<BTreeMap<String, StatsCache>>>,
-    query: &StatsQuery,
-) -> anyhow::Result<Value> {
+fn stats_blocking(state: &ConductorState, query: &StatsQuery) -> anyhow::Result<Value> {
     let key = format!(
         "{:?}|{:?}|{:?}|{:?}",
         query.since_seq, query.step, query.provider, query.model
     );
-    let (ledger_len, ledger_mtime) = ledger_signature(ws_dir);
-    if let Ok(cached) = cache.read() {
+    let (ledger_len, ledger_mtime) = ledger_signature(&state.workspace_dir);
+    if let Ok(cached) = state.stats_cache.read() {
         if let Some(entry) = cached.get(&key) {
             if entry.ledger_len == ledger_len && entry.ledger_mtime == ledger_mtime {
                 return Ok(entry.value.clone());
             }
         }
     }
-    let ws = Workspace::open_dir(ws_dir)?;
+    let ws = state.workspace_snapshot()?;
     let ledger = ws.ledger();
     let since = query.since_seq.unwrap_or(0);
     let mut groups: BTreeMap<(String, String, String, String), Group> = BTreeMap::new();
@@ -358,7 +352,7 @@ fn stats_blocking(
         "totals": totals.view(),
         "generated_from_seq": last_seq,
     });
-    if let Ok(mut caches) = cache.write() {
+    if let Ok(mut caches) = state.stats_cache.write() {
         if !caches.contains_key(&key) && caches.len() >= STATS_CACHE_KEYS {
             if let Some(oldest) = caches.keys().next().cloned() {
                 caches.remove(&oldest);

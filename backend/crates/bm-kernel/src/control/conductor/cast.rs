@@ -43,7 +43,7 @@ fn get_or_build_character_index(state: &ConductorState) -> Result<CharacterIndex
             return Ok(idx.clone());
         }
     }
-    let ws = Workspace::open_dir(&state.workspace_dir)?;
+    let ws = state.workspace_snapshot()?;
     let built = CharacterIndex::build(&ws)?;
     if let Ok(mut guard) = state.character_index.write() {
         *guard = Some(built.clone());
@@ -61,7 +61,12 @@ pub(super) async fn get_characters(
     _auth: Authed,
     State(state): State<ConductorState>,
 ) -> ApiResult<Json<Vec<cast_studio::CharacterSummary>>> {
-    Ok(Json(get_or_build_character_index(&state)?.characters()))
+    let characters = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        Ok(get_or_build_character_index(&state)?.characters())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("characters task failed: {e}")))??;
+    Ok(Json(characters))
 }
 
 pub(super) async fn get_character_segments(
@@ -70,9 +75,12 @@ pub(super) async fn get_character_segments(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<SegmentQuery>,
 ) -> ApiResult<Json<cast_studio::SegmentPage>> {
-    Ok(Json(
-        get_or_build_character_index(&state)?.segments(&id, q.cursor, q.limit),
-    ))
+    let page = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        Ok(get_or_build_character_index(&state)?.segments(&id, q.cursor, q.limit))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("segments task failed: {e}")))??;
+    Ok(Json(page))
 }
 
 pub(super) async fn replace_character_voice(

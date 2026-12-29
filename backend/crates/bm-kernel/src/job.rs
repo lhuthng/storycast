@@ -59,6 +59,12 @@ pub type Carried = (Entry, Vec<u8>);
 /// Where the blobs of a packet are read from.
 pub trait Source {
     fn blob(&self, entry: &Entry) -> Result<Vec<u8>>;
+
+    /// Optional path to an already-verified on-disk blob, allowing hard-link
+    /// or streaming copy into a job workspace without re-hashing in RAM.
+    fn blob_path(&self, _entry: &Entry) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// The conductor's own blobs: the files from its disk, the rest from the store.
@@ -104,6 +110,10 @@ impl AtHand {
 impl Source for Cache {
     fn blob(&self, entry: &Entry) -> Result<Vec<u8>> {
         self.store().get(entry.kind, &entry.hash)
+    }
+
+    fn blob_path(&self, entry: &Entry) -> Option<PathBuf> {
+        self.verified_path(entry.kind, &entry.hash)
     }
 }
 
@@ -420,12 +430,51 @@ pub(crate) fn execute_with_origins<S: Source>(
     source: &S,
     worker_origins: Option<&Path>,
 ) -> Result<(Done, Vec<Carried>)> {
-    let temp = tempfile::tempdir()?;
+    // Keep job scratch dirs on disk beside the worker root instead of `/tmp`
+    // (which is RAM-backed tmpfs on Linux).
+    let temp = match worker_origins.and_then(Path::parent) {
+        Some(worker_root) => {
+            let tmp_base = worker_root.join(".bm").join("job-tmp");
+            fs::create_dir_all(&tmp_base)
+                .with_context(|| format!("creating {}", tmp_base.display()))?;
+            tempfile::tempdir_in(&tmp_base)?
+        }
+        None => tempfile::tempdir()?,
+    };
     let root = temp.path();
     let home = root.join("workspaces").join(&packet.workspace);
     fs::create_dir_all(&home)?;
     let store = Store::open(&home.join("store"));
     for entry in &packet.entries {
+        if let Some(src_path) = source.blob_path(entry) {
+            match place(&entry.id, root, &home)? {
+                Some(path) => {
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent)
+                            .with_context(|| format!("creating {}", parent.display()))?;
+                    }
+                    let read_only =
+                        entry.id.starts_with("origins/") || entry.id.starts_with("library/");
+                    if read_only {
+                        link_or_copy(&src_path, &path)?;
+                    } else {
+                        fs::copy(&src_path, &path)
+                            .with_context(|| format!("copying {}", path.display()))?;
+                    }
+                }
+                None => {
+                    let dest = store.path(entry.kind, &entry.hash);
+                    if !dest.is_file() {
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent)
+                                .with_context(|| format!("creating {}", parent.display()))?;
+                        }
+                        link_or_copy(&src_path, &dest)?;
+                    }
+                }
+            }
+            continue;
+        }
         let bytes = source.blob(entry)?;
         let got = sha256(&bytes);
         if got != entry.hash {
@@ -784,6 +833,14 @@ fn link_dir(src: &Path, dst: &Path) -> Result<()> {
 fn link_dir(src: &Path, dst: &Path) -> Result<()> {
     std::os::windows::fs::symlink_dir(src, dst)
         .with_context(|| format!("linking {} -> {}", dst.display(), src.display()))
+}
+
+fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst).with_context(|| format!("copying {}", dst.display()))?;
+    Ok(())
 }
 
 fn place(id: &str, root: &Path, home: &Path) -> Result<Option<PathBuf>> {

@@ -68,6 +68,19 @@ fn matched_sound_hashes(ws: &Workspace, chain: &Chain, unit: &Unit) -> Option<BT
     Some(hashes)
 }
 
+fn matched_voice_hashes(ws: &Workspace, chain: &Chain, unit: &Unit) -> Option<BTreeSet<String>> {
+    let record = ws.ledger().current("TakeSpec", unit)?;
+    let spec: crate::contracts::TakeSpec = ws.store().get_json(&record.hash).ok()?;
+    if let Some(engine) = chain.engine() {
+        if let Some(hashes) = engine.voice_clip_hashes(&spec.voice) {
+            return Some(hashes);
+        }
+    }
+    let catalog = crate::engine::voice_pack::catalog(chain.origins_root(), ws.settings()).ok()?;
+    let found = catalog.into_iter().find(|v| v.id == spec.voice)?;
+    Some(found.clips.into_iter().map(|c| c.hash).collect())
+}
+
 /// Adds only the origin files declared by `decl(step).origins`.
 pub(super) fn add(
     ws: &Workspace,
@@ -118,8 +131,32 @@ pub(super) fn add(
         }
     }
     if needs.contains(&OriginNeed::Voices) {
+        let matched_voices = if step == StepId::RenderSpeak {
+            matched_voice_hashes(ws, chain, unit)
+        } else {
+            None
+        };
         for origin in crate::origins::voice_packs(origins, settings)? {
-            add_dir("voices", &origin.name, &origin.dir, entries)?;
+            let mut files = Vec::new();
+            files_under(&origin.dir, &mut files)?;
+            for path in files {
+                let Ok(under) = path.strip_prefix(&origin.dir) else {
+                    continue;
+                };
+                let is_clip = under
+                    .components()
+                    .next()
+                    .is_some_and(|c| c.as_os_str() == "clips");
+                if is_clip {
+                    if let Some(allowed) = &matched_voices {
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if !allowed.contains(name) {
+                            continue;
+                        }
+                    }
+                }
+                add_file("voices", &origin.name, &origin.dir, &path, entries)?;
+            }
         }
     }
     Ok(())

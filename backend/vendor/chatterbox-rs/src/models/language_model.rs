@@ -172,6 +172,13 @@ impl<P: Precision> Model<P> {
         Ok(())
     }
 
+    /// Releases the KV cache tensors so memory is freed before decoding or between requests.
+    pub(crate) fn clear_past_key_values(&mut self) {
+        self.past_key_values.clear();
+        self.binding.clear_inputs();
+        self.binding.clear_outputs();
+    }
+
     pub(crate) fn init_mask(batch_size: usize, seq_len: usize) -> (Array2<i64>, Array2<i64>) {
         let attention_mask = Array2::ones((batch_size, seq_len));
         let position_ids = Array::from_iter(0..seq_len as i64)

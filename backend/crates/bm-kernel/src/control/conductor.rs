@@ -51,6 +51,14 @@ struct InFlightJob {
     chapter_ordinal: Option<usize>,
 }
 
+struct CachedWorkspace {
+    ledger_len: u64,
+    ledger_mtime: Option<std::time::SystemTime>,
+    settings_len: u64,
+    settings_mtime: Option<std::time::SystemTime>,
+    ws: Arc<Workspace>,
+}
+
 #[derive(Clone)]
 struct ConductorState {
     workspace_dir: PathBuf,
@@ -74,10 +82,53 @@ struct ConductorState {
     model_health: Arc<RwLock<crate::health::ModelHealth>>,
     provider_models: Arc<RwLock<BTreeMap<String, providers::CachedModels>>>,
     stats_cache: Arc<RwLock<BTreeMap<String, stats::StatsCache>>>,
+    workspace_cache: Arc<Mutex<Option<CachedWorkspace>>>,
     llm_doc_lock: Arc<Mutex<()>>,
     events: broadcast::Sender<ControlEvent>,
     fleet: Arc<FleetBridge>,
     shutdown_notify: Arc<tokio::sync::Notify>,
+}
+
+impl ConductorState {
+    pub(super) fn workspace_snapshot(&self) -> Result<Arc<Workspace>> {
+        let (ledger_len, ledger_mtime) = file_sig(&self.workspace_dir.join("ledger.jsonl"));
+        let (settings_len, settings_mtime) = file_sig(&self.workspace_dir.join("settings.json"));
+        let mut guard = self
+            .workspace_cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("workspace cache lock is poisoned"))?;
+        if let Some(cached) = guard.as_ref() {
+            if cached.ledger_len == ledger_len
+                && cached.ledger_mtime == ledger_mtime
+                && cached.settings_len == settings_len
+                && cached.settings_mtime == settings_mtime
+            {
+                return Ok(Arc::clone(&cached.ws));
+            }
+        }
+        let ws = Arc::new(Workspace::open_dir(&self.workspace_dir)?);
+        *guard = Some(CachedWorkspace {
+            ledger_len,
+            ledger_mtime,
+            settings_len,
+            settings_mtime,
+            ws: Arc::clone(&ws),
+        });
+        Ok(ws)
+    }
+
+    pub(super) fn invalidate_workspace_cache(&self) {
+        if let Ok(mut guard) = self.workspace_cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn file_sig(path: &std::path::Path) -> (u64, Option<std::time::SystemTime>) {
+    match std::fs::metadata(path) {
+        Ok(meta) => (meta.len(), meta.modified().ok()),
+        Err(_) => (0, None),
+    }
 }
 
 /// Extractor enforcing the Conductor bearer token before handler entry.
@@ -296,6 +347,7 @@ impl ConductorServer {
             model_health: Arc::new(RwLock::new(Default::default())),
             provider_models: Arc::new(RwLock::new(BTreeMap::new())),
             stats_cache: Arc::new(RwLock::new(BTreeMap::new())),
+            workspace_cache: Arc::new(Mutex::new(None)),
             llm_doc_lock: Arc::new(Mutex::new(())),
             events,
             fleet,
@@ -459,13 +511,20 @@ async fn get_logs(
 
 async fn events_sse(_auth: Authed, State(state): State<ConductorState>) -> Response {
     let mut rx = state.events.subscribe();
-    let (tx, out_rx) = mpsc::unbounded_channel();
+    let (tx, out_rx) = mpsc::channel(256);
     tokio::spawn(async move {
-        while let Ok(ev) = rx.recv().await {
-            if let Some(sse) = sse_event(&ev) {
-                if tx.send(Ok(sse)).is_err() {
-                    break;
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if let Some(sse) = sse_event(&ev) {
+                        match tx.try_send(Ok(sse)) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
                 }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -480,8 +539,13 @@ async fn get_media_blob(
     AxumPath((kind, hash)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let ws = Workspace::open_dir(&state.workspace_dir)?;
-    Ok(media::serve_blob_range(ws.store(), &kind, &hash, &headers))
+    let store_path = state.workspace_dir.join("store");
+    tokio::task::spawn_blocking(move || {
+        let store = crate::store::Store::open(&store_path);
+        media::serve_blob_range(&store, &kind, &hash, &headers)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("media task failed: {e}")))
 }
 
 fn is_pid_alive(pid: u32) -> bool {
@@ -558,7 +622,7 @@ fn resolved_registry_url(state: &ConductorState) -> String {
 
 /// Blocking preflight check for the conductor's workspace; call off the async runtime.
 fn run_preflight(state: &ConductorState) -> Result<bm_protocol::PreflightReport> {
-    let ws = Workspace::open_dir(&state.workspace_dir)?;
+    let ws = state.workspace_snapshot()?;
     let registry_url = resolved_registry_url(state);
     let capabilities = connected_capabilities(state);
     Ok(crate::preflight::check_workspace(

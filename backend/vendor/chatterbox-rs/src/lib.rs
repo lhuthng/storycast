@@ -26,7 +26,7 @@ pub type ChatterboxError = chatterbox_turbo::Error;
 
 pub use chatterbox_turbo::{
     ChatterboxTurbo, GenerateOptions, LoadOptions, ParalinguisticStrExt, ParalinguisticTag,
-    VoiceConditioning, default_environment,
+    SpeechEncoderBuilder, VoiceConditioning, default_environment,
 };
 pub use models::{conditional_decoder, language_model, model, speech_encoder, token_embedder};
 /// The `ort` crate this crate is built against, for configuring an

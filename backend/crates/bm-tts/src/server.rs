@@ -18,7 +18,11 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
+
+/// `sea-g2p`'s path/technical branch needs several MB of stack; keep that
+/// stack on the single synthesis worker rather than every Tokio worker thread.
+const RENDER_STACK_SIZE: usize = 32 * 1024 * 1024;
 
 /// Fixed on purpose: two voice samples are only comparable if both say the same
 pub const PREVIEW_TEXT_VIENEU: &str = "Xin chào, đây là giọng đọc thử của bộ truyện.";
@@ -34,31 +38,67 @@ pub struct Server {
     shutdown: tokio::sync::Notify,
 }
 
-struct Inner {
-    backend: Backend,
-    /// The declared-sound judge, when this box has its model. Absent is the
-    /// normal case on a box that only renders.
-    judge: Option<tokio::sync::Mutex<Judge>>,
+#[derive(Clone, Copy)]
+enum EngineKind {
+    Vieneu,
+    #[cfg(feature = "pocket")]
+    Pocket,
+    Chatterbox,
 }
 
-/// The engines the one HTTP surface serves. The contract — `/infer` in,
-#[allow(clippy::large_enum_variant)] // one Backend per process, behind a OnceLock
+struct RenderJob {
+    text: String,
+    voice: Option<String>,
+    temperature: f64,
+    seed: u64,
+    expression: Vec<String>,
+    reply: tokio::sync::oneshot::Sender<anyhow::Result<(Vec<f32>, usize)>>,
+}
+
+struct Inner {
+    kind: EngineKind,
+    render_tx: mpsc::Sender<RenderJob>,
+    labels: Arc<RwLock<Vec<(String, String)>>>,
+    vieneu_roster: Option<Arc<ReloadingRoster>>,
+    /// The declared-sound judge, when this box has its model. Absent is the
+    /// normal case on a box that only renders.
+    judge: Option<Arc<Mutex<Judge>>>,
+}
+
+/// The engines the one HTTP surface serves. Owned exclusively by the dedicated
+/// render worker thread once installed via [`Server::fill`].
+#[allow(clippy::large_enum_variant)] // one Backend per process, moved into the render thread
 pub enum Backend {
     Vieneu {
         front: FrontEnd,
         roster: ReloadingRoster,
-        synth: Mutex<Synth>,
+        synth: Synth,
     },
     // Absent entirely without the `pocket` feature, so a VieNeu-only build
     #[cfg(feature = "pocket")]
     Pocket {
-        engine: Box<Mutex<Pocket>>,
+        engine: Box<Pocket>,
     },
     Chatterbox {
-        engine: Box<Mutex<Chatterbox>>,
+        engine: Box<Chatterbox>,
     },
 }
-// The size difference between the variants is real but irrelevant: an `Inner`
+
+#[allow(clippy::large_enum_variant)] // one instance per process on the render thread
+enum WorkerBackend {
+    Vieneu {
+        front: FrontEnd,
+        roster: Arc<ReloadingRoster>,
+        synth: Synth,
+    },
+    #[cfg(feature = "pocket")]
+    Pocket {
+        engine: Box<Pocket>,
+    },
+    Chatterbox {
+        engine: Box<Chatterbox>,
+    },
+}
 
 impl Server {
     pub fn new() -> Arc<Server> {
@@ -78,11 +118,80 @@ impl Server {
         self.shutdown.notify_one();
     }
 
-    /// Install the loaded model. Once; a later call is ignored.
+    /// Install the loaded model and start its dedicated render worker thread.
+    /// Once; a later call is ignored.
     pub fn fill(&self, backend: Backend, judge: Option<Judge>) {
+        if self.inner.get().is_some() {
+            return;
+        }
+        let (kind, initial_labels, vieneu_roster, mut worker_backend) = match backend {
+            Backend::Vieneu {
+                front,
+                roster,
+                synth,
+            } => {
+                let roster = Arc::new(roster);
+                let labels = roster_labels(&roster);
+                (
+                    EngineKind::Vieneu,
+                    labels,
+                    Some(Arc::clone(&roster)),
+                    WorkerBackend::Vieneu {
+                        front,
+                        roster,
+                        synth,
+                    },
+                )
+            }
+            #[cfg(feature = "pocket")]
+            Backend::Pocket { engine } => {
+                let labels = pocket_labels(&engine);
+                (
+                    EngineKind::Pocket,
+                    labels,
+                    None,
+                    WorkerBackend::Pocket { engine },
+                )
+            }
+            Backend::Chatterbox { engine } => {
+                let labels = chatterbox_labels(&engine);
+                (
+                    EngineKind::Chatterbox,
+                    labels,
+                    None,
+                    WorkerBackend::Chatterbox { engine },
+                )
+            }
+        };
+
+        let labels = Arc::new(RwLock::new(initial_labels));
+        let worker_labels = Arc::clone(&labels);
+        let (render_tx, render_rx) = mpsc::channel::<RenderJob>();
+        std::thread::Builder::new()
+            .name("bm-tts-render".into())
+            .stack_size(RENDER_STACK_SIZE)
+            .spawn(move || {
+                while let Ok(job) = render_rx.recv() {
+                    let result = render_backend(
+                        &mut worker_backend,
+                        &worker_labels,
+                        &job.text,
+                        job.voice.as_deref(),
+                        job.temperature,
+                        job.seed,
+                        &job.expression,
+                    );
+                    let _ = job.reply.send(result);
+                }
+            })
+            .expect("spawning the bm-tts render worker thread");
+
         let _ = self.inner.set(Inner {
-            backend,
-            judge: judge.map(tokio::sync::Mutex::new),
+            kind,
+            render_tx,
+            labels,
+            vieneu_roster,
+            judge: judge.map(|j| Arc::new(Mutex::new(j))),
         });
     }
 
@@ -101,111 +210,144 @@ fn label(name: &str, description: &str) -> String {
     }
 }
 
+fn roster_labels(roster: &ReloadingRoster) -> Vec<(String, String)> {
+    roster
+        .with(|r| {
+            Ok(r.voices
+                .values()
+                .map(|v| (label(&v.name, &v.description), v.name.clone()))
+                .collect())
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "pocket")]
+fn pocket_labels(engine: &Pocket) -> Vec<(String, String)> {
+    engine
+        .voices
+        .values()
+        .map(|v| (label(&v.name, &v.description), v.name.clone()))
+        .collect()
+}
+
+fn chatterbox_labels(engine: &Chatterbox) -> Vec<(String, String)> {
+    engine
+        .voices
+        .values()
+        .map(|v| (label(&v.name, &v.description), v.name.clone()))
+        .collect()
+}
+
+fn render_backend(
+    backend: &mut WorkerBackend,
+    labels: &RwLock<Vec<(String, String)>>,
+    text: &str,
+    voice: Option<&str>,
+    temperature: f64,
+    seed: u64,
+    expression: &[String],
+) -> anyhow::Result<(Vec<f32>, usize)> {
+    match backend {
+        WorkerBackend::Vieneu {
+            front,
+            roster,
+            synth,
+        } => {
+            let voice = roster.with(|r| r.resolve(voice).cloned())?;
+            let chunks = front.chunks_sentence_level(text);
+            if chunks.chunks.is_empty() {
+                return Ok((Vec::new(), SAMPLE_RATE));
+            }
+            let mut rng = Rng::new(seed);
+            let mut wavs = Vec::with_capacity(chunks.chunks.len());
+            for ch in &chunks.chunks {
+                let phonemes = front.phonemize_with_emotions(ch);
+                let mut req = Request::new(&phonemes);
+                req.sampling = Sampling {
+                    temperature,
+                    ..Default::default()
+                };
+                req.speaker_emb = Some(&voice.speaker_emb);
+                req.ref_codes = Some(&voice.codes);
+                wavs.push(synth.chunk(&req, &mut rng)?.pcm);
+            }
+            Ok((
+                join_with_pauses(&wavs, &gaps_to_silence(&chunks.gaps), SAMPLE_RATE),
+                SAMPLE_RATE,
+            ))
+        }
+        #[cfg(feature = "pocket")]
+        WorkerBackend::Pocket { engine } => {
+            if engine.refresh_voices() {
+                if let Ok(mut guard) = labels.write() {
+                    *guard = pocket_labels(engine);
+                }
+            }
+            engine.generate(text, voice.unwrap_or_default(), temperature, seed)
+        }
+        WorkerBackend::Chatterbox { engine } => {
+            if engine.refresh_voices() {
+                if let Ok(mut guard) = labels.write() {
+                    *guard = chatterbox_labels(engine);
+                }
+            }
+            engine.generate(text, voice.unwrap_or_default(), temperature, seed, expression)
+        }
+    }
+}
+
 impl Inner {
-    /// Render one text with one voice, start to finish — whichever engine is
-    fn render(
+    /// Dispatch one render to the dedicated synthesis worker thread.
+    async fn render(
         &self,
-        text: &str,
-        voice: Option<&str>,
+        text: String,
+        voice: Option<String>,
         temperature: f64,
         seed: u64,
-        expression: &[String],
+        expression: Vec<String>,
     ) -> anyhow::Result<(Vec<f32>, usize)> {
-        match &self.backend {
-            Backend::Vieneu {
-                front,
-                roster,
-                synth,
-            } => {
-                let voice = roster.with(|r| r.resolve(voice).cloned())?;
-                let chunks = front.chunks_sentence_level(text);
-                if chunks.chunks.is_empty() {
-                    return Ok((Vec::new(), SAMPLE_RATE));
-                }
-                let mut synth = synth
-                    .lock()
-                    .map_err(|e| anyhow::anyhow!("the render lock is poisoned: {e}"))?;
-                let mut rng = Rng::new(seed);
-                let mut wavs = Vec::with_capacity(chunks.chunks.len());
-                for ch in &chunks.chunks {
-                    let phonemes = front.phonemize_with_emotions(ch);
-                    let mut req = Request::new(&phonemes);
-                    req.sampling = Sampling {
-                        temperature,
-                        ..Default::default()
-                    };
-                    req.speaker_emb = Some(&voice.speaker_emb);
-                    req.ref_codes = Some(&voice.codes);
-                    wavs.push(synth.chunk(&req, &mut rng)?.pcm);
-                }
-                Ok((
-                    join_with_pauses(&wavs, &gaps_to_silence(&chunks.gaps), SAMPLE_RATE),
-                    SAMPLE_RATE,
-                ))
-            }
-            #[cfg(feature = "pocket")]
-            Backend::Pocket { engine } => {
-                let mut engine = engine
-                    .lock()
-                    .map_err(|e| anyhow::anyhow!("the render lock is poisoned: {e}"))?;
-                engine.generate(text, voice.unwrap_or_default(), temperature, seed)
-            }
-            Backend::Chatterbox { engine } => {
-                let mut engine = engine
-                    .lock()
-                    .map_err(|e| anyhow::anyhow!("the render lock is poisoned: {e}"))?;
-                engine.generate(text, voice.unwrap_or_default(), temperature, seed, expression)
-            }
-        }
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.render_tx
+            .send(RenderJob {
+                text,
+                voice,
+                temperature,
+                seed,
+                expression,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("the render worker thread has stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("the render worker thread dropped the reply"))?
     }
 
     /// Reject malformed expression directives for engines that use them.
     fn validate_expression(&self, expression: &[String]) -> anyhow::Result<()> {
-        match &self.backend {
-            Backend::Chatterbox { .. } => crate::chatterbox::validate_expression(expression),
+        match self.kind {
+            EngineKind::Chatterbox => crate::chatterbox::validate_expression(expression),
             _ => Ok(()),
         }
     }
 
     /// The engine's name, for `/policy` and the roster.
     fn engine_name(&self) -> &'static str {
-        match &self.backend {
-            Backend::Vieneu { .. } => "vieneu",
+        match self.kind {
+            EngineKind::Vieneu => "vieneu",
             #[cfg(feature = "pocket")]
-            Backend::Pocket { .. } => "pocket",
-            Backend::Chatterbox { .. } => "chatterbox",
+            EngineKind::Pocket => "pocket",
+            EngineKind::Chatterbox => "chatterbox",
         }
     }
 
-    /// `(label, id)` pairs, the shape the reference's SDK returns.
+    /// `(label, id)` pairs, read without touching the render worker.
     fn labels(&self) -> Vec<(String, String)> {
-        match &self.backend {
-            Backend::Vieneu { roster, .. } => roster
-                .with(|r| {
-                    Ok(r.voices
-                        .values()
-                        .map(|v| (label(&v.name, &v.description), v.name.clone()))
-                        .collect())
-                })
-                .unwrap_or_default(),
-            #[cfg(feature = "pocket")]
-            Backend::Pocket { engine } => match engine.try_lock() {
-                Ok(engine) => engine
-                    .voices
-                    .values()
-                    .map(|v| (label(&v.name, &v.description), v.name.clone()))
-                    .collect(),
-                Err(_) => Vec::new(),
-            },
-            Backend::Chatterbox { engine } => match engine.try_lock() {
-                Ok(engine) => engine
-                    .voices
-                    .values()
-                    .map(|v| (label(&v.name, &v.description), v.name.clone()))
-                    .collect(),
-                Err(_) => Vec::new(),
-            },
+        if let Some(roster) = &self.vieneu_roster {
+            return roster_labels(roster);
         }
+        self.labels
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -333,15 +475,15 @@ async fn policy(State(s): State<Arc<Server>>) -> Response {
     let Some(i) = s.inner() else {
         return loading();
     };
-    let (name, rate, pools) = match &i.backend {
-        Backend::Vieneu { .. } => (
+    let (name, rate, pools) = match i.kind {
+        EngineKind::Vieneu => (
             "vieneu",
             SAMPLE_RATE as u32,
             crate::compat::voices::vieneu_policy(),
         ),
         #[cfg(feature = "pocket")]
-        Backend::Pocket { .. } => ("pocket", 24_000, crate::compat::voices::pocket_policy()),
-        Backend::Chatterbox { .. } => (
+        EngineKind::Pocket => ("pocket", 24_000, crate::compat::voices::pocket_policy()),
+        EngineKind::Chatterbox => (
             "chatterbox",
             crate::chatterbox::sample_rate() as u32,
             crate::compat::voices::chatterbox_policy(),
@@ -382,13 +524,10 @@ async fn infer(State(s): State<Arc<Server>>, Json(body): Json<InferBody>) -> Res
         )
             .into_response();
     }
-    match inner.render(
-        &body.text,
-        body.voice.as_deref(),
-        body.temperature,
-        seed(),
-        &body.expression,
-    ) {
+    match inner
+        .render(body.text, body.voice, body.temperature, seed(), body.expression)
+        .await
+    {
         Ok((pcm, rate)) => wav(&pcm, rate),
         Err(e) => failed(e),
     }
@@ -398,13 +537,16 @@ async fn preview(State(s): State<Arc<Server>>, Json(body): Json<PreviewBody>) ->
     let Some(inner) = s.inner() else {
         return loading();
     };
-    let text = match inner.backend {
-        Backend::Vieneu { .. } => PREVIEW_TEXT_VIENEU,
+    let text = match inner.kind {
+        EngineKind::Vieneu => PREVIEW_TEXT_VIENEU,
         #[cfg(feature = "pocket")]
-        Backend::Pocket { .. } => PREVIEW_TEXT_POCKET,
-        Backend::Chatterbox { .. } => PREVIEW_TEXT_CHATTERBOX,
+        EngineKind::Pocket => PREVIEW_TEXT_POCKET,
+        EngineKind::Chatterbox => PREVIEW_TEXT_CHATTERBOX,
     };
-    match inner.render(text, body.voice.as_deref(), 0.8, seed(), &[]) {
+    match inner
+        .render(text.to_string(), body.voice, 0.8, seed(), Vec::new())
+        .await
+    {
         Ok((pcm, rate)) => wav(&pcm, rate),
         Err(e) => failed(e),
     }
@@ -446,10 +588,18 @@ async fn judge(State(s): State<Arc<Server>>, Json(body): Json<JudgeBody>) -> Res
         )
             .into_response();
     };
-    let mut judge = judge.lock().await;
-    match judge.p_yes(&body.raw, &body.tagged, &body.replaces, &body.sound) {
-        Ok(p_yes) => Json(serde_json::json!({"p_yes": p_yes})).into_response(),
-        Err(e) => failed(e),
+    let judge = Arc::clone(judge);
+    let result = tokio::task::spawn_blocking(move || {
+        let mut judge = judge
+            .lock()
+            .map_err(|e| anyhow::anyhow!("the judge lock is poisoned: {e}"))?;
+        judge.p_yes(&body.raw, &body.tagged, &body.replaces, &body.sound)
+    })
+    .await;
+    match result {
+        Ok(Ok(p_yes)) => Json(serde_json::json!({"p_yes": p_yes})).into_response(),
+        Ok(Err(e)) => failed(e),
+        Err(e) => failed(anyhow::anyhow!("judge task panicked: {e}")),
     }
 }
 

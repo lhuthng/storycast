@@ -235,34 +235,40 @@ impl Fleet {
         });
         if !want.is_empty() {
             let mut synced = 0u64;
-            let mut buf = Vec::new();
-            let built: std::io::Result<()> = (|| {
+            let remote = self
+                .remotes
+                .iter_mut()
+                .find(|remote| remote.id == id)
+                .expect("the lease's remote is connected");
+            let sent: std::io::Result<()> = (|| {
                 let mut sent_hashes = BTreeSet::new();
+                let mut header = Vec::new();
                 for entry in entries.iter().filter(|entry| want.contains(&entry.id)) {
                     if !sent_hashes.insert(entry.hash) {
                         continue;
                     }
-                    wire::write_blob(&mut buf, entry)?;
+                    header.clear();
+                    wire::write_blob(&mut header, entry)?;
+                    remote.stream.write_all(&header)?;
                     let bytes = self
                         .source
                         .blob(entry)
                         .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
-                    buf.extend_from_slice(&bytes);
                     synced += bytes.len() as u64;
+                    if !bytes.is_empty() {
+                        remote.stream.0.send(bytes).map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "connection closed",
+                            )
+                        })?;
+                    }
                 }
-                wire::write_end(&mut buf)
+                header.clear();
+                wire::write_end(&mut header)?;
+                remote.stream.write_all(&header)
             })();
-            if let Err(e) = built {
-                return self.gone(ws, chain, run, plan, owners, id, e.to_string());
-            }
-            let outcome = self
-                .remotes
-                .iter_mut()
-                .find(|remote| remote.id == id)
-                .expect("the lease's remote is connected")
-                .stream
-                .write_all(&buf);
-            if let Err(e) = outcome {
+            if let Err(e) = sent {
                 return self.gone(ws, chain, run, plan, owners, id, e.to_string());
             }
             self.boxes

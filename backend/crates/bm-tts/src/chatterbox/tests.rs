@@ -267,3 +267,73 @@ fn loudness_normalization_stays_below_full_scale() {
     let peak = pcm.iter().fold(0f32, |m, s| m.max(s.abs()));
     assert!(peak <= 0.99, "peak {peak}");
 }
+
+#[test]
+fn voice_cache_evicts_least_recently_used_entry_at_cap() {
+    let mut voices: BTreeMap<String, Option<usize>> = BTreeMap::new();
+    let mut order = VecDeque::new();
+    for i in 0..=MAX_CACHED_VOICES {
+        let name = format!("v{i}");
+        voices.insert(name.clone(), None);
+    }
+    for i in 0..MAX_CACHED_VOICES {
+        let name = format!("v{i}");
+        evict_for_insert(&mut voices, &mut order, MAX_CACHED_VOICES, |v| *v = None);
+        voices.insert(name.clone(), Some(i));
+        touch_lru(&mut order, &name);
+    }
+    // Touch v0 so v1 becomes the oldest entry.
+    touch_lru(&mut order, "v0");
+    let extra = format!("v{MAX_CACHED_VOICES}");
+    evict_for_insert(&mut voices, &mut order, MAX_CACHED_VOICES, |v| *v = None);
+    voices.insert(extra.clone(), Some(MAX_CACHED_VOICES));
+    touch_lru(&mut order, &extra);
+
+    assert_eq!(order.len(), MAX_CACHED_VOICES);
+    assert_eq!(voices["v1"], None, "oldest untouched voice evicted");
+    assert_eq!(voices["v0"], Some(0), "recently touched voice retained");
+    assert_eq!(voices[&extra], Some(MAX_CACHED_VOICES));
+}
+
+#[test]
+fn reload_voices_picks_up_new_clips_and_ignores_torn_writes() {
+    let (models, voices_path) = store_fixture("reload");
+    let (mut voices, mut default) = load_voices(&models, &voices_path).unwrap();
+    let mut order = VecDeque::new();
+    assert_eq!(voices.len(), 2);
+
+    std::fs::write(models.join("refs/c.wav"), b"RIFF").unwrap();
+    std::fs::write(
+        &voices_path,
+        r#"{
+            "default_voice": "c",
+            "presets": {
+                "narrator/a": {"description": "Narrator", "file": "refs/a.wav"},
+                "c": {"description": "New", "file": "refs/c.wav"}
+            }
+        }"#,
+    )
+    .unwrap();
+    assert!(reload_voices_into(
+        &mut voices,
+        &mut default,
+        &mut order,
+        &models,
+        &voices_path
+    ));
+    assert_eq!(default.as_deref(), Some("c"));
+    assert!(voices.contains_key("c"));
+    assert!(!voices.contains_key("j-game/b"));
+
+    // A torn write leaves the existing voice map intact.
+    std::fs::write(&voices_path, r#"{"presets":{"c":"#).unwrap();
+    assert!(!reload_voices_into(
+        &mut voices,
+        &mut default,
+        &mut order,
+        &models,
+        &voices_path
+    ));
+    assert!(voices.contains_key("c"));
+    let _ = std::fs::remove_dir_all(models.parent().unwrap());
+}

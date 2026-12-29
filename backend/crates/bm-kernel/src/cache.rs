@@ -3,20 +3,29 @@
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tempfile::NamedTempFile;
 
 use crate::keys::Hash32;
 use crate::store::{BlobKind, BlobRef, Store};
 
+// Skip full-file SHA-256 re-reads for large blobs already verified in this
+// process when size and mtime match; tiny blobs always verify directly.
+const FAST_VERIFY_MIN_BYTES: u64 = 4096;
+
+type VerifiedMap = HashMap<(BlobKind, Hash32), (u64, Option<SystemTime>)>;
+
 /// Blobs under one root, in the store's layout, kept under `cap` bytes.
 #[derive(Debug, Clone)]
 pub struct Cache {
     store: Store,
     cap: u64,
+    verified: Arc<Mutex<VerifiedMap>>,
 }
 
 impl Cache {
@@ -25,6 +34,7 @@ impl Cache {
         Cache {
             store: Store::open(root),
             cap,
+            verified: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -36,44 +46,104 @@ impl Cache {
         self.cap
     }
 
+    /// Returns the on-disk path if `(kind, hash)` was already verified in this
+    /// process and still exists on disk.
+    pub(crate) fn verified_path(&self, kind: BlobKind, hash: &Hash32) -> Option<PathBuf> {
+        let verified = self
+            .verified
+            .lock()
+            .ok()
+            .is_some_and(|map| map.contains_key(&(kind, *hash)));
+        if !verified {
+            return None;
+        }
+        let path = self.store.path(kind, hash);
+        path.is_file().then_some(path)
+    }
+
+    fn record_verified(&self, kind: BlobKind, hash: Hash32, path: &Path) {
+        if let Ok(meta) = fs::metadata(path) {
+            if let Ok(mut map) = self.verified.lock() {
+                map.insert((kind, hash), (meta.len(), meta.modified().ok()));
+            }
+        }
+    }
+
     /// Whether the blob is there and hashes to its name. A hit counts as a use.
     pub fn holds(&self, kind: BlobKind, hash: &Hash32) -> Result<bool> {
         let path = self.store.path(kind, hash);
-        let mut file = match fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        let meta = match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(mut map) = self.verified.lock() {
+                    map.remove(&(kind, *hash));
+                }
+                return Ok(false);
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("reading the blob {}", path.display()))
             }
         };
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = file
-                .read(&mut buf)
-                .with_context(|| format!("reading the blob {}", path.display()))?;
-            if n == 0 {
-                break;
+        let len = meta.len();
+        let mtime = meta.modified().ok();
+        let cached_hit = len >= FAST_VERIFY_MIN_BYTES
+            && self
+                .verified
+                .lock()
+                .ok()
+                .is_some_and(|map| map.get(&(kind, *hash)) == Some(&(len, mtime)));
+        if !cached_hit {
+            let mut file = match fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("reading the blob {}", path.display()))
+                }
+            };
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .with_context(|| format!("reading the blob {}", path.display()))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
             }
-            hasher.update(&buf[..n]);
+            let digest = hasher.finalize();
+            if digest.as_slice() != hash.as_bytes() {
+                if let Ok(mut map) = self.verified.lock() {
+                    map.remove(&(kind, *hash));
+                }
+                return Ok(false);
+            }
         }
-        let digest = hasher.finalize();
-        if digest.as_slice() != hash.as_bytes() {
-            return Ok(false);
-        }
-        drop(file);
         let file = fs::OpenOptions::new()
             .write(true)
             .open(&path)
             .with_context(|| format!("touching {}", path.display()))?;
-        file.set_modified(SystemTime::now())
+        let now = SystemTime::now();
+        file.set_modified(now)
             .with_context(|| format!("touching {}", path.display()))?;
+        let new_mtime = file
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .or(Some(now));
+        if let Ok(mut map) = self.verified.lock() {
+            map.insert((kind, *hash), (len, new_mtime));
+        }
         Ok(true)
     }
 
     /// Writes a blob over whatever is at its path.
     pub fn put(&self, kind: BlobKind, bytes: &[u8]) -> Result<BlobRef> {
-        self.store.replace(kind, bytes)
+        let blob = self.store.replace(kind, bytes)?;
+        self.record_verified(kind, blob.hash, &self.store.path(kind, &blob.hash));
+        Ok(blob)
     }
 
     /// Reads a blob arriving on the wire: exactly `size` bytes, verified
@@ -112,6 +182,7 @@ impl Cache {
         }
         file.persist(&path)
             .map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e.error))?;
+        self.record_verified(kind, *hash, &path);
         Ok(BlobRef {
             kind,
             hash: *hash,
@@ -181,6 +252,9 @@ impl Cache {
                 continue;
             }
             fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            if let Ok(mut map) = self.verified.lock() {
+                map.remove(&(kind, hash));
+            }
             used = used.saturating_sub(size);
             removed += size;
         }

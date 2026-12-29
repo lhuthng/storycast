@@ -166,7 +166,7 @@ impl ReloadingRoster {
 
 /// What the file looked like: mtime plus length, so a same-second rewrite
 /// with different bytes still counts as a change.
-fn stamp_of(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+pub(crate) fn stamp_of(path: &Path) -> Option<(std::time::SystemTime, u64)> {
     std::fs::metadata(path)
         .ok()
         .and_then(|m| m.modified().ok().map(|t| (t, m.len())))

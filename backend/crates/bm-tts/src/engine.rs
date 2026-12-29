@@ -4,7 +4,7 @@ use crate::framecap::max_expected_frames;
 use crate::npz::{read_npz, Array};
 use crate::sample::{Rng, Sampling, DEFAULT_REP_WINDOW};
 use anyhow::{anyhow, bail, Context, Result};
-use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel};
+use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel, SessionBuilder};
 use ort::session::Session;
 use ort::value::{DynValue, Tensor};
 use serde::Deserialize;
@@ -107,6 +107,14 @@ pub struct Engine {
     sess_pre: Session,
     sess_dec: Session,
     sess_ac: Session,
+    past_k_names: Vec<String>,
+    past_v_names: Vec<String>,
+    present_k_names: Vec<String>,
+    present_v_names: Vec<String>,
+    local_past_k_names: Vec<String>,
+    local_past_v_names: Vec<String>,
+    local_present_k_names: Vec<String>,
+    local_present_v_names: Vec<String>,
 }
 
 impl Engine {
@@ -118,15 +126,13 @@ impl Engine {
         )
         .context("parsing config.json")?;
 
-        let heads = read_npz(&dir.join("vieneu_v3_heads.npz"))?;
+        let mut heads = read_npz(&dir.join("vieneu_v3_heads.npz"))?;
         let text_emb = heads
-            .get("text_emb")
-            .context("vieneu_v3_heads.npz has no text_emb")?
-            .clone();
+            .remove("text_emb")
+            .context("vieneu_v3_heads.npz has no text_emb")?;
         let audio_emb = heads
-            .get("audio_emb")
-            .context("vieneu_v3_heads.npz has no audio_emb")?
-            .clone();
+            .remove("audio_emb")
+            .context("vieneu_v3_heads.npz has no audio_emb")?;
         if text_emb.shape.len() != 2 || text_emb.shape[0] != cfg.text_vocab_size {
             bail!(
                 "text_emb is {:?}, expected ({}, {})",
@@ -146,20 +152,18 @@ impl Engine {
         let audio_vocab = audio_emb.shape[1];
 
         let xvec = if cfg.use_speaker_embedding {
-            match (heads.get("xvec_w"), heads.get("xvec_b")) {
+            match (heads.remove("xvec_w"), heads.remove("xvec_b")) {
                 (Some(w), Some(b)) => Some(Xvec {
-                    w: w.clone(),
-                    b: b.clone(),
+                    w,
+                    b,
                     ln_w: heads
-                        .get("xvec_ln_w")
-                        .context("heads.npz has xvec_w but no xvec_ln_w")?
-                        .clone(),
+                        .remove("xvec_ln_w")
+                        .context("heads.npz has xvec_w but no xvec_ln_w")?,
                     ln_b: heads
-                        .get("xvec_ln_b")
-                        .context("heads.npz has xvec_w but no xvec_ln_b")?
-                        .clone(),
+                        .remove("xvec_ln_b")
+                        .context("heads.npz has xvec_w but no xvec_ln_b")?,
                     ln_eps: heads
-                        .get("xvec_ln_eps")
+                        .remove("xvec_ln_eps")
                         .context("heads.npz has xvec_w but no xvec_ln_eps")?
                         .scalar(),
                 }),
@@ -171,19 +175,15 @@ impl Engine {
         } else {
             None
         };
+        drop(heads);
 
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
             .map_err(|e| anyhow!("loading tokenizer.json: {e}"))?;
 
-        let intra = if threads > 0 {
-            threads
-        } else {
-            let cores = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(8);
-            (cores / 2).clamp(1, 8)
-        };
+        let intra = resolve_intra_threads(threads);
         let open = |name: &str| -> Result<Session> { open_session(&dir.join(name), intra) };
+        let l = cfg.num_hidden_layers;
+        let l_loc = cfg.local_num_hidden_layers;
 
         Ok(Engine {
             intra,
@@ -196,6 +196,14 @@ impl Engine {
             sess_pre: open("vieneu_prefill.onnx")?,
             sess_dec: open("vieneu_decode_step.onnx")?,
             sess_ac: open("vieneu_acoustic_cached.onnx")?,
+            past_k_names: (0..l).map(|i| format!("past_k_{i}")).collect(),
+            past_v_names: (0..l).map(|i| format!("past_v_{i}")).collect(),
+            present_k_names: (0..l).map(|i| format!("present_k_{i}")).collect(),
+            present_v_names: (0..l).map(|i| format!("present_v_{i}")).collect(),
+            local_past_k_names: (0..l_loc).map(|i| format!("past_k_{i}")).collect(),
+            local_past_v_names: (0..l_loc).map(|i| format!("past_v_{i}")).collect(),
+            local_present_k_names: (0..l_loc).map(|i| format!("present_k_{i}")).collect(),
+            local_present_v_names: (0..l_loc).map(|i| format!("present_v_{i}")).collect(),
             cfg,
         })
     }
@@ -361,12 +369,12 @@ impl Engine {
             let mut pv = Vec::with_capacity(l);
             for i in 0..l {
                 pk.push(
-                    outs.remove(format!("present_k_{i}"))
-                        .with_context(|| format!("prefill: no present_k_{i}"))?,
+                    outs.remove(self.present_k_names[i].as_str())
+                        .with_context(|| format!("prefill: no {}", self.present_k_names[i]))?,
                 );
                 pv.push(
-                    outs.remove(format!("present_v_{i}"))
-                        .with_context(|| format!("prefill: no present_v_{i}"))?,
+                    outs.remove(self.present_v_names[i].as_str())
+                        .with_context(|| format!("prefill: no {}", self.present_v_names[i]))?,
                 );
             }
             (hidden, pk, pv)
@@ -402,13 +410,12 @@ impl Engine {
                 let emb = Tensor::from_array((vec![1i64, 1, h as i64], se))?.into_dyn();
                 let pos =
                     Tensor::from_array((vec![1i64, 1], vec![(tprompt + step) as i64]))?.into_dyn();
-                let mut feed: Vec<(String, &DynValue)> = vec![
-                    ("inputs_embeds".into(), &emb),
-                    ("position_ids".into(), &pos),
-                ];
+                let mut feed: Vec<(&str, &DynValue)> = Vec::with_capacity(2 + 2 * l);
+                feed.push(("inputs_embeds", &emb));
+                feed.push(("position_ids", &pos));
                 for i in 0..l {
-                    feed.push((format!("past_k_{i}"), &past_k[i]));
-                    feed.push((format!("past_v_{i}"), &past_v[i]));
+                    feed.push((self.past_k_names[i].as_str(), &past_k[i]));
+                    feed.push((self.past_v_names[i].as_str(), &past_v[i]));
                 }
                 let t_run = std::time::Instant::now();
                 let mut outs = self
@@ -421,12 +428,12 @@ impl Engine {
                 let mut pv = Vec::with_capacity(l);
                 for i in 0..l {
                     pk.push(
-                        outs.remove(format!("present_k_{i}"))
-                            .with_context(|| format!("decode: no present_k_{i}"))?,
+                        outs.remove(self.present_k_names[i].as_str())
+                            .with_context(|| format!("decode: no {}", self.present_k_names[i]))?,
                     );
                     pv.push(
-                        outs.remove(format!("present_v_{i}"))
-                            .with_context(|| format!("decode: no present_v_{i}"))?,
+                        outs.remove(self.present_v_names[i].as_str())
+                            .with_context(|| format!("decode: no {}", self.present_v_names[i]))?,
                     );
                 }
                 (hidden, pk, pv)
@@ -472,11 +479,12 @@ impl Engine {
                 self.cfg.local_num_attention_heads,
                 h / self.cfg.local_num_attention_heads,
             )?;
-            let mut feed: Vec<(String, &DynValue)> =
-                vec![("token_emb".into(), &t), ("position_ids".into(), &pos)];
+            let mut feed: Vec<(&str, &DynValue)> = Vec::with_capacity(2 + 2 * l_loc);
+            feed.push(("token_emb", &t));
+            feed.push(("position_ids", &pos));
             for i in 0..l_loc {
-                feed.push((format!("past_k_{i}"), &empty_k[i]));
-                feed.push((format!("past_v_{i}"), &empty_v[i]));
+                feed.push((self.local_past_k_names[i].as_str(), &empty_k[i]));
+                feed.push((self.local_past_v_names[i].as_str(), &empty_v[i]));
             }
             let t_run = std::time::Instant::now();
             let mut outs = self.sess_ac.run(feed).context("acoustic opening")?;
@@ -486,12 +494,16 @@ impl Engine {
             let mut b = Vec::with_capacity(l_loc);
             for i in 0..l_loc {
                 a.push(
-                    outs.remove(format!("present_k_{i}"))
-                        .with_context(|| format!("acoustic: no present_k_{i}"))?,
+                    outs.remove(self.local_present_k_names[i].as_str())
+                        .with_context(|| {
+                            format!("acoustic: no {}", self.local_present_k_names[i])
+                        })?,
                 );
                 b.push(
-                    outs.remove(format!("present_v_{i}"))
-                        .with_context(|| format!("acoustic: no present_v_{i}"))?,
+                    outs.remove(self.local_present_v_names[i].as_str())
+                        .with_context(|| {
+                            format!("acoustic: no {}", self.local_present_v_names[i])
+                        })?,
                 );
             }
             (hidden, a, b)
@@ -518,11 +530,12 @@ impl Engine {
             let (hidden2, a, b) = {
                 let t = Tensor::from_array((vec![1i64, 1, h as i64], emb))?.into_dyn();
                 let pos = Tensor::from_array((vec![1i64, 1], vec![(ch + 1) as i64]))?.into_dyn();
-                let mut feed: Vec<(String, &DynValue)> =
-                    vec![("token_emb".into(), &t), ("position_ids".into(), &pos)];
+                let mut feed: Vec<(&str, &DynValue)> = Vec::with_capacity(2 + 2 * l_loc);
+                feed.push(("token_emb", &t));
+                feed.push(("position_ids", &pos));
                 for i in 0..l_loc {
-                    feed.push((format!("past_k_{i}"), &pk[i]));
-                    feed.push((format!("past_v_{i}"), &pv[i]));
+                    feed.push((self.local_past_k_names[i].as_str(), &pk[i]));
+                    feed.push((self.local_past_v_names[i].as_str(), &pv[i]));
                 }
                 let t_run = std::time::Instant::now();
                 let mut outs = self
@@ -535,12 +548,16 @@ impl Engine {
                 let mut b = Vec::with_capacity(l_loc);
                 for i in 0..l_loc {
                     a.push(
-                        outs.remove(format!("present_k_{i}"))
-                            .with_context(|| format!("acoustic: no present_k_{i}"))?,
+                        outs.remove(self.local_present_k_names[i].as_str())
+                            .with_context(|| {
+                                format!("acoustic: no {}", self.local_present_k_names[i])
+                            })?,
                     );
                     b.push(
-                        outs.remove(format!("present_v_{i}"))
-                            .with_context(|| format!("acoustic: no present_v_{i}"))?,
+                        outs.remove(self.local_present_v_names[i].as_str())
+                            .with_context(|| {
+                                format!("acoustic: no {}", self.local_present_v_names[i])
+                            })?,
                     );
                 }
                 (hidden, a, b)
@@ -592,26 +609,47 @@ pub(crate) fn environment() -> Result<ort::environment::Environment> {
     Ok(env)
 }
 
-/// Open one graph with the settings the reference uses.
-pub(crate) fn open_session(path: &Path, intra: usize) -> Result<Session> {
-    fn msg<E: std::fmt::Display>(e: E) -> anyhow::Error {
-        anyhow!("{e}")
+/// Resolve `0` to half the available cores (clamped to `1..=8`).
+pub(crate) fn resolve_intra_threads(intra: usize) -> usize {
+    if intra > 0 {
+        intra
+    } else {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        (cores / 2).clamp(1, 8)
     }
-    let env = environment()?;
-    let b = Session::builder(&env).map_err(msg)?;
+}
+
+/// Build an ONNX Runtime session builder with shared CPU, threading, and arena settings.
+pub(crate) fn ort_session_builder(
+    env: &ort::environment::Environment,
+    intra: usize,
+) -> ort::Result<SessionBuilder> {
+    let resolved = resolve_intra_threads(intra);
     // CPU only: macOS defaults to CoreML, which rejects several ONNX graphs.
-    let b = b
-        .with_auto_device(AutoDevicePolicy::PreferCPU)
-        .map_err(msg)?;
-    let b = b
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(msg)?;
-    let b = b.with_intra_threads(intra).map_err(msg)?;
-    let b = b.with_inter_threads(1).map_err(msg)?;
-    // Matches the reference's `intra_op.allow_spinning = 0`: a server rendering
-    let mut b = b
-        .with_config_entry("session.intra_op.allow_spinning", "0")
-        .map_err(msg)?;
+    Ok(Session::builder(env)?
+        .with_auto_device(AutoDevicePolicy::PreferCPU)?
+        .with_optimization_level(GraphOptimizationLevel::Level3)?
+        .with_intra_threads(resolved)?
+        .with_inter_threads(1)?
+        .with_config_entry("session.intra_op.allow_spinning", "0")?
+        .with_config_entry("session.memory.enable_memory_arena_shrinkage", "cpu:0")?
+        .with_memory_pattern(false)?)
+}
+
+/// Build an ONNX Runtime session builder, mapping non-`Send` `ort` errors into `anyhow`.
+pub(crate) fn session_builder(
+    env: &ort::environment::Environment,
+    intra: usize,
+) -> Result<SessionBuilder> {
+    ort_session_builder(env, intra).map_err(|e| anyhow!("{e}"))
+}
+
+/// Open one graph with the shared ONNX Runtime settings.
+pub(crate) fn open_session(path: &Path, intra: usize) -> Result<Session> {
+    let env = environment()?;
+    let mut b = session_builder(&env, intra)?;
     b.commit_from_file(path)
         .with_context(|| format!("loading {}", path.display()))
 }

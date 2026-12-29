@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 
 use anyhow::{bail, Result};
-use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::contracts::{shaped, Take, TakeSpec};
@@ -315,33 +314,13 @@ pub fn call(engine: &Engine, request: &Value) -> Result<Synthesized, Failure> {
     if let Some(state) = engine.voice_state(voice).map_err(driver_failure)? {
         body["state"] = state;
     }
-    let response = engine.speak(&body).map_err(driver_failure)?;
-    let audio = response
-        .get("audio")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            failed(
-                FailureKind::Content,
-                "bad_audio",
-                "the engine's answer has no audio".to_owned(),
-            )
-        })?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(audio)
-        .map_err(|e| {
-            failed(
-                FailureKind::Content,
-                "bad_audio",
-                format!("the engine's audio is not base64: {e}"),
-            )
-        })?;
-    let format = response
-        .get("format")
-        .and_then(Value::as_str)
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or(&engine.describe.format)
-        .to_owned();
-    let duration = match response.get("duration").and_then(Value::as_f64) {
+    let (bytes, format, raw_duration) = engine.speak_raw(&body).map_err(driver_failure)?;
+    let format = if format.trim().is_empty() {
+        engine.describe.format.clone()
+    } else {
+        format
+    };
+    let duration = match raw_duration {
         Some(duration) if duration.is_finite() && duration > 0.0 => duration,
         _ => wav_duration(&bytes).ok_or_else(|| {
             failed(

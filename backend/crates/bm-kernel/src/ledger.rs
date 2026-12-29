@@ -3,6 +3,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -175,6 +176,10 @@ pub enum LogKind {
 pub struct Ledger {
     path: PathBuf,
     events: Vec<LogEvent>,
+    by_unit: HashMap<Unit, Vec<usize>>,
+    redos_and_jumps: Vec<usize>,
+    jumps: Vec<usize>,
+    by_hash: HashMap<Hash32, Vec<Key>>,
 }
 
 impl Ledger {
@@ -183,6 +188,10 @@ impl Ledger {
         let mut ledger = Ledger {
             path: path.to_path_buf(),
             events: Vec::new(),
+            by_unit: HashMap::new(),
+            redos_and_jumps: Vec::new(),
+            jumps: Vec::new(),
+            by_hash: HashMap::new(),
         };
         let Ok(text) = fs::read_to_string(path) else {
             return Ok(ledger);
@@ -219,9 +228,41 @@ impl Ledger {
                     ledger.next_seq()
                 );
             }
+            let at = ledger.events.len();
             ledger.events.push(event);
+            ledger.index_event(at);
         }
         Ok(ledger)
+    }
+
+    fn index_event(&mut self, at: usize) {
+        match &self.events[at].kind {
+            LogKind::Artifact { record } => {
+                self.by_unit.entry(record.unit).or_default().push(at);
+                if record.status == Status::Accepted {
+                    let keys = self.by_hash.entry(record.hash).or_default();
+                    if !keys.contains(&record.key) {
+                        keys.push(record.key);
+                    }
+                }
+            }
+            LogKind::Failed { unit, .. } | LogKind::Call { unit, .. } => {
+                self.by_unit.entry(*unit).or_default().push(at);
+            }
+            LogKind::Jump { unit, .. } => {
+                self.by_unit.entry(*unit).or_default().push(at);
+                self.redos_and_jumps.push(at);
+                self.jumps.push(at);
+            }
+            LogKind::Op {
+                class: OpClass::Redo,
+                op: Op::Redo { .. },
+                ..
+            } => {
+                self.redos_and_jumps.push(at);
+            }
+            _ => {}
+        }
     }
 
     pub fn events(&self) -> &[LogEvent] {
@@ -245,26 +286,31 @@ impl Ledger {
         let mut line = serde_json::to_string(&event)?;
         line.push('\n');
         file.write_all(line.as_bytes())?;
+        let at = self.events.len();
         self.events.push(event.clone());
+        self.index_event(at);
         Ok(event)
     }
 
     fn redone_by_op(&self, at: usize, unit: &Unit, step: StepId) -> bool {
-        self.events.iter().skip(at + 1).any(|event| match &event.kind {
-            LogKind::Op {
-                class: OpClass::Redo,
-                op: Op::Redo { from, units, .. },
-                ..
-            } => covers(units, unit) && redo_affects(*from, step),
-            _ => false,
-        })
+        let start = self.redos_and_jumps.partition_point(|&idx| idx <= at);
+        self.redos_and_jumps[start..]
+            .iter()
+            .any(|&idx| match &self.events[idx].kind {
+                LogKind::Op {
+                    class: OpClass::Redo,
+                    op: Op::Redo { from, units, .. },
+                    ..
+                } => covers(units, unit) && redo_affects(*from, step),
+                _ => false,
+            })
     }
 
     pub fn redone(&self, at: usize, unit: &Unit, step: StepId) -> bool {
-        self.events
+        let start = self.redos_and_jumps.partition_point(|&idx| idx <= at);
+        self.redos_and_jumps[start..]
             .iter()
-            .skip(at + 1)
-            .any(|event| match &event.kind {
+            .any(|&idx| match &self.events[idx].kind {
                 LogKind::Op {
                     class: OpClass::Redo,
                     op: Op::Redo { from, units, .. },
@@ -282,10 +328,10 @@ impl Ledger {
     /// The newest jump feedback that landed on `step` for `unit`, even once
     /// the jump is consumed; a key keeps it so the accepted artifact stays current.
     pub fn jump_feedback(&self, unit: &Unit, step: StepId) -> Option<String> {
-        self.events
+        self.jumps
             .iter()
             .rev()
-            .find_map(|event| match &event.kind {
+            .find_map(|&idx| match &self.events[idx].kind {
                 LogKind::Jump {
                     unit: at,
                     to,
@@ -301,27 +347,35 @@ impl Ledger {
     /// Feedback the next call must see: the newest jump that no accepted
     /// artifact of `step` on `unit` has consumed yet.
     pub fn pending_feedback(&self, unit: &Unit, step: StepId) -> Option<String> {
-        for event in self.events.iter().rev() {
-            match &event.kind {
+        let (jump_idx, feedback) = self.jumps.iter().rev().find_map(|&idx| {
+            match &self.events[idx].kind {
                 LogKind::Jump {
                     unit: at,
                     to,
                     feedback,
                     ..
                 } if covers(std::slice::from_ref(at), unit) && *to == step => {
-                    return Some(feedback.clone())
+                    Some((idx, feedback))
                 }
-                LogKind::Artifact { record }
+                _ => None,
+            }
+        })?;
+        if let Some(indices) = self.by_unit.get(unit) {
+            for &at in indices.iter().rev() {
+                if at <= jump_idx {
+                    break;
+                }
+                if let LogKind::Artifact { record } = &self.events[at].kind {
                     if record.status == Status::Accepted
                         && record.unit == *unit
-                        && record.step == Some(step) =>
-                {
-                    return None;
+                        && record.step == Some(step)
+                    {
+                        return None;
+                    }
                 }
-                _ => {}
             }
         }
-        None
+        Some(feedback.clone())
     }
 
     /// The newest accepted artifact of that contract for that unit and step.
@@ -331,8 +385,9 @@ impl Ledger {
         unit: &Unit,
         step: Option<StepId>,
     ) -> Option<&ArtifactRecord> {
-        for (at, event) in self.events.iter().enumerate().rev() {
-            let LogKind::Artifact { record } = &event.kind else {
+        let indices = self.by_unit.get(unit)?;
+        for &at in indices.iter().rev() {
+            let LogKind::Artifact { record } = &self.events[at].kind else {
                 continue;
             };
             if record.status == Status::Accepted
@@ -349,25 +404,15 @@ impl Ledger {
 
     /// Every key an accepted artifact with that content hash was stored under.
     pub fn keys_for_hash(&self, hash: Hash32) -> Vec<Key> {
-        let mut keys: Vec<Key> = Vec::new();
-        for event in &self.events {
-            if let LogKind::Artifact { record } = &event.kind {
-                if record.status == Status::Accepted
-                    && record.hash == hash
-                    && !keys.contains(&record.key)
-                {
-                    keys.push(record.key);
-                }
-            }
-        }
-        keys
+        self.by_hash.get(&hash).cloned().unwrap_or_default()
     }
 
     /// The newest accepted artifact of that contract for that unit, whoever
     /// wrote it.
     pub fn current(&self, contract: &str, unit: &Unit) -> Option<&ArtifactRecord> {
-        for (at, event) in self.events.iter().enumerate().rev() {
-            let LogKind::Artifact { record } = &event.kind else {
+        let indices = self.by_unit.get(unit)?;
+        for &at in indices.iter().rev() {
+            let LogKind::Artifact { record } = &self.events[at].kind else {
                 continue;
             };
             if record.status == Status::Accepted
@@ -384,33 +429,33 @@ impl Ledger {
     /// The newest accepted artifact of that contract for that unit, redone
     /// or not: what the workspace still holds.
     pub fn held(&self, contract: &str, unit: &Unit) -> Option<&ArtifactRecord> {
-        self.events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                LogKind::Artifact { record }
-                    if record.status == Status::Accepted
-                        && record.contract == contract
-                        && record.unit == *unit =>
-                {
-                    Some(record)
-                }
-                _ => None,
-            })
+        let indices = self.by_unit.get(unit)?;
+        indices.iter().rev().find_map(|&at| match &self.events[at].kind {
+            LogKind::Artifact { record }
+                if record.status == Status::Accepted
+                    && record.contract == contract
+                    && record.unit == *unit =>
+            {
+                Some(record)
+            }
+            _ => None,
+        })
     }
 
     /// How many attempts were recorded for one key of one step on one unit.
     pub fn attempts(&self, contract: &str, unit: &Unit, step: StepId, key: &Key) -> u32 {
-        self.events
+        let Some(indices) = self.by_unit.get(unit) else {
+            return 0;
+        };
+        indices
             .iter()
-            .enumerate()
-            .filter(|(at, event)| match &event.kind {
+            .filter(|&&at| match &self.events[at].kind {
                 LogKind::Artifact { record } => {
                     record.contract == contract
                         && record.unit == *unit
                         && record.step == Some(step)
                         && record.key == *key
-                        && !self.redone_by_op(*at, unit, step)
+                        && !self.redone_by_op(at, unit, step)
                 }
                 _ => false,
             })
@@ -419,10 +464,12 @@ impl Ledger {
 
     /// Calls that asked again under one key of one step on one unit, not redone.
     pub fn retries(&self, unit: &Unit, step: StepId, key: &Key) -> u32 {
-        self.events
+        let Some(indices) = self.by_unit.get(unit) else {
+            return 0;
+        };
+        indices
             .iter()
-            .enumerate()
-            .filter(|(at, event)| match &event.kind {
+            .filter(|&&at| match &self.events[at].kind {
                 LogKind::Call {
                     unit: at_unit,
                     step: at_step,
@@ -433,7 +480,7 @@ impl Ledger {
                     at_unit == unit
                         && *at_step == step
                         && at_key == key
-                        && !self.redone(*at, unit, step)
+                        && !self.redone(at, unit, step)
                 }
                 _ => false,
             })
@@ -443,8 +490,9 @@ impl Ledger {
     /// The failure that stopped `step` on `unit` for that key, unless an
     /// accepted artifact came after it.
     pub fn failed(&self, unit: &Unit, step: StepId, key: &Key) -> Option<&Failure> {
-        for (at, event) in self.events.iter().enumerate().rev() {
-            match &event.kind {
+        let indices = self.by_unit.get(unit)?;
+        for &at in indices.iter().rev() {
+            match &self.events[at].kind {
                 LogKind::Failed {
                     failure,
                     unit: at_unit,

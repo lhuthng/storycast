@@ -216,16 +216,23 @@ async fn events_sse(State(state): State<WorkerState>, headers: HeaderMap) -> Res
     };
     let scope_conductor = claims.conductor_id;
     let mut rx = state.events.subscribe();
-    let (tx, out_rx) = mpsc::unbounded_channel();
+    let (tx, out_rx) = mpsc::channel(256);
     tokio::spawn(async move {
-        while let Ok((conductor_id, ev)) = rx.recv().await {
-            if conductor_id.as_deref() != Some(scope_conductor.as_str()) {
-                continue;
-            }
-            if let Some(sse) = sse_event(&ev) {
-                if tx.send(Ok(sse)).is_err() {
-                    break;
+        loop {
+            match rx.recv().await {
+                Ok((conductor_id, ev)) => {
+                    if conductor_id.as_deref() != Some(scope_conductor.as_str()) {
+                        continue;
+                    }
+                    if let Some(sse) = sse_event(&ev) {
+                        match tx.try_send(Ok(sse)) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
                 }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });

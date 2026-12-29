@@ -58,6 +58,25 @@ pub fn default_environment() -> Result<Environment, Error> {
     Ok(environment)
 }
 
+/// Factory for lazily constructing `speech_encoder`'s [`SessionBuilder`].
+pub struct SpeechEncoderBuilder(
+    Box<dyn Fn(&Environment) -> Result<SessionBuilder, ort::Error> + Send + Sync>,
+);
+
+impl SpeechEncoderBuilder {
+    pub fn new(
+        f: impl Fn(&Environment) -> Result<SessionBuilder, ort::Error> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Box::new(f))
+    }
+}
+
+impl std::fmt::Debug for SpeechEncoderBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpeechEncoderBuilder(..)")
+    }
+}
+
 /// Configures [`ChatterboxTurbo::load_with_options`] (and
 /// [`ChatterboxTurbo::load_with_environment_and_options`]): which [`model::Variant`]
 /// each of the four components loads, and an optional `ort` [`SessionBuilder`]
@@ -73,6 +92,9 @@ where
 {
     pub speech_encoder: speech_encoder::Metadata<S>,
     pub speech_encoder_session_builder: Option<SessionBuilder>,
+    /// Defer loading `speech_encoder` until `prepare_voice`, then drop it immediately.
+    pub lazy_speech_encoder: bool,
+    pub speech_encoder_builder_fn: Option<SpeechEncoderBuilder>,
     pub token_embedder: token_embedder::Metadata<T>,
     pub token_embedder_session_builder: Option<SessionBuilder>,
     pub language_model: language_model::Metadata<L>,
@@ -97,6 +119,8 @@ impl Default for LoadOptions<f32, f32, f32, f32> {
                 variant: model::Variant::<f32>::FP32,
             },
             speech_encoder_session_builder: None,
+            lazy_speech_encoder: false,
+            speech_encoder_builder_fn: None,
             token_embedder: token_embedder::Metadata {
                 variant: model::Variant::<f32>::FP32,
             },
@@ -169,6 +193,8 @@ impl LoadOptions<f32, f32, half::f16, f32> {
                 variant: model::Variant::<f32>::FP32,
             },
             speech_encoder_session_builder: Some(cuda_builder()?),
+            lazy_speech_encoder: false,
+            speech_encoder_builder_fn: None,
             token_embedder: token_embedder::Metadata {
                 variant: model::Variant::<f32>::FP32,
             },
@@ -212,7 +238,10 @@ where
     C: RestrictedPrecision,
 {
     tokenizer: Tokenizer,
-    pub speech_encoder: speech_encoder::Model<S>,
+    environment: Environment,
+    speech_encoder_meta: speech_encoder::Metadata<S>,
+    speech_encoder_builder_fn: Option<SpeechEncoderBuilder>,
+    pub speech_encoder: Option<speech_encoder::Model<S>>,
     pub token_embedder: token_embedder::Model<T>,
     pub language_model: language_model::Model<L>,
     pub conditional_decoder: conditional_decoder::Model<C>,
@@ -288,10 +317,21 @@ where
         )?;
         let mut model = Self {
             tokenizer,
-            speech_encoder: if let Some(builder) = options.speech_encoder_session_builder {
-                speech_encoder::Model::load_with_builder(options.speech_encoder, builder)?
+            environment: environment.clone(),
+            speech_encoder_meta: options.speech_encoder,
+            speech_encoder_builder_fn: options.speech_encoder_builder_fn,
+            speech_encoder: if options.lazy_speech_encoder {
+                None
+            } else if let Some(builder) = options.speech_encoder_session_builder {
+                Some(speech_encoder::Model::load_with_builder(
+                    options.speech_encoder,
+                    builder,
+                )?)
             } else {
-                speech_encoder::Model::load(environment, options.speech_encoder)?
+                Some(speech_encoder::Model::load(
+                    environment,
+                    options.speech_encoder,
+                )?)
             },
             token_embedder: if let Some(builder) = options.token_embedder_session_builder {
                 token_embedder::Model::load_with_builder(options.token_embedder, builder)?
@@ -337,10 +377,18 @@ where
         &mut self,
         reference_audio_bytes: Vec<u8>,
     ) -> Result<VoiceConditioning, Error> {
-        let audio_values = self.prepare_audio_input(reference_audio_bytes)?;
-        let encoding = self
-            .speech_encoder
-            .encode_reference_audio(model::from_f32(audio_values))?;
+        let audio_values = model::from_f32(self.prepare_audio_input(reference_audio_bytes)?);
+        let encoding = if let Some(encoder) = self.speech_encoder.as_mut() {
+            encoder.encode_reference_audio(audio_values)?
+        } else {
+            let mut encoder = if let Some(builder_fn) = self.speech_encoder_builder_fn.as_ref() {
+                let builder = (builder_fn.0)(&self.environment)?;
+                speech_encoder::Model::load_with_builder(self.speech_encoder_meta, builder)?
+            } else {
+                speech_encoder::Model::load(&self.environment, self.speech_encoder_meta)?
+            };
+            encoder.encode_reference_audio(audio_values)?
+        };
         Ok(VoiceConditioning {
             condition_embeddings: model::to_f32(encoding.condition_embeddings),
             prompt_token: encoding.prompt_token,
@@ -375,17 +423,17 @@ where
     /// once per unique generated token, then samples using the reference
     /// Turbo settings (temperature, top-k, top-p). Temperature 0 is greedy.
     fn sample_next_token(
-        generate_tokens: &ArrayRefD<i64>,
+        generate_tokens: &[i64],
         logits: ArrayD<f32>,
         options: &GenerateOptions,
         rng: &mut Rng,
-    ) -> ArrayD<i64> {
+    ) -> i64 {
         let mut scores: Vec<f32> = logits.slice(s![.., -1, ..]).iter().copied().collect();
         let vocab = scores.len();
         let penalty: f32 = options.repetition_penalty.into();
         if penalty != 1.0 {
             let mut penalized = vec![false; vocab];
-            for &id in generate_tokens.iter() {
+            for &id in generate_tokens {
                 if id < 0 || id == Self::START_SPEECH_TOKEN || id == Self::STOP_SPEECH_TOKEN {
                     continue;
                 }
@@ -408,7 +456,7 @@ where
                 *score = f32::NEG_INFINITY;
             }
         }
-        let token = if vocab == 0 {
+        if vocab == 0 {
             0
         } else if !(options.temperature > 0.0) {
             scores
@@ -422,10 +470,13 @@ where
                 *score /= options.temperature;
             }
             let mut order: Vec<usize> = (0..vocab).collect();
-            order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
             if options.top_k > 0 && options.top_k < order.len() {
+                order.select_nth_unstable_by(options.top_k - 1, |&a, &b| {
+                    scores[b].total_cmp(&scores[a])
+                });
                 order.truncate(options.top_k);
             }
+            order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
             let max = scores[order[0]];
             let mut weighted: Vec<(usize, f64)> = order
                 .into_iter()
@@ -459,8 +510,7 @@ where
                 }
             }
             chosen as i64
-        };
-        ArrayD::from_shape_vec(IxDyn(&[1, 1]), vec![token]).expect("one token per batch")
+        }
     }
 
     /// Generates speech for `text`, using the voice from
@@ -487,11 +537,14 @@ where
     ) -> Result<Vec<f32>, Error> {
         let mut input_ids = self.prepare_text_input(text)?;
 
-        let mut generate_tokens = array![[Self::START_SPEECH_TOKEN]].into_dyn();
+        let mut generate_tokens: Vec<i64> =
+            Vec::with_capacity(options.max_new_tokens.get() as usize + 2);
+        generate_tokens.push(Self::START_SPEECH_TOKEN);
         let mut rng = Rng::new(options.seed);
         let mut attention_mask = Array2::default(Ix2::default());
         let mut position_ids: Array2<i64> = Array::default(Ix2::default());
         let mut batch_size = 0;
+        let mut total_len = 0;
 
         for tokens_generated in 0..options.max_new_tokens.get() {
             // token_embedder's output is typed T; normalized to f32 immediately
@@ -513,6 +566,7 @@ where
                     unreachable!("input_embeds should have at least 2 dimensions")
                 };
                 batch_size = b;
+                total_len = seq_len;
                 self.language_model.init_past_key_values(batch_size)?;
                 let (mask, ids) = language_model::Model::<L>::init_mask(batch_size, seq_len);
                 attention_mask = mask;
@@ -524,35 +578,32 @@ where
                 &attention_mask,
                 &position_ids,
             )?;
-            input_ids = Self::sample_next_token(&generate_tokens, logits, &options, &mut rng);
-            generate_tokens = concatenate![Axis(1), generate_tokens, input_ids];
-            if input_ids.iter().all(|&id| id == Self::STOP_SPEECH_TOKEN) {
+            let next_token = Self::sample_next_token(&generate_tokens, logits, &options, &mut rng);
+            generate_tokens.push(next_token);
+            if next_token == Self::STOP_SPEECH_TOKEN {
                 break;
             }
 
-            // Update values for next generation loop
-            attention_mask = concatenate![
-                Axis(1),
-                attention_mask,
-                Array2::<i64>::ones(Ix2(batch_size, 1))
-            ];
-            position_ids = position_ids.slice(s![.., -1..]).to_owned() + 1;
+            input_ids = ArrayD::from_shape_vec(IxDyn(&[1, 1]), vec![next_token])
+                .expect("one token per batch");
+            total_len += 1;
+            attention_mask = Array2::ones((batch_size, total_len));
+            position_ids = Array2::from_elem((batch_size, 1), (total_len - 1) as i64);
         }
+        // Free the KV cache before the 768 MB conditional decoder runs.
+        self.language_model.clear_past_key_values();
+
         // decode_audio unconditionally strips the last token, assuming it's the
         // stop token. If we hit max_new_tokens without ever sampling one,
         // append it so a real generated token doesn't get silently discarded
         // instead.
-        if !generate_tokens
-            .slice(s![.., -1..])
-            .iter()
-            .all(|&id| id == Self::STOP_SPEECH_TOKEN)
-        {
-            generate_tokens = concatenate![
-                Axis(1),
-                generate_tokens,
-                Array2::from_elem(Ix2(batch_size, 1), Self::STOP_SPEECH_TOKEN).into_dyn()
-            ];
+        if generate_tokens.last() != Some(&Self::STOP_SPEECH_TOKEN) {
+            generate_tokens.push(Self::STOP_SPEECH_TOKEN);
         }
+        let token_len = generate_tokens.len();
+        let generate_tokens = Array2::from_shape_vec((1, token_len), generate_tokens)
+            .expect("token count matches shape")
+            .into_dyn();
         let wav = self.conditional_decoder.decode_audio(
             voice.prompt_token.clone(),
             &generate_tokens,

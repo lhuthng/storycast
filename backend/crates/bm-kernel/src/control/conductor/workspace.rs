@@ -9,31 +9,40 @@ use crate::ids::{ChapterId, Speaker, TakeId, Unit};
 use crate::runner::schedule;
 use crate::settings::Settings;
 use crate::steps::StepId;
-use std::path::Path;
 use std::sync::atomic::Ordering;
 
 pub(super) async fn get_workspace(
     _auth: Authed,
     State(state): State<ConductorState>,
 ) -> ApiResult<Json<Value>> {
-    let ws = Workspace::open_dir(&state.workspace_dir)?;
-    let descriptor = bm_protocol::find_descriptor(&state.workspace_dir)
-        .and_then(|p| bm_protocol::WorkspaceDescriptor::read(&p).ok());
-    Ok(Json(json!({
-        "name": ws.name(),
-        "dir": ws.dir(),
-        "conductor_id": state.conductor_id,
-        "descriptor": descriptor,
-        "settings": ws.settings().to_json(),
-    })))
+    let value = tokio::task::spawn_blocking(move || -> ApiResult<Value> {
+        let ws = state.workspace_snapshot()?;
+        let descriptor = bm_protocol::find_descriptor(&state.workspace_dir)
+            .and_then(|p| bm_protocol::WorkspaceDescriptor::read(&p).ok());
+        Ok(json!({
+            "name": ws.name(),
+            "dir": ws.dir(),
+            "conductor_id": state.conductor_id,
+            "descriptor": descriptor,
+            "settings": ws.settings().to_json(),
+        }))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("workspace task failed: {e}")))??;
+    Ok(Json(value))
 }
 
 pub(super) async fn get_settings(
     _auth: Authed,
     State(state): State<ConductorState>,
 ) -> ApiResult<Json<Value>> {
-    let ws = Workspace::open_dir(&state.workspace_dir)?;
-    Ok(Json(ws.settings().to_json()))
+    let value = tokio::task::spawn_blocking(move || -> ApiResult<Value> {
+        let ws = state.workspace_snapshot()?;
+        Ok(ws.settings().to_json())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("settings task failed: {e}")))??;
+    Ok(Json(value))
 }
 
 pub(super) async fn patch_settings(
@@ -63,6 +72,7 @@ pub(super) async fn patch_settings(
             .map_err(|why| ApiError::bad_request(format!("models: {why}")))?;
     }
     ws.set_settings(settings.clone())?;
+    state.invalidate_workspace_cache();
     Ok(Json(settings.to_json()))
 }
 
@@ -70,7 +80,14 @@ pub(super) async fn get_chapters(
     _auth: Authed,
     State(state): State<ConductorState>,
 ) -> ApiResult<Json<Value>> {
-    let ws = Workspace::open_dir(&state.workspace_dir)?;
+    let value = tokio::task::spawn_blocking(move || chapters_blocking(&state))
+        .await
+        .map_err(|e| ApiError::internal(format!("chapters task failed: {e}")))??;
+    Ok(Json(value))
+}
+
+fn chapters_blocking(state: &ConductorState) -> ApiResult<Value> {
+    let ws = state.workspace_snapshot()?;
     let book = ws.tree()?;
     let ledger = ws.ledger();
     // Track unresolved failures per exact unit+step so a different take succeeding
@@ -234,7 +251,7 @@ pub(super) async fn get_chapters(
             })
         })
         .collect();
-    Ok(Json(json!({ "chapters": chapters })))
+    Ok(json!({ "chapters": chapters }))
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -423,9 +440,14 @@ pub(super) async fn get_voices(
     _auth: Authed,
     State(state): State<ConductorState>,
 ) -> ApiResult<Json<Value>> {
-    let ws = Workspace::open_dir(&state.workspace_dir)?;
-    let store = StorePaths::new(&state.store_dir);
-    let mut voices = crate::engine::voice_pack::catalog(&store.origins, ws.settings())?;
+    let bg = state.clone();
+    let mut voices = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let ws = bg.workspace_snapshot()?;
+        let store = StorePaths::new(&bg.store_dir);
+        Ok(crate::engine::voice_pack::catalog(&store.origins, ws.settings())?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("voices task failed: {e}")))??;
     let known: BTreeSet<String> = voices.iter().map(|voice| voice.id.clone()).collect();
     for voice in super::audition::engine_voices(&state).await.unwrap_or_default() {
         if known.contains(&voice.id) {
@@ -529,15 +551,14 @@ pub(super) async fn get_chapter_composition(
     State(state): State<ConductorState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    let ws_dir = state.workspace_dir.clone();
-    let value = tokio::task::spawn_blocking(move || compose_chapter(&ws_dir, &id))
+    let value = tokio::task::spawn_blocking(move || compose_chapter(&state, &id))
         .await
         .map_err(|e| ApiError::internal(format!("composition task failed: {e}")))??;
     Ok(Json(value))
 }
 
-fn compose_chapter(ws_dir: &Path, id: &str) -> ApiResult<Value> {
-    let ws = Workspace::open_dir(ws_dir)?;
+fn compose_chapter(state: &ConductorState, id: &str) -> ApiResult<Value> {
+    let ws = state.workspace_snapshot()?;
     let chapter = ws
         .chapter(id)
         .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
@@ -672,33 +693,38 @@ pub(super) async fn get_scripts(
     _auth: Authed,
     State(state): State<ConductorState>,
 ) -> Json<Value> {
-    let store = StorePaths::new(&state.store_dir);
-    let mut items: Vec<Value> = Vec::new();
-    if let Ok((_ws, chain)) =
-        schedule::open_dir(&state.workspace_dir, &store.library, &store.origins)
-    {
-        for pkg in chain.packages() {
-            items.push(json!({
-                "name": pkg.name,
-                "version": pkg.version,
-                "layer": "package",
-            }));
-        }
-    }
-    let local_scripts = state.workspace_dir.join("scripts");
-    if let Ok(rd) = std::fs::read_dir(&local_scripts) {
-        for entry in rd.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                if !name.starts_with('.') {
+    let items = tokio::task::spawn_blocking(move || {
+        let store = StorePaths::new(&state.store_dir);
+        let mut items: Vec<Value> = Vec::new();
+        if let Ok(ws) = state.workspace_snapshot() {
+            if let Ok(chain) = schedule::open_chain_meta(&ws, &store.library, &store.origins) {
+                for pkg in chain.packages() {
                     items.push(json!({
-                        "name": name,
-                        "version": "local",
-                        "layer": "workspace",
+                        "name": pkg.name,
+                        "version": pkg.version,
+                        "layer": "package",
                     }));
                 }
             }
         }
-    }
+        let local_scripts = state.workspace_dir.join("scripts");
+        if let Ok(rd) = std::fs::read_dir(&local_scripts) {
+            for entry in rd.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if !name.starts_with('.') {
+                        items.push(json!({
+                            "name": name,
+                            "version": "local",
+                            "layer": "workspace",
+                        }));
+                    }
+                }
+            }
+        }
+        items
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({ "scripts": items }))
 }
 

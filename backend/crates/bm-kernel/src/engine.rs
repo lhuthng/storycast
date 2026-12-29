@@ -20,6 +20,8 @@ mod onnx;
 pub(crate) mod voice_pack;
 
 pub(crate) use load::load_engine;
+#[allow(unused_imports)]
+pub(crate) use onnx::evict_sidecars;
 
 /// One voice of the registry: the driver's own, or one of a voice pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,7 +101,7 @@ pub struct Clip {
 /// The audio material of a packed voice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Material {
-    Clips(Vec<(Clip, Vec<u8>)>),
+    Clips(Vec<(Clip, PathBuf)>),
     Prompt(String),
 }
 
@@ -114,25 +116,28 @@ impl Material {
         }
     }
 
-    fn request_json(&self) -> Value {
+    fn request_json(&self) -> Result<Value, DriverError> {
         match self {
-            Material::Clips(clips) => json!({
-                "clips": clips
-                    .iter()
-                    .map(|(clip, bytes)| {
-                        let mut item = json!({
-                            "hash": clip.hash,
-                            "format": clip.format,
-                            "audio": base64::engine::general_purpose::STANDARD.encode(bytes),
-                        });
-                        if let Some(text) = &clip.text {
-                            item["text"] = json!(text);
-                        }
-                        item
-                    })
-                    .collect::<Vec<_>>(),
-            }),
-            Material::Prompt(text) => json!({ "prompt": text }),
+            Material::Clips(clips) => {
+                let mut out = Vec::with_capacity(clips.len());
+                for (clip, path) in clips {
+                    let bytes = std::fs::read(path).map_err(|e| DriverError::Refused {
+                        code: Some("bad_material".to_owned()),
+                        message: format!("reading {}: {e}", path.display()),
+                    })?;
+                    let mut item = json!({
+                        "hash": clip.hash,
+                        "format": clip.format,
+                        "audio": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    });
+                    if let Some(text) = &clip.text {
+                        item["text"] = json!(text);
+                    }
+                    out.push(item);
+                }
+                Ok(json!({ "clips": out }))
+            }
+            Material::Prompt(text) => Ok(json!({ "prompt": text })),
         }
     }
 }
@@ -367,6 +372,40 @@ impl Driver {
             Driver::Onnx(o) => o.exchange(op, body),
         }
     }
+
+    fn speak_raw(
+        &self,
+        body: &Value,
+        default_format: &str,
+    ) -> Result<(Vec<u8>, String, Option<f64>), DriverError> {
+        match self {
+            Driver::Onnx(o) => o.speak_raw(body),
+            Driver::Process(p) => {
+                let response = p.exchange(&request("speak", body))?;
+                let audio = response
+                    .get("audio")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| DriverError::Refused {
+                        code: Some("bad_audio".to_owned()),
+                        message: "the engine's answer has no audio".to_owned(),
+                    })?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(audio)
+                    .map_err(|e| DriverError::Refused {
+                        code: Some("bad_audio".to_owned()),
+                        message: format!("the engine's audio is not base64: {e}"),
+                    })?;
+                let format = response
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(default_format)
+                    .to_owned();
+                let duration = response.get("duration").and_then(Value::as_f64);
+                Ok((bytes, format, duration))
+            }
+        }
+    }
 }
 
 /// One TTS engine, as its `model.lua` says and its driver answers.
@@ -548,6 +587,32 @@ impl Engine {
         self.exchange("speak", body)
     }
 
+    /// Calls `speak` and returns raw audio bytes, format, and optional duration
+    /// without a base64 round-trip for the native ONNX driver.
+    pub fn speak_raw(
+        &self,
+        body: &Value,
+    ) -> Result<(Vec<u8>, String, Option<f64>), DriverError> {
+        self.driver.speak_raw(body, &self.describe.format)
+    }
+
+    /// Clip hashes required for `voice`, if `voice` is known to this engine.
+    pub(crate) fn voice_clip_hashes(
+        &self,
+        voice: &str,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        match self.materials.get(voice) {
+            Some(Material::Clips(clips)) => Some(
+                clips
+                    .iter()
+                    .map(|(clip, _)| clip.hash.to_string())
+                    .collect(),
+            ),
+            Some(Material::Prompt(_)) => Some(std::collections::BTreeSet::new()),
+            None => self.voice(voice).map(|_| std::collections::BTreeSet::new()),
+        }
+    }
+
     /// The driver's state for a packed voice, preparing it first when needed.
     /// `None` means the driver owns this voice and needs no preparation.
     pub fn voice_state(&self, voice: &str) -> Result<Option<Value>, DriverError> {
@@ -567,9 +632,10 @@ impl Engine {
         }
         let (state, ready) = match cached {
             None => {
+                let material_json = material.request_json()?;
                 let answer = self.exchange(
                     "prepare",
-                    &json!({ "voice": voice, "material": material.request_json() }),
+                    &json!({ "voice": voice, "material": material_json }),
                 )?;
                 let state = answer.get("state").cloned().unwrap_or(Value::Null);
                 let ready = answer.get("ready").and_then(Value::as_bool).unwrap_or(true);

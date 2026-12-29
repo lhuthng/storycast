@@ -1,12 +1,12 @@
-//! Shared ONNX TTS runtime: runs one `bm-tts` sidecar per loaded engine,
-//! caching resampled voice-pack reference clips lazily under `.bm/cache/voices/`.
+//! Shared ONNX TTS runtime: maintains a process-wide pool of `bm-tts`
+//! sidecars and caches resampled voice-pack clips under `.bm/cache/voices/`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -14,16 +14,63 @@ use serde_json::{json, Value};
 
 use super::DriverError;
 
-struct Sidecar {
-    child: Child,
-    port: u16,
-    loaded: BTreeSet<String>,
+const SIDECAR_IDLE_TTL: Duration = Duration::from_secs(180);
+const REAPER_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SidecarKey {
+    engine_name: String,
+    models_dir: PathBuf,
+    voices_file: PathBuf,
 }
 
-impl Drop for Sidecar {
+struct PooledSidecar {
+    child: Child,
+    port: u16,
+    last_used: Instant,
+}
+
+impl Drop for PooledSidecar {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+static SIDECAR_POOL: OnceLock<Mutex<HashMap<SidecarKey, PooledSidecar>>> = OnceLock::new();
+static REAPER_STARTED: OnceLock<()> = OnceLock::new();
+static VOICES_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn sidecar_pool() -> &'static Mutex<HashMap<SidecarKey, PooledSidecar>> {
+    SIDECAR_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ensure_reaper() {
+    REAPER_STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("bm-tts-reaper".to_owned())
+            .spawn(|| loop {
+                std::thread::sleep(REAPER_INTERVAL);
+                if let Ok(mut pool) = sidecar_pool().lock() {
+                    reap_expired(&mut pool);
+                }
+            });
+    });
+}
+
+fn reap_expired(pool: &mut HashMap<SidecarKey, PooledSidecar>) {
+    pool.retain(|_, sc| {
+        sc.last_used.elapsed() < SIDECAR_IDLE_TTL && sc.child.try_wait().ok().flatten().is_none()
+    });
+}
+
+/// Shuts down all pooled `bm-tts` sidecar processes immediately.
+#[allow(dead_code)]
+pub(crate) fn evict_sidecars() {
+    if let Some(pool) = SIDECAR_POOL.get() {
+        if let Ok(mut guard) = pool.lock() {
+            guard.clear();
+        }
     }
 }
 
@@ -33,7 +80,6 @@ pub(super) struct OnnxDriver {
     cache_dir: PathBuf,
     languages: Vec<String>,
     client: reqwest::blocking::Client,
-    sidecar: Mutex<Option<Sidecar>>,
 }
 
 impl OnnxDriver {
@@ -49,7 +95,6 @@ impl OnnxDriver {
             cache_dir,
             languages,
             client,
-            sidecar: Mutex::new(None),
         }
     }
 
@@ -180,13 +225,12 @@ impl OnnxDriver {
     fn save_presets(&self, presets: &BTreeMap<String, Value>) -> Result<(), String> {
         fs::create_dir_all(self.refs_dir()).map_err(|e| e.to_string())?;
         let target = self.voices_file();
-        let tmp = self
-            .cache_dir
-            .join(format!("voices.json.tmp-{}", std::process::id()));
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(&self.cache_dir).map_err(|e| e.to_string())?;
         let bytes =
             serde_json::to_vec_pretty(&json!({ "presets": presets })).map_err(|e| e.to_string())?;
-        fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut tmp, &bytes).map_err(|e| e.to_string())?;
+        tmp.persist(&target).map_err(|e| e.error.to_string())?;
         Ok(())
     }
 
@@ -288,6 +332,7 @@ impl OnnxDriver {
             })?;
         let abs = fs::canonicalize(&ref_wav).unwrap_or(ref_wav);
         let abs_str = abs.to_string_lossy().into_owned();
+        let _guard = VOICES_FILE_LOCK.lock().ok();
         let mut presets = self.load_presets();
         let changed = presets
             .get(voice)
@@ -315,25 +360,43 @@ impl OnnxDriver {
         }))
     }
 
-    fn ensure_sidecar(&self, needed_voice: &str) -> Result<u16, DriverError> {
-        let mut guard = self
-            .sidecar
-            .lock()
-            .map_err(|_| DriverError::Transport("the onnx sidecar lock is poisoned".to_owned()))?;
-        if let Some(sc) = guard.as_mut() {
-            if sc.child.try_wait().ok().flatten().is_none() && sc.loaded.contains(needed_voice) {
-                return Ok(sc.port);
-            }
+    fn resolved_voices_path(&self) -> PathBuf {
+        let cached = self.voices_file();
+        if cached.is_file() {
+            return fs::canonicalize(&cached).unwrap_or(cached);
         }
-        *guard = None;
+        let _guard = VOICES_FILE_LOCK.lock().ok();
+        if cached.is_file() {
+            return fs::canonicalize(&cached).unwrap_or(cached);
+        }
         let presets = self.load_presets();
-        let loaded: BTreeSet<String> = presets.keys().cloned().collect();
-        let voices_path = if self.voices_file().is_file() {
-            let _ = self.save_presets(&presets);
-            self.voices_file()
-        } else {
-            self.model_dir.join("models/voices.json")
+        if self.save_presets(&presets).is_ok() {
+            return fs::canonicalize(&cached).unwrap_or(cached);
+        }
+        let fallback = self.model_dir.join("models/voices.json");
+        fs::canonicalize(&fallback).unwrap_or(fallback)
+    }
+
+    fn ensure_sidecar(&self) -> Result<(SidecarKey, u16), DriverError> {
+        ensure_reaper();
+        let models_dir = canonical_models_dir(&self.model_dir);
+        let voices_path = self.resolved_voices_path();
+        let key = SidecarKey {
+            engine_name: self.engine_name.clone(),
+            models_dir: models_dir.clone(),
+            voices_file: voices_path.clone(),
         };
+        let mut pool = sidecar_pool()
+            .lock()
+            .map_err(|_| DriverError::Transport("the onnx sidecar pool lock is poisoned".to_owned()))?;
+        reap_expired(&mut pool);
+        if let Some(sc) = pool.get_mut(&key) {
+            if sc.child.try_wait().ok().flatten().is_none() {
+                sc.last_used = Instant::now();
+                return Ok((key, sc.port));
+            }
+            pool.remove(&key);
+        }
         let bin = find_bm_tts(&self.model_dir).ok_or_else(|| {
             DriverError::Transport(format!(
                 "shared ONNX runtime binary `bm-tts` not found for engine {:?}",
@@ -347,20 +410,22 @@ impl OnnxDriver {
             .map_err(|e| DriverError::Transport(e.to_string()))?
             .port();
         drop(listener);
-        let models_dir = self.model_dir.join("models");
         let mut cmd = Command::new(&bin);
         let resolved = fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone());
         if let Some(parent) = resolved.parent() {
             prepend_lib_path(&mut cmd, parent);
         }
+        #[cfg(target_os = "linux")]
+        cmd.env("MALLOC_ARENA_MAX", "2");
+        cmd.env("BM_TTS_EXIT_ON_STDIN_EOF", "1");
         let threads = std::env::var("BM_TTS_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or_else(|| {
                 std::thread::available_parallelism()
-                    .map(|n| n.get().saturating_sub(2).max(1))
-                    .unwrap_or(8)
+                    .map(|n| (n.get() / 2).clamp(1, 8))
+                    .unwrap_or(4)
             });
         cmd.args([
             "--bind",
@@ -384,7 +449,7 @@ impl OnnxDriver {
             ]);
         }
         let mut child = cmd
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()
@@ -406,12 +471,15 @@ impl OnnxDriver {
                 .send()
                 .is_ok_and(|r| r.status().is_success())
             {
-                *guard = Some(Sidecar {
-                    child,
-                    port,
-                    loaded,
-                });
-                return Ok(port);
+                pool.insert(
+                    key.clone(),
+                    PooledSidecar {
+                        child,
+                        port,
+                        last_used: Instant::now(),
+                    },
+                );
+                return Ok((key, port));
             }
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -422,7 +490,10 @@ impl OnnxDriver {
         ))
     }
 
-    fn speak(&self, body: &Value) -> Result<Value, DriverError> {
+    pub(super) fn speak_raw(
+        &self,
+        body: &Value,
+    ) -> Result<(Vec<u8>, String, Option<f64>), DriverError> {
         let voice = body
             .get("voice")
             .and_then(Value::as_str)
@@ -439,7 +510,7 @@ impl OnnxDriver {
                 code: Some("bad_request".to_owned()),
                 message: "speak needs text".to_owned(),
             })?;
-        let port = self.ensure_sidecar(voice)?;
+        let (key, port) = self.ensure_sidecar()?;
         let controls = body.get("controls").and_then(Value::as_object);
         let default_temperature = if self.engine_name == "chatterbox" {
             0.55
@@ -475,6 +546,11 @@ impl OnnxDriver {
         let bytes = resp
             .bytes()
             .map_err(|e| DriverError::Transport(format!("reading bm-tts audio: {e}")))?;
+        if let Ok(mut pool) = sidecar_pool().lock() {
+            if let Some(sc) = pool.get_mut(&key) {
+                sc.last_used = Instant::now();
+            }
+        }
         if !status.is_success() {
             let raw = String::from_utf8_lossy(&bytes);
             let message = serde_json::from_str::<Value>(&raw)
@@ -491,16 +567,37 @@ impl OnnxDriver {
                 message,
             });
         }
+        Ok((bytes.to_vec(), "wav".to_owned(), None))
+    }
+
+    fn speak(&self, body: &Value) -> Result<Value, DriverError> {
+        let (bytes, format, _) = self.speak_raw(body)?;
         Ok(json!({
             "ok": true,
             "audio": base64::engine::general_purpose::STANDARD.encode(&bytes),
-            "format": "wav",
+            "format": format,
         }))
     }
 }
 
+fn canonical_models_dir(model_dir: &Path) -> PathBuf {
+    let models = model_dir.join("models");
+    fs::canonicalize(&models).unwrap_or(models)
+}
+
 /// Shared host voice-reference cache: `<root>/.bm/cache/voices/<engine>/`.
 fn shared_voice_cache(model_dir: &Path, engine_name: &str) -> PathBuf {
+    // Follow the symlinked `models` dir in worker job temp roots back to the
+    // persistent worker root so sidecars and cached ref WAVs survive across jobs.
+    let models = canonical_models_dir(model_dir);
+    if let Some(root) = models
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        return root.join(".bm/cache/voices").join(engine_name);
+    }
     if let Some(root) = model_dir
         .parent()
         .and_then(Path::parent)

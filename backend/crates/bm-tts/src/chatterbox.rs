@@ -1,17 +1,28 @@
 //! Resemble AI's Chatterbox Turbo, pure Rust on ONNX Runtime.
 //!
-//! The crate loads four ONNX graphs plus the tokenizer from the engine's
-//! `models/` directory and uses the reference clips named in `voices.json`.
-//! Conditioning is prepared lazily per voice and reused for every render.
+//! The crate loads the ONNX graphs plus the tokenizer from `models/` and uses
+//! the reference clips named in `voices.json`. Conditioning is prepared lazily
+//! per voice, cached up to `MAX_CACHED_VOICES`, and reloaded when `voices.json`
+//! changes on disk.
+
+mod text;
 
 use crate::codec::normalize_loudness;
+use crate::voice::stamp_of;
 use anyhow::{bail, Context, Result};
 use chatterbox_rs::{
-    config, ChatterboxTurbo, GenerateOptions, LoadOptions, ParalinguisticTag, VoiceConditioning,
+    config, ChatterboxTurbo, GenerateOptions, LoadOptions, ParalinguisticTag, SpeechEncoderBuilder,
+    VoiceConditioning,
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+pub(crate) use text::validate_expression;
+use text::{clean_text, expression_prefix, tagged_chunks};
+#[cfg(test)]
+use text::{expression_input, parse_expression_tag, split_chunks, word_units, MAX_CHUNK_WORDS};
 
 /// Every file `chatterbox-rs`'s CPU preset opens from the model directory.
 const MODEL_FILES: [&str; 9] = [
@@ -28,10 +39,9 @@ const MODEL_FILES: [&str; 9] = [
 
 /// Chatterbox Turbo renders mono 24 kHz audio.
 const SAMPLE_RATE: usize = 24_000;
-/// Keep each request below the tokenizer limit and the ~25-30 s range where
-/// Turbo decoding can drift; longer input is split at sentence or clause
-/// boundaries.
-const MAX_CHUNK_WORDS: usize = 25;
+/// Cap resident `VoiceConditioning` entries so voice caches stay bounded.
+const MAX_CACHED_VOICES: usize = 12;
+
 const CHUNK_PAUSE_SECS: f32 = 0.25;
 const RMS_WINDOW_SECS: f64 = 0.05;
 const RMS_THRESHOLD: f32 = 0.015;
@@ -72,15 +82,20 @@ struct RawStore {
 #[derive(Debug)]
 pub struct Chatterbox {
     model: ChatterboxTurbo<f32, f32, f32, f32>,
+    models_dir: PathBuf,
+    voices_path: PathBuf,
+    voices_stamp: Option<(SystemTime, u64)>,
+    cache_order: VecDeque<String>,
     pub voices: BTreeMap<String, ChatterboxVoice>,
     pub default_voice: Option<String>,
 }
 
 impl Chatterbox {
-    /// Validate the ONNX tree and voice store, then load the four graphs.
+    /// Validate the ONNX tree and voice store, then load the graphs.
     pub fn load(models_dir: &Path, voices_path: &Path, threads: usize) -> Result<Chatterbox> {
         ensure_model_files(models_dir)?;
         let (voices, default_voice) = load_voices(models_dir, voices_path)?;
+        let voices_stamp = stamp_of(voices_path);
 
         *config::ONNX_DIR
             .write()
@@ -97,9 +112,35 @@ impl Chatterbox {
             .context("loading the Chatterbox Turbo ONNX model")?;
         Ok(Chatterbox {
             model,
+            models_dir: models_dir.to_path_buf(),
+            voices_path: voices_path.to_path_buf(),
+            voices_stamp,
+            cache_order: VecDeque::new(),
             voices,
             default_voice,
         })
+    }
+
+    /// Reload `voices.json` when its mtime or length changed, preserving cached
+    /// conditioning for voices whose file path did not change. Returns `true`
+    /// when a reload succeeded.
+    pub fn refresh_voices(&mut self) -> bool {
+        let stamp = stamp_of(&self.voices_path);
+        if stamp.is_none() || stamp == self.voices_stamp {
+            return false;
+        }
+        if reload_voices_into(
+            &mut self.voices,
+            &mut self.default_voice,
+            &mut self.cache_order,
+            &self.models_dir,
+            &self.voices_path,
+        ) {
+            self.voices_stamp = stamp;
+            true
+        } else {
+            false
+        }
     }
 
     /// Resolve a requested voice name, case- and separator-insensitively.
@@ -116,21 +157,31 @@ impl Chatterbox {
         seed: u64,
         expression: &[String],
     ) -> Result<(Vec<f32>, usize)> {
+        self.refresh_voices();
         let prefix = expression_prefix(expression)?;
         let key = self.resolve(Some(voice))?.name.clone();
         if self
             .voices
             .get(&key)
-            .is_some_and(|v| v.conditioning.is_none())
+            .is_some_and(|v| v.conditioning.is_some())
         {
+            touch_lru(&mut self.cache_order, &key);
+        } else {
             let path = self.voices[&key].path.clone();
             let conditioning = self
                 .model
                 .prepare_voice_from_file(&path)
                 .with_context(|| format!("enrolling voice {key:?} from {}", path.display()))?;
+            evict_for_insert(
+                &mut self.voices,
+                &mut self.cache_order,
+                MAX_CACHED_VOICES,
+                |v| v.conditioning = None,
+            );
             if let Some(v) = self.voices.get_mut(&key) {
                 v.conditioning = Some(conditioning);
             }
+            touch_lru(&mut self.cache_order, &key);
         }
         let conditioning = self.voices[&key]
             .conditioning
@@ -164,6 +215,54 @@ impl Chatterbox {
         normalize_loudness(&mut pcm);
         Ok((pcm, self.model.sample_rate as usize))
     }
+}
+
+/// Move `key` to the most-recently-used end of the cache queue.
+fn touch_lru(order: &mut VecDeque<String>, key: &str) {
+    if let Some(pos) = order.iter().position(|k| k == key) {
+        order.remove(pos);
+    }
+    order.push_back(key.to_string());
+}
+
+/// Evict the oldest cached entries until there is room for one more.
+fn evict_for_insert<V>(
+    voices: &mut BTreeMap<String, V>,
+    order: &mut VecDeque<String>,
+    max_cached: usize,
+    mut clear: impl FnMut(&mut V),
+) {
+    while order.len() >= max_cached {
+        if let Some(oldest) = order.pop_front() {
+            if let Some(v) = voices.get_mut(&oldest) {
+                clear(v);
+            }
+        }
+    }
+}
+
+/// Reload `voices.json`, preserving cached conditioning for unchanged paths.
+fn reload_voices_into(
+    voices: &mut BTreeMap<String, ChatterboxVoice>,
+    default_voice: &mut Option<String>,
+    cache_order: &mut VecDeque<String>,
+    models_dir: &Path,
+    voices_path: &Path,
+) -> bool {
+    let Ok((mut next_voices, next_default)) = load_voices(models_dir, voices_path) else {
+        return false;
+    };
+    for (name, next_v) in &mut next_voices {
+        if let Some(old_v) = voices.get_mut(name) {
+            if old_v.path == next_v.path && old_v.conditioning.is_some() {
+                next_v.conditioning = old_v.conditioning.take();
+            }
+        }
+    }
+    cache_order.retain(|k| next_voices.get(k).is_some_and(|v| v.conditioning.is_some()));
+    *voices = next_voices;
+    *default_voice = next_default;
+    true
 }
 
 /// Trim hallucinated tails and long trailing silence from one synthesized chunk.
@@ -299,366 +398,25 @@ fn fade_out(pcm: &mut [f32], sample_rate: usize, secs: f64) {
     }
 }
 
-/// Decorative marks used to underline or hide letters (censor marks, zero-width
-/// joiners) that the tokenizer would read as stray characters or stall on.
-fn is_decorative_mark(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{200B}'..='\u{200D}'
-            | '\u{2060}'
-            | '\u{FEFF}'
-            | '\u{0305}'
-            | '\u{0332}'..='\u{0338}'
-    )
-}
-
-/// Prepare text for the GPT-2 byte-level tokenizer. The prompt makes lines
-/// TTS-speakable; this is the engine's backstop for plain ASCII punctuation.
-/// Pacing marks that matter, such as `...`, `?!` and CAPITAL emphasis, stay,
-/// and an ellipsis before `?` or `!` is dropped so the question/exclamation
-/// keeps its intonation.
-fn clean_text(text: &str) -> String {
-    let stripped: String = text.chars().filter(|c| !is_decorative_mark(*c)).collect();
-    let trimmed = stripped.trim();
-    if trimmed.is_empty() {
-        return "You need to add some text for me to talk.".into();
-    }
-    let mut out = trimmed.to_string();
-    while out.contains("……") {
-        out = out.replace("……", "…");
-    }
-    while out.contains("…?")
-        || out.contains("…!")
-        || out.contains("… ?")
-        || out.contains("… !")
-    {
-        out = out
-            .replace("…?", "?")
-            .replace("…!", "!")
-            .replace("… ?", "?")
-            .replace("… !", "!");
-    }
-    out = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    out = out
-        .chars()
-        .map(|c| if is_dash_punctuation(c) { '-' } else { c })
-        .collect();
-    for (from, to) in [
-        ("…", ", "),
-        ("～", ""),
-        ("~", ""),
-        ("：", ", "),
-        ("，", ", "),
-        ("。", "."),
-        ("！", "!"),
-        ("？", "?"),
-        ("；", ", "),
-        ("、", ", "),
-        ("▼", ""),
-        (":", ","),
-        (" ,", ","),
-        ("“", "\""),
-        ("”", "\""),
-        ("‘", "'"),
-        ("’", "'"),
-    ] {
-        out = out.replace(from, to);
-    }
-    out = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    // A run of commas or a comma before ?/! is a pause, not a spoken comma.
-    loop {
-        let next = out
-            .replace(", ,", ",")
-            .replace(",,", ",")
-            .replace(", ?", "?")
-            .replace(", !", "!")
-            .replace(",?", "?")
-            .replace(",!", "!");
-        if next == out {
-            break;
-        }
-        out = next;
-    }
-    // Collapse repeated dashes left by stretched or doubled marks.
-    let mut collapsed = String::with_capacity(out.len());
-    let mut last_dash = false;
-    for ch in out.chars() {
-        if ch == '-' {
-            if last_dash {
-                continue;
-            }
-            last_dash = true;
-        } else {
-            last_dash = false;
-        }
-        collapsed.push(ch);
-    }
-    out = collapsed;
-    // A dash touching sentence punctuation is a pause, not a spoken word.
-    for mark in ['?', '!', '.', ','] {
-        out = out.replace(&format!("-{mark}"), &mark.to_string());
-    }
-    // A leading dash is a speech marker. A negative number keeps its sign.
-    if let Some(rest) = out.strip_prefix('-') {
-        let rest = rest.trim_start();
-        if !rest.starts_with(|c: char| c.is_ascii_digit()) {
-            out = rest.to_string();
-        }
-    }
-    // Strip balanced outer quotes so short dialogue lines don't prompt
-    // Chatterbox to hallucinate trailing attribution ("... she said").
-    loop {
-        let trimmed = out.trim();
-        let unwrapped = trimmed
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')));
-        match unwrapped {
-            Some(inner) => out = inner.trim().to_string(),
-            None => break,
-        }
-    }
-    // A leading ellipsis or stray leading punctuation is never spoken.
-    out = out
-        .trim_start_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '?' | '!') || c.is_whitespace())
-        .to_string();
-    for mark in [',', '.', '!', '?'] {
-        out = out.replace(&format!(" {mark}"), &mark.to_string());
-    }
-    out = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some(first) = out.chars().next() {
-        if first.is_lowercase() {
-            let upper: String = first.to_uppercase().collect();
-            out.replace_range(..first.len_utf8(), &upper);
-        }
-    }
-    if out.is_empty() {
-        return "You need to add some text for me to talk.".into();
-    }
-    if !out.ends_with(['.', '!', '?', '-', ',']) {
-        out.push('.');
-    }
-    out
-}
-
-/// Dash punctuation the tokenizer does not know; the prompt writes ASCII `-`.
-fn is_dash_punctuation(c: char) -> bool {
-    matches!(
-        c,
-        '‐' | '‑' | '‒' | '–' | '—' | '―' | '−' | '﹘' | '﹣' | '－'
-    )
-}
-
-/// Validate engine expression directives against Chatterbox's tag vocabulary.
-fn expression_prefix(expression: &[String]) -> Result<String> {
-    let mut tags = Vec::with_capacity(expression.len());
-    for raw in expression {
-        let Some(tag) = parse_expression_tag(raw) else {
-            bail!("unsupported Chatterbox expression tag {raw:?}");
-        };
-        tags.push(tag);
-    }
-    Ok(tags
-        .iter()
-        .map(ParalinguisticTag::as_str)
-        .collect::<Vec<_>>()
-        .join(" "))
-}
-
-fn parse_expression_tag(tag: &str) -> Option<ParalinguisticTag> {
-    Some(match tag {
-        "[angry]" => ParalinguisticTag::Angry,
-        "[fear]" => ParalinguisticTag::Fear,
-        "[surprised]" => ParalinguisticTag::Surprised,
-        "[whispering]" => ParalinguisticTag::Whispering,
-        "[advertisement]" => ParalinguisticTag::Advertisement,
-        "[dramatic]" => ParalinguisticTag::Dramatic,
-        "[narration]" => ParalinguisticTag::Narration,
-        "[crying]" => ParalinguisticTag::Crying,
-        "[happy]" => ParalinguisticTag::Happy,
-        "[sarcastic]" => ParalinguisticTag::Sarcastic,
-        "[clear throat]" => ParalinguisticTag::ClearThroat,
-        "[sigh]" => ParalinguisticTag::Sigh,
-        "[shush]" => ParalinguisticTag::Shush,
-        "[cough]" => ParalinguisticTag::Cough,
-        "[groan]" => ParalinguisticTag::Groan,
-        "[sniff]" => ParalinguisticTag::Sniff,
-        "[gasp]" => ParalinguisticTag::Gasp,
-        "[chuckle]" => ParalinguisticTag::Chuckle,
-        "[laugh]" => ParalinguisticTag::Laugh,
-        _ => return None,
-    })
-}
-
-/// Validate client directives before synthesis, so a bad tag is a 400.
-pub(crate) fn validate_expression(expression: &[String]) -> Result<()> {
-    expression_prefix(expression).map(|_| ())
-}
-
-fn expression_input(prefix: &str, chunk: &str) -> String {
-    if prefix.is_empty() {
-        chunk.to_string()
-    } else {
-        format!("{prefix} {chunk}")
-    }
-}
-
-fn tagged_chunks(text: &str, prefix: &str) -> Vec<String> {
-    split_chunks(text)
-        .into_iter()
-        .map(|chunk| expression_input(prefix, &chunk))
-        .collect()
-}
-
-/// Split cleaned text into model-sized chunks, keeping bracket tags whole and
-/// preferring sentence then clause boundaries.
-fn split_chunks(text: &str) -> Vec<String> {
-    let units = word_units(text);
-    if units.is_empty() {
-        return vec![text.to_string()];
-    }
-    let mut sentences: Vec<Vec<String>> = Vec::new();
-    let mut current: Vec<String> = Vec::new();
-    for unit in units {
-        let end = ends_sentence(&unit);
-        current.push(unit);
-        if end {
-            sentences.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        sentences.push(current);
-    }
-    let mut chunks: Vec<String> = Vec::new();
-    let mut current: Vec<String> = Vec::new();
-    for sentence in sentences {
-        if sentence.len() > MAX_CHUNK_WORDS {
-            if !current.is_empty() {
-                chunks.push(current.join(" "));
-                current.clear();
-            }
-            chunks.extend(split_long_sentence(sentence));
-            continue;
-        }
-        if !current.is_empty() && current.len() + sentence.len() > MAX_CHUNK_WORDS {
-            chunks.push(current.join(" "));
-            current.clear();
-        }
-        current.extend(sentence);
-    }
-    if !current.is_empty() {
-        chunks.push(current.join(" "));
-    }
-    if chunks.is_empty() {
-        chunks.push(text.to_string());
-    }
-    chunks
-}
-
-fn word_units(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < text.len() {
-        let ch = text[i..].chars().next().unwrap_or(' ');
-        if ch.is_whitespace() {
-            i += ch.len_utf8();
-            continue;
-        }
-        if ch == '[' {
-            if let Some(rel) = text[i + 1..].find(']') {
-                let mut end = i + 1 + rel + 1;
-                while end < text.len() {
-                    let next = text[end..].chars().next().unwrap_or(' ');
-                    if next.is_whitespace() || next == '[' || next.is_alphanumeric() {
-                        break;
-                    }
-                    end += next.len_utf8();
-                }
-                out.push(text[i..end].to_string());
-                i = end;
-                continue;
-            }
-            out.push("[".into());
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < text.len() {
-            let next = text[i..].chars().next().unwrap_or(' ');
-            if next.is_whitespace() || next == '[' {
-                break;
-            }
-            i += next.len_utf8();
-        }
-        if i > start {
-            out.push(text[start..i].to_string());
-        }
-    }
-    out
-}
-
-fn ends_sentence(unit: &str) -> bool {
-    unit.trim_end_matches(['"', '”', '\'', '’', ')', ']'])
-        .ends_with(['.', '!', '?'])
-}
-
-fn split_long_sentence(units: Vec<String>) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut current: Vec<String> = Vec::new();
-    for unit in units {
-        if current.len() >= MAX_CHUNK_WORDS {
-            let clause = current
-                .iter()
-                .rposition(|w| {
-                    w.trim_end_matches(['"', '”', '\'', '’', ')', ']'])
-                        .ends_with([',', ';', ':', '-'])
-                })
-                .filter(|&i| i + 1 >= MAX_CHUNK_WORDS / 2)
-                .map(|i| i + 1);
-            let tail = match clause {
-                Some(cut) => current.split_off(cut),
-                None => Vec::new(),
-            };
-            chunks.push(current.join(" "));
-            current = tail;
-        }
-        current.push(unit);
-    }
-    if !current.is_empty() {
-        chunks.push(current.join(" "));
-    }
-    chunks
-}
-
-/// Use the requested ONNX thread count when one was passed; otherwise leave the
-/// crate's CPU defaults in place.
+/// Configure all Chatterbox sessions through the shared ONNX Runtime builder,
+/// deferring `speech_encoder` (1.04 GB) to lazy load + drop on voice enrollment.
 fn load_options(
     environment: &chatterbox_rs::ort::environment::Environment,
     threads: usize,
 ) -> Result<LoadOptions<f32, f32, f32, f32>> {
-    use chatterbox_rs::ort::session::builder::AutoDevicePolicy;
-    let mut options = LoadOptions::<f32, f32, f32, f32>::default();
-    let builder = || -> Result<chatterbox_rs::ort::session::builder::SessionBuilder> {
-        use chatterbox_rs::ort::session::Session;
-        let b = Session::builder(environment).map_err(|e| anyhow::anyhow!("{e}"))?;
-        // CPU only: macOS defaults to CoreML, which rejects dynamic shapes in
-        // the Turbo graphs.
-        let b = b
-            .with_auto_device(AutoDevicePolicy::PreferCPU)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        if threads == 0 {
-            Ok(b)
-        } else {
-            b.with_intra_threads(threads)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        }
-    };
-    options.speech_encoder_session_builder = Some(builder()?);
-    options.token_embedder_session_builder = Some(builder()?);
-    options.language_model_session_builder = Some(builder()?);
-    options.conditional_decoder_session_builder = Some(builder()?);
-    Ok(options)
+    Ok(LoadOptions::<f32, f32, f32, f32> {
+        lazy_speech_encoder: true,
+        speech_encoder_builder_fn: Some(SpeechEncoderBuilder::new(move |env| {
+            crate::engine::ort_session_builder(env, threads)
+        })),
+        token_embedder_session_builder: Some(crate::engine::session_builder(environment, threads)?),
+        language_model_session_builder: Some(crate::engine::session_builder(environment, threads)?),
+        conditional_decoder_session_builder: Some(crate::engine::session_builder(
+            environment,
+            threads,
+        )?),
+        ..Default::default()
+    })
 }
 
 /// Read the voice store and check every reference clip exists.

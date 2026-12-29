@@ -153,8 +153,22 @@ pub(crate) fn open_for_step(
 
 /// Opens a standalone workspace directory with its model origins and library.
 pub fn open_dir(ws_dir: &Path, library: &Path, origins: &Path) -> Result<(Workspace, Chain)> {
+    open_dir_with_models(ws_dir, library, origins, crate::chain::LoadModels::ALL)
+}
+
+/// Resolves the script chain for an already-open workspace without loading models or voice packs.
+pub(crate) fn open_chain_meta(ws: &Workspace, library: &Path, origins: &Path) -> Result<Chain> {
+    resolve_workspace_chain(ws, library, origins, crate::chain::LoadModels::NONE)
+}
+
+pub(crate) fn open_dir_with_models(
+    ws_dir: &Path,
+    library: &Path,
+    origins: &Path,
+    models: crate::chain::LoadModels,
+) -> Result<(Workspace, Chain)> {
     let ws = Workspace::open_dir(ws_dir)?;
-    open_workspace_chain(ws, library, origins, crate::chain::LoadModels::ALL)
+    open_workspace_chain(ws, library, origins, models)
 }
 
 fn open_with_models(
@@ -174,6 +188,16 @@ fn open_workspace_chain(
     origins: &Path,
     models: crate::chain::LoadModels,
 ) -> Result<(Workspace, Chain)> {
+    let chain = resolve_workspace_chain(&ws, library, origins, models)?;
+    Ok((ws, chain))
+}
+
+fn resolve_workspace_chain(
+    ws: &Workspace,
+    library: &Path,
+    origins: &Path,
+    models: crate::chain::LoadModels,
+) -> Result<Chain> {
     let crawler = ws
         .settings()
         .get("crawl.crawler")
@@ -206,7 +230,7 @@ fn open_workspace_chain(
             }
         }
     }
-    Ok((ws, chain))
+    Ok(chain)
 }
 
 /// The jobs of a run: `crawl.discover` on the book when the tree is missing

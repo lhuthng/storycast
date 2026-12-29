@@ -52,8 +52,8 @@ impl LogQuery {
     }
 }
 
-/// Thin `futures_core::Stream` adapter over an unbounded mpsc receiver for axum SSE.
-pub(super) struct SseStream(pub(super) mpsc::UnboundedReceiver<Result<Event, Infallible>>);
+/// Thin `futures_core::Stream` adapter over a bounded mpsc receiver for axum SSE.
+pub(super) struct SseStream(pub(super) mpsc::Receiver<Result<Event, Infallible>>);
 
 impl Stream for SseStream {
     type Item = Result<Event, Infallible>;

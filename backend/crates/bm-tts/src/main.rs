@@ -7,7 +7,6 @@ use bm_tts::text::FrontEnd;
 use bm_tts::voice::ReloadingRoster;
 use clap::Parser;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -41,14 +40,8 @@ struct Args {
     threads: usize,
 }
 
-/// sea-g2p's path/technical branch (fancy_regex plus its syllable tables) wants
-/// several MB of stack; the 2 MiB thread default aborts the whole sidecar on a
-/// chapter with a path-like token, taking every in-flight render with it.
-const STACK_SIZE: usize = 32 * 1024 * 1024;
-
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .thread_stack_size(STACK_SIZE)
         .enable_all()
         .build()
         .context("building the tokio runtime")?;
@@ -70,6 +63,26 @@ async fn serve() -> Result<()> {
         .await
         .with_context(|| format!("binding {addr}"))?;
     let server = Server::new();
+    // Exit immediately if the spawning parent dies and closes its stdin pipe.
+    if std::env::var_os("BM_TTS_EXIT_ON_STDIN_EOF").is_some_and(|v| v == "1") {
+        let srv = server.clone();
+        let _ = std::thread::Builder::new()
+            .name("bm-tts-parent-watch".into())
+            .spawn(move || {
+                use std::io::Read;
+                let mut stdin = std::io::stdin().lock();
+                let mut buf = [0u8; 64];
+                while let Ok(n) = stdin.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                eprintln!("parent closed stdin — exiting");
+                srv.request_shutdown();
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                std::process::exit(0);
+            });
+    }
     let serving = tokio::spawn({
         let router = router(server.clone());
         async move { axum::serve(listener, router).await }
@@ -107,7 +120,7 @@ async fn serve() -> Result<()> {
             let default = engine.default_voice.clone().unwrap_or_else(|| "?".into());
             return Ok((
                 Backend::Pocket {
-                    engine: Box::new(Mutex::new(engine)),
+                    engine: Box::new(engine),
                 },
                 voices,
                 default,
@@ -120,7 +133,7 @@ async fn serve() -> Result<()> {
             let default = engine.default_voice.clone().unwrap_or_else(|| "?".into());
             return Ok((
                 Backend::Chatterbox {
-                    engine: Box::new(Mutex::new(engine)),
+                    engine: Box::new(engine),
                 },
                 voices,
                 default,
@@ -154,7 +167,7 @@ async fn serve() -> Result<()> {
                 Backend::Vieneu {
                     front,
                     roster,
-                    synth: Mutex::new(synth),
+                    synth,
                 },
                 voices,
                 default,

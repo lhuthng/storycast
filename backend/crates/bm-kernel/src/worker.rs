@@ -6,7 +6,7 @@ use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +17,9 @@ use crate::protocol::{self, Message, INTERFACE};
 use crate::runner::Outcome;
 use crate::tier::Tier;
 use crate::wire::{self, Entry, Frame};
+
+const EVICT_EVERY_JOBS: usize = 32;
+const EVICT_SYNC_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How a worker's connection ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +246,8 @@ impl Worker {
         let active_cancels: Arc<Mutex<BTreeMap<u64, Arc<AtomicBool>>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
         let active_jobs = Arc::new(AtomicUsize::new(0));
+        let jobs_since_evict = Arc::new(AtomicUsize::new(0));
+        let synced_since_evict = Arc::new(AtomicU64::new(0));
         let (stop_hb_tx, stop_hb_rx) = mpsc::channel::<()>();
         {
             let tx = out_tx.clone();
@@ -344,6 +349,7 @@ impl Worker {
                             }
                         }
                         if synced > 0 {
+                            synced_since_evict.fetch_add(synced, Ordering::Relaxed);
                             writeln!(log, "job {job}: synced {synced} bytes")?;
                         } else {
                             writeln!(log, "job {job}: nothing to sync")?;
@@ -355,6 +361,8 @@ impl Worker {
                         let cap = self.cache_cap_for(&packet);
                         let logs = Arc::clone(&log_lines);
                         let worker_origins = self.origins.clone();
+                        let evict_jobs = Arc::clone(&jobs_since_evict);
+                        let evict_bytes = Arc::clone(&synced_since_evict);
                         let cancel_flag = Arc::new(AtomicBool::new(false));
                         if let Ok(mut map) = active_cancels.lock() {
                             map.insert(job, Arc::clone(&cancel_flag));
@@ -430,7 +438,18 @@ impl Worker {
                                     return;
                                 }
                             };
-                            let _ = cache.evict_under(cap, &[]);
+                            if cap != u64::MAX {
+                                let done_count = evict_jobs.fetch_add(1, Ordering::Relaxed) + 1;
+                                let synced_bytes = evict_bytes.load(Ordering::Relaxed);
+                                if synced_bytes >= cap
+                                    || done_count >= EVICT_EVERY_JOBS
+                                    || synced_bytes >= EVICT_SYNC_BYTES
+                                {
+                                    evict_jobs.store(0, Ordering::Relaxed);
+                                    evict_bytes.store(0, Ordering::Relaxed);
+                                    let _ = cache.evict_under(cap, &[]);
+                                }
+                            }
                             let blobs: Vec<Entry> =
                                 carried.iter().map(|(entry, _)| entry.clone()).collect();
                             let mut buf = Vec::new();
