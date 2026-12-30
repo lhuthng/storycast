@@ -247,6 +247,14 @@ pub(in crate::control) async fn delete_provider(
     }
     workspaces.sort();
     workspaces.dedup();
+    if state.run_active.load(std::sync::atomic::Ordering::SeqCst)
+        && workspaces.iter().any(|w| w == &state.workspace_name)
+    {
+        return Err(ApiError::conflict(format!(
+            "cannot delete provider {id:?} while a run is active on workspace {:?}",
+            state.workspace_name
+        )));
+    }
     if !workspaces.is_empty() && !query.force {
         return Err(ApiError::conflict(format!(
             "provider {id:?} is used by workspace(s): {} — pass force=true to remove anyway",

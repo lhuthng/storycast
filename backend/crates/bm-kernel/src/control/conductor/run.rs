@@ -52,17 +52,20 @@ pub(super) fn resume_run_inner(
     run_stale: bool,
     only_chapter: Option<String>,
 ) -> Json<Value> {
-    if state
-        .run_active
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
     {
-        let current = state
-            .run_state
-            .read()
-            .map(|s| s.clone())
-            .unwrap_or_else(|_| "running".to_owned());
-        return Json(json!({ "state": current }));
+        let _ws_guard = state.ws_lock.lock();
+        if state
+            .run_active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            let current = state
+                .run_state
+                .read()
+                .map(|s| s.clone())
+                .unwrap_or_else(|_| "running".to_owned());
+            return Json(json!({ "state": current }));
+        }
     }
     state.run_pause.store(false, Ordering::SeqCst);
     state.run_stop.store(false, Ordering::SeqCst);

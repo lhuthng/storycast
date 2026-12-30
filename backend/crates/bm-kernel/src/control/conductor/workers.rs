@@ -68,7 +68,13 @@ pub(super) async fn save_configured_worker(
     if entry.alias.trim().is_empty() {
         return Err(ApiError::bad_request("worker alias is required"));
     }
-    Ok(Json(upsert_configured_worker(&state.workspace_dir, entry)?))
+    let _ws_guard = state
+        .ws_lock
+        .lock()
+        .map_err(|_| ApiError::internal("workspace lock poisoned"))?;
+    let list = upsert_configured_worker(&state.workspace_dir, entry)?;
+    state.invalidate_workspace_cache();
+    Ok(Json(list))
 }
 
 pub(super) async fn delete_configured_worker(
@@ -76,6 +82,10 @@ pub(super) async fn delete_configured_worker(
     State(state): State<ConductorState>,
     AxumPath(alias): AxumPath<String>,
 ) -> ApiResult<Json<Vec<ConfiguredWorker>>> {
+    let _ws_guard = state
+        .ws_lock
+        .lock()
+        .map_err(|_| ApiError::internal("workspace lock poisoned"))?;
     let mut ws = Workspace::open_dir(&state.workspace_dir)?;
     let mut list = read_configured_workers(&state.workspace_dir);
     list.retain(|w| w.alias != alias);
@@ -85,6 +95,7 @@ pub(super) async fn delete_configured_worker(
             let _ = ws.set_settings(settings);
         }
     }
+    state.invalidate_workspace_cache();
     Ok(Json(list))
 }
 

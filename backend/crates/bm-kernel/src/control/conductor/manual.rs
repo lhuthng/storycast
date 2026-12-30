@@ -58,6 +58,15 @@ pub(super) async fn post_manual_submit(
     AxumPath((id, step_str)): AxumPath<(String, String)>,
     Json(body): Json<ManualSubmitBody>,
 ) -> ApiResult<Json<Value>> {
+    let _ws_guard = state
+        .ws_lock
+        .lock()
+        .map_err(|_| ApiError::internal("workspace lock poisoned"))?;
+    if state.run_active.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError::conflict(
+            "Wait for the active run to finish or stop before submitting a manual answer.",
+        ));
+    }
     let step: StepId = step_str
         .parse()
         .map_err(|e| ApiError::bad_request(format!("unknown step {step_str:?}: {e}")))?;

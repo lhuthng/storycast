@@ -4,10 +4,13 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 #[cfg(test)]
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::SystemTime;
 
 use crate::book::Book;
 use crate::cache::Cache;
@@ -67,6 +70,52 @@ pub trait Source {
     }
 }
 
+type FileHashEntry = (u64, Option<SystemTime>, crate::keys::Hash32);
+type LlmBlobCache = Arc<RwLock<Vec<(crate::keys::Hash32, Vec<u8>)>>>;
+
+/// Process-wide stat-validated hash cache for static bundle files so packing
+/// hundreds of jobs doesn't re-read and re-hash unchanged scripts every time.
+fn cached_file_entry(path: &Path) -> Result<(crate::keys::Hash32, u64)> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, FileHashEntry>>> = OnceLock::new();
+    let meta = fs::metadata(path).with_context(|| format!("stating {}", path.display()))?;
+    let size = meta.len();
+    let mtime = meta.modified().ok();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(map) = cache.read() {
+        if let Some(&(c_size, c_mtime, hash)) = map.get(path) {
+            if c_size == size && c_mtime == mtime {
+                return Ok((hash, size));
+            }
+        }
+    }
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let hash = sha256(&bytes);
+    let actual_size = bytes.len() as u64;
+    if let Ok(mut map) = cache.write() {
+        if map.len() > 4096 {
+            map.clear();
+        }
+        map.insert(path.to_path_buf(), (actual_size, mtime, hash));
+    }
+    Ok((hash, actual_size))
+}
+
+fn live_settings_from_bytes(
+    bytes: &[u8],
+    fallback: &crate::settings::Settings,
+) -> crate::settings::Settings {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|v| crate::settings::Settings::from_json(v).ok())
+        .unwrap_or_else(|| fallback.clone())
+}
+
+fn live_settings_from_dir(home: &Path) -> Option<crate::settings::Settings> {
+    let bytes = fs::read(home.join("settings.json")).ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    crate::settings::Settings::from_json(val).ok()
+}
+
 /// The conductor's own blobs: the files from its disk, the rest from the store.
 /// It borrows nothing, so it can be handed to another thread.
 #[derive(Debug, Clone)]
@@ -74,8 +123,11 @@ pub struct AtHand {
     home: PathBuf,
     library: PathBuf,
     origins: PathBuf,
+    root: Option<PathBuf>,
     store: Store,
-    llm_bytes: Option<Vec<u8>>,
+    /// Small ring of recently served `(hash, bytes)` `llm` blobs so steady-state
+    /// fetches hit RAM while mid-run settings/provider edits refresh on demand.
+    llm_cache: LlmBlobCache,
 }
 
 impl AtHand {
@@ -93,16 +145,22 @@ impl AtHand {
 
     /// Keeps the model origins folder too, for a root that sets it elsewhere.
     pub fn with_origins(ws: &Workspace, library: &Path, origins: &Path) -> AtHand {
-        let llm_bytes = ws
-            .root()
-            .ok()
-            .and_then(|root| crate::provider::referenced_llm_json(root, ws.settings()).ok().flatten());
+        let root = ws.root().ok().map(Path::to_path_buf);
+        let mut initial = Vec::new();
+        if let Some(root_dir) = root.as_deref() {
+            if let Ok(Some(bytes)) =
+                crate::provider::referenced_llm_json(root_dir, ws.settings())
+            {
+                initial.push((sha256(&bytes), bytes));
+            }
+        }
         AtHand {
             home: ws.dir().to_path_buf(),
             library: library.to_path_buf(),
             origins: origins.to_path_buf(),
+            root,
             store: Store::open(&ws.dir().join("store")),
-            llm_bytes,
+            llm_cache: Arc::new(RwLock::new(initial)),
         }
     }
 }
@@ -120,8 +178,33 @@ impl Source for Cache {
 impl Source for AtHand {
     fn blob(&self, entry: &Entry) -> Result<Vec<u8>> {
         if entry.id == "llm" {
-            if let Some(bytes) = &self.llm_bytes {
-                return Ok(bytes.clone());
+            if let Ok(cache) = self.llm_cache.read() {
+                if let Some((_, bytes)) = cache.iter().find(|(h, _)| *h == entry.hash) {
+                    return Ok(bytes.clone());
+                }
+            }
+            if let Some(root_dir) = self.root.as_deref() {
+                if let Some(settings) = live_settings_from_dir(&self.home) {
+                    if let Some(bytes) =
+                        crate::provider::referenced_llm_json(root_dir, &settings)?
+                    {
+                        let hash = sha256(&bytes);
+                        if let Ok(mut cache) = self.llm_cache.write() {
+                            if !cache.iter().any(|(h, _)| *h == hash) {
+                                if cache.len() >= 8 {
+                                    cache.remove(0);
+                                }
+                                cache.push((hash, bytes.clone()));
+                            }
+                        }
+                        return Ok(bytes);
+                    }
+                }
+            }
+            if let Ok(cache) = self.llm_cache.read() {
+                if let Some((_, bytes)) = cache.last() {
+                    return Ok(bytes.clone());
+                }
             }
             bail!("no active LLM provider bytes for this job");
         }
@@ -196,22 +279,26 @@ pub fn packet_with(
                 source.version,
                 under.to_string_lossy()
             );
-            let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            let (hash, size) = cached_file_entry(&path)?;
             push_entry(
                 &mut entries,
                 Entry {
                     kind: BlobKind::Bundle,
                     id,
-                    hash: sha256(&bytes),
-                    size: bytes.len() as u64,
+                    hash,
+                    size,
                 },
             );
         }
     }
     origins::add(ws, chain, step, unit, &mut entries)?;
+    let settings_path = ws.dir().join("settings.json");
+    let settings =
+        fs::read(&settings_path).with_context(|| format!("reading {}", settings_path.display()))?;
     if crate::steps::kind(step) == crate::steps::Kind::Model {
         if let Ok(root) = ws.root() {
-            if let Some(bytes) = crate::provider::referenced_llm_json(root, ws.settings())? {
+            let live_settings = live_settings_from_bytes(&settings, ws.settings());
+            if let Some(bytes) = crate::provider::referenced_llm_json(root, &live_settings)? {
                 push_entry(
                     &mut entries,
                     Entry {
@@ -232,21 +319,18 @@ pub fn packet_with(
                 continue;
             };
             let id = format!("workspace/{}", under.to_string_lossy());
-            let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            let (hash, size) = cached_file_entry(&path)?;
             push_entry(
                 &mut entries,
                 Entry {
                     kind: BlobKind::Bundle,
                     id,
-                    hash: sha256(&bytes),
-                    size: bytes.len() as u64,
+                    hash,
+                    size,
                 },
             );
         }
     }
-    let settings_path = ws.dir().join("settings.json");
-    let settings =
-        fs::read(&settings_path).with_context(|| format!("reading {}", settings_path.display()))?;
     push_entry(
         &mut entries,
         Entry {

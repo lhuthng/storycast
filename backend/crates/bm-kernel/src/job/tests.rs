@@ -805,3 +805,71 @@ fn an_all_parts_job_packet_carries_its_parts_and_runs_elsewhere() {
         .unwrap();
     assert_eq!(from_packet, in_place);
 }
+
+#[test]
+fn at_hand_refreshes_llm_blob_after_mid_run_settings_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bm_dir = root.join(".bm");
+    fs::create_dir_all(&bm_dir).unwrap();
+    fs::write(
+        bm_dir.join("llm.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "providers": {
+                "freeai": {
+                    "kind": "openai",
+                    "base_url": "https://freeai.example/v1",
+                    "model": "m1",
+                    "api_key": "k1"
+                },
+                "google": {
+                    "kind": "gemini",
+                    "base_url": "https://generativelanguage.googleapis.com",
+                    "model": "gemini-3.5-flash-lite",
+                    "api_key": "k2"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ws_dir = root.join("workspaces").join("book");
+    let mut ws = Workspace::create_at(&ws_dir, "book", &serde_json::json!({})).unwrap();
+    let mut settings = ws.settings().clone();
+    settings
+        .set("models.default", serde_json::json!({ "provider": "freeai", "model": "m1" }))
+        .unwrap();
+    ws.set_settings(settings).unwrap();
+
+    // AtHand is created at run start when settings point to `freeai`.
+    let hand = AtHand::with_origins(&ws, &root.join("library"), &root.join("origins"));
+
+    // Mid-run: PATCH /settings switches disk settings.json to `google` while `ws` stays stale.
+    let mut updated = ws.settings().clone();
+    updated
+        .set(
+            "models.default",
+            serde_json::json!({ "provider": "google", "model": "gemini-3.5-flash-lite" }),
+        )
+        .unwrap();
+    fs::write(
+        ws.dir().join("settings.json"),
+        serde_json::to_vec_pretty(&updated.to_json()).unwrap(),
+    )
+    .unwrap();
+
+    // Compute the hash that `packet_with` would advertise for the new `google` settings.
+    let expected = crate::provider::referenced_llm_json(root, &updated)
+        .unwrap()
+        .unwrap();
+    let entry = Entry {
+        kind: BlobKind::Text,
+        id: "llm".to_owned(),
+        hash: sha256(&expected),
+        size: expected.len() as u64,
+    };
+    let served = hand.blob(&entry).unwrap();
+    assert_eq!(sha256(&served), entry.hash);
+    let doc: serde_json::Value = serde_json::from_slice(&served).unwrap();
+    assert!(doc["providers"]["google"].is_object());
+}

@@ -53,6 +53,10 @@ pub(super) async fn patch_settings(
     let obj = patch
         .as_object()
         .ok_or_else(|| ApiError::bad_request("patch must be a JSON object"))?;
+    let _ws_guard = state
+        .ws_lock
+        .lock()
+        .map_err(|_| ApiError::internal("workspace lock poisoned"))?;
     let mut ws = Workspace::open_dir(&state.workspace_dir)?;
     let mut settings: Settings = ws.settings().clone();
     let touches_models = obj

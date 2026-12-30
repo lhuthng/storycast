@@ -18,13 +18,12 @@ Fix typos and make exaggerated, translated, or decorative text speakable by a TT
 - Remove a stray comma before a period or exclamation mark (", ." -> ".", ", !" -> "!").
 - Strip footnote superscript digits (¹²³⁰⁴⁵⁶⁷⁸⁹).
 - Close any clearly unbalanced quotation marks, and keep curly quotation marks unchanged so dialogue boundaries remain intact. Keep paragraph breaks unchanged.
-Answer with one JSON value: {"text": "...", "edits": [{"start", "end", "before", "after"}]}.
-The offsets are byte offsets into the text sent.
+Answer with one JSON value: {"text": "..."}.
 ]],
     },
   },
   post = function(ctx, raw)
-    return { text = raw.text, edits = raw.edits }
+    return { text = raw.text, edits = raw.edits or {} }
   end,
   gate = function(ctx, output)
     local input = ctx.input.text or ""
