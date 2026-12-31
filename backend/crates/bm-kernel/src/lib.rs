@@ -21,6 +21,7 @@ mod hex;
 mod host;
 mod health;
 mod ids;
+mod import;
 mod conductor;
 mod invariants;
 mod job;
@@ -87,6 +88,10 @@ pub use decl::{decl, Decl};
 pub use failure::{Action, Failure, FailureKind, Verdict};
 pub use fleet::{stop, Listen, Timing};
 pub use ids::{ChapterId, EntityId, EventId, LineId, PartId, Speaker, TakeId, Unit};
+pub use import::{
+    import_into_workspace, read_local, Granularity, ImportOptions, ImportSummary, ImportedBook,
+    ImportedChapter,
+};
 pub use conductor::Conductor;
 pub use job::{AtHand, Carried, Done, Packet, Source};
 pub use join::JoinToken;

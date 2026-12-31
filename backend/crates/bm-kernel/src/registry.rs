@@ -372,6 +372,15 @@ fn scan_origin(kind: PackKind, id: &str, dir: &Path) -> Result<Option<CatalogEnt
         _ => field_str(&table, "language"),
     };
     let mut tags = field_string_list(&table, "tags");
+    if kind == PackKind::Engines {
+        if let Some(rt) = table.get("runtime") {
+            tags.extend(field_string_list(rt, "tags"));
+        }
+    }
+    let summary = field_str(&table, "summary");
+    let covers = field_string_list(&table, "covers");
+    let args = field_string_list(&table, "args");
+    let limits = field_str(&table, "limits");
     let mut hashed = fs::read(&manifest).with_context(|| format!("reading {}", manifest.display()))?;
     let item_count = match kind {
         PackKind::Voices => {
@@ -418,6 +427,10 @@ fn scan_origin(kind: PackKind, id: &str, dir: &Path) -> Result<Option<CatalogEnt
         version,
         language,
         tags,
+        summary,
+        covers,
+        args,
+        limits,
         item_count,
         total_bytes: pack_bytes(dir, kind)?,
         manifest_hash: sha256(&hashed).to_string(),
@@ -438,6 +451,18 @@ fn scan_scripts(library_root: &Path) -> Result<Vec<CatalogEntry>> {
     }
     let mut out = Vec::with_capacity(latest.len());
     for package in latest.into_values() {
+        let meta = package.dir.join("manifest.lua");
+        let (summary, covers, args, limits) = if meta.is_file() {
+            let table = read_lua_table(&meta)?;
+            (
+                field_str(&table, "summary"),
+                field_string_list(&table, "covers"),
+                field_string_list(&table, "args"),
+                field_str(&table, "limits"),
+            )
+        } else {
+            (None, Vec::new(), Vec::new(), None)
+        };
         out.push(CatalogEntry {
             id: package.name.clone(),
             kind: PackKind::Scripts,
@@ -445,6 +470,10 @@ fn scan_scripts(library_root: &Path) -> Result<Vec<CatalogEntry>> {
             version: package.version.clone(),
             language: None,
             tags: package.tags.clone(),
+            summary,
+            covers,
+            args,
+            limits,
             item_count: package.scripts.len() as u64,
             total_bytes: pack_bytes(&package.dir, PackKind::Scripts)?,
             manifest_hash: package.hash.to_string(),

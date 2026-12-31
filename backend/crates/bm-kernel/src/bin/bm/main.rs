@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 pub(crate) mod ctl;
 pub(crate) mod host;
+pub(crate) mod import;
 pub(crate) mod pack;
 pub(crate) mod worker;
 
@@ -105,6 +106,8 @@ enum Command {
         #[arg(long)]
         at: Option<PathBuf>,
     },
+    /// Import a local EPUB, TXT, Markdown file, or folder into a workspace.
+    Import(import::ImportArgs),
     /// Workspaces.
     Ws {
         #[command(subcommand)]
@@ -438,6 +441,9 @@ fn main() -> Result<()> {
                 };
                 println!("{name}");
                 return Ok(());
+            }
+            Command::Import(args) => {
+                return import::run_import(&root, args);
             }
             Command::Ws { command } => match command {
                 Ws::Ls => {
