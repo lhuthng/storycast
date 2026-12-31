@@ -1,0 +1,194 @@
+@import "tailwindcss";
+
+@theme {
+  --color-dark: rgb(73, 92, 131); /* #495c83 */
+  --color-primary: rgb(122, 134, 182); /* #7a86b6 */
+  --color-secondary: rgb(168, 164, 206); /* #a8a4ce */
+  --color-background: rgb(200, 182, 226); /* #c8b6e2 */
+  --color-primary-20: rgb(228, 231, 240); /* #e4e7f0 */
+
+  /* Red */
+  --color-accent-red-dark: rgb(196, 74, 88);
+  --color-accent-red: rgb(184, 104, 114);
+  --color-accent-red-light-1: rgb(204, 144, 152);
+  --color-accent-red-light-3: rgb(240, 220, 225);
+
+  /* Green */
+  --color-accent-green-dark: rgb(66, 160, 92);
+  --color-accent-green: rgb(104, 184, 126);
+  --color-accent-green-light-1: rgb(144, 204, 162);
+  --color-accent-green-light-2: rgb(184, 224, 194);
+  --color-accent-green-light-3: rgb(220, 240, 224);
+  --color-accent-green-light-4: rgb(240, 248, 242);
+
+  /* Blue */
+  --color-accent-blue-dark: rgb(78, 112, 172);
+  --color-accent-blue: rgb(120, 150, 200);
+  --color-accent-blue-light-1: rgb(150, 170, 215);
+  --color-accent-blue-light-2: rgb(180, 195, 225);
+  --color-accent-blue-light-3: rgb(205, 215, 235);
+  --color-accent-blue-light-4: rgb(235, 240, 248);
+
+  /* Orange */
+  --color-accent-orange-dark: rgb(216, 112, 52);
+  --color-accent-orange: rgb(220, 145, 90);
+  --color-accent-orange-light-1: rgb(235, 175, 130);
+  --color-accent-orange-light-2: rgb(245, 205, 170);
+  --color-accent-orange-light-3: rgb(255, 230, 210);
+  --color-accent-orange-light-4: rgb(255, 244, 235);
+
+  /* Neutral lavender role defaults */
+  --color-role-surface: color-mix(in srgb, var(--color-secondary) 45%, white);
+  --color-role-surface-hover: color-mix(in srgb, var(--color-secondary) 70%, white);
+  --color-role-border: var(--color-dark);
+  --color-role-text: var(--color-dark);
+  --color-role-muted: color-mix(in srgb, var(--color-primary) 75%, black);
+  --color-role-accent: var(--color-primary);
+  --color-role-on-dark: var(--color-background);
+}
+
+[data-role="systems"] {
+  --color-role-surface: var(--color-accent-blue-light-4);
+  --color-role-surface-hover: var(--color-accent-blue-light-3);
+  --color-role-border: var(--color-accent-blue-light-1);
+  --color-role-text: color-mix(in srgb, var(--color-accent-blue-dark) 82%, black);
+  --color-role-muted: var(--color-accent-blue-dark);
+  --color-role-accent: var(--color-accent-blue);
+  --color-role-on-dark: var(--color-accent-blue-light-1);
+}
+
+[data-role="personal"] {
+  --color-role-surface: var(--color-accent-green-light-4);
+  --color-role-surface-hover: var(--color-accent-green-light-3);
+  --color-role-border: var(--color-accent-green-light-1);
+  --color-role-text: color-mix(in srgb, var(--color-accent-green-dark) 82%, black);
+  --color-role-muted: var(--color-accent-green-dark);
+  --color-role-accent: var(--color-accent-green);
+  --color-role-on-dark: var(--color-accent-green-light-1);
+}
+
+[data-role="creative"] {
+  --color-role-surface: var(--color-accent-orange-light-4);
+  --color-role-surface-hover: var(--color-accent-orange-light-3);
+  --color-role-border: var(--color-accent-orange-light-1);
+  --color-role-text: color-mix(in srgb, var(--color-accent-orange-dark) 82%, black);
+  --color-role-muted: var(--color-accent-orange-dark);
+  --color-role-accent: var(--color-accent-orange);
+  --color-role-on-dark: var(--color-accent-orange-light-1);
+}
+
+html {
+  font-family: "Roboto", system-ui, -apple-system, sans-serif;
+  font-optical-sizing: auto;
+  font-weight: 400;
+  overflow-y: scroll;
+  scroll-behavior: smooth;
+  scrollbar-color: var(--color-white) var(--color-dark);
+  scrollbar-width: thin;
+  accent-color: var(--color-dark);
+}
+
+body {
+  background-color: var(--color-primary-20);
+  color: rgb(30, 36, 51);
+  max-width: 100vw;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+.prompt-scroll {
+  scrollbar-color: var(--color-secondary) transparent;
+  scrollbar-width: thin;
+}
+
+/* Tactile chunky 3D buttons ported from my-page/blog */
+.duo-btn {
+  --duo-border: var(--color-dark);
+  --duo-bg: var(--color-primary);
+  --duo-before: var(--color-dark);
+  --duo-text: white;
+  position: relative;
+  height: fit-content;
+}
+
+.duo-btn > a,
+.duo-btn > button {
+  position: relative;
+  z-index: 11;
+  display: inline-flex;
+  width: 100%;
+  cursor: pointer;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  border-radius: 1rem;
+  border: 2px solid var(--duo-border);
+  background-color: var(--duo-bg);
+  padding: 0.25rem 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--duo-text);
+  text-decoration: none;
+  transition: transform 0.06s ease, filter 0.08s ease;
+}
+
+.duo-btn > a:hover:not(:disabled),
+.duo-btn > button:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+
+.duo-btn > a:active:not(:disabled),
+.duo-btn > button:active:not(:disabled) {
+  transform: translateY(0.2rem);
+}
+
+.duo-btn::before {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  z-index: 10;
+  height: calc(50% + 0.2rem);
+  width: 100%;
+  border-bottom-left-radius: 1rem;
+  border-bottom-right-radius: 1rem;
+  background-color: var(--duo-before);
+  content: "";
+}
+
+.duo-btn[data-duo-shape="round"] > a,
+.duo-btn[data-duo-shape="round"] > button {
+  border-radius: 9999px;
+}
+
+.duo-btn[data-duo-shape="round"]::before {
+  border-bottom-left-radius: 9999px;
+  border-bottom-right-radius: 9999px;
+}
+
+.duo-btn[data-duo-color="primary"] {
+  --duo-border: var(--color-primary);
+  --duo-bg: var(--color-secondary);
+  --duo-before: var(--color-primary);
+  --duo-text: white;
+}
+
+.duo-btn[data-duo-color="dark"] {
+  --duo-border: var(--color-dark);
+  --duo-bg: var(--color-primary);
+  --duo-before: var(--color-dark);
+  --duo-text: white;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

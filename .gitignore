@@ -1,5 +1,5 @@
 .env
-data/
+/data/
 output/
 __pycache__/
 *.pyc
@@ -72,3 +72,7 @@ backend/dist/
 /library/scripts/*
 !/library/scripts/core
 !/library/scripts/storya
+
+# Getting Started static site build artifacts
+getting-started/node_modules/
+getting-started/dist/
