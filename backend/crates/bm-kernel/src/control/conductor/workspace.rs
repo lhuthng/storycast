@@ -62,6 +62,12 @@ pub(super) async fn patch_settings(
     let touches_models = obj
         .keys()
         .any(|key| key == "models" || key.starts_with("models."));
+    let touches_mix_output = obj
+        .keys()
+        .any(|key| key == "mix" || key == "mix.output" || key.starts_with("mix.output."));
+    let touches_speak_audio = obj
+        .keys()
+        .any(|key| key == "speak" || key == "speak.audio" || key.starts_with("speak.audio."));
     for (k, v) in obj {
         settings
             .set(k, v.clone())
@@ -74,6 +80,14 @@ pub(super) async fn patch_settings(
                 .collect();
         crate::models::validate(&settings, Some(&ids))
             .map_err(|why| ApiError::bad_request(format!("models: {why}")))?;
+    }
+    if touches_mix_output {
+        bm_protocol::MixOutputConfig::from_settings_value(settings.get("mix.output"))
+            .map_err(|e| ApiError::bad_request(format!("mix.output: {e:#}")))?;
+    }
+    if touches_speak_audio {
+        bm_protocol::SegmentAudioConfig::from_settings_value(settings.get("speak.audio"))
+            .map_err(|e| ApiError::bad_request(format!("speak.audio: {e:#}")))?;
     }
     ws.set_settings(settings.clone())?;
     state.invalidate_workspace_cache();

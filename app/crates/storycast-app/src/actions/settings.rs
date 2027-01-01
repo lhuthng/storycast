@@ -247,10 +247,37 @@ impl StorycastApp {
                 .map_err(|_| "Crawl ahead limit must be a whole number.".to_owned())?;
             serde_json::json!(n)
         };
+        let out_sr: u32 = self
+            .ws_form
+            .out_sample_rate
+            .trim()
+            .parse()
+            .map_err(|_| "Output sample rate must be a number (e.g. 48000).".to_owned())?;
+        let out_cfg = bm_protocol::MixOutputConfig {
+            format: self.ws_form.out_format,
+            quality: self.ws_form.out_quality,
+            bitrate: self.ws_form.out_bitrate.trim().to_owned(),
+            sample_rate: out_sr,
+            channels: self.ws_form.out_channels,
+        };
+        out_cfg
+            .validate()
+            .map_err(|e| format!("Output audio: {e}"))?;
+        let seg_cfg = bm_protocol::SegmentAudioConfig {
+            format: self.ws_form.seg_format,
+            quality: self.ws_form.seg_quality,
+            bitrate: self.ws_form.seg_bitrate.trim().to_owned(),
+            sample_rate: None,
+        };
+        seg_cfg
+            .validate()
+            .map_err(|e| format!("Segment audio: {e}"))?;
         Ok(serde_json::json!({
             "range.first": first,
             "range.last": last,
             "crawl.max_ahead": ahead,
+            "mix.output": out_cfg,
+            "speak.audio": seg_cfg,
         }))
     }
 
@@ -292,6 +319,31 @@ impl StorycastApp {
                 self.ws_form.field = Some(*field);
                 self.settings_input = None;
                 self.needs_modal_focus = true;
+                cx.notify();
+            }
+            AppAction::SetMixOutputFormat(fmt) => {
+                self.ws_form.out_format = *fmt;
+                self.ws_form.dirty = true;
+                cx.notify();
+            }
+            AppAction::SetMixOutputQuality(q) => {
+                self.ws_form.out_quality = *q;
+                self.ws_form.dirty = true;
+                cx.notify();
+            }
+            AppAction::SetMixOutputChannels(ch) => {
+                self.ws_form.out_channels = *ch;
+                self.ws_form.dirty = true;
+                cx.notify();
+            }
+            AppAction::SetSpeakAudioFormat(fmt) => {
+                self.ws_form.seg_format = *fmt;
+                self.ws_form.dirty = true;
+                cx.notify();
+            }
+            AppAction::SetSpeakAudioQuality(q) => {
+                self.ws_form.seg_quality = *q;
+                self.ws_form.dirty = true;
                 cx.notify();
             }
             AppAction::SaveWorkspaceSettings => self.save_workspace_settings(cx),

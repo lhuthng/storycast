@@ -168,7 +168,7 @@ pub(crate) fn parse_probe_output(host: &str, raw: &str) -> Result<HostProbe> {
         tools.insert((*name).to_owned(), path);
     }
 
-    let missing_conductor: Vec<String> = ["bm", "ffmpeg"]
+    let missing_conductor: Vec<String> = ["bm"]
         .into_iter()
         .filter(|name| tools.get(*name).is_none_or(Option::is_none))
         .map(str::to_owned)

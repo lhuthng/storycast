@@ -164,6 +164,11 @@ pub enum AppAction {
     RevealStoreFolder,
     ClearPreviewCache,
     FocusWsField(WorkspaceField),
+    SetMixOutputFormat(bm_protocol::MixOutputFormat),
+    SetMixOutputQuality(bm_protocol::MixOutputQuality),
+    SetMixOutputChannels(u8),
+    SetSpeakAudioFormat(bm_protocol::SegmentAudioFormat),
+    SetSpeakAudioQuality(bm_protocol::MixOutputQuality),
     SaveWorkspaceSettings,
 
     // Settings: providers, models, stats

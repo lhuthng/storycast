@@ -21,16 +21,47 @@ pub enum WorkspaceField {
     First,
     Last,
     MaxAhead,
+    OutBitrate,
+    OutSampleRate,
+    SegBitrate,
 }
 
-/// Inline buffers for the workspace range and crawl-ahead fields.
-#[derive(Debug, Clone, Default)]
+/// Inline buffers for workspace range, crawl-ahead, and audio quality settings.
+#[derive(Debug, Clone)]
 pub struct WorkspaceSettingsForm {
     pub first: String,
     pub last: String,
     pub max_ahead: String,
+    pub out_format: bm_protocol::MixOutputFormat,
+    pub out_quality: bm_protocol::MixOutputQuality,
+    pub out_bitrate: String,
+    pub out_sample_rate: String,
+    pub out_channels: u8,
+    pub seg_format: bm_protocol::SegmentAudioFormat,
+    pub seg_quality: bm_protocol::MixOutputQuality,
+    pub seg_bitrate: String,
     pub field: Option<WorkspaceField>,
     pub dirty: bool,
+}
+
+impl Default for WorkspaceSettingsForm {
+    fn default() -> Self {
+        Self {
+            first: String::new(),
+            last: String::new(),
+            max_ahead: String::new(),
+            out_format: bm_protocol::MixOutputFormat::Mp3,
+            out_quality: bm_protocol::MixOutputQuality::Balanced,
+            out_bitrate: "48k".to_owned(),
+            out_sample_rate: "48000".to_owned(),
+            out_channels: 1,
+            seg_format: bm_protocol::SegmentAudioFormat::Wav,
+            seg_quality: bm_protocol::MixOutputQuality::Balanced,
+            seg_bitrate: "96k".to_owned(),
+            field: None,
+            dirty: false,
+        }
+    }
 }
 
 impl WorkspaceSettingsForm {
@@ -39,6 +70,9 @@ impl WorkspaceSettingsForm {
             WorkspaceField::First => Some(&mut self.first),
             WorkspaceField::Last => Some(&mut self.last),
             WorkspaceField::MaxAhead => Some(&mut self.max_ahead),
+            WorkspaceField::OutBitrate => Some(&mut self.out_bitrate),
+            WorkspaceField::OutSampleRate => Some(&mut self.out_sample_rate),
+            WorkspaceField::SegBitrate => Some(&mut self.seg_bitrate),
         }
     }
 
@@ -46,6 +80,9 @@ impl WorkspaceSettingsForm {
         self.field = Some(match self.field {
             Some(WorkspaceField::First) => WorkspaceField::Last,
             Some(WorkspaceField::Last) => WorkspaceField::MaxAhead,
+            Some(WorkspaceField::MaxAhead) => WorkspaceField::OutBitrate,
+            Some(WorkspaceField::OutBitrate) => WorkspaceField::OutSampleRate,
+            Some(WorkspaceField::OutSampleRate) => WorkspaceField::SegBitrate,
             _ => WorkspaceField::First,
         });
     }
@@ -62,6 +99,19 @@ impl WorkspaceSettingsForm {
         self.first = text("range.first");
         self.last = text("range.last");
         self.max_ahead = text("crawl.max_ahead");
+        let out = bm_protocol::MixOutputConfig::from_settings_value(settings.pointer("/mix/output"))
+            .unwrap_or_default();
+        self.out_format = out.format;
+        self.out_quality = out.quality;
+        self.out_bitrate = out.bitrate;
+        self.out_sample_rate = out.sample_rate.to_string();
+        self.out_channels = out.channels;
+        let seg =
+            bm_protocol::SegmentAudioConfig::from_settings_value(settings.pointer("/speak/audio"))
+                .unwrap_or_default();
+        self.seg_format = seg.format;
+        self.seg_quality = seg.quality;
+        self.seg_bitrate = seg.bitrate;
         self.dirty = false;
     }
 }

@@ -58,6 +58,7 @@ pub fn render(props: &SettingsProps<'_>) -> AnyElement {
                                 field_cb(WorkspaceField::MaxAhead),
                             )),
                     )
+                    .child(audio_settings_row(props.ws_form, &dispatch))
                     .child(
                         div()
                             .flex()
@@ -366,4 +367,215 @@ fn setting_row(title: &'static str, value: &str, right: impl IntoElement) -> imp
                 ),
         )
         .child(right)
+}
+
+fn pill_btn(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(5.0))
+        .bg(if active {
+            theme::accent()
+        } else {
+            theme::bg_elevated()
+        })
+        .border_1()
+        .border_color(if active {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .text_size(px(11.0))
+        .text_color(if active {
+            theme::bg_base()
+        } else {
+            theme::text_secondary()
+        })
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
+}
+
+fn audio_settings_row(form: &WorkspaceSettingsForm, dispatch: &Dispatch) -> impl IntoElement {
+    use bm_protocol::{MixOutputFormat, MixOutputQuality, SegmentAudioFormat};
+
+    let out_fmt_pills = div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(pill_btn(
+            "out-fmt-mp3",
+            "mp3",
+            form.out_format == MixOutputFormat::Mp3,
+            dispatch.on_click(AppAction::SetMixOutputFormat(MixOutputFormat::Mp3)),
+        ))
+        .child(pill_btn(
+            "out-fmt-flac",
+            "flac",
+            form.out_format == MixOutputFormat::Flac,
+            dispatch.on_click(AppAction::SetMixOutputFormat(MixOutputFormat::Flac)),
+        ))
+        .child(pill_btn(
+            "out-fmt-wav",
+            "wav",
+            form.out_format == MixOutputFormat::Wav,
+            dispatch.on_click(AppAction::SetMixOutputFormat(MixOutputFormat::Wav)),
+        ));
+
+    let out_q_pills = div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(pill_btn(
+            "out-q-fast",
+            "fast",
+            form.out_quality == MixOutputQuality::Fast,
+            dispatch.on_click(AppAction::SetMixOutputQuality(MixOutputQuality::Fast)),
+        ))
+        .child(pill_btn(
+            "out-q-bal",
+            "balanced",
+            form.out_quality == MixOutputQuality::Balanced,
+            dispatch.on_click(AppAction::SetMixOutputQuality(MixOutputQuality::Balanced)),
+        ))
+        .child(pill_btn(
+            "out-q-best",
+            "best",
+            form.out_quality == MixOutputQuality::Best,
+            dispatch.on_click(AppAction::SetMixOutputQuality(MixOutputQuality::Best)),
+        ));
+
+    let ch_pills = div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(pill_btn(
+            "out-ch-1",
+            "mono",
+            form.out_channels == 1,
+            dispatch.on_click(AppAction::SetMixOutputChannels(1)),
+        ))
+        .child(pill_btn(
+            "out-ch-2",
+            "stereo",
+            form.out_channels == 2,
+            dispatch.on_click(AppAction::SetMixOutputChannels(2)),
+        ));
+
+    let seg_fmt_pills = div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(pill_btn(
+            "seg-fmt-wav",
+            "wav",
+            form.seg_format == SegmentAudioFormat::Wav,
+            dispatch.on_click(AppAction::SetSpeakAudioFormat(SegmentAudioFormat::Wav)),
+        ))
+        .child(pill_btn(
+            "seg-fmt-flac",
+            "flac",
+            form.seg_format == SegmentAudioFormat::Flac,
+            dispatch.on_click(AppAction::SetSpeakAudioFormat(SegmentAudioFormat::Flac)),
+        ))
+        .child(pill_btn(
+            "seg-fmt-mp3",
+            "mp3",
+            form.seg_format == SegmentAudioFormat::Mp3,
+            dispatch.on_click(AppAction::SetSpeakAudioFormat(SegmentAudioFormat::Mp3)),
+        ));
+
+    let seg_q_pills = div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(pill_btn(
+            "seg-q-fast",
+            "fast",
+            form.seg_quality == MixOutputQuality::Fast,
+            dispatch.on_click(AppAction::SetSpeakAudioQuality(MixOutputQuality::Fast)),
+        ))
+        .child(pill_btn(
+            "seg-q-bal",
+            "balanced",
+            form.seg_quality == MixOutputQuality::Balanced,
+            dispatch.on_click(AppAction::SetSpeakAudioQuality(MixOutputQuality::Balanced)),
+        ))
+        .child(pill_btn(
+            "seg-q-best",
+            "best",
+            form.seg_quality == MixOutputQuality::Best,
+            dispatch.on_click(AppAction::SetSpeakAudioQuality(MixOutputQuality::Best)),
+        ));
+
+    div()
+        .pt(px(8.0))
+        .border_t_1()
+        .border_color(theme::border())
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_title("CHAPTER OUTPUT (mix.output)"))
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .flex_wrap()
+                        .gap(px(10.0))
+                        .child(out_fmt_pills)
+                        .child(out_q_pills)
+                        .child(ch_pills)
+                        .child(workspace_field(
+                            "ws-out-bitrate",
+                            "Bitrate",
+                            "48k",
+                            &form.out_bitrate,
+                            form.field == Some(WorkspaceField::OutBitrate),
+                            dispatch.on_click(AppAction::FocusWsField(WorkspaceField::OutBitrate)),
+                        ))
+                        .child(workspace_field(
+                            "ws-out-sr",
+                            "Sample rate",
+                            "48000",
+                            &form.out_sample_rate,
+                            form.field == Some(WorkspaceField::OutSampleRate),
+                            dispatch.on_click(AppAction::FocusWsField(WorkspaceField::OutSampleRate)),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_title("SEGMENT STORAGE (speak.audio)"))
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .flex_wrap()
+                        .gap(px(10.0))
+                        .child(seg_fmt_pills)
+                        .child(seg_q_pills)
+                        .child(workspace_field(
+                            "ws-seg-bitrate",
+                            "MP3 bitrate",
+                            "96k",
+                            &form.seg_bitrate,
+                            form.field == Some(WorkspaceField::SegBitrate),
+                            dispatch.on_click(AppAction::FocusWsField(WorkspaceField::SegBitrate)),
+                        )),
+                ),
+        )
 }
