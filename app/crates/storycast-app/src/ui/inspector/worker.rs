@@ -491,7 +491,15 @@ pub fn render(
                 caps = caps.child(chip("none"));
             } else {
                 for cap in &w.capabilities {
-                    caps = caps.child(chip(cap.clone()));
+                    let label = if let Some(engine) = cap.strip_prefix("tts:") {
+                        match w.backends.get(engine) {
+                            Some(backend) => format!("{engine} · {backend}"),
+                            None => cap.clone(),
+                        }
+                    } else {
+                        cap.clone()
+                    };
+                    caps = caps.child(chip(label));
                 }
             }
             caps

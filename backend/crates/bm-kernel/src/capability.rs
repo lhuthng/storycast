@@ -150,9 +150,43 @@ pub fn detect(origins: &Path, disabled: &[String]) -> Vec<String> {
     let root = origins.parent();
     let has_bm_tts = bm_tts_available_in(root);
     let mut caps = probe_tools_in(root);
-    caps.extend(probe_engines_for(origins, has_bm_tts));
+    let engines = probe_engines_for(origins, has_bm_tts);
+    let backends = probe_selected_backends(origins, has_bm_tts);
+    caps.extend(engines);
+    caps.extend(backends);
     caps.retain(|cap| !disabled.iter().any(|off| off == cap));
     caps
+}
+
+/// Reports the chosen backend per runnable engine as `backend:<engine>=<id>`.
+pub fn probe_selected_backends(origins: &Path, has_bm_tts: bool) -> Vec<String> {
+    let dir = origins.join("engines");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !path.is_dir() || !has_weights(&path) || !engine_runnable(&path, has_bm_tts) {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let manifest_path = path.join("model.lua");
+        let Ok(Value::Object(obj)) = crate::engine::manifest(&manifest_path) else {
+            continue;
+        };
+        let Ok(backends) = crate::engine::parse_backends(&obj) else {
+            continue;
+        };
+        if let Ok(picked) = crate::engine::select_backend(&name, &backends, &path, None, has_bm_tts)
+        {
+            out.push(format!("backend:{name}={}", picked.backend_id()));
+        }
+    }
+    out.sort();
+    out
 }
 
 #[cfg(test)]

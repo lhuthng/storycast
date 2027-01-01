@@ -33,6 +33,7 @@ fn sample_summary() -> WorkerSummary {
         online: true,
         draining: false,
         capabilities: vec!["tts".to_owned(), "asr".to_owned()],
+        backends: std::collections::BTreeMap::new(),
         priority_chain: PriorityChain::from_steps(&["render.speak", "render.mix"]),
         max_jobs: Some(4),
         active_jobs: 1,

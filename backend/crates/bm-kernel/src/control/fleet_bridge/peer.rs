@@ -131,12 +131,27 @@ pub(super) fn serve_peer(
     let is_unlinked = disconnected
         .read()
         .is_ok_and(|set| set.contains(&wid));
+    let mut backends = std::collections::BTreeMap::new();
+    let mut capabilities = Vec::with_capacity(runtimes.len());
+    for cap in runtimes {
+        if let Some(rest) = cap.strip_prefix("backend:") {
+            if let Some((engine, id)) = rest.split_once('=') {
+                if !engine.is_empty() && !id.is_empty() {
+                    backends.insert(engine.to_owned(), id.to_owned());
+                    continue;
+                }
+            }
+        }
+        capabilities.push(cap);
+    }
+
     let summary = WorkerSummary {
         worker_id: wid.clone(),
         alias: name.clone(),
         online: !is_unlinked,
         draining: false,
-        capabilities: runtimes,
+        capabilities,
+        backends,
         priority_chain: chain,
         max_jobs,
         active_jobs: 0,

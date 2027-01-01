@@ -127,6 +127,9 @@ pub struct WorkerSummary {
     pub online: bool,
     pub draining: bool,
     pub capabilities: Vec<String>,
+    /// Selected backend id per TTS engine (e.g. `chatterbox -> "mlx"`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub backends: std::collections::BTreeMap<String, String>,
     pub priority_chain: PriorityChain,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_jobs: Option<u16>,
