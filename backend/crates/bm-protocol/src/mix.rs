@@ -48,11 +48,24 @@ impl MixOutputFormat {
     }
 }
 
+/// Encoder quality preset shared by chapter output (`mix.output`) and
+/// speech segment storage (`speak.audio`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MixOutputQuality {
+    Fast,
+    #[default]
+    Balanced,
+    Best,
+}
+
 /// Output audio encoding configuration under workspace `mix.output`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MixOutputConfig {
     #[serde(default)]
     pub format: MixOutputFormat,
+    #[serde(default)]
+    pub quality: MixOutputQuality,
     #[serde(default = "default_bitrate")]
     pub bitrate: String,
     #[serde(default = "default_sample_rate")]
@@ -77,6 +90,7 @@ impl Default for MixOutputConfig {
     fn default() -> Self {
         Self {
             format: MixOutputFormat::Mp3,
+            quality: MixOutputQuality::Balanced,
             bitrate: default_bitrate(),
             sample_rate: default_sample_rate(),
             channels: default_channels(),
@@ -114,6 +128,86 @@ impl MixOutputConfig {
     }
 }
 
+/// Supported storage formats for rendered speech segments (`speak.audio`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SegmentAudioFormat {
+    #[default]
+    Wav,
+    Flac,
+    Mp3,
+}
+
+impl SegmentAudioFormat {
+    /// File extension / `Take.format` value without leading dot.
+    pub fn ext(self) -> &'static str {
+        match self {
+            SegmentAudioFormat::Wav => "wav",
+            SegmentAudioFormat::Flac => "flac",
+            SegmentAudioFormat::Mp3 => "mp3",
+        }
+    }
+}
+
+fn default_segment_bitrate() -> String {
+    "96k".to_owned()
+}
+
+/// Speech segment storage configuration under workspace `speak.audio`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentAudioConfig {
+    #[serde(default)]
+    pub format: SegmentAudioFormat,
+    #[serde(default)]
+    pub quality: MixOutputQuality,
+    #[serde(default = "default_segment_bitrate")]
+    pub bitrate: String,
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+}
+
+impl Default for SegmentAudioConfig {
+    fn default() -> Self {
+        Self {
+            format: SegmentAudioFormat::Wav,
+            quality: MixOutputQuality::Balanced,
+            bitrate: default_segment_bitrate(),
+            sample_rate: None,
+        }
+    }
+}
+
+impl SegmentAudioConfig {
+    /// Parses `speak.audio` from a workspace settings JSON value, falling back to
+    /// defaults when absent.
+    pub fn from_settings_value(value: Option<&Value>) -> Result<Self> {
+        let cfg = match value {
+            Some(v) if !v.is_null() => serde_json::from_value::<Self>(v.clone())?,
+            _ => Self::default(),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Whether stored takes need re-encoding beyond the raw TTS WAV bytes.
+    pub fn needs_transcode(&self) -> bool {
+        self.format != SegmentAudioFormat::Wav || self.sample_rate.is_some()
+    }
+
+    /// Validates ranges so bad settings fail fast before encoding segments.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(sr) = self.sample_rate {
+            if !(8_000..=192_000).contains(&sr) {
+                bail!("speak.audio.sample_rate {sr} must be between 8000 and 192000");
+            }
+        }
+        if self.format == SegmentAudioFormat::Mp3 && self.bitrate.trim().is_empty() {
+            bail!("speak.audio.bitrate cannot be empty for mp3");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +240,31 @@ mod tests {
     fn invalid_channels_rejected() {
         let err = MixOutputConfig::from_settings_value(Some(&json!({ "channels": 6 }))).unwrap_err();
         assert!(err.to_string().contains("channels"));
+    }
+
+    #[test]
+    fn quality_and_segment_audio_defaults_and_overrides() {
+        let out = MixOutputConfig::from_settings_value(Some(&json!({
+            "format": "mp3",
+            "quality": "best",
+            "bitrate": "128k"
+        })))
+        .unwrap();
+        assert_eq!(out.quality, MixOutputQuality::Best);
+
+        let seg_default = SegmentAudioConfig::from_settings_value(None).unwrap();
+        assert_eq!(seg_default.format, SegmentAudioFormat::Wav);
+        assert!(!seg_default.needs_transcode());
+
+        let seg_flac = SegmentAudioConfig::from_settings_value(Some(&json!({
+            "format": "flac",
+            "quality": "fast",
+            "sample_rate": 24000
+        })))
+        .unwrap();
+        assert_eq!(seg_flac.format, SegmentAudioFormat::Flac);
+        assert_eq!(seg_flac.quality, MixOutputQuality::Fast);
+        assert_eq!(seg_flac.sample_rate, Some(24_000));
+        assert!(seg_flac.needs_transcode());
     }
 }

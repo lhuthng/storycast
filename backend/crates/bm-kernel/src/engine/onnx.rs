@@ -241,44 +241,17 @@ impl OnnxDriver {
         if target.metadata().is_ok_and(|m| m.len() > 44) {
             return Ok(target);
         }
-        let ext = if !format.is_empty() && format.chars().all(|c| c.is_ascii_alphanumeric()) {
-            format
-        } else {
-            "wav"
-        };
+        let ext = (!format.is_empty() && format.chars().all(|c| c.is_ascii_alphanumeric()))
+            .then_some(format);
         let pid = std::process::id();
-        let src = refs.join(format!(".tmp-{pid}-{hash}.{ext}"));
         let tmp_out = refs.join(format!(".tmp-{pid}-{hash}.out.wav"));
-        fs::write(&src, raw).map_err(|e| format!("writing temp clip: {e}"))?;
-        let ffmpeg = crate::mix::resolve_bin("ffmpeg");
-        let output = Command::new(&ffmpeg)
-            .args([
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                &src.to_string_lossy(),
-                "-ar",
-                "24000",
-                "-ac",
-                "1",
-                "-c:a",
-                "pcm_s16le",
-                &tmp_out.to_string_lossy(),
-            ])
-            .output();
-        let _ = fs::remove_file(&src);
-        let output = match output {
-            Ok(out) => out,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp_out);
-                return Err(format!("running ffmpeg for voice clip: {e}"));
-            }
-        };
-        if !output.status.success() {
+        let decoded = crate::mix::codec::decode_bytes(raw, ext)
+            .map_err(|e| format!("decoding voice clip: {e}"))?;
+        let resampled = crate::mix::codec::resample_mono(&decoded.samples, decoded.sample_rate, 24_000)
+            .map_err(|e| format!("resampling voice clip: {e}"))?;
+        if let Err(e) = crate::mix::codec::write_wav_s16(&tmp_out, &resampled, 24_000, 1) {
             let _ = fs::remove_file(&tmp_out);
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("ffmpeg resample failed: {}", err.trim()));
+            return Err(format!("writing cached ref wav: {e}"));
         }
         fs::rename(&tmp_out, &target).map_err(|e| format!("saving cached ref wav: {e}"))?;
         Ok(target)

@@ -735,11 +735,10 @@ pub fn stop_with_secret(root: &Path, workspace: &str, secret: &str) -> Result<St
     }
 }
 
-/// The capabilities a step needs. Most steps need none; `merge.mix` needs the
-/// mix tools and `render.speak` needs the workspace's TTS engine.
+/// The capabilities a step needs. Most steps (including in-process `merge.mix`)
+/// need none; `render.speak` needs the workspace's TTS engine.
 pub fn requirements(step: StepId, engine: Option<&str>) -> Vec<String> {
     match step {
-        StepId::MergeMix => vec!["ffmpeg".to_owned(), "sox".to_owned()],
         StepId::RenderSpeak => vec![match engine.filter(|name| !name.is_empty()) {
             Some(name) => format!("tts:{name}"),
             None => "tts:".to_owned(),

@@ -12,22 +12,122 @@ use crate::lua::{Context, Said};
 use crate::steps::StepId;
 use crate::workspace::Workspace;
 
+fn default_one() -> f64 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_loudness() -> f64 {
+    -16.0
+}
+
+fn default_peak_db() -> f64 {
+    -1.5
+}
+
+fn default_duck_threshold() -> f64 {
+    0.02
+}
+
+fn default_duck_ratio() -> f64 {
+    6.0
+}
+
+fn default_duck_attack_ms() -> u32 {
+    20
+}
+
+fn default_duck_release_ms() -> u32 {
+    400
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct DuckConfig {
+    #[serde(default = "default_duck_threshold")]
+    pub threshold: f64,
+    #[serde(default = "default_duck_ratio")]
+    pub ratio: f64,
+    #[serde(default = "default_duck_attack_ms")]
+    pub attack_ms: u32,
+    #[serde(default = "default_duck_release_ms")]
+    pub release_ms: u32,
+    #[serde(default)]
+    pub head_key: f64,
+}
+
+impl Default for DuckConfig {
+    fn default() -> Self {
+        Self {
+            threshold: default_duck_threshold(),
+            ratio: default_duck_ratio(),
+            attack_ms: default_duck_attack_ms(),
+            release_ms: default_duck_release_ms(),
+            head_key: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct SpeechSlice {
     pub hash: Hash32,
+    #[serde(default)]
+    #[allow(dead_code)]
     pub chain: String,
     #[serde(default)]
     pub sox: Option<String>,
     #[serde(default)]
     #[allow(dead_code)]
     pub tail_s: f64,
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default)]
+    pub dur: f64,
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+    #[serde(default = "default_one")]
+    pub speed: f64,
+    #[serde(default)]
+    pub ffmpeg_fx: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CueSlice {
     pub track: CueKind,
     pub hash: Hash32,
+    #[serde(default)]
+    #[allow(dead_code)]
     pub graph: String,
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default)]
+    pub dur: f64,
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+    #[serde(default = "default_true")]
+    pub looped: bool,
+    #[serde(default = "default_one")]
+    pub base_gain: f64,
+    #[serde(default)]
+    pub tail_from: Option<f64>,
+    #[serde(default = "default_one")]
+    pub tail_gain: f64,
+    #[serde(default)]
+    pub pauses: Vec<(f64, f64)>,
+    #[serde(default = "default_one")]
+    pub pause_gain: f64,
+    #[serde(default)]
+    pub ramp_s: f64,
+    #[serde(default)]
+    pub loop_xfade_s: f64,
+    #[serde(default)]
+    pub oneshot_out_s: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -37,11 +137,29 @@ pub(crate) struct MixPlan {
     pub sheet: CueSheet,
     pub speech: Vec<SpeechSlice>,
     pub cues: Vec<CueSlice>,
+    #[serde(default)]
+    #[allow(dead_code)]
     pub voice: String,
+    #[serde(default)]
+    #[allow(dead_code)]
     pub bed: String,
+    #[serde(default)]
+    #[allow(dead_code)]
     pub music: String,
+    #[serde(default)]
+    #[allow(dead_code)]
     pub hit: String,
+    #[serde(default)]
+    #[allow(dead_code)]
     pub graph: String,
+    #[serde(default)]
+    pub title_end: Option<f64>,
+    #[serde(default)]
+    pub duck: DuckConfig,
+    #[serde(default = "default_loudness")]
+    pub loudness: f64,
+    #[serde(default = "default_peak_db")]
+    pub peak_db: f64,
 }
 
 #[derive(Debug, Deserialize)]

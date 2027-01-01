@@ -1,9 +1,13 @@
-use super::plan::MixPlan;
+use super::codec;
+use super::dsp;
+use super::plan::{CueSlice, MixPlan, SpeechSlice};
 use super::*;
 
 use crate::chain::Chain;
 use crate::contracts::CueKind;
 use crate::keys::Hash32;
+
+const MIX_RATE: u32 = 48_000;
 
 pub(crate) struct MixOutput {
     pub audio: ChapterAudio,
@@ -85,180 +89,159 @@ fn blob_path(ws: &Workspace, hash: &Hash32) -> Result<PathBuf, MixError> {
     Ok(path)
 }
 
-const PLACE_BATCH: usize = 24;
-
-fn place_single(inputs: &[PathBuf], filter: &str, out: &Path) -> Result<(), MixError> {
-    let mut args: Vec<String> = vec!["-y".into(), "-v".into(), "error".into()];
-    for path in inputs {
-        args.push("-i".into());
-        args.push(s(path.display()));
+fn sec_to_samples(secs: f64) -> usize {
+    if !secs.is_finite() || secs <= 0.0 {
+        return 0;
     }
-    args.push("-filter_complex".into());
-    args.push(filter.to_owned());
-    args.push("-map".into());
-    args.push("[out]".into());
-    args.push("-ar".into());
-    args.push("48000".into());
-    args.push("-ac".into());
-    args.push("1".into());
-    args.push(s(out.display()));
-    run("ffmpeg", &args, "mix_failed").map(|_| ())
+    (secs * MIX_RATE as f64).round() as usize
 }
 
-/// Parses the standard per-input chain + `amix=inputs=N:normalize=0<tail>`
-/// shape emitted by `mix.lua`, returning `(per_input_chains, tail)`.
-fn parse_standard_amix(filter: &str, count: usize) -> Option<(Vec<&str>, &str)> {
-    if count < 2 {
-        return None;
-    }
-    let parts: Vec<&str> = filter.split(';').collect();
-    if parts.len() != count + 1 {
-        return None;
-    }
-    let first = parts[0].strip_prefix("[0:a]")?;
-    let label_open = first.rfind('[')?;
-    let label_body = first[label_open + 1..].strip_suffix(']')?;
-    let prefix = label_body.strip_suffix('0')?;
-    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return None;
-    }
-    let mut chains = Vec::with_capacity(count);
-    for (i, part) in parts.iter().take(count).enumerate() {
-        let head = format!("[{i}:a]");
-        let foot = format!("[{prefix}{i}]");
-        let body = part.strip_prefix(&head)?.strip_suffix(&foot)?;
-        chains.push(body);
-    }
-    let mut expected = String::new();
-    for i in 0..count {
-        expected.push_str(&format!("[{prefix}{i}]"));
-    }
-    expected.push_str(&format!("amix=inputs={count}:normalize=0"));
-    let tail = parts[count].strip_prefix(&expected)?;
-    if !tail.ends_with("[out]") {
-        return None;
-    }
-    Some((chains, tail))
+fn decode_to_mix_rate(path: &Path) -> Result<Vec<f32>, MixError> {
+    let buf = codec::decode_file(path)
+        .map_err(|e| MixError::failed("mix_failed", format!("decoding {}: {e}", path.display())))?;
+    codec::resample_mono(&buf.samples, buf.sample_rate, MIX_RATE)
+        .map_err(|e| MixError::failed("mix_failed", format!("resampling {}: {e}", path.display())))
 }
 
-fn place_chunked(
-    inputs: &[PathBuf],
-    chains: &[&str],
-    tail: &str,
-    out: &Path,
-) -> Result<(), MixError> {
-    let dir = out.parent().unwrap_or_else(|| Path::new("."));
-    let stem = out
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("track");
-    let mut round_files = Vec::new();
-    for (b, (in_chunk, ch_chunk)) in inputs
-        .chunks(PLACE_BATCH)
-        .zip(chains.chunks(PLACE_BATCH))
-        .enumerate()
-    {
-        let batch_out = dir.join(format!("{stem}_r0_b{b}.wav"));
-        let filter = if in_chunk.len() == 1 {
-            format!("[0:a]{}[out]", ch_chunk[0])
-        } else {
-            let mut parts = Vec::with_capacity(in_chunk.len() + 1);
-            let mut labels = String::new();
-            for (j, body) in ch_chunk.iter().enumerate() {
-                parts.push(format!("[{j}:a]{body}[s{j}]"));
-                labels.push_str(&format!("[s{j}]"));
-            }
-            parts.push(format!(
-                "{labels}amix=inputs={}:normalize=0[out]",
-                in_chunk.len()
-            ));
-            parts.join(";")
-        };
-        place_single(in_chunk, &filter, &batch_out)?;
-        round_files.push(batch_out);
+fn render_speech_slice(ws: &Workspace, slice: &SpeechSlice) -> Result<Vec<f32>, MixError> {
+    let raw = blob_path(ws, &slice.hash)?;
+    let mut samples = decode_to_mix_rate(&raw)?;
+    if (slice.speed - 1.0).abs() > 1e-6 {
+        samples = dsp::apply_atempo(&samples, MIX_RATE, slice.speed);
     }
-    let mut round = 1usize;
-    while round_files.len() > PLACE_BATCH {
-        let mut next_round = Vec::new();
-        for (b, chunk) in round_files.chunks(PLACE_BATCH).enumerate() {
-            if chunk.len() == 1 {
-                next_round.push(chunk[0].clone());
-                continue;
+    if let Some(fx) = slice.ffmpeg_fx.as_deref().filter(|f| !f.trim().is_empty()) {
+        samples = dsp::apply_ffmpeg_voice_filter(&samples, MIX_RATE, fx)
+            .map_err(|e| MixError::failed("mix_failed", format!("voice filter {fx:?}: {e}")))?;
+    }
+    if let Some(sox) = slice.sox.as_deref().filter(|s| !s.trim().is_empty()) {
+        samples = dsp::apply_sox_chain(&samples, MIX_RATE, sox)
+            .map_err(|e| MixError::failed("mix_failed", format!("voice fx {sox:?}: {e}")))?;
+    }
+    let target = sec_to_samples(slice.dur);
+    samples.resize(target, 0.0);
+    let fi = sec_to_samples(slice.fade_in).min(target / 2);
+    let fo = sec_to_samples(slice.fade_out).min(target / 2);
+    dsp::apply_fades(&mut samples, fi, fo);
+    Ok(samples)
+}
+
+fn apply_cue_gain(samples: &mut [f32], cue: &CueSlice) {
+    let base = cue.base_gain as f32;
+    match cue.track {
+        CueKind::Hit => {
+            if let Some(tf) = cue.tail_from {
+                let split = sec_to_samples(tf);
+                let tail = (cue.base_gain * cue.tail_gain) as f32;
+                for (i, s) in samples.iter_mut().enumerate() {
+                    *s *= if i < split { base } else { tail };
+                }
+            } else {
+                for s in samples.iter_mut() {
+                    *s *= base;
+                }
             }
-            let batch_out = dir.join(format!("{stem}_r{round}_b{b}.wav"));
-            let mut labels = String::new();
-            for j in 0..chunk.len() {
-                labels.push_str(&format!("[{j}:a]"));
-            }
-            let filter = format!("{labels}amix=inputs={}:normalize=0[out]", chunk.len());
-            place_single(chunk, &filter, &batch_out)?;
-            for f in chunk {
-                let _ = fs::remove_file(f);
-            }
-            next_round.push(batch_out);
         }
-        round_files = next_round;
-        round += 1;
+        CueKind::Music => {
+            let lift = cue.base_gain * cue.pause_gain;
+            let delta = lift - cue.base_gain;
+            if delta.abs() < 1e-9 || cue.ramp_s <= 0.0 || cue.pauses.is_empty() {
+                for s in samples.iter_mut() {
+                    *s *= base;
+                }
+            } else {
+                let inv_sr = 1.0 / MIX_RATE as f64;
+                let inv_ramp = 1.0 / cue.ramp_s;
+                for (i, s) in samples.iter_mut().enumerate() {
+                    let t = i as f64 * inv_sr;
+                    let mut g = cue.base_gain;
+                    for &(lo, hi) in &cue.pauses {
+                        let up = ((t - lo) * inv_ramp).clamp(0.0, 1.0);
+                        let down = ((t - hi) * inv_ramp).clamp(0.0, 1.0);
+                        g += delta * (up - down);
+                    }
+                    *s *= g as f32;
+                }
+            }
+        }
+        CueKind::Bed => {
+            for s in samples.iter_mut() {
+                *s *= base;
+            }
+        }
     }
-    let final_filter = if round_files.len() == 1 {
-        match tail.strip_prefix(',') {
-            Some(rest) => format!("[0:a]{rest}"),
-            None => "[0:a]anull[out]".to_owned(),
+}
+
+fn render_cue_slice(ws: &Workspace, cue: &CueSlice) -> Result<Vec<f32>, MixError> {
+    let raw = blob_path(ws, &cue.hash)?;
+    let mut samples = decode_to_mix_rate(&raw)?;
+    let target = sec_to_samples(cue.dur);
+    if target == 0 {
+        return Ok(Vec::new());
+    }
+    if cue.track != CueKind::Hit && samples.len() < target {
+        if cue.looped {
+            let xfade = sec_to_samples(cue.loop_xfade_s).min(samples.len() / 4);
+            samples = dsp::crossfade_loop(&samples, target, xfade);
+        } else {
+            let fo = sec_to_samples(cue.oneshot_out_s).min(samples.len() / 2);
+            dsp::apply_fades(&mut samples, 0, fo);
+            samples.resize(target, 0.0);
         }
     } else {
-        let mut labels = String::new();
-        for j in 0..round_files.len() {
-            labels.push_str(&format!("[{j}:a]"));
-        }
-        format!(
-            "{labels}amix=inputs={}:normalize=0{tail}",
-            round_files.len()
-        )
-    };
-    let res = place_single(&round_files, &final_filter, out);
-    for f in &round_files {
-        let _ = fs::remove_file(f);
+        samples.resize(target, 0.0);
     }
-    res
+    apply_cue_gain(&mut samples, cue);
+    let fi = sec_to_samples(cue.fade_in).min(target / 2);
+    let fo = sec_to_samples(cue.fade_out).min(target / 2);
+    dsp::apply_fades(&mut samples, fi, fo);
+    Ok(samples)
 }
 
-fn place(inputs: &[PathBuf], filter: &str, out: &Path, total: f64) -> Result<(), MixError> {
-    if inputs.is_empty() {
-        let args = vec![
-            "-y".into(),
-            "-v".into(),
-            "error".into(),
-            "-f".into(),
-            "lavfi".into(),
-            "-i".into(),
-            format!("anullsrc=r=48000:cl=mono:d={total:.3}"),
-            "-ar".into(),
-            "48000".into(),
-            "-ac".into(),
-            "1".into(),
-            s(out.display()),
-        ];
-        return run("ffmpeg", &args, "mix_failed").map(|_| ());
-    }
-    if inputs.len() > PLACE_BATCH {
-        if let Some((chains, tail)) = parse_standard_amix(filter, inputs.len()) {
-            return place_chunked(inputs, &chains, tail, out);
+fn encode_with_fallback(
+    out: &Path,
+    work: &Path,
+    samples: &[f32],
+    cfg: &bm_protocol::MixOutputConfig,
+) -> Result<(), MixError> {
+    match codec::encode_output(out, samples, MIX_RATE, cfg) {
+        Ok(()) => Ok(()),
+        Err(ref e) if e == "format_needs_ffmpeg" => {
+            let wav = work.join("mixed.wav");
+            codec::write_wav_s16(&wav, samples, MIX_RATE, 1)
+                .map_err(|e| MixError::failed("mix_failed", format!("writing temp wav: {e}")))?;
+            let mut args = vec![
+                "-y".into(),
+                "-v".into(),
+                "error".into(),
+                "-i".into(),
+                s(wav.display()),
+                "-ac".into(),
+                cfg.channels.to_string(),
+                "-ar".into(),
+                cfg.sample_rate.to_string(),
+                "-c:a".into(),
+                cfg.format.ffmpeg_codec().into(),
+            ];
+            if cfg.format.uses_bitrate() {
+                args.push("-b:a".into());
+                args.push(cfg.bitrate.clone());
+            }
+            args.push(s(out.display()));
+            let res = run("ffmpeg", &args, "mix_failed").map(|_| ());
+            let _ = fs::remove_file(&wav);
+            res
         }
+        Err(e) => Err(MixError::failed("mix_failed", format!("encoding mix: {e}"))),
     }
-    place_single(inputs, filter, out)
 }
 
 fn probe_decode(path: &Path) -> Result<f64, MixError> {
-    let decode = vec![
-        "-v".into(),
-        "error".into(),
-        "-i".into(),
-        s(path.display()),
-        "-f".into(),
-        "null".into(),
-        "-".into(),
-    ];
-    run("ffmpeg", &decode, "bad_output")?;
+    if let Ok(dur) = codec::probe_duration(path) {
+        if dur.is_finite() && dur > 0.0 {
+            return Ok(dur);
+        }
+    }
+    // Fallback for formats Symphonia cannot decode (e.g. Opus-in-OGG).
     let probe = vec![
         "-v".into(),
         "error".into(),
@@ -282,143 +265,74 @@ fn probe_decode(path: &Path) -> Result<f64, MixError> {
         })
 }
 
-/// Mixes the chapter's takes to one MP3 and builds its cue sheet from the
-/// plan the core program returned.
+/// Mixes the chapter's takes in-process and builds its cue sheet from the plan
+/// the core program returned.
 pub(crate) fn render(ws: &Workspace, plan: &MixPlan) -> Result<MixOutput, MixError> {
     let chapter = plan.chapter;
-    // Keep scratch WAVs on disk under the workspace instead of `/tmp` (tmpfs on Linux).
-    let tmp_base = ws.dir().join(".mix-tmp");
-    fs::create_dir_all(&tmp_base)
-        .map_err(|e| MixError::failed("mix_failed", format!("making a scratch folder: {e}")))?;
-    let dir = tempfile::tempdir_in(&tmp_base)
-        .map_err(|e| MixError::failed("mix_failed", format!("making a scratch folder: {e}")))?;
-    let work = dir.path();
-    // The voice track.
-    let mut voice_files = Vec::with_capacity(plan.speech.len());
-    for (i, item) in plan.speech.iter().enumerate() {
-        let raw = blob_path(ws, &item.hash)?;
-        let out = work.join(format!("v{i}.wav"));
-        let sox_effects: Vec<String> = item
-            .sox
-            .as_deref()
-            .unwrap_or("")
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        let ffmpeg_out = if sox_effects.is_empty() {
-            out.clone()
-        } else {
-            work.join(format!("v{i}.pre.wav"))
-        };
-        let args = vec![
-            "-y".into(),
-            "-v".into(),
-            "error".into(),
-            "-i".into(),
-            s(raw.display()),
-            "-af".into(),
-            item.chain.clone(),
-            "-ar".into(),
-            "48000".into(),
-            "-ac".into(),
-            "1".into(),
-            s(ffmpeg_out.display()),
-        ];
-        run("ffmpeg", &args, "mix_failed")?;
-        if !sox_effects.is_empty() {
-            let mut sox_args = vec![s(ffmpeg_out.display()), s(out.display())];
-            sox_args.extend(sox_effects);
-            run("sox", &sox_args, "mix_failed")?;
-            let _ = fs::remove_file(&ffmpeg_out);
-        }
-        voice_files.push(out);
+    let total_samples = sec_to_samples(plan.total);
+    let mut voice = vec![0.0f32; total_samples];
+    let mut bed = vec![0.0f32; total_samples];
+    let mut music = vec![0.0f32; total_samples];
+    let mut hit = vec![0.0f32; total_samples];
+
+    for slice in &plan.speech {
+        let buf = render_speech_slice(ws, slice)?;
+        dsp::mix_into(&mut voice, &buf, sec_to_samples(slice.start));
     }
-    let voice = work.join("voice.wav");
-    place(&voice_files, &plan.voice, &voice, plan.total)?;
-    for f in &voice_files {
-        let _ = fs::remove_file(f);
-    }
-    // The cue layers.
-    let mut bed_files = Vec::new();
-    let mut music_files = Vec::new();
-    let mut hit_files = Vec::new();
-    for (i, cue) in plan.cues.iter().enumerate() {
-        let raw = blob_path(ws, &cue.hash)?;
-        let out = work.join(format!("c{i}.wav"));
-        let args = vec![
-            "-y".into(),
-            "-v".into(),
-            "error".into(),
-            "-i".into(),
-            s(raw.display()),
-            "-filter_complex".into(),
-            cue.graph.clone(),
-            "-map".into(),
-            "[out]".into(),
-            "-ar".into(),
-            "48000".into(),
-            "-ac".into(),
-            "1".into(),
-            s(out.display()),
-        ];
-        run("ffmpeg", &args, "mix_failed")?;
+    for cue in &plan.cues {
+        let buf = render_cue_slice(ws, cue)?;
+        let offset = sec_to_samples(cue.start);
         match cue.track {
-            CueKind::Bed => bed_files.push(out),
-            CueKind::Music => music_files.push(out),
-            CueKind::Hit => hit_files.push(out),
+            CueKind::Bed => dsp::mix_into(&mut bed, &buf, offset),
+            CueKind::Music => dsp::mix_into(&mut music, &buf, offset),
+            CueKind::Hit => dsp::mix_into(&mut hit, &buf, offset),
         }
     }
-    let bed = work.join("bed.wav");
-    place(&bed_files, &plan.bed, &bed, plan.total)?;
-    for f in &bed_files {
-        let _ = fs::remove_file(f);
+
+    let mut under = bed;
+    for (u, m) in under.iter_mut().zip(music.iter()) {
+        *u += *m;
     }
-    let music = work.join("music.wav");
-    place(&music_files, &plan.music, &music, plan.total)?;
-    for f in &music_files {
-        let _ = fs::remove_file(f);
+    let mut key = voice.clone();
+    if let Some(title_end) = plan.title_end.filter(|&t| t > 0.0) {
+        if (plan.duck.head_key - 1.0).abs() > 1e-9 {
+            let cut = sec_to_samples(title_end).min(key.len());
+            let scale = plan.duck.head_key as f32;
+            for sample in &mut key[..cut] {
+                *sample *= scale;
+            }
+        }
     }
-    let hit = work.join("hit.wav");
-    place(&hit_files, &plan.hit, &hit, plan.total)?;
-    for f in &hit_files {
-        let _ = fs::remove_file(f);
+    dsp::sidechain_compress(
+        &mut under,
+        &key,
+        MIX_RATE,
+        plan.duck.threshold,
+        plan.duck.ratio,
+        f64::from(plan.duck.attack_ms),
+        f64::from(plan.duck.release_ms),
+    );
+
+    let mut mixed = voice;
+    for (i, sample) in mixed.iter_mut().enumerate() {
+        *sample += under[i] + hit[i];
     }
-    // The mix and final output encode.
+    dsp::loudnorm_and_limit(&mut mixed, MIX_RATE, plan.loudness, plan.peak_db);
+
     let output_cfg = bm_protocol::MixOutputConfig::from_settings_value(
         ws.settings().get("mix.output"),
     )
     .map_err(|e| MixError::failed("mix_failed", format!("bad mix.output settings: {e:#}")))?;
     let ext = output_cfg.format.ext();
-    let out = work.join(format!("out.{ext}"));
-    let mut args = vec![
-        "-y".into(),
-        "-v".into(),
-        "error".into(),
-        "-i".into(),
-        s(voice.display()),
-        "-i".into(),
-        s(bed.display()),
-        "-i".into(),
-        s(music.display()),
-        "-i".into(),
-        s(hit.display()),
-        "-filter_complex".into(),
-        plan.graph.clone(),
-        "-map".into(),
-        "[out]".into(),
-        "-ac".into(),
-        output_cfg.channels.to_string(),
-        "-ar".into(),
-        output_cfg.sample_rate.to_string(),
-        "-c:a".into(),
-        output_cfg.format.ffmpeg_codec().into(),
-    ];
-    if output_cfg.format.uses_bitrate() {
-        args.push("-b:a".into());
-        args.push(output_cfg.bitrate.clone());
-    }
-    args.push(s(out.display()));
-    run("ffmpeg", &args, "mix_failed")?;
+
+    let tmp_base = ws.dir().join(".mix-tmp");
+    fs::create_dir_all(&tmp_base)
+        .map_err(|e| MixError::failed("mix_failed", format!("making a scratch folder: {e}")))?;
+    let dir = tempfile::tempdir_in(&tmp_base)
+        .map_err(|e| MixError::failed("mix_failed", format!("making a scratch folder: {e}")))?;
+    let out = dir.path().join(format!("out.{ext}"));
+    encode_with_fallback(&out, dir.path(), &mixed, &output_cfg)?;
+
     let probed = probe_decode(&out)?;
     if (probed - plan.total).abs() > 0.25 + 0.02 * plan.total {
         return Err(MixError::failed(

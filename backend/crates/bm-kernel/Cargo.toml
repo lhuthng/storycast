@@ -29,6 +29,12 @@ tar = { workspace = true }
 zip = { workspace = true }
 quick-xml = { workspace = true }
 encoding_rs = { workspace = true }
+symphonia = { workspace = true }
+rubato = { workspace = true }
+ebur128 = { workspace = true }
+hound = { workspace = true }
+flacenc = { workspace = true }
+mp3lame-encoder = { workspace = true }
 
 [features]
 # Lets a debug build ship remote-build provisioning in a release binary.

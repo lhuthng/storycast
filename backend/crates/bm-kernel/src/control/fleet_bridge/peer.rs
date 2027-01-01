@@ -473,8 +473,8 @@ pub(super) fn build_priority_chain(capabilities: &[String]) -> PriorityChain {
             .any(|c| c == needle || c.starts_with(needle))
     };
     let steps: &[(&str, Option<(&str, &str)>)] = &[
-        ("merge.mix", Some(("ffmpeg", "Missing ffmpeg"))),
-        ("render.sound", Some(("ffmpeg", "Missing ffmpeg"))),
+        ("merge.mix", None),
+        ("render.sound", None),
         ("render.speak", Some(("tts:", "No TTS engine"))),
         ("render.lines", None),
         ("digest", None),

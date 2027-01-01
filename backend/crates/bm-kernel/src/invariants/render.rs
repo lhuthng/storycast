@@ -349,9 +349,17 @@ pub(super) fn check_take(
     let Some(engine) = chain.engine() else {
         return Err("Take needs an engine".to_owned());
     };
-    if !engine.describe.format.is_empty() && take.format != engine.describe.format {
+    let seg_cfg =
+        bm_protocol::SegmentAudioConfig::from_settings_value(ws.settings().get("speak.audio"))
+            .map_err(|e| format!("bad speak.audio settings: {e:#}"))?;
+    let expected_format = if seg_cfg.needs_transcode() {
+        seg_cfg.format.ext()
+    } else {
+        engine.describe.format.as_str()
+    };
+    if !expected_format.is_empty() && take.format != expected_format {
         return Err(format!(
-            "Take format {:?} is not the engine's format",
+            "Take format {:?} is not the expected format {expected_format:?}",
             take.format
         ));
     }

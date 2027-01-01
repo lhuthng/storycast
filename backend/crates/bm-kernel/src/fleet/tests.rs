@@ -54,22 +54,10 @@ fn worker_capabilities_decide_which_steps_it_can_run() {
     assert!(can_run(&[], StepId::RenderCast));
     assert!(can_run(&[], StepId::RenderLines));
     assert!(can_run(&[], StepId::RenderSound));
-    assert!(!can_run(&[], StepId::MergeMix));
+    assert!(can_run(&[], StepId::MergeMix));
     assert!(!can_run(&[], StepId::RenderSpeak));
-    assert!(can_run(
-        &["ffmpeg".to_owned(), "sox".to_owned()],
-        StepId::MergeMix
-    ));
-    assert!(!can_run(&["ffmpeg".to_owned()], StepId::MergeMix));
     assert!(can_run(&["tts:chatterbox".to_owned()], StepId::RenderSpeak));
-    assert!(can_run(
-        &["tts:chatterbox".to_owned()],
-        StepId::RenderSpeak
-    ));
-    assert!(!can_run(
-        &["tts:chatterbox".to_owned()],
-        StepId::MergeMix
-    ));
+    assert!(can_run(&["tts:chatterbox".to_owned()], StepId::MergeMix));
     assert!(can_run_for(
         &["tts:vieneu".to_owned()],
         StepId::RenderSpeak,

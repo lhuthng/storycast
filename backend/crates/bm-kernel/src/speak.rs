@@ -484,14 +484,25 @@ pub(super) fn step(
         }
         (stitched.bytes, "wav".to_owned(), stitched.duration, marks)
     };
+    let metrics = wav_metrics(&bytes);
+    let seg_cfg =
+        bm_protocol::SegmentAudioConfig::from_settings_value(r.ws.settings().get("speak.audio"))
+            .map_err(|e| anyhow::anyhow!("bad speak.audio settings: {e:#}"))?;
+    let (stored_bytes, stored_format) = if seg_cfg.needs_transcode() {
+        let encoded = crate::mix::codec::encode_segment_bytes(&bytes, Some(&format), &seg_cfg)
+            .map_err(|e| anyhow::anyhow!("encoding speech segment: {e}"))?;
+        (encoded, seg_cfg.format.ext().to_owned())
+    } else {
+        (bytes, format)
+    };
     let audio =
         r.ws.store()
-            .put(BlobKind::Audio, &bytes)
+            .put(BlobKind::Audio, &stored_bytes)
             .map_err(|e| anyhow::anyhow!("{e:#}"))?;
     let raw = serde_json::to_value(Take {
         id: take_id,
         audio,
-        format,
+        format: stored_format,
         duration,
         marks: take_marks,
     })?;
@@ -499,7 +510,6 @@ pub(super) fn step(
         Ok(value) => value,
         Err(failure) => return r.stopped(frame, said, failure),
     };
-    let metrics = wav_metrics(&bytes);
     if let Some(obj) = output.as_object_mut() {
         obj.insert("speech_islands".to_owned(), json!(metrics.speech_islands));
         obj.insert(

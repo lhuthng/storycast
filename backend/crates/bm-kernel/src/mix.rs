@@ -16,7 +16,9 @@ use crate::settings::Settings;
 use crate::store::BlobKind;
 use crate::workspace::Workspace;
 
+pub(crate) mod codec;
 mod collect;
+pub(crate) mod dsp;
 mod path;
 mod plan;
 mod render;

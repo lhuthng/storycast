@@ -22,7 +22,9 @@ pub use descriptor::{
     find_descriptor, WorkspaceDescriptor, WorkspaceLocation, DESCRIPTOR_EXT, DESCRIPTOR_VERSION,
 };
 pub use logs::{ChapterRef, LogFilter, LogLevel, LogRecord, LogSource};
-pub use mix::{MixOutputConfig, MixOutputFormat};
+pub use mix::{
+    MixOutputConfig, MixOutputFormat, MixOutputQuality, SegmentAudioConfig, SegmentAudioFormat,
+};
 pub use preflight::{
     InstallPackRequest, PreflightFix, PreflightIssue, PreflightReport, PreflightSeverity,
 };

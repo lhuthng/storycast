@@ -711,12 +711,15 @@ return {
         chain = chain .. string.format(",atempo=%.6f", speed)
       end
       local effect = effects[tostring(item.take.id)]
+      local ffmpeg_fx = nil
       local sox_chain = nil
       local tail_s = 0.0
       if type(effect) == "string" and effect ~= "" then
+        ffmpeg_fx = effect
         chain = chain .. "," .. effect
       elseif type(effect) == "table" then
         if type(effect.ffmpeg) == "string" and effect.ffmpeg ~= "" then
+          ffmpeg_fx = effect.ffmpeg
           chain = chain .. "," .. effect.ffmpeg
         end
         if type(effect.sox) == "string" and effect.sox ~= "" then
@@ -736,9 +739,15 @@ return {
       local slice = {
         start = item.start,
         dur = dur,
+        fade_in = fades.voice_s,
+        fade_out = fades.voice_s,
+        speed = speed,
         hash = item.take.audio.hash,
         chain = chain,
       }
+      if ffmpeg_fx ~= nil then
+        slice.ffmpeg_fx = ffmpeg_fx
+      end
       if sox_chain ~= nil then
         slice.sox = sox_chain
       end
@@ -763,6 +772,7 @@ return {
         local kind = cue.cue.kind
         local take = cue.take
         local base = (levels[kind] or 0.0) * math.max(take.level or 1.0, 0.0)
+        local pauses = {}
         local gain
         if kind == "hit" then
           if cue.tail_from ~= nil then
@@ -774,7 +784,6 @@ return {
             gain = string.format("volume=%.6f", base)
           end
         elseif kind == "music" then
-          local pauses = {}
           for _, beat in ipairs(beats) do
             local lo = math.max(beat[1], cue.at) - cue.at
             local hi = math.min(beat[2], cue.play_end) - cue.at
@@ -797,6 +806,15 @@ return {
           fade_out = cue.fade_out,
           hash = take.take.audio.hash,
           graph = graph,
+          looped = take.looped ~= false,
+          base_gain = base,
+          tail_from = cue.tail_from,
+          tail_gain = mix.tail_gain,
+          pauses = pauses,
+          pause_gain = mix.music.pause_gain,
+          ramp_s = mix.music.ramp_s,
+          loop_xfade_s = fades.loop_xfade_s,
+          oneshot_out_s = fades.oneshot_out_s,
         }
         local slices = track_slices[kind]
         slices[#slices + 1] = {
@@ -820,6 +838,16 @@ return {
         music = place_plan(track_slices.music, total),
         hit = place_plan(track_slices.hit, total),
         graph = mix_graph(title_end, mix.duck, mix.loudness, mix.peak_db),
+        title_end = title_end,
+        duck = {
+          threshold = mix.duck.threshold,
+          ratio = mix.duck.ratio,
+          attack_ms = mix.duck.attack_ms,
+          release_ms = mix.duck.release_ms,
+          head_key = mix.duck.head_key,
+        },
+        loudness = mix.loudness,
+        peak_db = mix.peak_db,
       },
     }
   end,
