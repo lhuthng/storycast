@@ -13,12 +13,16 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
-    let resource_dir = Command::new("clang")
-        .arg("--print-resource-dir")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim().to_string()));
+    let resource_dir = ["clang", "/usr/bin/clang"]
+        .into_iter()
+        .find_map(|cc| {
+            Command::new(cc)
+                .arg("--print-resource-dir")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+        });
     let Some(lib_dir) = resource_dir.map(|dir| dir.join("lib/darwin")) else {
         return;
     };

@@ -627,15 +627,30 @@ pub(crate) fn ort_session_builder(
     intra: usize,
 ) -> ort::Result<SessionBuilder> {
     let resolved = resolve_intra_threads(intra);
-    // CPU only: macOS defaults to CoreML, which rejects several ONNX graphs.
-    Ok(Session::builder(env)?
-        .with_auto_device(AutoDevicePolicy::PreferCPU)?
+    let mut builder = Session::builder(env)?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(resolved)?
         .with_inter_threads(1)?
         .with_config_entry("session.intra_op.allow_spinning", "0")?
         .with_config_entry("session.memory.enable_memory_arena_shrinkage", "cpu:0")?
-        .with_memory_pattern(false)?)
+        .with_memory_pattern(false)?;
+    // CPU by default: macOS CoreML rejects several ONNX graphs. Opt in via
+    // `--features coreml` + `BM_TTS_EP=coreml`.
+    #[cfg(all(target_os = "macos", feature = "coreml"))]
+    let use_coreml = std::env::var("BM_TTS_EP")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("coreml"));
+    #[cfg(not(all(target_os = "macos", feature = "coreml")))]
+    let use_coreml = false;
+    if use_coreml {
+        #[cfg(all(target_os = "macos", feature = "coreml"))]
+        {
+            builder = builder.with_execution_providers([ort::ep::CoreML::default().build()])?;
+        }
+    } else {
+        builder = builder.with_auto_device(AutoDevicePolicy::PreferCPU)?;
+    }
+    Ok(builder)
 }
 
 /// Build an ONNX Runtime session builder, mapping non-`Send` `ort` errors into `anyhow`.

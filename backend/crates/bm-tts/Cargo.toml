@@ -48,6 +48,8 @@ name = "bm-tts-render"
 path = "src/bin/render.rs"
 
 [features]
+# Opt-in Apple CoreML execution provider for macOS (`BM_TTS_EP=coreml`).
+coreml = ["ort/coreml"]
 # Pocket TTS is a pure-Rust Candle port, but it is not free: it drags in
 # candle-core/-nn/-transformers, hf-hub, rubato and a *second* copy of
 # `tokenizers` (the crate pins 0.21, while this workspace already ships 0.23.2
