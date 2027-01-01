@@ -3,6 +3,8 @@
 
 use std::path::Path;
 
+use serde_json::Value;
+
 const WEIGHTS: [&str; 5] = ["onnx", "bin", "safetensors", "pt", "pth"];
 
 /// Tool names found on this machine: `ffmpeg`, `sox`, and `bm-tts`.
@@ -76,12 +78,36 @@ pub fn probe_engines_for(origins: &Path, has_bm_tts: bool) -> Vec<String> {
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.path().is_dir())
         .filter(|entry| has_weights(&entry.path()))
-        .filter(|entry| has_bm_tts || !requires_onnx_runtime(&entry.path()))
+        .filter(|entry| engine_runnable(&entry.path(), has_bm_tts))
         .filter_map(|entry| entry.file_name().into_string().ok())
         .map(|name| format!("tts:{name}"))
         .collect();
     engines.sort();
     engines
+}
+
+fn engine_runnable(dir: &Path, has_bm_tts: bool) -> bool {
+    let manifest_path = dir.join("model.lua");
+    if !manifest_path.is_file() {
+        return true;
+    }
+    if let Ok(Value::Object(obj)) = crate::engine::manifest(&manifest_path) {
+        if let Ok(backends) = crate::engine::parse_backends(&obj) {
+            return backends.iter().any(|b| match b.kind {
+                crate::engine::RuntimeKind::Onnx => has_bm_tts,
+                crate::engine::RuntimeKind::Python => b
+                    .entry
+                    .as_deref()
+                    .is_some_and(|e| dir.join(e).is_file()),
+                crate::engine::RuntimeKind::Command => b
+                    .command
+                    .first()
+                    .is_some_and(|prog| !prog.trim().is_empty()),
+            });
+        }
+    }
+    // Fallback when manifest cannot be parsed.
+    has_bm_tts || !requires_onnx_runtime(dir)
 }
 
 fn requires_onnx_runtime(dir: &Path) -> bool {

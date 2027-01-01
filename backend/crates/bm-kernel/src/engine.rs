@@ -208,9 +208,11 @@ pub enum RuntimeKind {
     Python,
 }
 
-/// The engine manifest's `runtime` table.
+/// One backend entry in an engine manifest (`backends = { ... }` or legacy `runtime = { ... }`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineRuntime {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     #[serde(default)]
     pub kind: RuntimeKind,
     #[serde(default)]
@@ -220,7 +222,120 @@ pub struct EngineRuntime {
     #[serde(default)]
     pub languages: Vec<String>,
     #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<String>,
+    #[serde(default)]
     pub secrets: Vec<String>,
+}
+
+impl EngineRuntime {
+    /// Human-readable identifier for this backend.
+    pub fn backend_id(&self) -> &str {
+        if let Some(id) = self.id.as_deref().filter(|s| !s.trim().is_empty()) {
+            return id;
+        }
+        match self.kind {
+            RuntimeKind::Onnx => "onnx",
+            RuntimeKind::Python => "python",
+            RuntimeKind::Command => "command",
+        }
+    }
+
+    /// Directory containing this backend's model weights.
+    pub fn weights_dir(&self, engine_dir: &Path) -> PathBuf {
+        match self.weights.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(rel) => engine_dir.join(rel),
+            None => engine_dir.to_path_buf(),
+        }
+    }
+}
+
+/// Parses `backends = { ... }` from a `model.lua` manifest JSON object,
+/// falling back to a single-element list from legacy `runtime = { ... }`.
+pub(crate) fn parse_backends(object: &serde_json::Map<String, Value>) -> Result<Vec<EngineRuntime>> {
+    if let Some(Value::Array(items)) = object.get("backends") {
+        let mut out = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let rt: EngineRuntime = serde_json::from_value(item.clone())
+                .map_err(|e| anyhow!("model.lua: backends[{i}]: {e}"))?;
+            out.push(rt);
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+    let runtime: EngineRuntime = serde_json::from_value(
+        object
+            .get("runtime")
+            .cloned()
+            .context("model.lua: an engine names its `runtime` or `backends`")?,
+    )
+    .map_err(|e| anyhow!("model.lua: runtime: {e}"))?;
+    Ok(vec![runtime])
+}
+
+/// Picks the best runnable backend for this worker from `model.lua`.
+/// Honors `preferred` (or `STORYCAST_BACKEND_<ENGINE>`) when provided.
+pub(crate) fn select_backend(
+    engine_name: &str,
+    backends: &[EngineRuntime],
+    dir: &Path,
+    preferred: Option<&str>,
+    has_bm_tts: bool,
+) -> Result<EngineRuntime> {
+    if backends.is_empty() {
+        bail!("model.lua: engine {engine_name:?} defines no backends");
+    }
+    let env_key = format!(
+        "STORYCAST_BACKEND_{}",
+        engine_name.to_ascii_uppercase().replace('-', "_")
+    );
+    let env_pref = std::env::var(&env_key).ok();
+    let want = preferred
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env_pref.as_deref().filter(|s| !s.trim().is_empty()));
+    if let Some(id) = want {
+        return backends
+            .iter()
+            .find(|b| b.backend_id().eq_ignore_ascii_case(id))
+            .cloned()
+            .with_context(|| {
+                let avail: Vec<&str> = backends.iter().map(EngineRuntime::backend_id).collect();
+                format!(
+                    "engine {engine_name:?} has no backend {id:?} (available: {})",
+                    avail.join(", ")
+                )
+            });
+    }
+    if backends.len() == 1 {
+        return Ok(backends[0].clone());
+    }
+    if let Some(found) = backends
+        .iter()
+        .find(|b| backend_runnable(b, dir, has_bm_tts))
+    {
+        return Ok(found.clone());
+    }
+    Ok(backends[0].clone())
+}
+
+fn backend_runnable(backend: &EngineRuntime, dir: &Path, has_bm_tts: bool) -> bool {
+    let weights_ok = backend.weights.is_none() || backend.weights_dir(dir).is_dir();
+    if !weights_ok {
+        return false;
+    }
+    match backend.kind {
+        RuntimeKind::Onnx => has_bm_tts,
+        RuntimeKind::Python => backend
+            .entry
+            .as_deref()
+            .is_some_and(|e| dir.join(e).is_file()),
+        RuntimeKind::Command => backend
+            .command
+            .first()
+            .is_some_and(|prog| !prog.trim().is_empty()),
+    }
 }
 
 /// How a driver call failed.
@@ -457,13 +572,14 @@ impl Engine {
             .filter(|name| !name.is_empty())
             .context("model.lua: the manifest names itself (`name`)")?
             .to_owned();
-        let runtime: EngineRuntime = serde_json::from_value(
-            object
-                .get("runtime")
-                .cloned()
-                .context("model.lua: an engine names its runtime")?,
-        )
-        .map_err(|e| anyhow!("model.lua: runtime: {e}"))?;
+        let backends = parse_backends(object)?;
+        let runtime = select_backend(
+            &name,
+            &backends,
+            dir,
+            None,
+            crate::capability::bm_tts_available(),
+        )?;
         let source: Option<WeightSource> = match object.get("source") {
             None | Some(Value::Null) => None,
             Some(val) => Some(
@@ -483,7 +599,7 @@ impl Engine {
         let driver = match runtime.kind {
             RuntimeKind::Onnx => Arc::new(Driver::Onnx(onnx::OnnxDriver::new(
                 name.clone(),
-                dir.to_path_buf(),
+                runtime.weights_dir(dir),
                 runtime.languages.clone(),
             ))),
             RuntimeKind::Python => {
