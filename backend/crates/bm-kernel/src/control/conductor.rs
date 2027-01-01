@@ -425,6 +425,7 @@ impl ConductorServer {
             .route("/registry/packs", get(workspace::get_registry_packs))
             .route("/preflight", get(workspace::get_preflight))
             .route("/packs/install", post(workspace::install_pack))
+            .route("/import", post(workspace::import_local))
             .route("/join", get(workers::get_join_info))
             .route("/workers", get(workers::get_workers))
             .route(

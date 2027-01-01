@@ -89,6 +89,56 @@ async fn conductor_auth_settings_range_media_and_lock_lifecycle() {
         .unwrap();
     assert_eq!(patched["book"]["title"], "Updated Book");
 
+    // PATCH /settings rejects invalid mix.output and speak.audio.
+    let bad_mix = client
+        .patch(format!("{base}/settings"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({ "mix.output": { "channels": 6 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_mix.status(), reqwest::StatusCode::BAD_REQUEST);
+    let bad_seg = client
+        .patch(format!("{base}/settings"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({ "speak.audio": { "format": "mp3", "bitrate": "" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_seg.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // POST /import supports dry_run and seeding local TXT/MD chapters.
+    let book_file = dir.path().join("sample.md");
+    std::fs::write(
+        &book_file,
+        "# Sample Book\n\n## Chapter 1\n\nHello world from local import.\n\n## Chapter 2\n\nSecond chapter text.\n",
+    )
+    .unwrap();
+    let dry: Value = client
+        .post(format!("{base}/import"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({ "path": book_file, "dry_run": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["chapters_total"], 2);
+    let imported: Value = client
+        .post(format!("{base}/import"))
+        .bearer_auth(handle.auth_token())
+        .json(&json!({ "path": book_file }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imported["dry_run"], false);
+    assert_eq!(imported["chapters_written"], 2);
+
     // HTTP Range audio streaming (206 Partial Content).
     let range_resp = client
         .get(format!("{base}/media/blob/audio/{}", blob.hash))

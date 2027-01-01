@@ -782,3 +782,91 @@ pub(super) async fn install_pack(
     .map_err(|e| ApiError::internal(format!("install task failed: {e}")))??;
     Ok(Json(report))
 }
+
+#[derive(serde::Deserialize)]
+pub(super) struct ImportRequest {
+    path: String,
+    #[serde(default)]
+    granularity: Option<String>,
+    #[serde(default)]
+    include_all: bool,
+    #[serde(default)]
+    volume: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    split_marker: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+pub(super) async fn import_local(
+    _auth: Authed,
+    State(state): State<ConductorState>,
+    Json(req): Json<ImportRequest>,
+) -> ApiResult<Json<Value>> {
+    let raw_path = req.path.trim().to_owned();
+    if raw_path.is_empty() {
+        return Err(ApiError::bad_request("import path cannot be empty"));
+    }
+    let granularity = match req.granularity.as_deref().unwrap_or("auto") {
+        "auto" | "" => crate::import::Granularity::Auto,
+        "file" => crate::import::Granularity::File,
+        "headings" => crate::import::Granularity::Headings,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unknown granularity {other:?} (expected auto, file, or headings)"
+            )));
+        }
+    };
+    let opts = crate::import::ImportOptions {
+        granularity,
+        include_all: req.include_all,
+        volume: req.volume,
+        language: req.language,
+        title: req.title,
+        split_marker: req.split_marker,
+    };
+    let value = tokio::task::spawn_blocking(move || -> ApiResult<Value> {
+        let path = std::path::PathBuf::from(&raw_path);
+        if req.dry_run {
+            let ws = state.workspace_snapshot()?;
+            let default_lang = ws
+                .settings()
+                .get("language.target")
+                .and_then(Value::as_str)
+                .unwrap_or("en-US")
+                .to_owned();
+            let imported = crate::import::read_local(&path, &opts, &default_lang)
+                .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+            return Ok(json!({
+                "dry_run": true,
+                "title": imported.book.title,
+                "chapters_total": imported.chapters.len(),
+                "skipped": imported.skipped,
+                "warnings": imported.warnings,
+            }));
+        }
+        let _ws_guard = state
+            .ws_lock
+            .lock()
+            .map_err(|_| ApiError::internal("workspace lock poisoned"))?;
+        let mut ws = Workspace::open_dir(&state.workspace_dir)?;
+        let summary = crate::import::import_into_workspace(&mut ws, &path, &opts)
+            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+        state.invalidate_workspace_cache();
+        Ok(json!({
+            "dry_run": false,
+            "title": summary.title,
+            "chapters_total": summary.chapters_total,
+            "chapters_written": summary.chapters_written,
+            "skipped": summary.skipped,
+            "warnings": summary.warnings,
+        }))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("import task failed: {e}")))??;
+    Ok(Json(value))
+}

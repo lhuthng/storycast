@@ -72,6 +72,19 @@ impl ConductorClient {
         Ok(resp.json().await?)
     }
 
+    pub async fn import_local(&self, body: &Value) -> Result<Value> {
+        let resp = self
+            .http
+            .post(format!("{}/import", self.base_url))
+            .bearer_auth(&self.auth_token)
+            .json(body)
+            .send()
+            .await
+            .context("POST /import")?;
+        let resp = check_status(resp).await?;
+        Ok(resp.json().await?)
+    }
+
     pub async fn providers(&self) -> Result<Vec<ProviderInfo>> {
         let value: Value = self.get_json("/providers").await?;
         let Some(list) = value.get("providers") else {
