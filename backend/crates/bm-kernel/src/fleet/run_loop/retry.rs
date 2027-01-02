@@ -1,7 +1,7 @@
 //! Live chapter retry: redo failed units on the run thread and reopen them.
 
 use super::super::*;
-use crate::retry::{retry_chapter, ChapterRetry};
+use crate::retry::{redo_chapter_from, retry_chapter, ChapterRetry};
 
 impl Fleet {
     pub(super) fn reject_retries(&self, controls: &RunControls, why: &str) {
@@ -36,6 +36,8 @@ impl Fleet {
                 owners,
                 &req.chapters,
                 req.retake,
+                req.from,
+                req.only_named,
             ) {
                 Ok(applied) => {
                     stale |= applied.waits_for_inputs;
@@ -59,6 +61,8 @@ impl Fleet {
         owners: &mut Vec<usize>,
         chapters: &[String],
         retake: Option<crate::ids::TakeId>,
+        from: Option<StepId>,
+        only_named: bool,
     ) -> Result<RetryApplied> {
         let mut applied = Vec::new();
         if let Some(take_id) = retake {
@@ -84,8 +88,25 @@ impl Fleet {
             if chapters.is_empty() {
                 bail!("no chapter to retry");
             }
+            let mut last_err = None;
             for chapter in chapters {
-                applied.push(retry_chapter(ws, chapter)?);
+                let res = match from {
+                    Some(step) => redo_chapter_from(ws, chapter, step),
+                    None => retry_chapter(ws, chapter),
+                };
+                match res {
+                    Ok(item) => applied.push(item),
+                    Err(e) if !only_named && e.to_string().contains("has no failure to retry") => {
+                        last_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if applied.is_empty() {
+                if let Some(e) = last_err {
+                    return Err(e);
+                }
+                bail!("no chapter has a failure to retry");
             }
         }
         let waits_for_inputs = applied.iter().any(|item| item.waits_for_inputs);

@@ -341,8 +341,10 @@ async fn retry_chapters(
     }
 
     if state.run_active.load(Ordering::SeqCst) {
-        for _ in 0..40 {
-            if let Some(applied) = live_retry(&state, ids.clone(), None).await? {
+        for _ in 0..3 {
+            if let Some(applied) =
+                live_retry(&state, ids.clone(), None, explicit_from, only_named).await?
+            {
                 log_retries(&state, &ids, &applied);
                 return Ok(Json(json!({
                     "ok": true,
@@ -364,31 +366,51 @@ async fn retry_chapters(
         }
     }
 
-    let mut ws = Workspace::open_dir(&state.workspace_dir)?;
     let mut cleared = 0usize;
     let mut waits_for_inputs = false;
     let mut from = None;
-    for id in &ids {
-        let retried = match explicit_from {
-            Some(step) => crate::retry::redo_chapter_from(&mut ws, id, step),
-            None => crate::retry::retry_chapter(&mut ws, id),
+    let mut retried_any = false;
+    {
+        let _ws_guard = state.ws_lock.lock();
+        let mut ws = Workspace::open_dir(&state.workspace_dir)?;
+        let mut last_err = None;
+        for id in &ids {
+            let res = match explicit_from {
+                Some(step) => crate::retry::redo_chapter_from(&mut ws, id, step),
+                None => crate::retry::retry_chapter(&mut ws, id),
+            };
+            let retried = match res {
+                Ok(retried) => retried,
+                Err(e) if !only_named && e.to_string().contains("has no failure to retry") => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(ApiError::bad_request(format!("{e:#}"))),
+            };
+            retried_any = true;
+            cleared += retried.cleared;
+            waits_for_inputs |= retried.waits_for_inputs;
+            if from.is_none() {
+                from = Some(retried.from);
+            }
+            emit_conductor_log(
+                &state,
+                LogLevel::Info,
+                "chapter.retry",
+                format!(
+                    "Retrying chapter {id} from {} (cleared {} record(s))",
+                    retried.from, retried.cleared
+                ),
+            );
         }
-        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-        cleared += retried.cleared;
-        waits_for_inputs |= retried.waits_for_inputs;
-        if from.is_none() {
-            from = Some(retried.from);
+        if !retried_any {
+            if let Some(e) = last_err {
+                return Err(ApiError::bad_request(format!("{e:#}")));
+            }
+            return Err(ApiError::bad_request("no chapter has a failure to retry"));
         }
-        emit_conductor_log(
-            &state,
-            LogLevel::Info,
-            "chapter.retry",
-            format!(
-                "Retrying chapter {id} from {} (cleared {} record(s))",
-                retried.from, retried.cleared
-            ),
-        );
     }
+    cast::invalidate_character_index(&state);
     let only_chapter = (only_named && ids.len() == 1).then(|| ids[0].clone());
     if !state.run_active.load(Ordering::SeqCst) {
         let _ = run::resume_run_inner(state, waits_for_inputs, only_chapter);
@@ -406,6 +428,8 @@ pub(super) async fn live_retry(
     state: &ConductorState,
     chapters: Vec<String>,
     retake: Option<TakeId>,
+    from: Option<StepId>,
+    only_named: bool,
 ) -> ApiResult<Option<crate::fleet::RetryApplied>> {
     let tx = state
         .run_retry
@@ -421,6 +445,8 @@ pub(super) async fn live_retry(
             chapters,
             reply: reply_tx,
             retake,
+            from,
+            only_named,
         })
         .is_err()
     {

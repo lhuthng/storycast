@@ -516,18 +516,12 @@ async fn events_sse(_auth: Authed, State(state): State<ConductorState>) -> Respo
     let mut rx = state.events.subscribe();
     let (tx, out_rx) = mpsc::channel(256);
     tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if let Some(sse) = sse_event(&ev) {
-                        match tx.try_send(Ok(sse)) {
-                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                            Err(mpsc::error::TrySendError::Closed(_)) => break,
-                        }
-                    }
+        // Close on Lagged/Closed/Full so clients reconnect and resync instead of silently dropping events.
+        while let Ok(ev) = rx.recv().await {
+            if let Some(sse) = sse_event(&ev) {
+                if tx.try_send(Ok(sse)).is_err() {
+                    break;
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });

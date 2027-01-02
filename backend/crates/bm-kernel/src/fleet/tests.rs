@@ -359,6 +359,8 @@ fn a_live_retry_reopens_the_failed_chapter_without_stopping_the_run() {
         chapters: vec![first.to_string()],
         reply: reply_tx,
         retake: None,
+        from: None,
+        only_named: true,
     })
     .unwrap();
     let applied = reply_rx

@@ -655,6 +655,17 @@ impl Fleet {
         if let Some(track) = run.track.get_mut(lease.at) {
             track.in_flight = false;
         }
+        let worker = self
+            .remotes
+            .iter()
+            .find(|r| r.id == lease.remote)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| "?".to_owned());
+        self.emit(FleetEvent::Released {
+            worker,
+            unit: lease.packet.unit,
+            step: lease.packet.step,
+        });
         if let Some(remote) = self.remotes.iter_mut().find(|r| r.id == lease.remote) {
             let _ = protocol::send(
                 &mut remote.stream,

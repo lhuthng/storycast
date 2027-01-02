@@ -178,13 +178,20 @@ pub(super) fn run_loop(
                 }
             }
             let now = Instant::now();
-            // Hold new dispatches while a book-level recast is due so in-flight
-            // leases drain and render.lines never runs against a stale Cast.
-            let candidates = if cast_due {
-                Vec::new()
-            } else {
-                ready_jobs(&mut run, &plan, &owners, now, stale)
-            };
+            // While a book-level recast is due, only hold Cast-dependent stages
+            // so unrelated crawl/digest work on other chapters keeps moving.
+            let mut candidates = ready_jobs(&mut run, &plan, &owners, now, stale);
+            if cast_due {
+                candidates.retain(|&at| {
+                    !matches!(
+                        plan.jobs[at].step,
+                        StepId::RenderLines
+                            | StepId::RenderSpeak
+                            | StepId::RenderSound
+                            | StepId::MergeMix
+                    )
+                });
+            }
             if !candidates.is_empty() {
                 let waiting = {
                     let idle = run.idle_since.get_or_insert(now);

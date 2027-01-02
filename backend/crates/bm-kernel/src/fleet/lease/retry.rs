@@ -99,6 +99,11 @@ impl Fleet {
             .find(|remote| remote.id == lease.remote)
             .map(|remote| remote.name.clone())
             .unwrap_or_else(|| "?".to_owned());
+        self.emit(FleetEvent::Released {
+            worker: name.clone(),
+            unit: lease.packet.unit,
+            step: lease.packet.step,
+        });
         let why = failure.to_string();
         ws.ledger_mut().append(LogKind::Job {
             unit: lease.packet.unit,

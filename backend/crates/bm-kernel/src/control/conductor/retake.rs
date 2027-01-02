@@ -46,6 +46,7 @@ fn redo_idle(
     chapter: crate::ids::ChapterId,
     take_id: TakeId,
 ) -> ApiResult<usize> {
+    let _ws_guard = state.ws_lock.lock();
     let mut ws = Workspace::open_dir(&state.workspace_dir)?;
     let mut cleared = crate::ops::redo_now(
         &mut ws,
@@ -89,9 +90,9 @@ pub(super) async fn retake_take(
     }
     let mut cleared = None;
     if state.run_active.load(Ordering::SeqCst) {
-        for _ in 0..40 {
+        for _ in 0..3 {
             if let Some(applied) =
-                super::workspace::live_retry(&state, vec![chapter.to_string()], Some(take_id))
+                super::workspace::live_retry(&state, vec![chapter.to_string()], Some(take_id), None, true)
                     .await?
             {
                 cleared = Some(applied.cleared);

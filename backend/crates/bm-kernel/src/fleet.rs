@@ -101,6 +101,12 @@ pub enum FleetEvent {
         why: String,
         fatal: bool,
     },
+    /// A started lease was dropped, cancelled, or lost without Ok/Jump/Fail.
+    Released {
+        worker: String,
+        unit: Unit,
+        step: StepId,
+    },
     Quarantined {
         worker: String,
         step: StepId,
@@ -186,6 +192,10 @@ pub struct RetryRequest {
     pub reply: mpsc::Sender<std::result::Result<RetryApplied, String>>,
     /// When set, redo this take and its chapter mix instead of retrying a failure.
     pub retake: Option<crate::ids::TakeId>,
+    /// When set, redo from this explicit step instead of the latest failure.
+    pub from: Option<StepId>,
+    /// When false (batch retry), skip chapters that already have no failure to retry.
+    pub only_named: bool,
 }
 
 /// What a live retry cleared.

@@ -52,6 +52,7 @@ pub(super) fn resume_run_inner(
     run_stale: bool,
     only_chapter: Option<String>,
 ) -> Json<Value> {
+    let (retry_tx, retry_rx) = std::sync::mpsc::channel();
     {
         let _ws_guard = state.ws_lock.lock();
         if state
@@ -71,16 +72,15 @@ pub(super) fn resume_run_inner(
             }
             return Json(json!({ "state": current }));
         }
+        state.run_pause.store(false, Ordering::SeqCst);
+        state.run_stop.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = state.run_retry.lock() {
+            *slot = Some(retry_tx);
+        }
+        set_run_state_inner(&state, "running");
     }
-    state.run_pause.store(false, Ordering::SeqCst);
-    state.run_stop.store(false, Ordering::SeqCst);
-    let (retry_tx, retry_rx) = std::sync::mpsc::channel();
-    if let Ok(mut slot) = state.run_retry.lock() {
-        *slot = Some(retry_tx);
-    }
-    set_run_state_inner(&state, "running");
     let bg = state.clone();
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("conductor-run".to_owned())
         .spawn(move || {
             struct RunGuard(ConductorState);
@@ -89,12 +89,13 @@ pub(super) fn resume_run_inner(
                     clear_all_in_flight(&self.0);
                     self.0.fleet.detach_run();
                     cast::invalidate_character_index(&self.0);
-                    set_run_state_inner(&self.0, "idle");
+                    let _ws_guard = self.0.ws_lock.lock();
                     self.0.run_pause.store(false, Ordering::SeqCst);
                     self.0.run_stop.store(false, Ordering::SeqCst);
                     if let Ok(mut slot) = self.0.run_retry.lock() {
                         *slot = None;
                     }
+                    set_run_state_inner(&self.0, "idle");
                     self.0.run_active.store(false, Ordering::SeqCst);
                 }
             }
@@ -339,6 +340,9 @@ pub(super) fn resume_run_inner(
                             format!("@{worker} · {step} · {label}: {short_why}"),
                         );
                     }
+                    FleetEvent::Released { worker, unit, step } => {
+                        record_job_finished(&obs_state, &worker, unit, step);
+                    }
                     FleetEvent::Quarantined {
                         worker,
                         step,
@@ -443,8 +447,25 @@ pub(super) fn resume_run_inner(
                     );
                 }
             }
-        })
-        .ok();
+        });
+
+    if let Err(e) = spawned {
+        let _ws_guard = state.ws_lock.lock();
+        state.run_pause.store(false, Ordering::SeqCst);
+        state.run_stop.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = state.run_retry.lock() {
+            *slot = None;
+        }
+        set_run_state_inner(&state, "idle");
+        state.run_active.store(false, Ordering::SeqCst);
+        emit_conductor_log(
+            &state,
+            LogLevel::Error,
+            "run.fail",
+            format!("Failed to spawn conductor-run thread: {e}"),
+        );
+        return Json(json!({ "state": "idle" }));
+    }
 
     Json(json!({ "state": "running" }))
 }
@@ -592,7 +613,6 @@ fn record_job_finished(
         };
         let mut affected: BTreeSet<String> = BTreeSet::new();
         affected.insert(worker.to_owned());
-        let before = list.len();
         list.retain(|j| {
             if j.unit == unit && j.step == step {
                 affected.insert(j.worker.clone());
@@ -601,11 +621,6 @@ fn record_job_finished(
                 true
             }
         });
-        if list.len() == before {
-            if let Some(pos) = list.iter().position(|j| j.worker == worker) {
-                list.remove(pos);
-            }
-        }
         for w in affected {
             let (c, s, t) = worker_in_flight_summary(&list, &w);
             updates.push((w, c, s, t));
