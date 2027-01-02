@@ -653,6 +653,7 @@ impl Engine {
                 name.clone(),
                 runtime.weights_dir(dir),
                 runtime.languages.clone(),
+                runtime.precision_id().to_owned(),
             ))),
             RuntimeKind::Python => {
                 let entry = runtime

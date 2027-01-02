@@ -392,6 +392,8 @@ struct Fleet {
     conductor_file: Option<PathBuf>,
     /// The TTS engine name the workspace uses, for `render.speak` matching.
     speak_engine: Option<String>,
+    /// Optional precision tier pinned by `settings.speak.precision`.
+    speak_precision: Option<String>,
     /// Optional observer for live UI/SSE streaming.
     observer: Option<Box<dyn FnMut(FleetEvent) + Send>>,
     /// Shared model-provider health flags.
@@ -501,6 +503,7 @@ pub fn go(
     let source = job::AtHand::with_origins(ws, chain.library_root(), chain.origins_root());
     let mut fleet = Fleet::open(ws, listen, source)?;
     fleet.speak_engine = chain.engine().map(|engine| engine.name.clone());
+    fleet.speak_precision = read_speak_precision(ws);
     run_loop(
         ws,
         chain,
@@ -533,6 +536,7 @@ pub fn go_with_controls(
     let source = job::AtHand::with_origins(ws, chain.library_root(), chain.origins_root());
     let mut fleet = Fleet::open(ws, None, source)?;
     fleet.speak_engine = chain.engine().map(|engine| engine.name.clone());
+    fleet.speak_precision = read_speak_precision(ws);
     run_loop(
         ws,
         chain,
@@ -569,6 +573,7 @@ pub fn go_with_bridge(
     let source = job::AtHand::with_origins(ws, chain.library_root(), chain.origins_root());
     let mut fleet = Fleet::open(ws, None, source)?;
     fleet.speak_engine = chain.engine().map(|engine| engine.name.clone());
+    fleet.speak_precision = read_speak_precision(ws);
     fleet.observer = controls.on_event.take();
     if let Some(health) = controls.health.clone() {
         fleet.health = health;
@@ -745,6 +750,16 @@ pub fn stop_with_secret(root: &Path, workspace: &str, secret: &str) -> Result<St
     }
 }
 
+fn read_speak_precision(ws: &Workspace) -> Option<String> {
+    ws.settings()
+        .get("speak")
+        .and_then(|v| v.get("precision"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+        .map(str::to_owned)
+}
+
 /// The capabilities a step needs. Most steps (including in-process `merge.mix`)
 /// need none; `render.speak` needs the workspace's TTS engine.
 pub fn requirements(step: StepId, engine: Option<&str>) -> Vec<String> {
@@ -770,6 +785,7 @@ pub fn requirements_for_precision(
 }
 
 /// Whether a worker with these runtimes and capabilities can run the step.
+#[allow(dead_code)]
 pub fn can_run_for(runtimes: &[String], step: StepId, engine: Option<&str>) -> bool {
     can_run_for_precision(runtimes, step, engine, None)
 }

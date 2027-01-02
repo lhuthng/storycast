@@ -157,7 +157,12 @@ impl Fleet {
                     && !failed.is_some_and(|set| set.contains(&remote.id))
                     && !remote.quarantined_steps.contains(&step)
                     && !step_disabled(&remote.disabled_steps, step)
-                    && can_run_for(&remote.runtimes, step, engine)
+                    && can_run_for_precision(
+                        &remote.runtimes,
+                        step,
+                        engine,
+                        self.speak_precision.as_deref(),
+                    )
             })
             .count()
     }

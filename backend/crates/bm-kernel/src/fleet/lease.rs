@@ -63,10 +63,11 @@ impl Fleet {
                 .filter(|at| !step_disabled(&remote.disabled_steps, plan.jobs[*at].step))
                 .filter(|at| !remote.quarantined_steps.contains(&plan.jobs[*at].step))
                 .filter(|at| {
-                    can_run_for(
+                    can_run_for_precision(
                         &remote.runtimes,
                         plan.jobs[*at].step,
                         engine.as_deref(),
+                        self.speak_precision.as_deref(),
                     )
                 })
                 .min_by_key(|at| {
@@ -166,7 +167,14 @@ impl Fleet {
                 .filter(|at| !run.track[*at].failed_workers.contains(&id))
                 .filter(|at| !step_disabled(&disabled_steps, plan.jobs[*at].step))
                 .filter(|at| !quarantined.contains(&plan.jobs[*at].step))
-                .filter(|at| can_run_for(&runtimes, plan.jobs[*at].step, engine.as_deref()))
+                .filter(|at| {
+                    can_run_for_precision(
+                        &runtimes,
+                        plan.jobs[*at].step,
+                        engine.as_deref(),
+                        self.speak_precision.as_deref(),
+                    )
+                })
                 .filter(|at| weights.fits(used, active, Tier::of(plan.jobs[*at].step)))
                 .min_by_key(|at| {
                     (

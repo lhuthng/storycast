@@ -465,7 +465,12 @@ impl Fleet {
                     && !track.is_some_and(|track| track.failed_workers.contains(&remote.id))
                     && !remote.quarantined_steps.contains(&job.step)
                     && !step_disabled(&remote.disabled_steps, job.step)
-                    && can_run_for(&remote.runtimes, job.step, engine)
+                    && can_run_for_precision(
+                        &remote.runtimes,
+                        job.step,
+                        engine,
+                        self.speak_precision.as_deref(),
+                    )
             })
         })
     }
@@ -531,7 +536,12 @@ impl Fleet {
                 .filter(|remote| {
                     !remote.draining
                         && !step_disabled(&remote.disabled_steps, step)
-                        && can_run_for(&remote.runtimes, step, engine)
+                        && can_run_for_precision(
+                            &remote.runtimes,
+                            step,
+                            engine,
+                            self.speak_precision.as_deref(),
+                        )
                 })
                 .collect();
             let capable_ok = capable

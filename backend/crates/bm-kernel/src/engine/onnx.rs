@@ -22,6 +22,7 @@ struct SidecarKey {
     engine_name: String,
     models_dir: PathBuf,
     voices_file: PathBuf,
+    precision: String,
 }
 
 struct PooledSidecar {
@@ -79,11 +80,17 @@ pub(super) struct OnnxDriver {
     model_dir: PathBuf,
     cache_dir: PathBuf,
     languages: Vec<String>,
+    precision: String,
     client: reqwest::blocking::Client,
 }
 
 impl OnnxDriver {
-    pub(super) fn new(engine_name: String, model_dir: PathBuf, languages: Vec<String>) -> Self {
+    pub(super) fn new(
+        engine_name: String,
+        model_dir: PathBuf,
+        languages: Vec<String>,
+        precision: String,
+    ) -> Self {
         let cache_dir = shared_voice_cache(&model_dir, &engine_name);
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(300))
@@ -94,6 +101,7 @@ impl OnnxDriver {
             model_dir,
             cache_dir,
             languages,
+            precision,
             client,
         }
     }
@@ -358,11 +366,14 @@ impl OnnxDriver {
             engine_name: self.engine_name.clone(),
             models_dir: models_dir.clone(),
             voices_file: voices_path.clone(),
+            precision: self.precision.clone(),
         };
         let mut pool = sidecar_pool()
             .lock()
             .map_err(|_| DriverError::Transport("the onnx sidecar pool lock is poisoned".to_owned()))?;
         reap_expired(&mut pool);
+        // Evict other-precision sidecars for the same engine so q4 and fp16 aren't both resident.
+        pool.retain(|k, _| k.engine_name != self.engine_name || k.precision == self.precision);
         if let Some(sc) = pool.get_mut(&key) {
             if sc.child.try_wait().ok().flatten().is_none() {
                 sc.last_used = Instant::now();
@@ -391,6 +402,9 @@ impl OnnxDriver {
         #[cfg(target_os = "linux")]
         cmd.env("MALLOC_ARENA_MAX", "2");
         cmd.env("BM_TTS_EXIT_ON_STDIN_EOF", "1");
+        if !self.precision.is_empty() && self.precision != "default" {
+            cmd.env("BM_CHATTERBOX_PRECISION", &self.precision);
+        }
         let threads = std::env::var("BM_TTS_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())

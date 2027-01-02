@@ -26,6 +26,7 @@ impl Fleet {
             job: 0,
             conductor_file: None,
             speak_engine: None,
+            speak_precision: None,
             observer: None,
             health: Arc::new(std::sync::RwLock::new(Default::default())),
         };
