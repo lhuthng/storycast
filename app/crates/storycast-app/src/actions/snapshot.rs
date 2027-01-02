@@ -50,6 +50,7 @@ impl StorycastApp {
     /// Compositions, and Stage Graphs load lazily on demand with invalidation caches.
     fn fetch_snapshot(&mut self, client: ConductorClient) {
         if self.snapshot_in_flight {
+            self.snapshot_refresh_pending = true;
             return;
         }
         let tx = self.ui_tx.clone();
@@ -362,6 +363,9 @@ impl StorycastApp {
             CenterView::Packs => self.ensure_packs_loaded(),
             CenterView::Scripts => self.ensure_scripts_loaded(),
             _ => {}
+        }
+        if std::mem::take(&mut self.snapshot_refresh_pending) {
+            self.refresh_from_lock();
         }
     }
 }

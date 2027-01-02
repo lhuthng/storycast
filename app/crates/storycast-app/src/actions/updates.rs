@@ -38,6 +38,7 @@ impl StorycastApp {
                     self.refresh_from_lock();
                 }
                 UiUpdate::RetryFinished(ordinal) => {
+                    self.snapshot.retrying_chapters.remove(&ordinal);
                     self.snapshot.chapter_retry_errors.remove(&ordinal);
                     self.snapshot.bump_chapters_version();
                 }

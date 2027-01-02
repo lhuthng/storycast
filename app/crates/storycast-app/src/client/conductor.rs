@@ -77,6 +77,7 @@ impl ConductorClient {
             .http
             .post(format!("{}/import", self.base_url))
             .bearer_auth(&self.auth_token)
+            .timeout(Duration::from_secs(120))
             .json(body)
             .send()
             .await
@@ -301,11 +302,17 @@ impl ConductorClient {
     ) -> Result<Value> {
         let cid = encode_seg(chapter_id);
         let lid = encode_seg(line_id);
-        self.post_json(
-            &format!("/chapters/{cid}/takes/{lid}/retake"),
-            &json!({ "start": start }),
-        )
-        .await
+        let resp = self
+            .http
+            .post(format!("{}/chapters/{cid}/takes/{lid}/retake", self.base_url))
+            .bearer_auth(&self.auth_token)
+            .timeout(Duration::from_secs(35))
+            .json(&json!({ "start": start }))
+            .send()
+            .await
+            .context("POST /retake")?;
+        let resp = check_status(resp).await?;
+        Ok(resp.json().await?)
     }
 
     pub async fn audition(&self, request: &AuditionRequest) -> Result<AuditionAudio> {
@@ -564,7 +571,16 @@ impl ConductorClient {
             id: id.to_owned(),
             registry_url: None,
         };
-        let _: Value = self.post_json("/packs/install", &body).await?;
+        let resp = self
+            .http
+            .post(format!("{}/packs/install", self.base_url))
+            .bearer_auth(&self.auth_token)
+            .timeout(Duration::from_secs(300))
+            .json(&body)
+            .send()
+            .await
+            .context("POST /packs/install")?;
+        let _ = check_status(resp).await?;
         Ok(())
     }
 
@@ -631,7 +647,17 @@ impl ConductorClient {
     }
 
     async fn run_action(&self, path: &str) -> Result<String> {
-        let val: Value = self.post_json(path, &json!({})).await?;
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.auth_token)
+            .timeout(Duration::from_secs(35))
+            .json(&json!({}))
+            .send()
+            .await
+            .with_context(|| format!("POST {path}"))?;
+        let resp = check_status(resp).await?;
+        let val: Value = resp.json().await?;
         Ok(val
             .get("state")
             .and_then(|v| v.as_str())

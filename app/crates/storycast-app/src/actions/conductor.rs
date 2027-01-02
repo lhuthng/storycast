@@ -173,6 +173,7 @@ impl StorycastApp {
                         StatusTone::Error,
                         format!("Action failed: {e:#}"),
                     ));
+                    let _ = tx.send(UiUpdate::RefreshConfigured);
                 }
             }
         });
