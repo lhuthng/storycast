@@ -247,16 +247,30 @@ impl ConductorClient {
             Some(step) => json!({ "from": step }),
             None => json!({}),
         };
-        let _: Value = self
-            .post_json(&format!("/chapters/{id}/retry"), &body)
-            .await?;
+        let resp = self
+            .http
+            .post(format!("{}/chapters/{id}/retry", self.base_url))
+            .bearer_auth(&self.auth_token)
+            .timeout(Duration::from_secs(35))
+            .json(&body)
+            .send()
+            .await
+            .context("POST /chapters/retry")?;
+        let _ = check_status(resp).await?;
         Ok(())
     }
 
     pub async fn retry_failed(&self, ids: &[String]) -> Result<()> {
-        let _: Value = self
-            .post_json("/chapters/retry", &json!({ "ids": ids }))
-            .await?;
+        let resp = self
+            .http
+            .post(format!("{}/chapters/retry", self.base_url))
+            .bearer_auth(&self.auth_token)
+            .timeout(Duration::from_secs(35))
+            .json(&json!({ "ids": ids }))
+            .send()
+            .await
+            .context("POST /chapters/retry")?;
+        let _ = check_status(resp).await?;
         Ok(())
     }
 
