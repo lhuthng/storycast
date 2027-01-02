@@ -612,7 +612,10 @@ pub(super) async fn get_chapter_score(
             .chapter(&id)
             .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
         let score = ws
-            .get::<crate::contracts::ScoreSheet>(&Unit::Chapter { id: chapter }, None)?
+            .get::<crate::contracts::ScoreSheet>(
+                &Unit::Chapter { id: chapter },
+                Some(StepId::MergeMix),
+            )?
             .ok_or_else(|| ApiError::not_found("chapter has no compiled .sco ScoreSheet yet"))?;
         ws.store()
             .get(crate::store::BlobKind::Score, &score.score.hash)
