@@ -445,7 +445,6 @@ impl DriverError {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ProcessKey {
     command: Vec<String>,
-    cwd: PathBuf,
     env: Vec<(String, String)>,
 }
 
@@ -454,18 +453,16 @@ type ProcessPoolMap = std::collections::HashMap<ProcessKey, SharedProcess>;
 
 static PROCESS_POOL: std::sync::OnceLock<Mutex<ProcessPoolMap>> = std::sync::OnceLock::new();
 
-fn pooled_process(command: &[String], cwd: &Path, env: &[(String, String)]) -> SharedProcess {
+fn pooled_process(command: &[String], _cwd: &Path, env: &[(String, String)]) -> SharedProcess {
     if cfg!(test) {
         return Arc::new(Mutex::new(None));
     }
     let pool = PROCESS_POOL.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let key = ProcessKey {
         command: command.to_vec(),
-        cwd: cwd.to_path_buf(),
         env: env.to_vec(),
     };
     let mut map = pool.lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|k, _| k.cwd.is_dir());
     map.entry(key)
         .or_insert_with(|| Arc::new(Mutex::new(None)))
         .clone()
