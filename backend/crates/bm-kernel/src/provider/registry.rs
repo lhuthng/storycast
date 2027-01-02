@@ -134,20 +134,22 @@ fn build_provider(id: &str, entry: &LlmEntry, at: &str) -> Result<Provider> {
                 matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
             })
     });
+    let is_openrouter = base.to_ascii_lowercase().contains("openrouter.ai");
     let mut calls = BTreeMap::new();
-    for (step, max_out) in [
-        ("digest.translate", 32768u32),
-        ("digest.repair", 16384),
-        ("digest.judge", 16384),
-        ("digest.bible", 16384),
-        ("digest.attribution", 16384),
-        ("digest.staging", 16384),
-        ("digest.sound", 16384),
+    for (step, max_out, or_reasoning) in [
+        ("digest.translate", 32768u32, 4096u32),
+        ("digest.repair", 16384, 2048),
+        ("digest.judge", 16384, 4096),
+        ("digest.bible", 16384, 4096),
+        ("digest.attribution", 16384, 2048),
+        ("digest.staging", 16384, 2048),
+        ("digest.sound", 16384, 2048),
     ] {
         calls.insert(
             step.to_owned(),
             CallSpec {
                 max_out,
+                reasoning: if is_openrouter { or_reasoning } else { 0 },
                 ..CallSpec::default()
             },
         );

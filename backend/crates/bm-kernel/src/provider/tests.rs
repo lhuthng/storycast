@@ -413,3 +413,177 @@ fn entry_fingerprint_includes_provider_kind() {
         registry::entry_fingerprint(&gemini)
     );
 }
+
+#[test]
+fn sse_stream_assembles_chunks_and_usage() {
+    let sse = concat!(
+        ": openrouter keepalive\n\n",
+        "data: {\"model\":\"x/a\",\"choices\":[{\"delta\":{\"reasoning\":\"thinking...\"}}]}\n\n",
+        "data: {\"model\":\"x/a\",\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":\"}}]}\n\n",
+        "data: {\"model\":\"x/a\",\"choices\":[{\"delta\":{\"content\":\"true}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":9}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let server = Server::start(|_| {
+        vec![HttpAnswer {
+            path: "/v1/chat/completions",
+            status: 200,
+            headers: vec![("content-type", "text/event-stream; charset=utf-8".to_owned())],
+            body: sse.as_bytes().to_vec(),
+        }]
+    });
+    let provider = open(&server.base);
+    let spec = CallSpec::default();
+    let ans = call_one(
+        &provider,
+        Some("sk-test"),
+        &spec,
+        "x/a",
+        StepId::DigestRepair,
+        &hello(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(ans.json, json!({ "ok": true }));
+    assert_eq!(ans.tokens_in, 42);
+    assert_eq!(ans.tokens_out, 9);
+    assert_eq!(server.hits(), 1);
+}
+
+#[test]
+fn sse_stream_aborts_on_runaway_reasoning_without_content() {
+    let big_thought = "a".repeat(12_000);
+    let chunk = format!(
+        "data: {{\"model\":\"x/a\",\"choices\":[{{\"delta\":{{\"reasoning\":\"{big_thought}\"}}}}]}}\n\n"
+    );
+    let sse = format!("{chunk}{chunk}{chunk}data: [DONE]\n\n");
+    let server = Server::start(|_| {
+        vec![HttpAnswer {
+            path: "/v1/chat/completions",
+            status: 200,
+            headers: vec![("content-type", "text/event-stream".to_owned())],
+            body: sse.into_bytes(),
+        }]
+    });
+    let provider = open(&server.base);
+    let spec = CallSpec::default();
+    let err = call_one(
+        &provider,
+        Some("sk-test"),
+        &spec,
+        "x/a",
+        StepId::DigestRepair,
+        &hello(),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, FailureKind::Content);
+    assert_eq!(err.code, "reasoning_runaway");
+}
+
+#[test]
+fn reasoning_spec_is_sent_and_retries_without_it_on_400() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + len {
+                        bodies.push(raw[pos + 4..pos + 4 + len].to_vec());
+                        break;
+                    }
+                }
+            }
+            let (status, body) = if idx == 0 {
+                (
+                    "400 Bad Request",
+                    r#"{"error":{"message":"unknown field: reasoning"}}"#.to_owned(),
+                )
+            } else {
+                (
+                    "200 OK",
+                    json!({
+                        "model": "x/a",
+                        "choices": [{"message": {"role": "assistant", "content": "{\"ok\":true}"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 3}
+                    })
+                    .to_string(),
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+        bodies
+    });
+
+    let provider = open(&format!("http://{addr}"));
+    let spec = CallSpec {
+        reasoning: 2048,
+        ..CallSpec::default()
+    };
+    let ans = call_one(
+        &provider,
+        Some("sk-test"),
+        &spec,
+        "x/a",
+        StepId::DigestRepair,
+        &hello(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(ans.json, json!({ "ok": true }));
+    let bodies = handle.join().unwrap();
+    assert_eq!(bodies.len(), 2);
+    let req0: Value = serde_json::from_slice(&bodies[0]).unwrap();
+    let req1: Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert_eq!(req0["stream"], true);
+    assert_eq!(req0["reasoning"]["max_tokens"], 2048);
+    assert!(req1.get("reasoning").is_none());
+}
+
+#[test]
+fn openrouter_provider_sets_default_reasoning_caps() {
+    let rig = Rig::new();
+    let dir = rig.root.path().join(".bm");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("llm.json"),
+        json!({
+            "providers": {
+                "or": { "kind": "openai", "base_url": "https://openrouter.ai/api/v1", "model": "nvidia/nemotron:free", "api_key": "k" },
+                "local": { "kind": "ollama", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let providers = registry::load_providers(rig.root.path()).unwrap();
+    assert_eq!(providers["or"].calls["digest.repair"].reasoning, 2048);
+    assert_eq!(providers["or"].calls["digest.translate"].reasoning, 4096);
+    assert_eq!(providers["local"].calls["digest.repair"].reasoning, 0);
+}

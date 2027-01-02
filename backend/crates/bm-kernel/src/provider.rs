@@ -11,6 +11,7 @@ use crate::steps::StepId;
 
 pub(crate) mod registry;
 pub(crate) mod call;
+pub(crate) mod stream;
 
 pub use call::call_one;
 #[allow(unused_imports)]
