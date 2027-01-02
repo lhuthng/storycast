@@ -504,6 +504,51 @@ pub fn render(
             }
             caps
         })
+        .child(section_title("LOCAL BACKEND"))
+        .child({
+            let active = snap.device_chatterbox_backend.as_deref();
+            let mut row = div().flex().flex_wrap().gap(px(4.0));
+            let choices: [(&str, Option<&str>); 4] = [
+                ("Auto", None),
+                ("MLX", Some("mlx")),
+                ("ONNX fp16", Some("onnx-fp16")),
+                ("ONNX q4", Some("onnx")),
+            ];
+            for (idx, (label, val)) in choices.into_iter().enumerate() {
+                let is_on = active == val;
+                row = row.child(
+                    div()
+                        .id(gpui::SharedString::from(format!("worker-backend-{idx}")))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(if is_on {
+                            theme::accent()
+                        } else {
+                            theme::bg_elevated()
+                        })
+                        .border_1()
+                        .border_color(if is_on {
+                            theme::accent()
+                        } else {
+                            theme::border()
+                        })
+                        .text_size(px(10.0))
+                        .text_color(if is_on {
+                            theme::bg_base()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .hover(|s| if is_on { s.opacity(0.9) } else { s.bg(theme::bg_hover()) })
+                        .cursor_pointer()
+                        .on_click(dispatch.on_click(AppAction::SetDeviceChatterboxBackend(
+                            val.map(str::to_owned),
+                        )))
+                        .child(label),
+                );
+            }
+            row
+        })
         .child(section_title("CONCURRENCY & AUTO-OFF"))
         .child(
             div()

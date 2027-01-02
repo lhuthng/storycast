@@ -355,6 +355,7 @@ impl StorycastApp {
             };
             self.stop_device_worker();
             let generation = self.device_worker_gen;
+            let chatterbox_backend = self.config.chatterbox_backend.clone();
             let tx = self.ui_tx.clone();
             self.rt.spawn(async move {
                 let tx_watch = tx.clone();
@@ -373,7 +374,12 @@ impl StorycastApp {
                                 return Err(e);
                             }
                         };
-                        let child = match launcher::spawn_device_worker(&bm_bin, &store_dir, &token) {
+                        let child = match launcher::spawn_device_worker(
+                            &bm_bin,
+                            &store_dir,
+                            &token,
+                            chatterbox_backend.as_deref(),
+                        ) {
                             Ok(child) => child,
                             Err(e) => {
                                 launcher::terminate_process(tunnel.pid);
@@ -417,7 +423,12 @@ impl StorycastApp {
             return;
         }
         self.stop_device_worker();
-        match launcher::spawn_device_worker(&bm_bin, &store_dir, &join_token) {
+        match launcher::spawn_device_worker(
+            &bm_bin,
+            &store_dir,
+            &join_token,
+            self.config.chatterbox_backend.as_deref(),
+        ) {
             Ok(child) => {
                 let pid = child.id();
                 self.device_worker_pid = Some(pid);

@@ -91,6 +91,7 @@ pub fn spawn_device_worker(
     bm_bin: &Path,
     store_dir: &Path,
     join_token: &str,
+    chatterbox_backend: Option<&str>,
 ) -> Result<Child> {
     let log_dir = store_dir.join("logs");
     let _ = std::fs::create_dir_all(&log_dir);
@@ -110,6 +111,9 @@ pub fn spawn_device_worker(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
+    if let Some(backend) = chatterbox_backend.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("STORYCAST_BACKEND_CHATTERBOX", backend);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

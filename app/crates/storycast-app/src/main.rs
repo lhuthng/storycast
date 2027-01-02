@@ -124,6 +124,7 @@ impl StorycastApp {
             tokio::runtime::Runtime::new().expect("tokio runtime must start for control plane"),
         );
         let config = AppConfig::load_default();
+        let device_chatterbox_backend = config.chatterbox_backend.clone();
         let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut keep_awake_guard = KeepAwakeGuard::new();
         keep_awake_guard.set_enabled(config.keep_awake);
@@ -139,7 +140,10 @@ impl StorycastApp {
             connecting: None,
             device_worker_pid: None,
             device_worker_gen: 0,
-            snapshot: WorkspaceSnapshot::default(),
+            snapshot: WorkspaceSnapshot {
+                device_chatterbox_backend,
+                ..WorkspaceSnapshot::default()
+            },
             sse_rx: None,
             ui_tx,
             ui_rx,
@@ -669,6 +673,19 @@ impl StorycastApp {
                     } else {
                         "Player mode: Bounced chapter audio"
                     },
+                );
+                cx.notify();
+            }
+            AppAction::SetDeviceChatterboxBackend(backend) => {
+                let label = backend.as_deref().unwrap_or("auto").to_owned();
+                self.config.chatterbox_backend = backend.clone();
+                self.snapshot.device_chatterbox_backend = backend;
+                let _ = self.config.save_to(&crate::app_config::AppConfig::config_path(&self.config.store_dir));
+                self.set_status(
+                    crate::actions::StatusTone::Info,
+                    format!(
+                        "This device's Chatterbox backend set to {label} (applies on next worker connect/restart)."
+                    ),
                 );
                 cx.notify();
             }

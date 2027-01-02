@@ -217,6 +217,7 @@ pub enum AppAction {
     PlayerCycleSpeed,
     PlayerToggleAutoPlay,
     PlayerToggleLiveScore,
+    SetDeviceChatterboxBackend(Option<String>),
     PlayerToggleExpand,
     PlayerClose,
 

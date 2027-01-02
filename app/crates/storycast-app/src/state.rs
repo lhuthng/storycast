@@ -400,6 +400,7 @@ pub struct WorkspaceSnapshot {
     pub bm_missing: bool,
     pub bm_downloading: bool,
     pub bm_missing_msg: Option<String>,
+    pub device_chatterbox_backend: Option<String>,
 }
 
 impl WorkspaceSnapshot {

@@ -70,6 +70,8 @@ pub struct AppConfig {
     pub sidebar_open: bool,
     pub recent_workspaces: Vec<RecentWorkspace>,
     pub remote_conductors: Vec<RemoteConductor>,
+    #[serde(default)]
+    pub chatterbox_backend: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -83,6 +85,7 @@ impl Default for AppConfig {
             sidebar_open: true,
             recent_workspaces: Vec::new(),
             remote_conductors: Vec::new(),
+            chatterbox_backend: None,
         }
     }
 }
@@ -205,6 +208,7 @@ mod tests {
             sidebar_open: false,
             recent_workspaces: Vec::new(),
             remote_conductors: Vec::new(),
+            chatterbox_backend: None,
         };
         let ws = RecentWorkspace {
             name: "demo".to_owned(),
