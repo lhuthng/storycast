@@ -19,7 +19,11 @@ pub(crate) fn load_engine(
     };
     let json = super::manifest(&origin.manifest)?;
     let secrets = crate::secrets::Secrets::open(workspace_dir)?;
-    let mut engine = Engine::load(json, &origin.dir, &secrets)?;
+    let precision = settings
+        .get("speak")
+        .and_then(|v| v.get("precision"))
+        .and_then(serde_json::Value::as_str);
+    let mut engine = Engine::load_with_precision(json, &origin.dir, &secrets, precision)?;
     if voices {
         for pack in crate::origins::voice_packs(origins, settings)? {
             let vm = Vm::new(crate::lua::Limits::default())?;

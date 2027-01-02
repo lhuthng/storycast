@@ -233,7 +233,16 @@ impl Chain {
                 let package = self.load_origin("engine", &origin)?;
                 let json = read_manifest_table(&origin.manifest, &package.vm)?;
                 let secrets = crate::secrets::Secrets::open(workspace_dir)?;
-                let mut engine = crate::engine::Engine::load(json, &origin.dir, &secrets)?;
+                let precision = settings
+                    .get("speak")
+                    .and_then(|v| v.get("precision"))
+                    .and_then(Value::as_str);
+                let mut engine = crate::engine::Engine::load_with_precision(
+                    json,
+                    &origin.dir,
+                    &secrets,
+                    precision,
+                )?;
                 if models.voices {
                     for pack in crate::origins::voice_packs(origins, settings)? {
                         let vm = Vm::new(crate::lua::Limits::default())?;

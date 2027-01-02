@@ -369,6 +369,37 @@ pub(crate) fn select_backend(
     Ok(backends[0].clone())
 }
 
+pub(crate) fn select_backend_for_precision(
+    engine_name: &str,
+    backends: &[EngineRuntime],
+    dir: &Path,
+    preferred: Option<&str>,
+    precision: Option<&str>,
+    has_bm_tts: bool,
+) -> Result<EngineRuntime> {
+    if preferred.is_none() {
+        let env_key = format!(
+            "STORYCAST_BACKEND_{}",
+            engine_name.to_ascii_uppercase().replace('-', "_")
+        );
+        let has_env = std::env::var(&env_key).is_ok_and(|v| !v.trim().is_empty());
+        if !has_env {
+            if let Some(prec) = precision
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != "default")
+            {
+                if let Some(found) = backends.iter().find(|b| {
+                    b.precision_id().eq_ignore_ascii_case(prec)
+                        && backend_runnable(b, dir, has_bm_tts)
+                }) {
+                    return Ok(found.clone());
+                }
+            }
+        }
+    }
+    select_backend(engine_name, backends, dir, preferred, has_bm_tts)
+}
+
 pub(crate) fn backend_runnable(backend: &EngineRuntime, dir: &Path, has_bm_tts: bool) -> bool {
     if !backend_platform_ok(backend) || !backend_requires_ok(backend) {
         return false;
@@ -411,12 +442,41 @@ impl DriverError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ProcessKey {
+    command: Vec<String>,
+    cwd: PathBuf,
+    env: Vec<(String, String)>,
+}
+
+type SharedProcess = Arc<Mutex<Option<Process>>>;
+type ProcessPoolMap = std::collections::HashMap<ProcessKey, SharedProcess>;
+
+static PROCESS_POOL: std::sync::OnceLock<Mutex<ProcessPoolMap>> = std::sync::OnceLock::new();
+
+fn pooled_process(command: &[String], cwd: &Path, env: &[(String, String)]) -> SharedProcess {
+    if cfg!(test) {
+        return Arc::new(Mutex::new(None));
+    }
+    let pool = PROCESS_POOL.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let key = ProcessKey {
+        command: command.to_vec(),
+        cwd: cwd.to_path_buf(),
+        env: env.to_vec(),
+    };
+    let mut map = pool.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|k, _| k.cwd.is_dir());
+    map.entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(None)))
+        .clone()
+}
+
 /// One language of the driver protocol: JSON lines on stdin and stdout.
 struct ProcessDriver {
     command: Vec<String>,
     cwd: PathBuf,
     env: Vec<(String, String)>,
-    process: Mutex<Option<Process>>,
+    process: Arc<Mutex<Option<Process>>>,
 }
 
 struct Process {
@@ -615,6 +675,15 @@ impl Engine {
     /// Reads an engine manifest, starts its driver and asks it to describe
     /// itself and list its voices.
     pub fn load(json: Value, dir: &Path, secrets: &Secrets) -> Result<Engine> {
+        Self::load_with_precision(json, dir, secrets, None)
+    }
+
+    pub fn load_with_precision(
+        json: Value,
+        dir: &Path,
+        secrets: &Secrets,
+        precision: Option<&str>,
+    ) -> Result<Engine> {
         let object = json
             .as_object()
             .ok_or_else(|| anyhow!("model.lua: the manifest returns a table"))?;
@@ -625,11 +694,12 @@ impl Engine {
             .context("model.lua: the manifest names itself (`name`)")?
             .to_owned();
         let backends = parse_backends(object)?;
-        let runtime = select_backend(
+        let runtime = select_backend_for_precision(
             &name,
             &backends,
             dir,
             None,
+            precision,
             crate::capability::bm_tts_available(),
         )?;
         let source: Option<WeightSource> = match object.get("source") {
@@ -663,22 +733,24 @@ impl Engine {
                     .context("model.lua: python runtime needs `entry`")?;
                 let mut command = vec!["python3".to_owned(), entry.to_owned()];
                 command.extend(runtime.command.iter().cloned());
+                let process = pooled_process(&command, dir, &env);
                 Arc::new(Driver::Process(ProcessDriver {
                     command,
                     cwd: dir.to_path_buf(),
                     env,
-                    process: Mutex::new(None),
+                    process,
                 }))
             }
             RuntimeKind::Command => {
                 if runtime.command.is_empty() || runtime.command[0].trim().is_empty() {
                     bail!("model.lua: runtime.command names the driver program");
                 }
+                let process = pooled_process(&runtime.command, dir, &env);
                 Arc::new(Driver::Process(ProcessDriver {
                     command: runtime.command.clone(),
                     cwd: dir.to_path_buf(),
                     env,
-                    process: Mutex::new(None),
+                    process,
                 }))
             }
         };

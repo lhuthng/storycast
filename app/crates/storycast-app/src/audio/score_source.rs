@@ -107,19 +107,40 @@ impl ScoreSource {
                 self.base_url.trim_end_matches('/'),
                 hash
             );
-            let resp = self
+            let resp = match self
                 .http
-                .get(url)
+                .get(&url)
                 .bearer_auth(&self.auth_token)
                 .send()
-                .ok()?
-                .error_for_status()
-                .ok()?;
-            let bytes = resp.bytes().ok()?;
-            let _ = std::fs::create_dir_all(&self.cache_dir);
-            let _ = std::fs::write(&cached, &bytes);
+                .and_then(|r| r.error_for_status())
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("[score_source] fetch pool[{pool_idx}] {hash} failed: {e}");
+                    return None;
+                }
+            };
+            let bytes = match resp.bytes() {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("[score_source] read pool[{pool_idx}] {hash} failed: {e}");
+                    return None;
+                }
+            };
+            if let Err(e) = std::fs::create_dir_all(&self.cache_dir)
+                .and_then(|_| std::fs::write(&cached, &bytes))
+            {
+                eprintln!("[score_source] cache write pool[{pool_idx}] {hash} failed: {e}");
+                return None;
+            }
         }
-        decode_mono_f32(&cached, self.sample_rate)
+        match decode_mono_f32(&cached, self.sample_rate) {
+            Some(pcm) => Some(pcm),
+            None => {
+                eprintln!("[score_source] decode pool[{pool_idx}] {} failed", cached.display());
+                None
+            }
+        }
     }
 }
 
