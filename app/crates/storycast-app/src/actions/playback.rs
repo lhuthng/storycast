@@ -63,6 +63,39 @@ impl StorycastApp {
     }
 
     pub(crate) fn fetch_track_if_needed(&mut self, gen: u64, track: PlaybackTrack) {
+        if self.player.snapshot().live_score {
+            if let Some(chapter_id) = track.key.strip_prefix("chapter:") {
+                let chapter_id = chapter_id.to_owned();
+                let cache_dir = self.preview_cache_dir();
+                let duration = track.duration;
+                let started = self.spawn_conductor_task(move |client, tx| async move {
+                    match client.fetch_chapter_score(&chapter_id).await {
+                        Ok(score_bytes) => {
+                            let _ = tx.send(UiUpdate::ScoreReady {
+                                gen,
+                                score_bytes,
+                                duration,
+                                base_url: client.base_url().to_owned(),
+                                auth_token: client.auth_token().to_owned(),
+                                cache_dir,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiUpdate::AudioFailed {
+                                gen,
+                                msg: format!(
+                                    "No .sco score for chapter (re-mix or turn off Live): {e:#}"
+                                ),
+                            });
+                        }
+                    }
+                });
+                if !started {
+                    self.player.fail_load(gen, "Conductor is offline.");
+                }
+                return;
+            }
+        }
         if track.local_path.is_some() {
             return;
         }
@@ -155,7 +188,8 @@ impl StorycastApp {
 
     /// Plays a chapter and populates the shared queue with all playable chapters (Prev/Next steps chapters).
     pub(crate) fn play_chapter_audio(&mut self, ch: ChapterSummary, cx: &mut Context<Self>) {
-        if ch.audio_hash.is_none() {
+        let live_mode = self.player.snapshot().live_score;
+        if ch.audio_hash.is_none() && !(live_mode && ch.mixed) {
             self.set_status(StatusTone::Info, "Chapter has no mixed audio yet.");
             cx.notify();
             return;

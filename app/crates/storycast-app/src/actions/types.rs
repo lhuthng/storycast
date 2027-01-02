@@ -187,6 +187,14 @@ pub(crate) enum UiUpdate {
         path: PathBuf,
         duration: Option<std::time::Duration>,
     },
+    ScoreReady {
+        gen: u64,
+        score_bytes: Vec<u8>,
+        duration: Option<std::time::Duration>,
+        base_url: String,
+        auth_token: String,
+        cache_dir: PathBuf,
+    },
     AudioFailed {
         gen: u64,
         msg: String,

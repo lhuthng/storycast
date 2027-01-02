@@ -216,6 +216,7 @@ pub enum AppAction {
     PlayerSeekRatio(f64),
     PlayerCycleSpeed,
     PlayerToggleAutoPlay,
+    PlayerToggleLiveScore,
     PlayerToggleExpand,
     PlayerClose,
 

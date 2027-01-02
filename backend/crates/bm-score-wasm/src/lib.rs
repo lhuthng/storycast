@@ -43,6 +43,24 @@ impl WasmScore {
         self.score.meta.sample_rate
     }
 
+    pub fn assets_in_window(
+        &self,
+        start_ms: u32,
+        end_ms: u32,
+        pause_scale: f32,
+        sfx_enabled: bool,
+    ) -> Vec<u16> {
+        self.score.assets_in_window(
+            start_ms,
+            end_ms,
+            &PlaybackControls {
+                pause_scale,
+                sfx_enabled,
+                ..PlaybackControls::default()
+            },
+        )
+    }
+
     pub fn pool_json(&self) -> Result<String, JsValue> {
         let list: Vec<PoolInfo<'_>> = self
             .score

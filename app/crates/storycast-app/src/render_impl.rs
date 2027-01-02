@@ -227,6 +227,7 @@ impl Render for StorycastApp {
                         move |ratio, app| d_seek.emit(AppAction::PlayerSeekRatio(ratio), app),
                         dispatch.on_click(AppAction::PlayerCycleSpeed),
                         dispatch.on_click(AppAction::PlayerToggleAutoPlay),
+                        dispatch.on_click(AppAction::PlayerToggleLiveScore),
                         dispatch.on_click(AppAction::PlayerToggleExpand),
                         dispatch.on_click(AppAction::PlayerClose),
                     )),

@@ -641,6 +641,37 @@ impl StorycastApp {
                 self.player.toggle_auto_play();
                 cx.notify();
             }
+            AppAction::PlayerToggleLiveScore => {
+                let live = self.player.toggle_live_score();
+                if let Some(ch_id) = self
+                    .player
+                    .snapshot()
+                    .active_key
+                    .as_deref()
+                    .and_then(|k| k.strip_prefix("chapter:"))
+                    .map(str::to_owned)
+                {
+                    if let Some(ch) = self
+                        .snapshot
+                        .chapters
+                        .iter()
+                        .find(|c| c.id == ch_id)
+                        .cloned()
+                    {
+                        self.player.stop();
+                        self.play_chapter_audio(ch, cx);
+                    }
+                }
+                self.set_status(
+                    crate::actions::StatusTone::Info,
+                    if live {
+                        "Player mode: Live .sco streaming"
+                    } else {
+                        "Player mode: Bounced chapter audio"
+                    },
+                );
+                cx.notify();
+            }
             AppAction::PlayerToggleExpand => {
                 self.player_expanded = !self.player_expanded;
                 cx.notify();

@@ -443,6 +443,33 @@ impl Score {
             subtitles,
         }
     }
+
+    /// Returns deduplicated `POOL` indices whose speech or cue spans overlap
+    /// `[start_ms, end_ms]` under `controls` (used for lazy prefetch & seek).
+    pub fn assets_in_window(
+        &self,
+        start_ms: u32,
+        end_ms: u32,
+        controls: &PlaybackControls,
+    ) -> Vec<u16> {
+        let tl = self.resolve(controls);
+        let lo = start_ms as f64 / 1000.0;
+        let hi = (end_ms.max(start_ms)) as f64 / 1000.0;
+        let mut out = Vec::new();
+        for s in &tl.speech {
+            if s.start_s + s.dur_s >= lo && s.start_s <= hi {
+                out.push(s.asset);
+            }
+        }
+        for c in &tl.cues {
+            if c.base_gain > 0.0 && c.play_end_s >= lo && c.start_s <= hi {
+                out.push(c.asset);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 impl ResolvedTimeline {

@@ -9,6 +9,7 @@ description = "Standalone GPUI desktop app for Storycast"
 anyhow = "1"
 base64 = "0.22"
 bm-protocol = { path = "../../../backend/crates/bm-protocol" }
+bm-score = { path = "../../../backend/crates/bm-score" }
 dirs = "6"
 futures-util = "0.3"
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }

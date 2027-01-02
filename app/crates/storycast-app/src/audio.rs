@@ -6,6 +6,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod score_source;
+
 use rodio::cpal::traits::HostTrait;
 use rodio::DeviceTrait;
 
@@ -48,6 +50,7 @@ pub struct PlayerSnapshot {
     pub playing: bool,
     pub speed: f32,
     pub auto_play: bool,
+    pub live_score: bool,
     pub position: Duration,
     pub duration: Option<Duration>,
     pub error: Option<String>,
@@ -67,6 +70,7 @@ impl Default for PlayerSnapshot {
             playing: false,
             speed: 1.0,
             auto_play: false,
+            live_score: false,
             position: Duration::ZERO,
             duration: None,
             error: None,
@@ -85,7 +89,17 @@ pub struct PlayerTick {
 }
 
 enum AudioCmd {
-    PlayFile { path: PathBuf, speed: f32 },
+    PlayFile {
+        path: PathBuf,
+        speed: f32,
+    },
+    PlayScore {
+        score_bytes: Vec<u8>,
+        base_url: String,
+        auth_token: String,
+        cache_dir: PathBuf,
+        speed: f32,
+    },
     Pause,
     Resume,
     Stop,
@@ -103,6 +117,7 @@ pub struct PlayerController {
     state: PlayerSnapshot,
     queue: Option<PlaybackQueue>,
     request_gen: u64,
+    score_active: bool,
     audio_tx: Option<Sender<AudioCmd>>,
     event_rx: Option<Receiver<AudioEvent>>,
     last_tick: Instant,
@@ -122,6 +137,7 @@ impl PlayerController {
             state: PlayerSnapshot::default(),
             queue: None,
             request_gen: 0,
+            score_active: false,
             audio_tx: None,
             event_rx: None,
             last_tick: now,
@@ -189,6 +205,7 @@ impl PlayerController {
             self.state.duration = Some(dur);
         }
         self.state.source_path = Some(path.clone());
+        self.score_active = false;
         self.state.loading = false;
         self.state.playing = true;
         self.state.error = None;
@@ -200,6 +217,39 @@ impl PlayerController {
                 speed: self.state.speed,
             });
         }
+        true
+    }
+
+    /// Resolves a pending `.sco` fetch for `gen` and starts live `ScoreSource` streaming.
+    pub fn finish_load_score(
+        &mut self,
+        gen: u64,
+        score_bytes: Vec<u8>,
+        duration: Option<Duration>,
+        base_url: String,
+        auth_token: String,
+        cache_dir: PathBuf,
+    ) -> bool {
+        if gen != self.request_gen {
+            return false;
+        }
+        if let Some(dur) = duration {
+            self.state.duration = Some(dur);
+        }
+        self.state.source_path = None;
+        self.score_active = true;
+        self.state.loading = false;
+        self.state.playing = true;
+        self.state.error = None;
+        self.last_tick = Instant::now();
+        self.last_ui_notify = self.last_tick;
+        self.send_audio(AudioCmd::PlayScore {
+            score_bytes,
+            base_url,
+            auth_token,
+            cache_dir,
+            speed: self.state.speed,
+        });
         true
     }
 
@@ -243,25 +293,35 @@ impl PlayerController {
 
     fn begin_track(&mut self, track: &PlaybackTrack) -> u64 {
         self.request_gen = self.request_gen.wrapping_add(1);
+        let use_live = self.state.live_score && track.key.starts_with("chapter:");
+        self.score_active = false;
         self.state.active_key = Some(track.key.clone());
         self.state.title = track.title.clone();
         self.state.subtitle = track.subtitle.clone();
-        self.state.source_path = track.local_path.clone();
+        self.state.source_path = if use_live {
+            None
+        } else {
+            track.local_path.clone()
+        };
         self.state.duration = track.duration;
         self.state.position = Duration::ZERO;
-        self.state.loading = track.local_path.is_none();
-        self.state.playing = track.local_path.is_some();
+        self.state.loading = use_live || track.local_path.is_none();
+        self.state.playing = !use_live && track.local_path.is_some();
         self.state.error = None;
         self.sync_queue_meta();
         self.last_tick = Instant::now();
         self.last_ui_notify = self.last_tick;
 
-        if let Some(p) = &track.local_path {
-            if p.is_file() {
-                self.send_audio(AudioCmd::PlayFile {
-                    path: p.clone(),
-                    speed: self.state.speed,
-                });
+        if !use_live {
+            if let Some(p) = &track.local_path {
+                if p.is_file() {
+                    self.send_audio(AudioCmd::PlayFile {
+                        path: p.clone(),
+                        speed: self.state.speed,
+                    });
+                }
+            } else if let Some(tx) = &self.audio_tx {
+                let _ = tx.send(AudioCmd::Stop);
             }
         } else if let Some(tx) = &self.audio_tx {
             let _ = tx.send(AudioCmd::Stop);
@@ -293,7 +353,7 @@ impl PlayerController {
     }
 
     pub fn toggle_play(&mut self) {
-        if self.state.source_path.is_none() {
+        if self.state.source_path.is_none() && !self.score_active {
             return;
         }
         self.state.playing = !self.state.playing;
@@ -323,8 +383,11 @@ impl PlayerController {
         self.stop();
         self.queue = None;
         let auto_play = self.state.auto_play;
+        let live_score = self.state.live_score;
+        self.score_active = false;
         self.state = PlayerSnapshot {
             auto_play,
+            live_score,
             ..PlayerSnapshot::default()
         };
     }
@@ -428,6 +491,11 @@ impl PlayerController {
 
     pub fn toggle_auto_play(&mut self) {
         self.state.auto_play = !self.state.auto_play;
+    }
+
+    pub fn toggle_live_score(&mut self) -> bool {
+        self.state.live_score = !self.state.live_score;
+        self.state.live_score
     }
 
     pub fn set_error(&mut self, message: impl Into<String>) {
@@ -545,6 +613,35 @@ fn run_audio_thread(rx: Receiver<AudioCmd>, ev_tx: Sender<AudioEvent>) {
                         Err(e) => {
                             let _ =
                                 ev_tx.send(AudioEvent::Error(format!("Audio decode failed: {e}")));
+                        }
+                    }
+                }
+                AudioCmd::PlayScore {
+                    score_bytes,
+                    base_url,
+                    auth_token,
+                    cache_dir,
+                    speed,
+                } => {
+                    player.stop();
+                    player = rodio::Player::connect_new(sink.mixer());
+                    player.set_speed(speed);
+                    track_active = false;
+                    match score_source::ScoreSource::new(
+                        &score_bytes,
+                        base_url,
+                        auth_token,
+                        cache_dir,
+                    ) {
+                        Ok(source) => {
+                            player.append(source);
+                            player.play();
+                            track_active = true;
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.send(AudioEvent::Error(format!(
+                                "Live score stream failed: {e}"
+                            )));
                         }
                     }
                 }

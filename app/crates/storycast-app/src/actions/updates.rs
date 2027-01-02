@@ -543,6 +543,23 @@ impl StorycastApp {
                 } => {
                     self.player.finish_load(gen, path, duration);
                 }
+                UiUpdate::ScoreReady {
+                    gen,
+                    score_bytes,
+                    duration,
+                    base_url,
+                    auth_token,
+                    cache_dir,
+                } => {
+                    self.player.finish_load_score(
+                        gen,
+                        score_bytes,
+                        duration,
+                        base_url,
+                        auth_token,
+                        cache_dir,
+                    );
+                }
                 UiUpdate::AudioFailed { gen, msg } => {
                     self.player.fail_load(gen, msg.clone());
                     self.set_status(StatusTone::Error, msg);

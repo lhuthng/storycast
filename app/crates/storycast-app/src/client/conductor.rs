@@ -353,6 +353,24 @@ impl ConductorClient {
         serde_json::from_value(arr.clone()).context("decoding /scripts list")
     }
 
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
+    }
+
+    pub async fn fetch_chapter_score(&self, chapter_id: &str) -> Result<Vec<u8>> {
+        let chapter_id = encode_seg(chapter_id);
+        let resp = self
+            .http
+            .get(format!("{}/chapters/{chapter_id}/score", self.base_url))
+            .bearer_auth(&self.auth_token)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .context("fetching chapter .sco score")?
+            .error_for_status()?;
+        Ok(resp.bytes().await?.to_vec())
+    }
+
     pub async fn fetch_media_blob(&self, kind: &str, hash: &str) -> Result<Vec<u8>> {
         let kind = encode_seg(kind);
         let hash = encode_seg(hash);

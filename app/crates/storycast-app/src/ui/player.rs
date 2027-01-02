@@ -16,6 +16,7 @@ pub fn render_player_bar(
     on_seek_ratio: impl Fn(f64, &mut gpui::App) + 'static,
     on_speed: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_toggle_auto_play: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_toggle_live_score: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_toggle_expand: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     on_close: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
@@ -267,6 +268,40 @@ pub fn render_player_bar(
                         .cursor_pointer()
                         .on_click(on_toggle_auto_play)
                         .child("Auto"),
+                )
+                .child(
+                    div()
+                        .id("player-live-score")
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(if snap.live_score {
+                            theme::accent()
+                        } else {
+                            theme::bg_surface()
+                        })
+                        .border_1()
+                        .border_color(if snap.live_score {
+                            theme::accent()
+                        } else {
+                            theme::border()
+                        })
+                        .text_size(px(10.0))
+                        .text_color(if snap.live_score {
+                            theme::bg_base()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .hover(|s| {
+                            if snap.live_score {
+                                s.opacity(0.9)
+                            } else {
+                                s.bg(theme::bg_hover()).text_color(theme::text_primary())
+                            }
+                        })
+                        .cursor_pointer()
+                        .on_click(on_toggle_live_score)
+                        .child(if snap.live_score { "Live .sco" } else { "Live" }),
                 )
                 .child(
                     div()
