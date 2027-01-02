@@ -410,7 +410,15 @@ impl<'a> Runner<'a> {
         match verdict.action {
             Action::Next => match shaped(frame.writes, &output) {
                 // The store holds the contract's shape, nothing the contract has no field for.
-                Ok(value) => {
+                Ok(mut value) => {
+                    if frame.step == StepId::DigestAssemble {
+                        if let Ok(mut script) =
+                            serde_json::from_value::<crate::contracts::Script>(value.clone())
+                        {
+                            assemble::split_midline_hits(&mut script);
+                            value = serde_json::to_value(script)?;
+                        }
+                    }
                     if let Err(why) = crate::invariants::check(
                         self.ws, frame.step, frame.unit, &value, self.chain, &mapped,
                     ) {

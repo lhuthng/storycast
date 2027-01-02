@@ -78,7 +78,26 @@ pub(super) fn check_script(
     let mut last: Option<(usize, usize)> = None;
     let mut anonymous: HashSet<u32> = HashSet::new();
     let mut next_anonymous = 1u32;
+    let mut line_ids: HashSet<LineId> = HashSet::new();
+    let mut prev_sources: Option<Vec<EventId>> = None;
+    let mut prev_group_first_id: Option<LineId> = None;
+    let mut prev_group_text = String::new();
+    let mut prev_source_text = String::new();
+    let flush_group =
+        |fid: Option<LineId>, group_text: &str, source_text: &str| -> Result<(), String> {
+            if let Some(id) = fid {
+                let norm_group: String = group_text.chars().filter(|c| !c.is_whitespace()).collect();
+                let norm_src: String = source_text.chars().filter(|c| !c.is_whitespace()).collect();
+                if norm_group != norm_src {
+                    return Err(format!("line {id} text differs from its sources"));
+                }
+            }
+            Ok(())
+        };
     for line in &script.lines {
+        if !line_ids.insert(line.id) {
+            return Err(format!("duplicate line id {}", line.id));
+        }
         if line.sources.is_empty() {
             return Err(format!("line {} has no sources", line.id));
         }
@@ -99,6 +118,13 @@ pub(super) fn check_script(
                 return Err(format!("line {} has an Unnumbered speaker", line.id));
             }
         }
+        if prev_sources.as_deref() == Some(line.sources.as_slice()) {
+            prev_group_text.push_str(&line.text);
+            check_tokens(line)?;
+            continue;
+        }
+        flush_group(prev_group_first_id, &prev_group_text, &prev_source_text)?;
+
         let mut part_at: Option<usize> = None;
         let mut end: Option<usize> = None;
         let mut text = String::new();
@@ -136,9 +162,10 @@ pub(super) fn check_script(
                 line.id, line.sources[0]
             ));
         }
-        if line.text != text {
-            return Err(format!("line {} text differs from its sources", line.id));
-        }
+        prev_sources = Some(line.sources.clone());
+        prev_group_first_id = Some(line.id);
+        prev_group_text = line.text.clone();
+        prev_source_text = text;
         if let Speaker::Anonymous { n, .. } = line.speaker {
             if anonymous.insert(n) {
                 if n != next_anonymous {
@@ -153,6 +180,7 @@ pub(super) fn check_script(
             end.expect("sources is non-empty"),
         ));
     }
+    flush_group(prev_group_first_id, &prev_group_text, &prev_source_text)?;
     for dropped in &script.dropped {
         if !events.contains_key(&dropped.event) {
             return Err(format!(
