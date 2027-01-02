@@ -375,13 +375,11 @@ pub(super) fn check_take(
         Ok(_) => return Err("Take.audio is an empty audio blob".to_owned()),
         Err(_) => return Err("Take.audio is not in the store".to_owned()),
     }
-    let chars = spec.text.chars().count().max(1) as f64;
-    let rate = engine.describe.chars_per_second;
-    let low = chars / rate.max.max(1.0) * 0.9;
-    let high = chars / rate.min.max(1.0) * 1.1;
-    if take.duration < low || take.duration > high {
+    // Catastrophic-only duration fuse; per-character rate bounds false-reject short lines and numbers.
+    const MAX_TAKE_DURATION_SECS: f64 = 120.0;
+    if take.duration > MAX_TAKE_DURATION_SECS {
         return Err(format!(
-            "Take duration {:.3}s is outside {low:.3}..={high:.3}s for {chars:.0} characters",
+            "Take duration {:.3}s exceeds catastrophic ceiling {MAX_TAKE_DURATION_SECS:.1}s",
             take.duration
         ));
     }

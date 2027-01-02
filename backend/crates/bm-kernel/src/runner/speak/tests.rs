@@ -123,51 +123,6 @@ fn test_wav(seconds: f64) -> Vec<u8> {
     out
 }
 
-fn wav_with_islands(rate: u32, islands: &[(f64, f64)], total_secs: f64) -> Vec<u8> {
-    let n = (total_secs * rate as f64).round() as usize;
-    let mut samples = vec![0i16; n];
-    for &(start, end) in islands {
-        let a = (start * rate as f64).round() as usize;
-        let b = ((end * rate as f64).round() as usize).min(n);
-        for sample in &mut samples[a..b] {
-            *sample = 6000;
-        }
-    }
-    let data_len = samples.len() * 2;
-    let mut out = Vec::with_capacity(44 + data_len);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&(rate * 2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&(data_len as u32).to_le_bytes());
-    for sample in samples {
-        out.extend_from_slice(&sample.to_le_bytes());
-    }
-    out
-}
-
-#[test]
-fn wav_analyzer_detects_one_and_two_speech_islands() {
-    let one = wav_with_islands(1000, &[(0.1, 0.6)], 1.0);
-    let metrics = crate::speak::wav_metrics(&one);
-    assert_eq!(metrics.speech_islands, 1);
-    assert!(metrics.max_internal_silence.abs() < 1e-9, "{metrics:?}");
-    assert!((metrics.active_duration - 0.5).abs() < 0.06, "{metrics:?}");
-
-    let two = wav_with_islands(1000, &[(0.1, 0.6), (1.1, 1.6)], 2.0);
-    let metrics = crate::speak::wav_metrics(&two);
-    assert_eq!(metrics.speech_islands, 2);
-    assert!((metrics.max_internal_silence - 0.5).abs() < 0.06, "{metrics:?}");
-    assert!((metrics.active_duration - 1.0).abs() < 0.12, "{metrics:?}");
-}
-
 fn line_take(chapter: ChapterId, n: u32) -> TakeId {
     TakeId::Line {
         chapter,

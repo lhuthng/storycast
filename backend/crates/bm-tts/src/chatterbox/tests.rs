@@ -179,20 +179,19 @@ fn clean_text_strips_balanced_outer_quotes_and_leading_punctuation() {
 }
 
 #[test]
-fn trim_chunk_audio_cuts_a_short_two_island_take_after_the_first_island() {
+fn trim_chunk_audio_never_cuts_interior_speech_on_short_lines() {
     let rate = 1000;
     let mut pcm = Vec::new();
     pcm.extend(vec![0.2f32; 500]);
     pcm.extend(vec![0.0f32; 500]);
     pcm.extend(vec![0.2f32; 500]);
     trim_chunk_audio(&mut pcm, rate, "Heh?");
-    assert_eq!(pcm.len(), 620);
-    assert!(pcm[..560].iter().any(|s| s.abs() > 0.1));
-    assert!(pcm[619].abs() < 0.01);
+    assert_eq!(pcm.len(), 1500);
+    assert!(pcm[1050..1450].iter().any(|s| s.abs() > 0.1));
 }
 
 #[test]
-fn trim_chunk_audio_does_not_cut_a_long_take_mid_sentence() {
+fn trim_chunk_audio_only_trims_trailing_dead_silence() {
     let rate = 1000;
     let mut pcm = Vec::new();
     pcm.extend(vec![0.2f32; 500]);
@@ -204,7 +203,7 @@ fn trim_chunk_audio_does_not_cut_a_long_take_mid_sentence() {
         rate,
         "This is a longer sentence with more than four words.",
     );
-    assert_eq!(pcm.len(), 1750);
+    assert_eq!(pcm.len(), 1650);
     assert!(pcm[1050..1450].iter().any(|s| s.abs() > 0.1));
 }
 
@@ -336,4 +335,91 @@ fn reload_voices_picks_up_new_clips_and_ignores_torn_writes() {
     ));
     assert!(voices.contains_key("c"));
     let _ = std::fs::remove_dir_all(models.parent().unwrap());
+}
+
+#[test]
+fn trim_chunk_audio_preserves_second_clause_after_comma_pause() {
+    let sr = 24_000usize;
+    let mut pcm = Vec::with_capacity(sr * 2);
+    // Clause 1: "Eternal Horizon," (0.90s at ~0.12 RMS)
+    for i in 0..(sr * 9 / 10) {
+        pcm.push(0.17 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / sr as f32).sin());
+    }
+    // Natural comma pause: 0.40s silence
+    pcm.resize(pcm.len() + sr * 4 / 10, 0.0);
+    // Clause 2: "you say?" (0.70s at ~0.12 RMS)
+    for i in 0..(sr * 7 / 10) {
+        pcm.push(0.17 * (2.0 * std::f32::consts::PI * 340.0 * i as f32 / sr as f32).sin());
+    }
+    let before_secs = pcm.len() as f64 / sr as f64;
+    trim_chunk_audio(&mut pcm, sr, "Eternal Horizon, you say?");
+    let after_secs = pcm.len() as f64 / sr as f64;
+    assert!(
+        after_secs >= 1.9,
+        "trim_chunk_audio amputated second clause: {before_secs:.2}s -> {after_secs:.2}s"
+    );
+}
+
+#[test]
+#[ignore]
+fn ear_test_real_chatterbox_before_vs_after_trim() {
+    let models_dir = std::path::Path::new("/Volumes/SSD/GitHub/storycast/origins/engines/chatterbox/models");
+    let yuumi_clip = std::path::Path::new("/Volumes/SSD/GitHub/storycast/origins/voices/e-game/clips/221bacf2cd6a5f498e5a865ce33bc5643f77676a9eec87be8659a6397e812e12");
+    let out_dir = std::path::Path::new("/Users/thang/.gemini/antigravity/brain/bb7cd0a7-a603-4384-a70a-8aa351d6b02f/scratch/ear-test");
+    std::fs::create_dir_all(out_dir).unwrap();
+
+    let voices_json = out_dir.join("voices.json");
+    std::fs::write(
+        &voices_json,
+        format!(
+            r#"{{"default_voice":"e-game/yuumi","presets":{{"e-game/yuumi":{{"description":"Yuumi","file":"{}"}}}}}}"#,
+            yuumi_clip.display()
+        ),
+    )
+    .unwrap();
+
+    let mut cb = Chatterbox::load(models_dir, &voices_json, 4).unwrap();
+    let cond = cb
+        .model
+        .prepare_voice_from_file(yuumi_clip)
+        .unwrap();
+    let sr = cb.model.sample_rate as usize;
+
+    let text = "Eternal Horizon, you say?";
+    let speakable = text.chars().filter(|c| !c.is_whitespace()).count();
+    let cap = (speakable * 3 + 40).clamp(48, 1024) as u32;
+    let mut found = false;
+    for seed in 1u64..=15 {
+        let opts = GenerateOptions {
+            temperature: 0.8,
+            top_k: 100,
+            top_p: 0.85,
+            seed,
+            max_new_tokens: std::num::NonZero::new(cap).unwrap(),
+            ..GenerateOptions::default()
+        };
+        let raw = cb.model.generate_with_voice(text, &cond, opts).unwrap();
+        let mut with_old_trim = raw.clone();
+        trim_chunk_audio(&mut with_old_trim, sr, text);
+        let raw_s = raw.len() as f64 / sr as f64;
+        let old_s = with_old_trim.len() as f64 / sr as f64;
+        println!("seed={seed}: raw={raw_s:.2}s | OLD_TRIM={old_s:.2}s (cut={:.2}s)", raw_s - old_s);
+        if raw_s - old_s >= 0.60 {
+            normalize_loudness(&mut with_old_trim);
+            let mut clean = raw.clone();
+            normalize_loudness(&mut clean);
+            let old_path = out_dir.join("amputated_OLD_TRIM.wav");
+            let clean_path = out_dir.join("amputated_NO_ISLAND_CUT.wav");
+            std::fs::write(&old_path, crate::codec::to_wav_bytes(&with_old_trim, sr as u32)).unwrap();
+            std::fs::write(&clean_path, crate::codec::to_wav_bytes(&clean, sr as u32)).unwrap();
+            println!(
+                "FOUND AMPUTATION on seed={seed}!\n  OLD_TRIM ({old_s:.2}s): {}\n  NO_ISLAND_CUT ({raw_s:.2}s): {}",
+                old_path.display(),
+                clean_path.display(),
+            );
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "no seed in 1..=15 triggered island cut");
 }

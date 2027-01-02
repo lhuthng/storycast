@@ -44,14 +44,10 @@ const MAX_CACHED_VOICES: usize = 12;
 
 const CHUNK_PAUSE_SECS: f32 = 0.25;
 const RMS_WINDOW_SECS: f64 = 0.05;
-const RMS_THRESHOLD: f32 = 0.015;
-const SILENCE_GAP_WINDOWS: usize = 7;
-const SHORT_TAKE_WORDS: usize = 4;
-const SHORT_ISLAND_MIN_SECS: f64 = 0.10;
-const SHORT_TAKE_TAIL_SECS: f64 = 0.12;
-const SHORT_TAKE_FADE_SECS: f64 = 0.040;
-const TRAILING_SILENCE_SECS: f64 = 0.25;
-const TRAILING_FADE_SECS: f64 = 0.020;
+const DEAD_SILENCE_REL: f32 = 0.003;
+const DEAD_SILENCE_FLOOR: f32 = 0.001;
+const TRAILING_SILENCE_SECS: f64 = 0.15;
+const TRAILING_FADE_SECS: f64 = 0.015;
 
 /// One voice from the engine's store: a reference clip and its cached
 /// speech-encoder conditioning once first used.
@@ -192,8 +188,6 @@ impl Chatterbox {
         let pause = (self.model.sample_rate as f32 * CHUNK_PAUSE_SECS).round() as usize;
         let mut options = GenerateOptions {
             temperature: (temperature as f32).clamp(0.0, 1.5),
-            top_k: 100,
-            top_p: 0.85,
             ..GenerateOptions::default()
         };
         let mut pcm: Vec<f32> = Vec::new();
@@ -202,17 +196,17 @@ impl Chatterbox {
                 pcm.resize(pcm.len() + pause, 0.0);
             }
             let speakable = chunk.chars().filter(|c| !c.is_whitespace()).count();
-            let cap = (speakable * 3 + 40).clamp(48, 1024) as u32;
+            let cap = (speakable * 4 + 80).clamp(80, 1024) as u32;
             options.max_new_tokens = std::num::NonZero::new(cap).unwrap();
             options.seed = seed.wrapping_add(i as u64);
-            let mut part = self
+            let part = self
                 .model
                 .generate_with_voice(chunk, conditioning, options.clone())
                 .with_context(|| format!("generating {chunk:?} as {voice:?}"))?;
-            trim_chunk_audio(&mut part, self.model.sample_rate as usize, chunk);
             pcm.extend(part);
         }
         normalize_loudness(&mut pcm);
+        trim_chunk_audio(&mut pcm, self.model.sample_rate as usize, "");
         Ok((pcm, self.model.sample_rate as usize))
     }
 }
@@ -265,40 +259,22 @@ fn reload_voices_into(
     true
 }
 
-/// Trim hallucinated tails and long trailing silence from one synthesized chunk.
-fn trim_chunk_audio(pcm: &mut Vec<f32>, sample_rate: usize, chunk_text: &str) {
+/// Non-destructive trim of pure dead trailing silence only (never cuts interior audio).
+fn trim_chunk_audio(pcm: &mut Vec<f32>, sample_rate: usize, _chunk_text: &str) {
     if pcm.is_empty() || sample_rate == 0 {
         return;
     }
+    let peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    let thresh = (peak * DEAD_SILENCE_REL).max(DEAD_SILENCE_FLOOR);
     let window = ((sample_rate as f64 * RMS_WINDOW_SECS).round() as usize).max(1);
-    let active = speaking_windows(pcm, window);
-    let islands = speech_islands(&active);
-    let mut cut: Option<(usize, f64)> = None;
-    if spoken_word_count(chunk_text) <= SHORT_TAKE_WORDS && islands.len() >= 2 {
-        let (start, end) = islands[0];
-        if windows_secs(end - start, window, sample_rate) >= SHORT_ISLAND_MIN_SECS {
-            let target = ((windows_secs(end, window, sample_rate) + SHORT_TAKE_TAIL_SECS)
-                * sample_rate as f64)
-                .round() as usize;
-            cut = Some((target.min(pcm.len()), SHORT_TAKE_FADE_SECS));
-        }
-    }
+    let active = speaking_windows(pcm, window, thresh);
     if let Some(last) = active.iter().rposition(|&on| on) {
         let end = windows_secs(last + 1, window, sample_rate);
-        let target = ((end + TRAILING_SILENCE_SECS) * sample_rate as f64).round() as usize;
-        let target = target.min(pcm.len());
-        let replace = match cut {
-            None => true,
-            Some((current, _)) => target < current,
-        };
-        if target < pcm.len() && replace {
-            cut = Some((target, TRAILING_FADE_SECS));
-        }
-    }
-    if let Some((len, fade_secs)) = cut {
-        if len < pcm.len() {
-            pcm.truncate(len);
-            fade_out(pcm, sample_rate, fade_secs);
+        let target = ((end + TRAILING_SILENCE_SECS) * sample_rate as f64)
+            .round() as usize;
+        if target < pcm.len() {
+            pcm.truncate(target);
+            fade_out(pcm, sample_rate, TRAILING_FADE_SECS);
         }
     }
 }
@@ -307,8 +283,8 @@ fn windows_secs(windows: usize, window: usize, sample_rate: usize) -> f64 {
     windows as f64 * window as f64 / sample_rate as f64
 }
 
-/// One bool per 50 ms window: whether its RMS reaches the speech threshold.
-fn speaking_windows(pcm: &[f32], window: usize) -> Vec<bool> {
+/// One bool per 50 ms window: whether its RMS reaches `thresh`.
+fn speaking_windows(pcm: &[f32], window: usize, thresh: f32) -> Vec<bool> {
     let count = pcm.len().div_ceil(window);
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
@@ -321,69 +297,9 @@ fn speaking_windows(pcm: &[f32], window: usize) -> Vec<bool> {
         } else {
             (energy / block.len() as f64).sqrt() as f32
         };
-        out.push(rms >= RMS_THRESHOLD);
+        out.push(rms >= thresh);
     }
     out
-}
-
-/// Runs of active windows separated by at least `SILENCE_GAP_WINDOWS` silent ones.
-fn speech_islands(active: &[bool]) -> Vec<(usize, usize)> {
-    let mut islands = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut last_active: Option<usize> = None;
-    let mut silence = 0usize;
-    for (i, &on) in active.iter().enumerate() {
-        if on {
-            if start.is_none() {
-                start = Some(i);
-            }
-            last_active = Some(i);
-            silence = 0;
-        } else if start.is_some() {
-            silence += 1;
-            if silence >= SILENCE_GAP_WINDOWS {
-                if let (Some(s), Some(l)) = (start.take(), last_active) {
-                    islands.push((s, l + 1));
-                }
-                silence = 0;
-            }
-        }
-    }
-    if let (Some(s), Some(l)) = (start, last_active) {
-        islands.push((s, l + 1));
-    }
-    islands
-}
-
-/// Words in a chunk, ignoring bracketed expression tags.
-fn spoken_word_count(text: &str) -> usize {
-    let mut count = 0usize;
-    let mut has_alnum = false;
-    let mut in_tag = false;
-    for ch in text.chars() {
-        if in_tag {
-            if ch == ']' {
-                in_tag = false;
-            }
-            continue;
-        }
-        if ch == '[' {
-            in_tag = true;
-            continue;
-        }
-        if ch.is_whitespace() {
-            if has_alnum {
-                count += 1;
-                has_alnum = false;
-            }
-        } else if ch.is_alphanumeric() {
-            has_alnum = true;
-        }
-    }
-    if has_alnum {
-        count += 1;
-    }
-    count
 }
 
 fn fade_out(pcm: &mut [f32], sample_rate: usize, secs: f64) {

@@ -90,38 +90,11 @@ fn render_speak_retry_uses_a_fresh_seed() {
 }
 
 #[test]
-fn render_speak_gate_output_includes_wav_metrics() {
-    let rig = Rig::new();
-    setup(&rig, &[("narrator", &["narrator"])]);
-    rig.function(
-        "metrics_gate",
-        r#"return {
-  point = "render.speak.gate",
-  gate = function(ctx, output)
-    if type(output.speech_islands) == "number"
-      and output.speech_islands == 2
-      and type(output.max_internal_silence) == "number"
-      and output.max_internal_silence >= 0.45
-      and type(output.active_duration) == "number"
-      and output.active_duration >= 0.9 then
-      return { action = "next" }
-    end
-    return { action = "exit", code = "metrics_missing", why = "gate output lacks wav metrics" }
-  end,
-}"#,
-    );
-    let wav = wav_with_islands(1000, &[(0.1, 0.6), (1.1, 1.6)], 2.0);
-    rig.speak_takes(&[&wav]);
-    let (ws, target) = speak_line(&rig, "Hello.");
-    assert_eq!(accepted_takes(&ws, &target), 1);
-}
-
-#[test]
 fn render_speak_duration_gate_rejects_runaway_audio_and_retries() {
     let rig = Rig::new();
     setup(&rig, &[("narrator", &["narrator"])]);
     rig.engine_function("duration_gate", CHATTERBOX_DURATION_GATE);
-    let runaway = test_wav(5.0);
+    let runaway = test_wav(20.0);
     let normal = test_wav(1.0);
     rig.speak_takes(&[&runaway, &normal]);
     let (ws, target) = speak_line(&rig, "Hi.");

@@ -114,18 +114,6 @@ fn driver_transport_kind(message: &str) -> FailureKind {
     }
 }
 
-const RMS_WINDOW_SECS: f64 = 0.05;
-const RMS_THRESHOLD: f32 = 0.015;
-const SILENCE_GAP_WINDOWS: usize = 7;
-
-/// Speech-island measurements from one synthesized WAV.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub(crate) struct WavMetrics {
-    pub speech_islands: usize,
-    pub max_internal_silence: f64,
-    pub active_duration: f64,
-}
-
 struct Wav<'a> {
     channels: usize,
     rate: u32,
@@ -180,88 +168,6 @@ fn wav_duration(bytes: &[u8]) -> Option<f64> {
     (duration.is_finite() && duration > 0.0).then_some(duration)
 }
 
-/// Speech-island metrics of a 16-bit PCM WAV, or zeroes when it is not one.
-pub(crate) fn wav_metrics(bytes: &[u8]) -> WavMetrics {
-    wav_metrics_inner(bytes).unwrap_or_default()
-}
-
-fn wav_metrics_inner(bytes: &[u8]) -> Option<WavMetrics> {
-    let wav = parse_wav(bytes)?;
-    if wav.bits != 16 || wav.channels == 0 || wav.rate == 0 {
-        return None;
-    }
-    let frame_bytes = wav.channels * 2;
-    let frames = wav.data.len() / frame_bytes;
-    let window = ((wav.rate as f64 * RMS_WINDOW_SECS).round() as usize).max(1);
-    let window_count = frames.div_ceil(window);
-    let mut active = Vec::with_capacity(window_count);
-    for i in 0..window_count {
-        let start = i * window;
-        let end = ((i + 1) * window).min(frames);
-        let mut sum = 0f64;
-        let mut count = 0usize;
-        for frame in start..end {
-            let base = frame * frame_bytes;
-            for ch in 0..wav.channels {
-                let at = base + ch * 2;
-                let sample =
-                    f32::from(i16::from_le_bytes([wav.data[at], wav.data[at + 1]])) / 32768.0;
-                sum += f64::from(sample) * f64::from(sample);
-                count += 1;
-            }
-        }
-        let rms = if count == 0 {
-            0.0
-        } else {
-            (sum / count as f64).sqrt() as f32
-        };
-        active.push(rms >= RMS_THRESHOLD);
-    }
-    let islands = speech_islands(&active);
-    let window_secs = window as f64 / wav.rate as f64;
-    let active_duration = active.iter().filter(|&&on| on).count() as f64 * window_secs;
-    let mut max_internal_silence = 0f64;
-    for pair in islands.windows(2) {
-        let gap = (pair[1].0 as i64 - pair[0].1 as i64).max(0) as f64 * window_secs;
-        if gap > max_internal_silence {
-            max_internal_silence = gap;
-        }
-    }
-    Some(WavMetrics {
-        speech_islands: islands.len(),
-        max_internal_silence,
-        active_duration,
-    })
-}
-
-fn speech_islands(active: &[bool]) -> Vec<(usize, usize)> {
-    let mut islands = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut last_active: Option<usize> = None;
-    let mut silence = 0usize;
-    for (i, &on) in active.iter().enumerate() {
-        if on {
-            if start.is_none() {
-                start = Some(i);
-            }
-            last_active = Some(i);
-            silence = 0;
-        } else if start.is_some() {
-            silence += 1;
-            if silence >= SILENCE_GAP_WINDOWS {
-                if let (Some(s), Some(l)) = (start.take(), last_active) {
-                    islands.push((s, l + 1));
-                }
-                silence = 0;
-            }
-        }
-    }
-    if let (Some(s), Some(l)) = (start, last_active) {
-        islands.push((s, l + 1));
-    }
-    islands
-}
-
 fn retry_temperature(request: &mut Value, attempt: u32) {
     if attempt <= 1 {
         return;
@@ -275,11 +181,11 @@ fn retry_temperature(request: &mut Value, attempt: u32) {
     let Some(controls) = obj.get_mut("controls").and_then(Value::as_object_mut) else {
         return;
     };
-    let base = controls
-        .get("temperature")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.55);
-    let temperature = (base - 0.08 * f64::from(attempt - 1)).max(0.35);
+    // Respect explicit temperature set by an engine hook (e.g. mood_tags.lua).
+    if controls.contains_key("temperature") {
+        return;
+    }
+    let temperature = (0.55 - 0.08 * f64::from(attempt - 1)).max(0.35);
     controls.insert("temperature".to_owned(), json!(temperature));
 }
 
@@ -484,7 +390,6 @@ pub(super) fn step(
         }
         (stitched.bytes, "wav".to_owned(), stitched.duration, marks)
     };
-    let metrics = wav_metrics(&bytes);
     let seg_cfg =
         bm_protocol::SegmentAudioConfig::from_settings_value(r.ws.settings().get("speak.audio"))
             .map_err(|e| anyhow::anyhow!("bad speak.audio settings: {e:#}"))?;
@@ -506,18 +411,10 @@ pub(super) fn step(
         duration,
         marks: take_marks,
     })?;
-    let mut output = match r.maps(frame, Hook::Post, raw, said) {
+    let output = match r.maps(frame, Hook::Post, raw, said) {
         Ok(value) => value,
         Err(failure) => return r.stopped(frame, said, failure),
     };
-    if let Some(obj) = output.as_object_mut() {
-        obj.insert("speech_islands".to_owned(), json!(metrics.speech_islands));
-        obj.insert(
-            "max_internal_silence".to_owned(),
-            json!(metrics.max_internal_silence),
-        );
-        obj.insert("active_duration".to_owned(), json!(metrics.active_duration));
-    }
     let mut warnings = Vec::new();
     let verdict = match r.gate(frame, &output, said, &mut warnings) {
         Ok(verdict) => verdict,
