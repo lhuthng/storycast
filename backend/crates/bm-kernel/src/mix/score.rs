@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 
 use bm_score::{
-    AccompCue, DuckParams, FxChain, FxEngine, LineText, PoolAsset, PoolKind, Score, ScoreAnchor,
-    ScoreLine, ScoreMeta, TrackKind,
+    AccompCue, AnchorEdge, DuckParams, FxChain, FxEngine, LineText, PoolAsset, PoolKind, Score,
+    ScoreAnchor, ScoreLine, ScoreMeta, TrackKind,
 };
 
 use super::plan::MixPlan;
 use super::*;
-use crate::contracts::{CueKind, ScoreSheet};
+use crate::contracts::{Anchor, CueKind, Edge, LinePos, ScoreSheet, Take};
 
 const MIX_RATE: u32 = 48_000;
 
@@ -63,6 +63,33 @@ pub(crate) fn compose_score(ws: &Workspace, plan: &MixPlan) -> Result<ScoreSheet
         Some(idx)
     };
 
+    let script_opt: Option<Script> = ws
+        .ledger()
+        .current("Script", &Unit::Chapter { id: plan.chapter })
+        .and_then(|rec| ws.store().get_json::<Script>(&rec.hash).ok());
+    let title_offset = usize::from(plan.title_end.is_some());
+    let mut line_index_by_id: HashMap<String, u32> = HashMap::new();
+    if let Some(script) = &script_opt {
+        for (i, line) in script.lines.iter().enumerate() {
+            line_index_by_id.insert(line.id.to_string(), (i + title_offset) as u32);
+        }
+    }
+
+    // Collect real Take.marks keyed by audio blob hash so POOL carries take-local cue marks.
+    let mut marks_by_audio: HashMap<String, (String, Vec<(u32, u32)>)> = HashMap::new();
+    if let Ok(Some(collected)) = super::collect(ws, plan.chapter) {
+        for tv in &collected.takes {
+            if let Ok(take) = serde_json::from_value::<Take>(tv.clone()) {
+                let marks: Vec<(u32, u32)> = take
+                    .marks
+                    .iter()
+                    .map(|(&cue_idx, &secs)| (cue_idx, sec_to_u32_ms(secs)))
+                    .collect();
+                marks_by_audio.insert(take.audio.hash.to_string(), (take.id.to_string(), marks));
+            }
+        }
+    }
+
     let mut lines: Vec<ScoreLine> = Vec::with_capacity(plan.speech.len());
     let mut prev_end = 0.0_f64;
     let global_speed = plan
@@ -79,12 +106,13 @@ pub(crate) fn compose_score(ws: &Workspace, plan: &MixPlan) -> Result<ScoreSheet
         } else {
             let idx = u16::try_from(pool.len())
                 .map_err(|_| MixError::failed("score_overflow", "pool exceeds u16"))?;
+            let (take_id, marks) = marks_by_audio
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| (format!("{}#s{i}", plan.chapter), Vec::new()));
             pool.push(PoolAsset {
                 asset_ref: key.clone(),
-                kind: PoolKind::Speech {
-                    take_id: format!("{}#s{i}", plan.chapter),
-                    marks: Vec::new(),
-                },
+                kind: PoolKind::Speech { take_id, marks },
                 duration_ms: sec_to_u32_ms(slice.dur * slice.speed),
                 sample_rate: MIX_RATE,
                 channels: 1,
@@ -156,17 +184,49 @@ pub(crate) fn compose_score(ws: &Workspace, plan: &MixPlan) -> Result<ScoreSheet
             idx
         };
 
+        let cue_index = (i + 1) as u32;
+        let start_anchor = script_opt
+            .as_ref()
+            .and_then(|sc| sc.cues.get(i))
+            .map(|sc_cue| match &sc_cue.anchor {
+                Anchor::Start => ScoreAnchor::ChapterStart { offset_ms: 0 },
+                Anchor::End => ScoreAnchor::ChapterEnd { offset_ms: 0 },
+                Anchor::Line { line, pos } => {
+                    let Some(&line_id) = line_index_by_id.get(&line.to_string()) else {
+                        return ScoreAnchor::ChapterStart {
+                            offset_ms: sec_to_u32_ms(cue.start) as i32,
+                        };
+                    };
+                    match pos {
+                        LinePos::Edge(Edge::Start) => ScoreAnchor::LineEdge {
+                            line_id,
+                            edge: AnchorEdge::Start,
+                            offset_ms: 0,
+                        },
+                        LinePos::Edge(Edge::End) => ScoreAnchor::LineEdge {
+                            line_id,
+                            edge: AnchorEdge::End,
+                            offset_ms: 0,
+                        },
+                        LinePos::Offset(_) => ScoreAnchor::LineMark {
+                            line_id,
+                            cue_index,
+                            offset_ms: 0,
+                        },
+                    }
+                }
+            })
+            .unwrap_or_else(|| ScoreAnchor::ChapterStart {
+                offset_ms: sec_to_u32_ms(cue.start) as i32,
+            });
+
         accompaniment.push(AccompCue {
             track,
             asset,
-            cue_index: i as u32,
-            start_anchor: ScoreAnchor::ChapterStart {
-                offset_ms: sec_to_u32_ms(cue.start) as i32,
-            },
-            end_anchor: Some(ScoreAnchor::ChapterStart {
-                offset_ms: sec_to_u32_ms(cue.start + cue.dur) as i32,
-            }),
-            hold_ms: Some(sec_to_u32_ms(cue.dur)),
+            cue_index,
+            start_anchor,
+            end_anchor: None,
+            hold_ms: (track != TrackKind::Hit).then(|| sec_to_u32_ms(cue.dur)),
             looped: cue.looped,
             loop_xfade_ms: sec_to_u16_ms(cue.loop_xfade_s),
             base_gain_cb: linear_to_cb(cue.base_gain),
@@ -182,18 +242,12 @@ pub(crate) fn compose_score(ws: &Workspace, plan: &MixPlan) -> Result<ScoreSheet
 
     // Attach transcript lines from current Script when available (for captions).
     let mut text = Vec::new();
-    if let Some(script_rec) = ws
-        .ledger()
-        .current("Script", &Unit::Chapter { id: plan.chapter })
-    {
-        if let Ok(script) = ws.store().get_json::<Script>(&script_rec.hash) {
-            let offset = usize::from(plan.title_end.is_some());
-            for (i, line) in script.lines.iter().enumerate() {
-                text.push(LineText {
-                    line_id: (i + offset) as u32,
-                    text: line.text.clone(),
-                });
-            }
+    if let Some(script) = &script_opt {
+        for (i, line) in script.lines.iter().enumerate() {
+            text.push(LineText {
+                line_id: (i + title_offset) as u32,
+                text: line.text.clone(),
+            });
         }
     }
 
