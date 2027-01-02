@@ -506,48 +506,88 @@ pub fn render(
         })
         .child(section_title("LOCAL BACKEND"))
         .child({
-            let active = snap.device_chatterbox_backend.as_deref();
-            let mut row = div().flex().flex_wrap().gap(px(4.0));
-            let choices: [(&str, Option<&str>); 4] = [
-                ("Auto", None),
-                ("MLX", Some("mlx")),
-                ("ONNX fp16", Some("onnx-fp16")),
-                ("ONNX q4", Some("onnx")),
+            let ws_prec = snap
+                .settings
+                .get("speak")
+                .and_then(|v| v.get("precision"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "default")
+                .unwrap_or("q4");
+            let active_running = w
+                .backends
+                .get("chatterbox")
+                .map(String::as_str)
+                .unwrap_or("none");
+            let active_pref = snap.device_chatterbox_backend.as_deref();
+            let choices: [(&str, Option<&str>, Option<&str>); 4] = [
+                ("Auto", None, None),
+                ("MLX", Some("mlx"), Some("fp16")),
+                ("ONNX fp16", Some("onnx-fp16"), Some("fp16")),
+                ("ONNX q4", Some("onnx"), Some("q4")),
             ];
-            for (idx, (label, val)) in choices.into_iter().enumerate() {
-                let is_on = active == val;
-                row = row.child(
-                    div()
-                        .id(gpui::SharedString::from(format!("worker-backend-{idx}")))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
+            let mut row = div().flex().flex_wrap().gap(px(4.0));
+            for (idx, (label, val, req_prec)) in choices.into_iter().enumerate() {
+                let compatible = req_prec.is_none_or(|p| p.eq_ignore_ascii_case(ws_prec));
+                let is_on = active_pref == val && compatible;
+                let mut pill = div()
+                    .id(gpui::SharedString::from(format!("worker-backend-{idx}")))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .text_size(px(10.0))
+                    .child(label);
+                if !compatible {
+                    pill = pill
+                        .bg(theme::bg_surface())
+                        .border_color(theme::border())
+                        .text_color(theme::text_muted())
+                        .opacity(0.45);
+                } else {
+                    pill = pill
                         .bg(if is_on {
                             theme::accent()
                         } else {
                             theme::bg_elevated()
                         })
-                        .border_1()
                         .border_color(if is_on {
                             theme::accent()
                         } else {
                             theme::border()
                         })
-                        .text_size(px(10.0))
                         .text_color(if is_on {
                             theme::bg_base()
                         } else {
                             theme::text_secondary()
                         })
-                        .hover(|s| if is_on { s.opacity(0.9) } else { s.bg(theme::bg_hover()) })
+                        .hover(|s| {
+                            if is_on {
+                                s.opacity(0.9)
+                            } else {
+                                s.bg(theme::bg_hover())
+                            }
+                        })
                         .cursor_pointer()
                         .on_click(dispatch.on_click(AppAction::SetDeviceChatterboxBackend(
                             val.map(str::to_owned),
-                        )))
-                        .child(label),
-                );
+                        )));
+                }
+                row = row.child(pill);
             }
-            row
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(theme::text_muted())
+                        .child(format!(
+                            "Workspace: {ws_prec} · Running: {active_running}"
+                        )),
+                )
+                .child(row)
         })
         .child(section_title("CONCURRENCY & AUTO-OFF"))
         .child(

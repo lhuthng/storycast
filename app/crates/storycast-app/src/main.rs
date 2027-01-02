@@ -677,17 +677,43 @@ impl StorycastApp {
                 cx.notify();
             }
             AppAction::SetDeviceChatterboxBackend(backend) => {
-                let label = backend.as_deref().unwrap_or("auto").to_owned();
+                let label = match backend.as_deref() {
+                    Some("mlx") => "MLX (fp16)",
+                    Some("onnx-fp16") => "ONNX fp16",
+                    Some("onnx") => "ONNX q4",
+                    Some(other) => other,
+                    None => "Auto",
+                }
+                .to_owned();
                 self.config.chatterbox_backend = backend.clone();
                 self.snapshot.device_chatterbox_backend = backend;
-                let _ = self.config.save_to(&crate::app_config::AppConfig::config_path(&self.config.store_dir));
-                self.set_status(
-                    crate::actions::StatusTone::Info,
-                    format!(
-                        "This device's Chatterbox backend set to {label} (applies on next worker connect/restart)."
-                    ),
-                );
+                let _ = self
+                    .config
+                    .save_to(&crate::app_config::AppConfig::config_path(&self.config.store_dir));
+                if self.device_worker_pid.is_some() {
+                    self.overlay = Some(Overlay::Confirm(Box::new(
+                        ui::modal::ConfirmModalSpec {
+                            title: "Restart local worker now?".to_owned(),
+                            message: format!(
+                                "Switched this device's Chatterbox backend to {label}. Restart now to apply it, or cancel to restart later."
+                            ),
+                            detail: None,
+                            confirm_label: "Restart now".to_owned(),
+                            tone: crate::entity::Tone::Warn,
+                            action: Box::new(AppAction::RestartDeviceWorker),
+                        },
+                    )));
+                } else {
+                    self.set_status(
+                        crate::actions::StatusTone::Info,
+                        format!("Local backend set to {label}."),
+                    );
+                }
                 cx.notify();
+            }
+            AppAction::RestartDeviceWorker => {
+                self.overlay = None;
+                self.start_device_worker(cx);
             }
             AppAction::PlayerToggleExpand => {
                 self.player_expanded = !self.player_expanded;
