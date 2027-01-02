@@ -19,7 +19,7 @@ pub fn render_saved(
         return div()
             .text_size(px(12.0))
             .text_color(theme::text_muted())
-            .child("Select a worker in Fleet.")
+            .child("Select a musician in Orchestra.")
             .into_any_element();
     };
     let (status_label, status_col) = match visual {
@@ -115,7 +115,7 @@ pub fn render(
         return div()
             .text_size(px(12.0))
             .text_color(theme::text_muted())
-            .child("Select a worker in Fleet.")
+            .child("Select a musician in Orchestra.")
             .into_any_element();
     };
 

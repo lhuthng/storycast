@@ -183,8 +183,8 @@ enum Command {
         #[arg(long)]
         outline: bool,
     },
-    /// Run steps for a conductor: join it, take jobs, hand results back.
-    #[command(args_conflicts_with_subcommands = true)]
+    /// Run steps for a conductor (musician): join it, take jobs, hand results back.
+    #[command(args_conflicts_with_subcommands = true, visible_alias = "musician")]
     Worker {
         #[command(subcommand)]
         command: Option<WorkerCmd>,
@@ -252,6 +252,13 @@ enum Command {
     Host {
         #[command(subcommand)]
         command: host::HostCmd,
+    },
+    /// Inspect a binary `.sco` Score file (summary or WebVTT captions).
+    Inspect {
+        path: PathBuf,
+        /// Print WebVTT captions instead of the score summary.
+        #[arg(long)]
+        vtt: bool,
     },
 }
 
@@ -388,6 +395,19 @@ fn main() -> Result<()> {
             }
             Command::Host { command } => {
                 return host::run(command);
+            }
+            Command::Inspect { path, vtt } => {
+                let bytes = std::fs::read(&path)
+                    .with_context(|| format!("read {}", path.display()))?;
+                let score = bm_score::Score::decode(&bytes)
+                    .map_err(|e| anyhow::anyhow!("decode {}: {e}", path.display()))?;
+                if vtt {
+                    let tl = score.resolve(&bm_score::PlaybackControls::default());
+                    print!("{}", tl.to_webvtt());
+                } else {
+                    println!("{}", score.summary());
+                }
+                return Ok(());
             }
             Command::Conductor { workspace, bind } => {
                 let ws_dir = if workspace.is_file() {

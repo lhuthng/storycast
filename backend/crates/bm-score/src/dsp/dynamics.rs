@@ -8,7 +8,7 @@ use super::db_to_linear;
 
 /// Sidechain compressor matching FFmpeg `sidechaincompress`: tracks the smoothed
 /// envelope of `key` and attenuates `under` by `ratio` when the envelope exceeds `threshold`.
-pub(crate) fn sidechain_compress(
+pub fn sidechain_compress(
     under: &mut [f32],
     key: &[f32],
     sample_rate: u32,
@@ -43,7 +43,7 @@ pub(crate) fn sidechain_compress(
 
 /// Normalizes integrated loudness to `target_lufs` via EBU R128 (clamping max
 /// boost to +24 dB) and applies a 5 ms lookahead / 100 ms release brickwall limiter.
-pub(crate) fn loudnorm_and_limit(
+pub fn loudnorm_and_limit(
     samples: &mut [f32],
     sample_rate: u32,
     target_lufs: f64,
@@ -131,7 +131,7 @@ pub(crate) fn loudnorm_and_limit(
 }
 
 /// Loops `clip` with a triangular crossfade of `xfade_samples` to fill `target_len`.
-pub(crate) fn crossfade_loop(clip: &[f32], target_len: usize, xfade_samples: usize) -> Vec<f32> {
+pub fn crossfade_loop(clip: &[f32], target_len: usize, xfade_samples: usize) -> Vec<f32> {
     if target_len == 0 {
         return Vec::new();
     }
@@ -179,7 +179,7 @@ pub(crate) fn crossfade_loop(clip: &[f32], target_len: usize, xfade_samples: usi
 }
 
 /// Applies linear fade-in and fade-out ramps in place.
-pub(crate) fn apply_fades(buf: &mut [f32], fade_in_samples: usize, fade_out_samples: usize) {
+pub fn apply_fades(buf: &mut [f32], fade_in_samples: usize, fade_out_samples: usize) {
     let len = buf.len();
     if len == 0 {
         return;
@@ -195,7 +195,7 @@ pub(crate) fn apply_fades(buf: &mut [f32], fade_in_samples: usize, fade_out_samp
 }
 
 /// Adds `src` into `dest` starting at `offset_samples`, truncating at `dest.len()`.
-pub(crate) fn mix_into(dest: &mut [f32], src: &[f32], offset_samples: usize) {
+pub fn mix_into(dest: &mut [f32], src: &[f32], offset_samples: usize) {
     if offset_samples >= dest.len() {
         return;
     }

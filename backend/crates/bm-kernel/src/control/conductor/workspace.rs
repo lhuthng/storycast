@@ -601,6 +601,33 @@ pub(super) async fn get_chapter_composition(
     Ok(Json(value))
 }
 
+pub(super) async fn get_chapter_score(
+    _auth: Authed,
+    State(state): State<ConductorState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<axum::response::Response> {
+    let bytes = tokio::task::spawn_blocking(move || -> ApiResult<Vec<u8>> {
+        let ws = state.workspace_snapshot()?;
+        let chapter = ws
+            .chapter(&id)
+            .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
+        let score = ws
+            .get::<crate::contracts::ScoreSheet>(&Unit::Chapter { id: chapter }, None)?
+            .ok_or_else(|| ApiError::not_found("chapter has no compiled .sco ScoreSheet yet"))?;
+        ws.store()
+            .get(crate::store::BlobKind::Score, &score.score.hash)
+            .map_err(|e| ApiError::not_found(format!("missing score blob: {e:#}")))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("score task failed: {e}")))??;
+
+    axum::response::Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| ApiError::internal(format!("building response: {e}")))
+}
+
 fn compose_chapter(state: &ConductorState, id: &str) -> ApiResult<Value> {
     let ws = state.workspace_snapshot()?;
     let chapter = ws

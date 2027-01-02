@@ -184,7 +184,7 @@ fn an_unknown_kind_is_invalid_data() {
     let mut cursor = Cursor::new([NEED, 1, 0, 0, 0, 7]);
     let err = read_frame(&mut cursor).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    assert_eq!(err.to_string(), "the wire's kind byte is 1 to 4, not 7");
+    assert_eq!(err.to_string(), "the wire's kind byte is 1 to 5, not 7");
 }
 
 #[test]

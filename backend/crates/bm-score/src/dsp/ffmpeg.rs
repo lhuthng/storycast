@@ -7,7 +7,7 @@ use super::sox::apply_echo_taps;
 const DEFAULT_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
 /// Applies a comma-separated FFmpeg audio filter chain to mono `samples`.
-pub(crate) fn apply_ffmpeg_voice_filter(
+pub fn apply_ffmpeg_voice_filter(
     samples: &[f32],
     sample_rate: u32,
     filter: &str,

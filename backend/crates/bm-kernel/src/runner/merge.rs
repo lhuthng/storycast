@@ -333,32 +333,51 @@ pub(crate) fn render_step(
             return r.stopped(frame, said, failure);
         }
     };
-    let MixOutput { audio, sheet } = output;
-    let audio_value = serde_json::to_value(&audio)?;
+    let MixOutput {
+        audio,
+        sheet,
+        score,
+    } = output;
+    let audio_value = audio.as_ref().map(serde_json::to_value).transpose()?;
     let sheet_value = serde_json::to_value(&sheet)?;
+    let score_value = serde_json::to_value(&score)?;
     let key = frame.key;
     let unit = *frame.unit;
     let warnings = {
         r.take_logs(frame, said);
         said.borrow().warnings.clone()
     };
-    let checked = mix::check_audio_plan(r.ws, &unit, &audio_value, &plan)
-        .map_err(|why| ("contract.ChapterAudio", why))
-        .and_then(|()| {
-            mix::check_cue_sheet(&unit, &sheet_value, input)
-                .map_err(|why| ("contract.CueSheet", why))
-        });
+    let checked = match audio_value.as_ref() {
+        Some(av) => mix::check_audio_plan(r.ws, &unit, av, &plan)
+            .map_err(|why| ("contract.ChapterAudio", why)),
+        None => Ok(()),
+    }
+    .and_then(|()| {
+        mix::check_cue_sheet(&unit, &sheet_value, input).map_err(|why| ("contract.CueSheet", why))
+    });
     if let Err((code, why)) = checked {
-        r.refuse_named_at_key(frame, "ChapterAudio", unit, key, code, &why, &audio_value)?;
+        let bad = audio_value.as_ref().unwrap_or(&score_value);
+        r.refuse_named_at_key(frame, "ChapterAudio", unit, key, code, &why, bad)?;
         return Ok(Tried::Again(Some(why)));
+    }
+    if let Some(av) = &audio_value {
+        r.keep_named_at_key(
+            frame,
+            "ChapterAudio",
+            unit,
+            key,
+            Status::Accepted,
+            av,
+            warnings.clone(),
+        )?;
     }
     r.keep_named_at_key(
         frame,
-        "ChapterAudio",
+        "ScoreSheet",
         unit,
         key,
         Status::Accepted,
-        &audio_value,
+        &score_value,
         warnings.clone(),
     )?;
     r.keep_named_at_key(

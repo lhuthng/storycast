@@ -384,6 +384,7 @@ impl ConductorServer {
                 "/chapters/{id}/composition",
                 get(workspace::get_chapter_composition),
             )
+            .route("/chapters/{id}/score", get(workspace::get_chapter_score))
             .route("/chapters/{id}/stages", get(stages::get_chapter_stages))
             .route(
                 "/chapters/{id}/steps/{step}/manual-prompt",

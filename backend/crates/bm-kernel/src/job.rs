@@ -724,9 +724,12 @@ pub fn publish(
             if record.unit != packet.unit {
                 continue;
             }
-            if record.contract != "ChapterAudio" && record.contract != "CueSheet" {
+            if record.contract != "ChapterAudio"
+                && record.contract != "CueSheet"
+                && record.contract != "ScoreSheet"
+            {
                 bail!(
-                    "merge.mix published a {} instead of ChapterAudio and CueSheet",
+                    "merge.mix published a {} instead of ChapterAudio, ScoreSheet, and CueSheet",
                     record.contract
                 );
             }
@@ -747,8 +750,14 @@ pub fn publish(
             .iter()
             .filter(|record| record.contract == "CueSheet")
             .count();
-        if !accepted.is_empty() && (audio != 1 || sheet != 1) {
-            bail!("merge.mix published {audio} ChapterAudio and {sheet} CueSheet, not one of each");
+        let score = accepted
+            .iter()
+            .filter(|record| record.contract == "ScoreSheet")
+            .count();
+        if !accepted.is_empty() && (sheet != 1 || audio > 1 || score > 1 || (audio == 0 && score == 0)) {
+            bail!(
+                "merge.mix published {audio} ChapterAudio, {score} ScoreSheet, and {sheet} CueSheet"
+            );
         }
     }
     let same = accepted.iter().any(|record| record.key == packet.key);

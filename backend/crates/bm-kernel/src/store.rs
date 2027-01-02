@@ -17,6 +17,7 @@ pub enum BlobKind {
     Audio = 2,
     Model = 3,
     Bundle = 4,
+    Score = 5,
 }
 
 impl BlobKind {
@@ -26,6 +27,7 @@ impl BlobKind {
             BlobKind::Audio => "audio",
             BlobKind::Model => "model",
             BlobKind::Bundle => "bundle",
+            BlobKind::Score => "score",
         }
     }
 }

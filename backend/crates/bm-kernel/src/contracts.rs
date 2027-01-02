@@ -52,6 +52,7 @@ macro_rules! named {
             "SoundTake" => $check!(SoundTake),
             "ChapterAudio" => $check!(ChapterAudio),
             "CueSheet" => $check!(CueSheet),
+            "ScoreSheet" => $check!(ScoreSheet),
             "Cast" => $check!(Cast),
             other => Err(format!("no contract is named {other:?}")),
         }
@@ -452,6 +453,16 @@ pub struct CueSheet {
     pub cues: Vec<TimedCue>,
 }
 
+/// Binary `.sco` Score artifact referencing a `BlobKind::Score` blob.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScoreSheet {
+    pub chapter: ChapterId,
+    pub score: BlobRef,
+    /// Planned duration in seconds.
+    pub duration: f64,
+    pub sample_rate: u32,
+}
+
 /// One voice, for one entity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CastEntry {
@@ -505,6 +516,7 @@ contract!(
     SoundTake,
     ChapterAudio,
     CueSheet,
+    ScoreSheet,
     Cast,
 );
 

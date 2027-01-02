@@ -139,7 +139,7 @@ pub(super) fn apply_reverb(
     Ok(i)
 }
 
-pub(in crate::mix::dsp) fn apply_echo_taps(
+pub(in crate::dsp) fn apply_echo_taps(
     buf: &mut [f32],
     sample_rate: u32,
     gain_in: f64,

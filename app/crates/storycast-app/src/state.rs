@@ -95,10 +95,10 @@ impl TaskStage {
 
     pub fn active_label(self) -> &'static str {
         match self {
-            Self::Crawl => "Crawling",
-            Self::Digest => "Digesting",
-            Self::Speak => "Speaking",
-            Self::Mix => "Mixing",
+            Self::Crawl => "Gathering",
+            Self::Digest => "Transcribing",
+            Self::Speak => "Performing",
+            Self::Mix => "Composing",
         }
     }
 
@@ -503,11 +503,11 @@ impl WorkspaceSnapshot {
             );
         }
         if ch.spoken {
-            ("Spoken".to_owned(), crate::theme::text_secondary())
+            ("Performed".to_owned(), crate::theme::text_secondary())
         } else if ch.digested {
-            ("Digested".to_owned(), crate::theme::text_secondary())
+            ("Transcribed".to_owned(), crate::theme::text_secondary())
         } else if ch.crawled {
-            ("Crawled".to_owned(), crate::theme::text_secondary())
+            ("Gathered".to_owned(), crate::theme::text_secondary())
         } else {
             ("Pending".to_owned(), crate::theme::text_muted())
         }
@@ -597,7 +597,7 @@ mod tests {
 
         s.chapter_active_stage.clear();
         ch.spoken_takes = 5;
-        assert_eq!(s.chapter_status(&ch).0, "Spoken");
+        assert_eq!(s.chapter_status(&ch).0, "Performed");
 
         ch.mixed = true;
         assert_eq!(s.chapter_status(&ch).0, "Done");

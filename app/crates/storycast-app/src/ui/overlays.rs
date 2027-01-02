@@ -49,7 +49,7 @@ pub fn render_command_palette(dispatch: &Dispatch) -> AnyElement {
                 .child(sidebar_btn(
                     "pal-fleet",
                     "network",
-                    "Fleet",
+                    "Orchestra",
                     false,
                     dispatch,
                     AppAction::SetView(crate::state::CenterView::Fleet),

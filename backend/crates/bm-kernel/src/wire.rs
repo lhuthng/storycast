@@ -163,8 +163,9 @@ fn kind_from_byte(byte: u8) -> io::Result<BlobKind> {
         2 => Ok(BlobKind::Audio),
         3 => Ok(BlobKind::Model),
         4 => Ok(BlobKind::Bundle),
+        5 => Ok(BlobKind::Score),
         _ => Err(invalid(format!(
-            "the wire's kind byte is 1 to 4, not {byte}"
+            "the wire's kind byte is 1 to 5, not {byte}"
         ))),
     }
 }

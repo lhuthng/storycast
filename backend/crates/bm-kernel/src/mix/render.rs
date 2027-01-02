@@ -4,14 +4,23 @@ use super::plan::{CueSlice, MixPlan, SpeechSlice};
 use super::*;
 
 use crate::chain::Chain;
-use crate::contracts::CueKind;
+use crate::contracts::{CueKind, ScoreSheet};
 use crate::keys::Hash32;
 
 const MIX_RATE: u32 = 48_000;
 
 pub(crate) struct MixOutput {
-    pub audio: ChapterAudio,
+    pub audio: Option<ChapterAudio>,
     pub sheet: CueSheet,
+    pub score: ScoreSheet,
+}
+
+fn bounce_enabled(settings: &Settings) -> bool {
+    settings
+        .get("mix")
+        .and_then(|v| v.get("bounce"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
 }
 
 fn s(text: impl ToString) -> String {
@@ -268,6 +277,14 @@ fn probe_decode(path: &Path) -> Result<f64, MixError> {
 /// Mixes the chapter's takes in-process and builds its cue sheet from the plan
 /// the core program returned.
 pub(crate) fn render(ws: &Workspace, plan: &MixPlan) -> Result<MixOutput, MixError> {
+    let score = super::compose_score(ws, plan)?;
+    if !bounce_enabled(ws.settings()) {
+        return Ok(MixOutput {
+            audio: None,
+            sheet: plan.sheet.clone(),
+            score,
+        });
+    }
     let chapter = plan.chapter;
     let total_samples = sec_to_samples(plan.total);
     let mut voice = vec![0.0f32; total_samples];
@@ -350,13 +367,14 @@ pub(crate) fn render(ws: &Workspace, plan: &MixPlan) -> Result<MixOutput, MixErr
         .put(BlobKind::Audio, &bytes)
         .map_err(|e| MixError::failed("mix_failed", format!("storing the mix: {e:#}")))?;
     Ok(MixOutput {
-        audio: ChapterAudio {
+        audio: Some(ChapterAudio {
             chapter,
             audio,
             format: ext.to_owned(),
             duration: probed,
-        },
+        }),
         sheet: plan.sheet.clone(),
+        score,
     })
 }
 

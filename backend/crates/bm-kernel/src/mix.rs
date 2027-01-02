@@ -22,6 +22,7 @@ pub(crate) mod dsp;
 mod path;
 mod plan;
 mod render;
+mod score;
 
 pub(crate) use collect::{chapter_audio_current, collect};
 pub(crate) use path::{output_path, output_rel_path, write_output};
@@ -29,6 +30,7 @@ pub(crate) use plan::{decode, plan, PlanOutcome};
 pub(crate) use render::{
     check_audio, check_audio_plan, check_cue_sheet, probe_tool, render, resolve_bin, MixOutput,
 };
+pub(crate) use score::compose_score;
 
 #[derive(Debug)]
 pub(crate) enum MixError {

@@ -34,7 +34,7 @@ fn is_effect(tok: &str) -> bool {
 }
 
 /// Applies a space-separated SoX effect chain to mono `samples`.
-pub(crate) fn apply_sox_chain(
+pub fn apply_sox_chain(
     samples: &[f32],
     sample_rate: u32,
     chain: &str,

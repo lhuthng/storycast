@@ -4,7 +4,7 @@ use std::f64::consts::PI;
 
 /// Time-stretches `samples` by `speed` (> 1.0 faster/shorter, < 1.0 slower/longer)
 /// while preserving pitch via WSOLA.
-pub(crate) fn apply_atempo(samples: &[f32], sample_rate: u32, speed: f64) -> Vec<f32> {
+pub fn apply_atempo(samples: &[f32], sample_rate: u32, speed: f64) -> Vec<f32> {
     if samples.is_empty() || sample_rate == 0 || !speed.is_finite() || speed <= 0.0 {
         return samples.to_vec();
     }

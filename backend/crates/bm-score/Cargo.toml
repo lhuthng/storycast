@@ -1,0 +1,11 @@
+[package]
+name = "bm-score"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Compact binary .sco Score format, timeline resolver, and pure-Rust/WASM audio DSP"
+
+[dependencies]
+serde = { workspace = true }
+postcard = { workspace = true }
+ebur128 = { workspace = true }

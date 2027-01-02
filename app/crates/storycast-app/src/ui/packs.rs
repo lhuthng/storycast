@@ -30,7 +30,7 @@ fn kind_label(kind: PackKind) -> &'static str {
         PackKind::Voices => "Voices",
         PackKind::Packs => "Sound Packs",
         PackKind::Adapters => "Adapters",
-        PackKind::Engines => "Engines",
+        PackKind::Engines => "Instruments",
         PackKind::Scripts => "Scripts",
     }
 }

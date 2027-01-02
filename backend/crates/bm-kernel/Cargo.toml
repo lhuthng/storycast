@@ -7,6 +7,7 @@ description = "Kernel of the remade pipeline: contracts, ids, keys, store, ledge
 
 [dependencies]
 bm-protocol = { path = "../bm-protocol" }
+bm-score = { path = "../bm-score" }
 tokio = { workspace = true }
 axum = { workspace = true }
 futures-core = "0.3"
