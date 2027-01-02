@@ -59,11 +59,16 @@ pub(super) fn resume_run_inner(
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
+            let was_paused = state.run_pause.swap(false, Ordering::SeqCst);
             let current = state
                 .run_state
                 .read()
                 .map(|s| s.clone())
                 .unwrap_or_else(|_| "running".to_owned());
+            if was_paused || current == "paused" {
+                set_run_state_inner(&state, "running");
+                return Json(json!({ "state": "running" }));
+            }
             return Json(json!({ "state": current }));
         }
     }
