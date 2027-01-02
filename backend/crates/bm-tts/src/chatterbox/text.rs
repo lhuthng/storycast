@@ -6,6 +6,8 @@ use super::*;
 /// Turbo decoding can drift; longer input is split at sentence or clause
 /// boundaries.
 pub(super) const MAX_CHUNK_WORDS: usize = 25;
+const CHUNK_TAIL_SLACK: usize = 3;
+pub(super) const CLAUSE_PAUSE_SECS: f64 = 0.12;
 
 /// Decorative marks used to underline or hide letters (censor marks, zero-width
 /// joiners) that the tokenizer would read as stray characters or stall on.
@@ -309,29 +311,64 @@ fn ends_sentence(unit: &str) -> bool {
         .ends_with(['.', '!', '?'])
 }
 
+fn is_clause_end(unit: &str) -> bool {
+    unit.trim_end_matches(['"', '”', '\'', '’', ')', ']'])
+        .ends_with([',', ';', ':', '-'])
+}
+
+fn ensure_chunk_punct(chunk: &mut String) {
+    let trimmed = chunk
+        .trim_end()
+        .trim_end_matches(['"', '”', '\'', '’', ')', ']']);
+    if !trimmed.ends_with(['.', '!', '?', ',', ';', ':', '-']) {
+        chunk.push(',');
+    }
+}
+
+pub(super) fn pause_after_chunk(chunk: &str) -> f64 {
+    let trimmed = chunk
+        .trim_end()
+        .trim_end_matches(['"', '”', '\'', '’', ')', ']']);
+    if trimmed.ends_with(['.', '!', '?']) {
+        f64::from(CHUNK_PAUSE_SECS)
+    } else {
+        CLAUSE_PAUSE_SECS
+    }
+}
+
 fn split_long_sentence(units: Vec<String>) -> Vec<String> {
+    if units.len() <= MAX_CHUNK_WORDS + CHUNK_TAIL_SLACK {
+        return vec![units.join(" ")];
+    }
     let mut chunks = Vec::new();
     let mut current: Vec<String> = Vec::new();
     for unit in units {
         if current.len() >= MAX_CHUNK_WORDS {
-            let clause = current
-                .iter()
-                .rposition(|w| {
-                    w.trim_end_matches(['"', '”', '\'', '’', ')', ']'])
-                        .ends_with([',', ';', ':', '-'])
-                })
+            // Prefer a back-half clause boundary, else fall back to any earlier clause before hard-cutting.
+            let last = current.iter().rposition(|w| is_clause_end(w));
+            let cut = last
                 .filter(|&i| i + 1 >= MAX_CHUNK_WORDS / 2)
+                .or(last)
                 .map(|i| i + 1);
-            let tail = match clause {
+            let tail = match cut {
                 Some(cut) => current.split_off(cut),
                 None => Vec::new(),
             };
-            chunks.push(current.join(" "));
+            let mut emitted = current.join(" ");
+            ensure_chunk_punct(&mut emitted);
+            chunks.push(emitted);
             current = tail;
         }
         current.push(unit);
     }
     if !current.is_empty() {
+        if current.len() <= CHUNK_TAIL_SLACK {
+            if let Some(prev) = chunks.last_mut() {
+                prev.push(' ');
+                prev.push_str(&current.join(" "));
+                return chunks;
+            }
+        }
         chunks.push(current.join(" "));
     }
     chunks

@@ -239,7 +239,49 @@ fn long_text_is_chunked_at_sentences_without_breaking_tags() {
     assert!(chunks
         .iter()
         .all(|c| word_units(c).len() <= MAX_CHUNK_WORDS));
-    assert_eq!(chunks.join(" "), cleaned);
+    assert_eq!(
+        chunks
+            .iter()
+            .map(|c| c.trim_end_matches(','))
+            .collect::<Vec<_>>()
+            .join(" "),
+        cleaned
+    );
+}
+
+#[test]
+fn long_sentence_splits_at_earlier_clause_instead_of_mid_clause() {
+    let text = clean_text(
+        "When I turned my gaze down and looked at it, what I saw was a slightly bulged chest and a waist so slender that it might break, and then",
+    );
+    let chunks = split_chunks(&text);
+    assert_eq!(
+        chunks,
+        vec![
+            "When I turned my gaze down and looked at it,",
+            "what I saw was a slightly bulged chest and a waist so slender that it might break, and then."
+        ]
+    );
+    for c in &chunks[..chunks.len() - 1] {
+        assert!(
+            c.ends_with(['.', '!', '?', ',', ';', ':', '-']),
+            "non-final chunk missing punctuation: {c:?}"
+        );
+    }
+}
+
+#[test]
+fn sentence_slightly_over_max_stays_whole_without_orphan_tail() {
+    let text = clean_text(&(0..27).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" "));
+    assert_eq!(split_chunks(&text).len(), 1);
+}
+
+#[test]
+fn hard_cut_chunk_gets_trailing_comma_for_stop_cue() {
+    let text = clean_text(&(0..32).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" "));
+    let chunks = split_chunks(&text);
+    assert_eq!(chunks.len(), 2);
+    assert!(chunks[0].ends_with(','), "got {:?}", chunks[0]);
 }
 
 #[test]

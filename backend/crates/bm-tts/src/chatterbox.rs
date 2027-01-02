@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub(crate) use text::validate_expression;
-use text::{clean_text, expression_prefix, tagged_chunks};
+use text::{clean_text, expression_prefix, pause_after_chunk, tagged_chunks};
 #[cfg(test)]
 use text::{expression_input, parse_expression_tag, split_chunks, word_units, MAX_CHUNK_WORDS};
 
@@ -185,15 +185,16 @@ impl Chatterbox {
             .with_context(|| format!("voice {key:?} was not enrolled"))?;
         let cleaned = clean_text(text);
         let chunks = tagged_chunks(&cleaned, &prefix);
-        let pause = (self.model.sample_rate as f32 * CHUNK_PAUSE_SECS).round() as usize;
+        let sr = self.model.sample_rate as usize;
         let mut options = GenerateOptions {
             temperature: (temperature as f32).clamp(0.0, 1.5),
             ..GenerateOptions::default()
         };
-        let mut pcm: Vec<f32> = Vec::new();
+        let mut parts: Vec<Vec<f32>> = Vec::with_capacity(chunks.len());
+        let mut pauses: Vec<f64> = Vec::with_capacity(chunks.len().saturating_sub(1));
         for (i, chunk) in chunks.iter().enumerate() {
             if i > 0 {
-                pcm.resize(pcm.len() + pause, 0.0);
+                pauses.push(pause_after_chunk(&chunks[i - 1]));
             }
             let speakable = chunk.chars().filter(|c| !c.is_whitespace()).count();
             let cap = (speakable * 4 + 80).clamp(80, 1024) as u32;
@@ -203,11 +204,17 @@ impl Chatterbox {
                 .model
                 .generate_with_voice(chunk, conditioning, options.clone())
                 .with_context(|| format!("generating {chunk:?} as {voice:?}"))?;
-            pcm.extend(part);
+            parts.push(part);
         }
+        let mut pcm = if parts.len() == 1 {
+            parts.pop().unwrap()
+        } else {
+            // Subtract existing edge silence so interior chunk pauses never stack.
+            crate::synth::join_with_pauses(&parts, &pauses, sr)
+        };
         normalize_loudness(&mut pcm);
-        trim_chunk_audio(&mut pcm, self.model.sample_rate as usize, "");
-        Ok((pcm, self.model.sample_rate as usize))
+        trim_chunk_audio(&mut pcm, sr, "");
+        Ok((pcm, sr))
     }
 }
 
