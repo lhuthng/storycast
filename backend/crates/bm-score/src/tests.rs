@@ -297,3 +297,154 @@ fn lazy_crossfade_loop_matches_eager_crossfade_loop() {
         assert!((got - expected).abs() < 1e-5, "mismatch at {i}: {got} vs {expected}");
     }
 }
+
+#[test]
+fn mid_chapter_seek_fetches_only_window_and_matches_sequential_stream() {
+    use std::cell::RefCell;
+    use std::collections::{BTreeSet, HashMap};
+
+    struct CountingProvider {
+        pcm: HashMap<u16, Vec<f32>>,
+        accessed: RefCell<BTreeSet<u16>>,
+    }
+    impl AssetPcmProvider for CountingProvider {
+        fn get_pcm(&self, pool_index: u16) -> Option<&[f32]> {
+            self.accessed.borrow_mut().insert(pool_index);
+            self.pcm.get(&pool_index).map(Vec::as_slice)
+        }
+    }
+
+    // Build a 12-line chapter (~27s) with a looped ambience bed (pool 12).
+    let sr = 48_000;
+    let mut pool = Vec::new();
+    let mut lines = Vec::new();
+    let mut pcm = HashMap::new();
+    for i in 0..12u16 {
+        pool.push(PoolAsset {
+            asset_ref: format!("speech-hash-{i:02}"),
+            kind: PoolKind::Speech {
+                take_id: format!("ch#s{i}"),
+                marks: vec![],
+            },
+            duration_ms: 2000,
+            sample_rate: sr,
+            channels: 1,
+        });
+        lines.push(ScoreLine {
+            id: u32::from(i),
+            speaker: 0,
+            asset: i,
+            duration_ms: 2000,
+            tail_ms: 0,
+            gap_ms: None,
+            fade_in_ms: 10,
+            fade_out_ms: 10,
+            fx_sox: None,
+            fx_ffmpeg: None,
+            gain_cb: 0,
+        });
+        pcm.insert(i, sine_wave(sr, 2.0, 200.0 + f64::from(i) * 35.0, 0.35));
+    }
+    // Pool 12: 3s looped ambience bed spanning the whole chapter.
+    pool.push(PoolAsset {
+        asset_ref: "bed-hash-rain".into(),
+        kind: PoolKind::Sound {
+            track: TrackKind::Bed,
+            looped: true,
+            level_cb: -1400,
+            hold_ms: None,
+        },
+        duration_ms: 3000,
+        sample_rate: sr,
+        channels: 1,
+    });
+    pcm.insert(12, sine_wave(sr, 3.0, 110.0, 0.25));
+
+    let score = Score {
+        meta: ScoreMeta {
+            book_id: "proof".into(),
+            chapter_id: "ch-mid".into(),
+            sample_rate: sr,
+            line_gap_ms: 250,
+            ..ScoreMeta::default()
+        },
+        pool,
+        lines,
+        accompaniment: vec![AccompCue {
+            track: TrackKind::Bed,
+            asset: 12,
+            cue_index: 0,
+            start_anchor: ScoreAnchor::ChapterStart { offset_ms: 0 },
+            end_anchor: None,
+            hold_ms: None,
+            looped: true,
+            loop_xfade_ms: 300,
+            base_gain_cb: -1400,
+            fade_in_ms: Some(500),
+            fade_out_ms: Some(500),
+            tail_gain_cb: 0,
+            pause_gain_cb: 0,
+            ramp_ms: 0,
+            oneshot_out_ms: 0,
+            beat_pause_ms: 0,
+        }],
+        duck: DuckParams::default(),
+        ..Score::default()
+    };
+
+    let controls = PlaybackControls::default();
+    let encoded = score.encode().expect("encode");
+    let decoded = Score::decode(&encoded).expect("decode");
+
+    // 1. Reference: full sequential playback from 00:00.000.
+    let mut full = ScoreStreamer::new(decoded.clone(), controls);
+    let mut ref_audio = Vec::with_capacity(full.total_samples());
+    let mut blk = [0.0_f32; 128];
+    while !full.is_finished() {
+        let n = full.process_block(&mut blk, &pcm);
+        ref_audio.extend_from_slice(&blk[..n]);
+    }
+
+    // 2. Cold player jumps straight to 16,500ms (middle of line 7: 15.75s..17.75s).
+    let seek_ms = 16_500u32;
+    let window_assets = decoded.assets_in_window(seek_ms - 500, seek_ms + 4_000, &controls);
+    // Only lines 7, 8, 9 + bed (12) are in [16.0s .. 20.5s]; lines 0..=6 are untouched!
+    assert!(
+        !window_assets.iter().any(|&idx| idx <= 6),
+        "early lines leaked into window: {window_assets:?}"
+    );
+    assert!(window_assets.contains(&7) && window_assets.contains(&12));
+
+    let sparse_pcm: HashMap<u16, Vec<f32>> = window_assets
+        .iter()
+        .filter_map(|&idx| pcm.get(&idx).map(|v| (idx, v.clone())))
+        .collect();
+    let counting = CountingProvider {
+        pcm: sparse_pcm,
+        accessed: RefCell::new(BTreeSet::new()),
+    };
+
+    let mut jumper = ScoreStreamer::new(decoded, controls);
+    jumper.seek(seek_ms, &counting);
+    let mut mid_out = vec![0.0_f32; 4096];
+    let got = jumper.process_block(&mut mid_out, &counting);
+    assert_eq!(got, 4096);
+
+    let start_sample = (sr as usize * seek_ms as usize) / 1000;
+    let max_diff = mid_out
+        .iter()
+        .zip(&ref_audio[start_sample..start_sample + 4096])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    let accessed: Vec<u16> = counting.accessed.borrow().iter().copied().collect();
+
+    eprintln!(
+        "PROOF: .sco={}B | seek={}ms (mid line 7) | window={window_assets:?} | accessed={accessed:?} | max_sample_diff={max_diff:.7}",
+        encoded.len(),
+        seek_ms
+    );
+
+    // Proves zero bytes fetched for lines 0..=6 AND audio matches full stream to < 1e-4.
+    assert!(accessed.iter().all(|&i| i >= 7));
+    assert!(max_diff < 1e-4, "mid-chapter seek diverged: {max_diff}");
+}
