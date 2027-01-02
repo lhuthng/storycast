@@ -425,7 +425,7 @@ fn ear_test_real_chatterbox_before_vs_after_trim() {
         .model
         .prepare_voice_from_file(yuumi_clip)
         .unwrap();
-    let sr = cb.model.sample_rate as usize;
+    let sr = cb.model.sample_rate() as usize;
 
     let text = "Eternal Horizon, you say?";
     let speakable = text.chars().filter(|c| !c.is_whitespace()).count();

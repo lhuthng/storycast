@@ -29,6 +29,7 @@ pub use chatterbox_turbo::{
     SpeechEncoderBuilder, VoiceConditioning, default_environment,
 };
 pub use models::{conditional_decoder, language_model, model, speech_encoder, token_embedder};
+pub use half;
 /// The `ort` crate this crate is built against, for configuring an
 /// [`ort::environment::Environment`] or [`ort::session::builder::SessionBuilder`]s
 /// without depending on (and version-matching) `ort` yourself.

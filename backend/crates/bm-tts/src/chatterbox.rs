@@ -24,18 +24,33 @@ use text::{clean_text, expression_prefix, pause_after_chunk, tagged_chunks};
 #[cfg(test)]
 use text::{expression_input, parse_expression_tag, split_chunks, word_units, MAX_CHUNK_WORDS};
 
-/// Every file `chatterbox-rs`'s CPU preset opens from the model directory.
-const MODEL_FILES: [&str; 9] = [
+/// Shared files `chatterbox-rs` opens from the model directory for all precisions.
+const BASE_MODEL_FILES: [&str; 7] = [
     "speech_encoder.onnx",
     "speech_encoder.onnx_data",
     "embed_tokens.onnx",
     "embed_tokens.onnx_data",
-    "language_model_q4.onnx",
-    "language_model_q4.onnx_data",
     "conditional_decoder.onnx",
     "conditional_decoder.onnx_data",
     "tokenizer.json",
 ];
+const LM_Q4_FILES: [&str; 2] = ["language_model_q4.onnx", "language_model_q4.onnx_data"];
+const LM_FP16_FILES: [&str; 2] = ["language_model_fp16.onnx", "language_model_fp16.onnx_data"];
+
+fn want_fp16(models_dir: &Path) -> bool {
+    if let Ok(val) = std::env::var("BM_CHATTERBOX_PRECISION") {
+        let v = val.trim().to_ascii_lowercase();
+        if v == "fp16" {
+            return true;
+        }
+        if v == "q4" {
+            return false;
+        }
+    }
+    let has_q4 = LM_Q4_FILES.iter().all(|f| models_dir.join(f).is_file());
+    let has_fp16 = LM_FP16_FILES.iter().all(|f| models_dir.join(f).is_file());
+    !has_q4 && has_fp16
+}
 
 /// Chatterbox Turbo renders mono 24 kHz audio.
 const SAMPLE_RATE: usize = 24_000;
@@ -74,10 +89,44 @@ struct RawStore {
     presets: BTreeMap<String, RawVoice>,
 }
 
+#[derive(Debug)]
+enum LoadedModel {
+    Q4(ChatterboxTurbo<f32, f32, f32, f32>),
+    Fp16(ChatterboxTurbo<f32, f32, chatterbox_rs::half::f16, f32>),
+}
+
+impl LoadedModel {
+    fn sample_rate(&self) -> u32 {
+        match self {
+            LoadedModel::Q4(m) => m.sample_rate,
+            LoadedModel::Fp16(m) => m.sample_rate,
+        }
+    }
+
+    fn prepare_voice_from_file(&mut self, path: &Path) -> Result<VoiceConditioning> {
+        match self {
+            LoadedModel::Q4(m) => m.prepare_voice_from_file(path).map_err(Into::into),
+            LoadedModel::Fp16(m) => m.prepare_voice_from_file(path).map_err(Into::into),
+        }
+    }
+
+    fn generate_with_voice(
+        &mut self,
+        text: &str,
+        conditioning: &VoiceConditioning,
+        options: GenerateOptions,
+    ) -> Result<Vec<f32>> {
+        match self {
+            LoadedModel::Q4(m) => m.generate_with_voice(text, conditioning, options).map_err(Into::into),
+            LoadedModel::Fp16(m) => m.generate_with_voice(text, conditioning, options).map_err(Into::into),
+        }
+    }
+}
+
 /// The loaded Chatterbox Turbo model plus every voice in the store.
 #[derive(Debug)]
 pub struct Chatterbox {
-    model: ChatterboxTurbo<f32, f32, f32, f32>,
+    model: LoadedModel,
     models_dir: PathBuf,
     voices_path: PathBuf,
     voices_stamp: Option<(SystemTime, u64)>,
@@ -89,7 +138,8 @@ pub struct Chatterbox {
 impl Chatterbox {
     /// Validate the ONNX tree and voice store, then load the graphs.
     pub fn load(models_dir: &Path, voices_path: &Path, threads: usize) -> Result<Chatterbox> {
-        ensure_model_files(models_dir)?;
+        let use_fp16 = want_fp16(models_dir);
+        ensure_model_files(models_dir, use_fp16)?;
         let (voices, default_voice) = load_voices(models_dir, voices_path)?;
         let voices_stamp = stamp_of(voices_path);
 
@@ -103,9 +153,19 @@ impl Chatterbox {
             models_dir.join("tokenizer.json");
 
         let environment = crate::engine::environment()?;
-        let options = load_options(&environment, threads)?;
-        let model = ChatterboxTurbo::load_with_environment_and_options(&environment, options)
-            .context("loading the Chatterbox Turbo ONNX model")?;
+        let model = if use_fp16 {
+            let options = load_options_fp16(&environment, threads)?;
+            LoadedModel::Fp16(
+                ChatterboxTurbo::load_with_environment_and_options(&environment, options)
+                    .context("loading the Chatterbox Turbo FP16 ONNX model")?,
+            )
+        } else {
+            let options = load_options_q4(&environment, threads)?;
+            LoadedModel::Q4(
+                ChatterboxTurbo::load_with_environment_and_options(&environment, options)
+                    .context("loading the Chatterbox Turbo Q4 ONNX model")?,
+            )
+        };
         Ok(Chatterbox {
             model,
             models_dir: models_dir.to_path_buf(),
@@ -185,7 +245,7 @@ impl Chatterbox {
             .with_context(|| format!("voice {key:?} was not enrolled"))?;
         let cleaned = clean_text(text);
         let chunks = tagged_chunks(&cleaned, &prefix);
-        let sr = self.model.sample_rate as usize;
+        let sr = self.model.sample_rate() as usize;
         let mut options = GenerateOptions {
             temperature: (temperature as f32).clamp(0.0, 1.5),
             ..GenerateOptions::default()
@@ -323,7 +383,7 @@ fn fade_out(pcm: &mut [f32], sample_rate: usize, secs: f64) {
 
 /// Configure all Chatterbox sessions through the shared ONNX Runtime builder,
 /// deferring `speech_encoder` (1.04 GB) to lazy load + drop on voice enrollment.
-fn load_options(
+fn load_options_q4(
     environment: &chatterbox_rs::ort::environment::Environment,
     threads: usize,
 ) -> Result<LoadOptions<f32, f32, f32, f32>> {
@@ -333,12 +393,50 @@ fn load_options(
             crate::engine::ort_session_builder(env, threads)
         })),
         token_embedder_session_builder: Some(crate::engine::session_builder(environment, threads)?),
+        language_model: chatterbox_rs::language_model::Metadata {
+            variant: chatterbox_rs::model::Variant::<f32>::Q4,
+        },
         language_model_session_builder: Some(crate::engine::session_builder(environment, threads)?),
         conditional_decoder_session_builder: Some(crate::engine::session_builder(
             environment,
             threads,
         )?),
         ..Default::default()
+    })
+}
+
+fn load_options_fp16(
+    environment: &chatterbox_rs::ort::environment::Environment,
+    threads: usize,
+) -> Result<LoadOptions<f32, f32, chatterbox_rs::half::f16, f32>> {
+    Ok(LoadOptions::<f32, f32, chatterbox_rs::half::f16, f32> {
+        speech_encoder: chatterbox_rs::speech_encoder::Metadata {
+            variant: chatterbox_rs::model::Variant::<f32>::FP32,
+        },
+        speech_encoder_session_builder: None,
+        lazy_speech_encoder: true,
+        speech_encoder_builder_fn: Some(SpeechEncoderBuilder::new(move |env| {
+            crate::engine::ort_session_builder(env, threads)
+        })),
+        token_embedder: chatterbox_rs::token_embedder::Metadata {
+            variant: chatterbox_rs::model::Variant::<f32>::FP32,
+        },
+        token_embedder_session_builder: Some(crate::engine::session_builder(environment, threads)?),
+        language_model: chatterbox_rs::language_model::Metadata {
+            variant: chatterbox_rs::model::Variant::<chatterbox_rs::half::f16>::FP16,
+        },
+        language_model_session_builder: Some(crate::engine::session_builder(environment, threads)?),
+        language_model_kv_device: chatterbox_rs::language_model::KvCacheDevice::default(),
+        conditional_decoder: chatterbox_rs::conditional_decoder::Metadata {
+            variant: chatterbox_rs::model::Variant::<f32>::FP32,
+        },
+        conditional_decoder_session_builder: Some(crate::engine::session_builder(
+            environment,
+            threads,
+        )?),
+        sample_rate: 24_000,
+        num_kv_heads: 16,
+        head_dim: 64,
     })
 }
 
@@ -412,9 +510,11 @@ fn norm(s: &str) -> String {
 }
 
 /// Fail before touching ONNX Runtime if any graph file is missing.
-fn ensure_model_files(models_dir: &Path) -> Result<()> {
-    let missing: Vec<&str> = MODEL_FILES
+fn ensure_model_files(models_dir: &Path, use_fp16: bool) -> Result<()> {
+    let lm_files = if use_fp16 { &LM_FP16_FILES } else { &LM_Q4_FILES };
+    let missing: Vec<&str> = BASE_MODEL_FILES
         .iter()
+        .chain(lm_files.iter())
         .copied()
         .filter(|name| !models_dir.join(name).is_file())
         .collect();
