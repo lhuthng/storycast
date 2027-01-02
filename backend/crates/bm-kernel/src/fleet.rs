@@ -748,9 +748,21 @@ pub fn stop_with_secret(root: &Path, workspace: &str, secret: &str) -> Result<St
 /// The capabilities a step needs. Most steps (including in-process `merge.mix`)
 /// need none; `render.speak` needs the workspace's TTS engine.
 pub fn requirements(step: StepId, engine: Option<&str>) -> Vec<String> {
+    requirements_for_precision(step, engine, None)
+}
+
+/// Capabilities a step needs, optionally pinning `render.speak` to a precision tier.
+pub fn requirements_for_precision(
+    step: StepId,
+    engine: Option<&str>,
+    precision: Option<&str>,
+) -> Vec<String> {
     match step {
         StepId::RenderSpeak => vec![match engine.filter(|name| !name.is_empty()) {
-            Some(name) => format!("tts:{name}"),
+            Some(name) => match precision.map(str::trim).filter(|p| !p.is_empty() && *p != "default") {
+                Some(prec) => format!("tts:{name}@{prec}"),
+                None => format!("tts:{name}"),
+            },
             None => "tts:".to_owned(),
         }],
         _ => Vec::new(),
@@ -759,11 +771,23 @@ pub fn requirements(step: StepId, engine: Option<&str>) -> Vec<String> {
 
 /// Whether a worker with these runtimes and capabilities can run the step.
 pub fn can_run_for(runtimes: &[String], step: StepId, engine: Option<&str>) -> bool {
-    requirements(step, engine).iter().all(|need| {
-        runtimes.iter().any(|runtime| {
-            runtime == need || (need == "tts:" && runtime.starts_with("tts:"))
+    can_run_for_precision(runtimes, step, engine, None)
+}
+
+/// Whether a worker can run the step for a given precision tier.
+pub fn can_run_for_precision(
+    runtimes: &[String],
+    step: StepId,
+    engine: Option<&str>,
+    precision: Option<&str>,
+) -> bool {
+    requirements_for_precision(step, engine, precision)
+        .iter()
+        .all(|need| {
+            runtimes.iter().any(|runtime| {
+                runtime == need || (need == "tts:" && runtime.starts_with("tts:"))
+            })
         })
-    })
 }
 
 /// Whether a failure is one that came from the worker itself rather than the job.

@@ -16,7 +16,7 @@ fn add_dir(folder: &str, name: &str, dir: &Path, entries: &mut Vec<Entry>) -> Re
                 .next()
                 .is_some_and(|c| {
                     let s = c.as_os_str();
-                    s == "cache" || s == "models" || s == "runtime"
+                    s == "cache" || s == "models" || s == "runtime" || s == "weights"
                 })
         {
             continue;

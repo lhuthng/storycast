@@ -416,6 +416,24 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
         legacy.push(engine_key);
     }
     if step == StepId::RenderSpeak {
+        // Place precision before engine_key so record_current marks old-precision
+        // takes stale without invalidating TakeSpec/render.lines or default workspaces.
+        if let Some(precision) = ws
+            .settings()
+            .get("speak")
+            .and_then(|v| v.get("precision"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+        {
+            let prec_key = KeyBuilder::new()
+                .text("speak.precision")
+                .text(precision)
+                .finish();
+            keys.push(prec_key);
+            legacy.push(prec_key);
+            fields.insert("speak_precision".to_owned(), json!(precision));
+        }
         let engine_key = chain.engine_key().expect("an engine is bound");
         keys.push(engine_key);
         legacy.push(engine_key);

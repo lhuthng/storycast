@@ -63,3 +63,92 @@ return {
     assert_eq!(forced.backend_id(), "onnx");
     assert_eq!(forced.weights_dir(&engine), engine.join("weights/onnx"));
 }
+
+#[test]
+fn probe_emits_precision_caps_and_gates_platform_and_requires() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("engines/chatterbox");
+    std::fs::create_dir_all(engine.join("weights/q4")).unwrap();
+    std::fs::create_dir_all(engine.join("weights/fp16")).unwrap();
+    std::fs::write(engine.join("weights/q4/m.onnx"), b"q4").unwrap();
+    std::fs::write(engine.join("weights/fp16/m.safetensors"), b"fp16").unwrap();
+    std::fs::write(
+        engine.join("model.lua"),
+        r#"
+return {
+  name = "chatterbox",
+  default_precision = "q4",
+  backends = {
+    { id = "onnx", kind = "onnx", precision = "q4", platforms = { "any" }, weights = "weights/q4" },
+    { id = "mlx", kind = "command", precision = "fp16", platforms = { "any" }, command = { "sh", "-c", "true" }, weights = "weights/fp16" },
+    { id = "bad_os", kind = "command", precision = "fp32", platforms = { "plan9-riscv" }, command = { "sh" } },
+    { id = "bad_req", kind = "command", precision = "q8", requires = { "definitely_missing_storycast_bin_xyz" }, command = { "sh" } },
+  },
+}
+"#,
+    )
+    .unwrap();
+    let caps = probe_engines_for(dir.path(), true);
+    assert!(caps.contains(&"tts:chatterbox".to_owned()), "{caps:?}");
+    assert!(caps.contains(&"tts:chatterbox@q4".to_owned()), "{caps:?}");
+    assert!(caps.contains(&"tts:chatterbox@fp16".to_owned()), "{caps:?}");
+    assert!(!caps.contains(&"tts:chatterbox@fp32".to_owned()), "{caps:?}");
+    assert!(!caps.contains(&"tts:chatterbox@q8".to_owned()), "{caps:?}");
+}
+
+#[test]
+fn fleet_precision_gate_is_strict_for_non_default_precision() {
+    let q4_only = vec!["tts:chatterbox".to_owned(), "tts:chatterbox@q4".to_owned()];
+    let both = vec![
+        "tts:chatterbox".to_owned(),
+        "tts:chatterbox@q4".to_owned(),
+        "tts:chatterbox@fp16".to_owned(),
+    ];
+    assert!(crate::fleet::can_run_for_precision(
+        &q4_only,
+        crate::steps::StepId::RenderSpeak,
+        Some("chatterbox"),
+        Some("q4"),
+    ));
+    assert!(!crate::fleet::can_run_for_precision(
+        &q4_only,
+        crate::steps::StepId::RenderSpeak,
+        Some("chatterbox"),
+        Some("fp16"),
+    ));
+    assert!(crate::fleet::can_run_for_precision(
+        &both,
+        crate::steps::StepId::RenderSpeak,
+        Some("chatterbox"),
+        Some("fp16"),
+    ));
+    // Default/unset stays backward-compatible with legacy workers.
+    assert!(crate::fleet::can_run_for_precision(
+        &["tts:chatterbox".to_owned()],
+        crate::steps::StepId::RenderSpeak,
+        Some("chatterbox"),
+        None,
+    ));
+}
+
+#[test]
+fn detect_disable_subsumes_precision_variants() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("engines/chatterbox");
+    std::fs::create_dir_all(engine.join("weights/fp16")).unwrap();
+    std::fs::write(engine.join("weights/fp16/m.safetensors"), b"fp16").unwrap();
+    std::fs::write(
+        engine.join("model.lua"),
+        r#"
+return {
+  name = "chatterbox",
+  backends = {
+    { id = "mlx", kind = "command", precision = "fp16", command = { "sh" }, weights = "weights/fp16" },
+  },
+}
+"#,
+    )
+    .unwrap();
+    let caps = detect(dir.path(), &["tts:chatterbox".to_owned()]);
+    assert!(!caps.iter().any(|c| c.starts_with("tts:chatterbox")), "{caps:?}");
+}

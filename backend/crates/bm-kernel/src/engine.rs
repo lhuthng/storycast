@@ -225,6 +225,12 @@ pub struct EngineRuntime {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weights: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision: Option<String>,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub requires: Vec<String>,
     #[serde(default)]
     pub secrets: Vec<String>,
 }
@@ -242,6 +248,15 @@ impl EngineRuntime {
         }
     }
 
+    /// Precision/quantization tier label for this backend (defaults to `"default"`).
+    pub fn precision_id(&self) -> &str {
+        self.precision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+    }
+
     /// Directory containing this backend's model weights.
     pub fn weights_dir(&self, engine_dir: &Path) -> PathBuf {
         match self.weights.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -249,6 +264,40 @@ impl EngineRuntime {
             None => engine_dir.to_path_buf(),
         }
     }
+}
+
+/// Returns whether `backend` matches the current OS/architecture filter.
+pub(crate) fn backend_platform_ok(backend: &EngineRuntime) -> bool {
+    if backend.platforms.is_empty() {
+        return true;
+    }
+    let current = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    backend.platforms.iter().any(|p| {
+        let p = p.trim().to_ascii_lowercase();
+        p == "any"
+            || p == current
+            || p == std::env::consts::OS
+            || (p == "macos-aarch64" && current == "macos-aarch64")
+    })
+}
+
+/// Returns whether every CLI listed in `backend.requires` is available on `PATH`.
+pub(crate) fn backend_requires_ok(backend: &EngineRuntime) -> bool {
+    backend.requires.iter().all(|req| {
+        let req = req.trim();
+        req.is_empty() || crate::mix::resolve_bin(req).is_file() || has_on_path(req)
+    })
+}
+
+fn has_on_path(bin: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        let candidate = dir.join(bin);
+        candidate.is_file()
+            || (cfg!(windows) && dir.join(format!("{bin}.exe")).is_file())
+    })
 }
 
 /// Parses `backends = { ... }` from a `model.lua` manifest JSON object,
@@ -320,7 +369,10 @@ pub(crate) fn select_backend(
     Ok(backends[0].clone())
 }
 
-fn backend_runnable(backend: &EngineRuntime, dir: &Path, has_bm_tts: bool) -> bool {
+pub(crate) fn backend_runnable(backend: &EngineRuntime, dir: &Path, has_bm_tts: bool) -> bool {
+    if !backend_platform_ok(backend) || !backend_requires_ok(backend) {
+        return false;
+    }
     let weights_ok = backend.weights.is_none() || backend.weights_dir(dir).is_dir();
     if !weights_ok {
         return false;

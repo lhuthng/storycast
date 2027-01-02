@@ -69,20 +69,38 @@ pub fn probe_engines(origins: &Path) -> Vec<String> {
 }
 
 /// Engines with weights; ONNX engines are withheld when the runtime is absent.
+/// Emits `tts:<engine>` plus `tts:<engine>@<precision>` for each runnable precision.
 pub fn probe_engines_for(origins: &Path, has_bm_tts: bool) -> Vec<String> {
     let dir = origins.join("engines");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let mut engines: Vec<String> = entries
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().is_dir())
-        .filter(|entry| has_weights(&entry.path()))
-        .filter(|entry| engine_runnable(&entry.path(), has_bm_tts))
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .map(|name| format!("tts:{name}"))
-        .collect();
+    let mut engines: Vec<String> = Vec::new();
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !path.is_dir() || !has_weights(&path) || !engine_runnable(&path, has_bm_tts) {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        engines.push(format!("tts:{name}"));
+        if let Ok(Value::Object(obj)) = crate::engine::manifest(&path.join("model.lua")) {
+            if let Ok(backends) = crate::engine::parse_backends(&obj) {
+                let mut seen = std::collections::BTreeSet::new();
+                for b in &backends {
+                    if crate::engine::backend_runnable(b, &path, has_bm_tts) {
+                        let prec = b.precision_id();
+                        if prec != "default" && seen.insert(prec.to_owned()) {
+                            engines.push(format!("tts:{name}@{prec}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
     engines.sort();
+    engines.dedup();
     engines
 }
 
@@ -93,17 +111,9 @@ fn engine_runnable(dir: &Path, has_bm_tts: bool) -> bool {
     }
     if let Ok(Value::Object(obj)) = crate::engine::manifest(&manifest_path) {
         if let Ok(backends) = crate::engine::parse_backends(&obj) {
-            return backends.iter().any(|b| match b.kind {
-                crate::engine::RuntimeKind::Onnx => has_bm_tts,
-                crate::engine::RuntimeKind::Python => b
-                    .entry
-                    .as_deref()
-                    .is_some_and(|e| dir.join(e).is_file()),
-                crate::engine::RuntimeKind::Command => b
-                    .command
-                    .first()
-                    .is_some_and(|prog| !prog.trim().is_empty()),
-            });
+            return backends
+                .iter()
+                .any(|b| crate::engine::backend_runnable(b, dir, has_bm_tts));
         }
     }
     // Fallback when manifest cannot be parsed.
@@ -154,7 +164,14 @@ pub fn detect(origins: &Path, disabled: &[String]) -> Vec<String> {
     let backends = probe_selected_backends(origins, has_bm_tts);
     caps.extend(engines);
     caps.extend(backends);
-    caps.retain(|cap| !disabled.iter().any(|off| off == cap));
+    caps.retain(|cap| {
+        !disabled.iter().any(|off| {
+            cap == off
+                || cap
+                    .strip_prefix(off.as_str())
+                    .is_some_and(|rest| rest.starts_with('@'))
+        })
+    });
     caps
 }
 
