@@ -432,7 +432,6 @@ pub(crate) fn lay(ws: &Workspace, chain: &Chain, unit: &Unit, step: StepId) -> R
                 .finish();
             keys.push(prec_key);
             legacy.push(prec_key);
-            fields.insert("speak_precision".to_owned(), json!(precision));
         }
         let engine_key = chain.engine_key().expect("an engine is bound");
         keys.push(engine_key);
